@@ -140,16 +140,16 @@ module MarkdownParser
         if is_text(f7_value) is no then
             give back ""
         end
-        set f7_output to ""
+        set f7_parts to []
         set f7_i to 0
         while f7_i < length(f7_value)
             set f7_ch to MarkdownParser.safe_slice(f7_value, f7_i, 1)
             if f7_ch is not " " and f7_ch is not "\t" then
-                set f7_output to f7_output + f7_ch
+                set f7_parts to push(f7_parts, f7_ch)
             end
             set f7_i to f7_i + 1
         end
-        give back f7_output
+        give back join(f7_parts, "")
     end
 
     to thematic_break(f8_value)
@@ -320,6 +320,9 @@ module MarkdownParser
 
     to list_without_first(f13_items)
         import MarkdownInline
+        if type_of(f13_items) is not "list" then
+            give back []
+        end
         set f13_output to []
         set f13_i to 1
         while f13_i < length(f13_items)
@@ -331,6 +334,9 @@ module MarkdownParser
 
     to list_without_last(f14_items)
         import MarkdownInline
+        if type_of(f14_items) is not "list" then
+            give back []
+        end
         set f14_output to []
         set f14_i to 0
         while f14_i < length(f14_items) - 1
@@ -350,23 +356,23 @@ module MarkdownParser
             give back {ok: no, cells: []}
         end
         set t15_cells to []
-        set t15_buffer to ""
+        set t15_buffer to []
         set t15_i to 0
         while t15_i < length(t15_clean)
             set t15_ch to MarkdownParser.safe_slice(t15_clean, t15_i, 1)
             if t15_ch is "\\" and t15_i + 1 < length(t15_clean) and MarkdownParser.safe_slice(t15_clean, t15_i + 1, 1) is "|" then
-                set t15_buffer to t15_buffer + "|"
+                set t15_buffer to push(t15_buffer, "|")
                 set t15_i to t15_i + 2
             else if t15_ch is "|" then
-                set t15_cells to push(t15_cells, trim(t15_buffer))
-                set t15_buffer to ""
+                set t15_cells to push(t15_cells, trim(join(t15_buffer, "")))
+                set t15_buffer to []
                 set t15_i to t15_i + 1
             else
-                set t15_buffer to t15_buffer + t15_ch
+                set t15_buffer to push(t15_buffer, t15_ch)
                 set t15_i to t15_i + 1
             end
         end
-        set t15_cells to push(t15_cells, trim(t15_buffer))
+        set t15_cells to push(t15_cells, trim(join(t15_buffer, "")))
         if starts_with(t15_clean, "|") and length(t15_cells) > 0 and t15_cells[0] is "" then
             set t15_cells to MarkdownParser.list_without_first(t15_cells)
         end
@@ -449,9 +455,19 @@ module MarkdownParser
 
     to table_pad_cells(t19_cells, t19_count)
         import MarkdownInline
-        if t19_cells is nothing then
+        if type_of(t19_cells) is not "list" then
             set t19_cells to []
         end
+        if is_number(t19_count) is no then
+            give back []
+        end
+        if t19_count is not t19_count then
+            give back []
+        end
+        if t19_count > 10000 or t19_count < 0 then
+            give back []
+        end
+        set t19_count to floor(t19_count)
         set t19_output to []
         set t19_i to 0
         while t19_i < t19_count
@@ -467,9 +483,16 @@ module MarkdownParser
 
     to table_info(t20_lines, t20_index)
         import MarkdownInline
-        if t20_lines is nothing then
+        if type_of(t20_lines) is not "list" then
             give back {ok: no, block: nothing, next: t20_index}
         end
+        if is_number(t20_index) is no then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        if t20_index is not t20_index or t20_index > 9007199254740991 or t20_index < -9007199254740991 then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
+        set t20_index to floor(t20_index)
         if t20_index < 0 or t20_index + 1 >= length(t20_lines) then
             give back {ok: no, block: nothing, next: t20_index}
         end
@@ -560,10 +583,28 @@ module MarkdownParser
 
     to parse_list(f16_lines, f16_start_index, f16_ordered, f16_start_number)
         import MarkdownInline
-        if f16_lines is nothing then
+        if type_of(f16_lines) is not "list" then
             set f16_lines to []
         end
+        if is_number(f16_start_index) is no then
+            set f16_start_index to 0
+        else if f16_start_index is not f16_start_index or f16_start_index > 9007199254740991 or f16_start_index < -9007199254740991 then
+            set f16_start_index to 0
+        else
+            set f16_start_index to floor(f16_start_index)
+            if f16_start_index < 0 then
+                set f16_start_index to 0
+            end
+        end
+        if is_number(f16_start_number) is no then
+            set f16_start_number to 1
+        else if f16_start_number is not f16_start_number or f16_start_number > 9007199254740991 or f16_start_number < -9007199254740991 then
+            set f16_start_number to 1
+        else
+            set f16_start_number to floor(f16_start_number)
+        end
         set f16_items to []
+        set f16_pieces to nothing
         set f16_i to f16_start_index
         while f16_i < length(f16_lines)
             set f16_line to f16_lines[f16_i]
@@ -572,16 +613,22 @@ module MarkdownParser
             end
             set f16_info to MarkdownParser.list_info(f16_line)
             if f16_info.ok is yes and f16_info.ordered is f16_ordered then
-                set f16_items to push(f16_items, {text: f16_info.text, inlines: MarkdownInline.parse(f16_info.text)})
+                if f16_pieces is not nothing then
+                    set f16_text to trim(join(f16_pieces, " "))
+                    set f16_items to push(f16_items, {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
+                end
+                set f16_pieces to [f16_info.text]
                 set f16_i to f16_i + 1
-            else if length(f16_items) > 0 and MarkdownParser.starts_with_whitespace(f16_line) then
-                set f16_last_item to f16_items[length(f16_items) - 1]
-                set f16_merged to trim(f16_last_item.text + " " + trim(f16_line))
-                set f16_items to MarkdownParser.list_set(f16_items, length(f16_items) - 1, {text: f16_merged, inlines: MarkdownInline.parse(f16_merged)})
+            else if f16_pieces is not nothing and MarkdownParser.starts_with_whitespace(f16_line) then
+                set f16_pieces to push(f16_pieces, trim(f16_line))
                 set f16_i to f16_i + 1
             else
                 break
             end
+        end
+        if f16_pieces is not nothing then
+            set f16_text to trim(join(f16_pieces, " "))
+            set f16_items to push(f16_items, {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
         end
         set f16_block to {type: "list", line: f16_start_index + 1, ordered: f16_ordered, start: f16_start_number, items: f16_items}
         give back {block: f16_block, next: f16_i}
@@ -593,41 +640,77 @@ module MarkdownParser
             give back "section"
         end
         set f17_lowered to lowercase(f17_value)
-        set f17_output to ""
+        set f17_parts to []
         set f17_pending_dash to no
         set f17_i to 0
         while f17_i < length(f17_lowered)
             set f17_ch to MarkdownParser.safe_slice(f17_lowered, f17_i, 1)
             if regex.is_match(f17_ch, "^[a-z0-9]$") then
-                if f17_pending_dash is yes and f17_output is not "" then
-                    set f17_output to f17_output + "-"
+                if f17_pending_dash is yes and length(f17_parts) > 0 then
+                    set f17_parts to push(f17_parts, "-")
                 end
-                set f17_output to f17_output + f17_ch
+                set f17_parts to push(f17_parts, f17_ch)
                 set f17_pending_dash to no
             else if f17_ch is " " or f17_ch is "-" or f17_ch is "_" then
                 set f17_pending_dash to yes
             end
             set f17_i to f17_i + 1
         end
-        if f17_output is "" then
-            set f17_output to "section"
+        if length(f17_parts) is 0 then
+            give back "section"
         end
-        give back f17_output
+        give back join(f17_parts, "")
+    end
+
+    to unique_slug_map(usm_value, usm_map)
+        import MarkdownInline
+        if is_record(usm_map) is no then
+            set usm_map to collections.defaultdict(no)
+        end
+        set usm_base to MarkdownParser.slugify(usm_value)
+        set usm_candidate to usm_base
+        set usm_suffix to 2
+        while collections.get(usm_map, usm_candidate).value is yes
+            set usm_candidate to usm_base + "-" + to_text(usm_suffix)
+            set usm_suffix to usm_suffix + 1
+        end
+        give back usm_candidate
+    end
+
+    to unique_slug_counted(usc_value, usc_used, usc_next)
+        import MarkdownInline
+        if is_record(usc_used) is no then
+            set usc_used to collections.defaultdict(no)
+        end
+        if is_record(usc_next) is no then
+            set usc_next to collections.defaultdict(no)
+        end
+        set usc_base to MarkdownParser.slugify(usc_value)
+        set usc_candidate to usc_base
+        set usc_suffix to collections.get(usc_next, usc_base).value
+        if is_number(usc_suffix) is no then
+            set usc_suffix to 2
+        end
+        if usc_suffix is not usc_suffix or usc_suffix < 2 or usc_suffix > 9007199254740991 then
+            set usc_suffix to 2
+        end
+        while collections.get(usc_used, usc_candidate).value is yes
+            set usc_candidate to usc_base + "-" + to_text(usc_suffix)
+            set usc_suffix to usc_suffix + 1
+        end
+        set usc_next to collections.put(usc_next, usc_base, usc_suffix)
+        give back {slug: usc_candidate, next: usc_next}
     end
 
     to unique_slug(f18_value, f18_used)
         import MarkdownInline
-        if f18_used is nothing then
-            set f18_used to []
+        set f18_map to collections.defaultdict(no)
+        if type_of(f18_used) is "list" then
+            for each f18_item in f18_used
+                set f18_map to collections.put(f18_map, to_text(f18_item), yes)
+            end
         end
-        set f18_base to MarkdownParser.slugify(f18_value)
-        set f18_candidate to f18_base
-        set f18_suffix to 2
-        while f18_candidate is in f18_used
-            set f18_candidate to f18_base + "-" + to_text(f18_suffix)
-            set f18_suffix to f18_suffix + 1
-        end
-        give back f18_candidate
+        give back MarkdownParser.unique_slug_map(f18_value, f18_map)
     end
 
     to assign_outline(f19_blocks)
@@ -637,15 +720,18 @@ module MarkdownParser
         end
         set f19_output to []
         set f19_outline to []
-        set f19_used to []
+        set f19_used to collections.defaultdict(no)
+        set f19_next to collections.defaultdict(no)
         for each f19_block in f19_blocks
             if is_record(f19_block) is yes and f19_block.type is "heading" then
                 set f19_heading_text to f19_block.text
                 if is_text(f19_heading_text) is no then
                     set f19_heading_text to to_text(f19_heading_text)
                 end
-                set f19_slug to MarkdownParser.unique_slug(f19_heading_text, f19_used)
-                set f19_used to push(f19_used, f19_slug)
+                set f19_slug_result to MarkdownParser.unique_slug_counted(f19_heading_text, f19_used, f19_next)
+                set f19_slug to f19_slug_result.slug
+                set f19_next to f19_slug_result.next
+                set f19_used to collections.put(f19_used, f19_slug, yes)
                 set f19_updated to {type: "heading", line: f19_block.line, level: f19_block.level, text: f19_heading_text, inlines: f19_block.inlines, slug: f19_slug}
                 set f19_output to push(f19_output, f19_updated)
                 set f19_outline to push(f19_outline, {level: f19_block.level, text: f19_heading_text, line: f19_block.line, slug: f19_slug})

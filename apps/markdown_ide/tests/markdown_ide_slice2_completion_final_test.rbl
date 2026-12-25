@@ -1,0 +1,113 @@
+test "slice2 completion final: uncovered editor and inline helpers handle edge inputs"
+    import MarkdownEditor
+    import MarkdownInline
+    import MarkdownStore
+    set path to "tests/.md_completion_baseline.md"
+    set raw_path to "tests/.md_completion_baseline_raw.md"
+    for each candidate in [path, raw_path, path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownEditor.disk_baseline_db(nothing).kind to be "none"
+    expect MarkdownEditor.disk_baseline_db(42).kind to be "none"
+    expect MarkdownEditor.disk_baseline_db("   ").kind to be "none"
+    expect MarkdownEditor.disk_baseline_db(path).kind to be "missing"
+    expect MarkdownEditor.disk_baseline_db("tests").kind to be "unreadable"
+    expect MarkdownEditor.disk_baseline_db("tests/fixtures/symlink-doc.md").kind to be "unreadable"
+    files.write(path, "baseline\n")
+    set baseline to MarkdownEditor.disk_baseline_db(path)
+    expect baseline.kind to be "file"
+    expect baseline.hash to be MarkdownStore.document_hash("baseline\n")
+    files.write(raw_path, "bad" + bytes.text([0]) + "raw")
+    expect MarkdownEditor.disk_baseline_db(raw_path).kind to be "unreadable"
+    expect MarkdownInline.buffer_text([]) to be ""
+    expect MarkdownInline.buffer_text(["a", "b", ""]) to be "ab"
+    expect MarkdownInline.buffer_text("plain") to be "plain"
+    expect MarkdownInline.buffer_text(nothing) to be ""
+    expect MarkdownInline.buffer_text(42) to be ""
+    expect MarkdownInline.buffer_text({x: 1}) to be ""
+    for each candidate in [path, raw_path, path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 completion final: uncovered store identity and session path guards"
+    import MarkdownStore
+    expect MarkdownStore.process_identity(nothing).ok to be no
+    expect MarkdownStore.process_identity("abc").ok to be no
+    expect MarkdownStore.process_identity(0).ok to be no
+    expect MarkdownStore.process_identity(-5).ok to be no
+    expect MarkdownStore.process_identity(1.5).ok to be no
+    expect MarkdownStore.process_identity(9007199254740991).ok to be no
+    set pid to MarkdownStore.current_pid()
+    if pid > 0 then
+        set identity to MarkdownStore.process_identity(pid)
+        expect identity.ok to be yes
+        expect identity.alive to be yes
+        expect MarkdownStore.process_start_time(pid) to be identity.start_time
+    end
+    expect MarkdownStore.session_target_unsafe(nothing) to be yes
+    expect MarkdownStore.session_target_unsafe("") to be yes
+    expect MarkdownStore.session_target_unsafe(42) to be yes
+    expect MarkdownStore.session_target_unsafe("/tmp/escape.session.json") to be yes
+    expect MarkdownStore.session_target_unsafe("../escape.session.json") to be yes
+    expect MarkdownStore.session_target_unsafe("tests\\escape.session.json") to be yes
+    expect MarkdownStore.session_target_unsafe("tests/a" + bytes.text([0]) + ".json") to be yes
+    expect MarkdownStore.session_target_unsafe("tests/fixtures/symlink-doc.md") to be yes
+    expect MarkdownStore.session_target_unsafe("tests/.md_completion_session.json") to be no
+end
+
+test "slice2 completion final: uncovered atomic write and limited save failure paths"
+    import MarkdownStore
+    set path to "tests/.md_completion_atomic.md"
+    set create_path to "tests/.md_completion_create.md"
+    set missing_path to "tests/.md_completion_missing_dir/doc.md"
+    for each candidate in [path, create_path, path + ".bak", create_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.write_atomic_ex(nothing, "x", no).ok to be no
+    expect MarkdownStore.write_atomic_ex("   ", "x", no).ok to be no
+    expect MarkdownStore.write_atomic_ex("tests", "x", no).ok to be no
+    expect MarkdownStore.write_atomic_ex(path, 42, no).ok to be no
+    expect MarkdownStore.write_atomic_ex(path, "bad" + bytes.text([0]), no).ok to be no
+    expect MarkdownStore.write_atomic_ex("tests/fixtures/symlink-doc.md", "x", no).ok to be no
+    expect contains(files.read("tests/fixtures/symlink-target.md"), "symlink") to be no
+    expect MarkdownStore.write_atomic_ex(missing_path, "x", no).ok to be no
+    set created to MarkdownStore.write_atomic_ex(path, "first", yes)
+    expect created.ok to be yes
+    expect files.read(path) to be "first"
+    set duplicate to MarkdownStore.write_atomic_ex(path, "second", yes)
+    expect duplicate.ok to be no
+    expect contains(duplicate.error, "already exists") to be yes
+    expect files.read(path) to be "first"
+    set overwritten to MarkdownStore.write_atomic_ex(path, "second", no)
+    expect overwritten.ok to be yes
+    expect files.read(path) to be "second"
+    expect MarkdownStore.save_document_limited_mode(path, 42, 100, no).ok to be no
+    expect MarkdownStore.save_document_limited_mode(path, "bad" + bytes.text([0]), 100, no).ok to be no
+    expect MarkdownStore.save_document_limited_mode(path, "ok", "NaN", no).ok to be no
+    expect MarkdownStore.save_document_limited_mode(path, "ok", nothing, no).ok to be no
+    expect MarkdownStore.save_document_limited_mode(path, "ok", -1, no).ok to be no
+    set too_large to MarkdownStore.save_document_limited_mode(path, "four", 3, no)
+    expect too_large.ok to be no
+    expect contains(too_large.error, "too large") to be yes
+    expect files.read(path) to be "second"
+    expect MarkdownStore.save_document_create_limited(path, "third", 100).ok to be no
+    expect files.read(path) to be "second"
+    expect MarkdownStore.save_document_create_limited(create_path, "created", 100).ok to be yes
+    expect files.read(create_path) to be "created"
+    expect MarkdownStore.save_document_create(create_path, "again").ok to be no
+    expect MarkdownStore.save_document_create(missing_path, "x").ok to be no
+    expect MarkdownStore.save_document_limited_mode(path, "", 0, no).ok to be yes
+    expect files.read(path) to be ""
+    for each candidate in [path, create_path, path + ".bak", create_path + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

@@ -133,9 +133,14 @@ test "slice2 hardening: session clear removes temporary and backup artifacts"
     expect MarkdownStore.clear_session("tests").ok to be no
     set cleared to MarkdownStore.clear_session(session_path)
     expect cleared.ok to be yes
-    expect cleared.removed to be 5
-    for each candidate in [session_path, backup, lock_path, session_temp, lock_temp]
+    expect cleared.removed to be 4
+    for each candidate in [session_path, backup, session_temp, lock_temp]
         expect files.exists(candidate) to be no
+    end
+    expect files.exists(lock_path) to be yes
+    expect files.read(lock_path) to be "lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
     end
 end
 

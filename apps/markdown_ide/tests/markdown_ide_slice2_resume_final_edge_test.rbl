@@ -1,0 +1,157 @@
+test "slice2 resume final: terminal sanitization and editor byte helpers edge cases"
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownIde.terminal_line(nothing) to be ""
+    expect MarkdownIde.terminal_line(42) to be "42"
+    expect MarkdownIde.terminal_line("plain\ntext") to be "plaintext"
+    expect MarkdownIde.terminal_text(nothing) to be ""
+    set esc to bytes.text([27])
+    set nul to bytes.text([0])
+    set del to bytes.text([127])
+    set raw to "a" + esc + "[31m" + nul + "b" + "\n" + "\t" + "c" + del
+    expect MarkdownIde.terminal_line(raw) to be "a[31mbc"
+    expect MarkdownIde.terminal_text(raw) to be "a[31mb\n\tc"
+    expect MarkdownEditor.safe_text(nothing) to be ""
+    expect MarkdownEditor.safe_text("ok") to be "ok"
+    expect MarkdownEditor.safe_text(42) to be "42"
+    expect MarkdownEditor.editor_bytes(nothing) to be 0
+    expect MarkdownEditor.editor_bytes({lines: "not-a-list"}) to be 0
+    expect MarkdownEditor.editor_bytes({lines: []}) to be 0
+    set multiline to MarkdownEditor.new_editor("ab\ncd", nothing)
+    expect MarkdownEditor.editor_bytes(multiline) to be 5
+    set unicode to MarkdownEditor.new_editor("é\n日", nothing)
+    expect MarkdownEditor.editor_bytes(unicode) to be 6
+    set mixed to MarkdownEditor.new_editor("ok", nothing)
+    set mixed.lines to [42, "two"]
+    expect MarkdownEditor.editor_bytes(mixed) to be 6
+end
+
+test "slice2 resume final: conditional save refuses corrupt directory and oversized files"
+    import MarkdownStore
+    set path to "tests/.md_resume_cond.md"
+    set lock to path + ".lock"
+    set huge_path to "tests/.md_resume_cond_huge.md"
+    for each candidate in [path, lock, huge_path, huge_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set corrupt_text to "bad" + bytes.text([0]) + "data"
+    files.write(path, corrupt_text)
+    set corrupt_save to MarkdownStore.save_document_if_changed(path, "replacement")
+    expect corrupt_save.ok to be no
+    expect corrupt_save.kind to be "corrupt"
+    expect contains(corrupt_save.error, "NUL") to be yes
+    expect files.read(path) to be corrupt_text
+    files.delete(path)
+    set dir_save to MarkdownStore.save_document_if_changed("tests", "replacement")
+    expect dir_save.ok to be no
+    expect dir_save.kind to be "io"
+    expect MarkdownStore.save_document_if_changed(path, 42).ok to be no
+    expect files.exists(path) to be no
+    set chunk to text.pad("", 1000000, "x")
+    set huge_text to ""
+    set chunk_i to 0
+    while chunk_i < 17
+        set huge_text to huge_text + chunk
+        set chunk_i to chunk_i + 1
+    end
+    files.write(huge_path, huge_text)
+    set huge_save to MarkdownStore.save_document_if_changed(huge_path, "replacement")
+    expect huge_save.ok to be no
+    expect huge_save.kind to be "too_large"
+    expect contains(huge_save.error, "too large") to be yes
+    if files.exists(huge_path) then
+        files.delete(huge_path)
+    end
+    set created to MarkdownStore.save_document_if_changed(path, "fresh")
+    expect created.ok to be yes
+    expect created.changed to be yes
+    expect files.read(path) to be "fresh"
+    set unchanged to MarkdownStore.save_document_if_changed(path, "fresh")
+    expect unchanged.ok to be yes
+    expect unchanged.changed to be no
+    if files.exists(path) then
+        files.delete(path)
+    end
+    for each candidate in [lock, huge_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume final: editor tracks baseline hash and refuses concurrent overwrite"
+    import MarkdownEditor
+    import MarkdownStore
+    import MarkdownIde
+    set path to "tests/.md_resume_baseline.md"
+    set missing to path + ".new"
+    set lock to path + ".lock"
+    for each candidate in [path, lock, missing, missing + ".lock", path + ".bak", missing + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "v1").ok to be yes
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be yes
+    set state to MarkdownEditor.set_current_line(opened.state, "local edit")
+    expect state.dirty to be yes
+    files.write(path, "external\n")
+    set blocked to MarkdownEditor.save_file(state, path)
+    expect blocked.ok to be no
+    expect contains(blocked.message, "changed") to be yes
+    expect files.read(path) to be "external\n"
+    set command_result to MarkdownIde.apply_command(state, ":w")
+    expect command_result.ok to be no
+    expect contains(command_result.message, "changed") to be yes
+    expect files.read(path) to be "external\n"
+    set fresh to MarkdownEditor.open_file(path)
+    expect fresh.ok to be yes
+    set fresh_state to MarkdownEditor.set_current_line(fresh.state, "v2")
+    set saved to MarkdownEditor.save_file(fresh_state, path)
+    expect saved.ok to be yes
+    expect files.read(path) to be "v2"
+    files.write(path, "external-again\n")
+    set blocked_again to MarkdownEditor.save_file(saved.state, path)
+    expect blocked_again.ok to be no
+    expect contains(blocked_again.message, "changed") to be yes
+    expect files.read(path) to be "external-again\n"
+    set new_state to MarkdownEditor.new_editor("fresh document", missing)
+    files.write(missing, "created by someone else\n")
+    set create_blocked to MarkdownEditor.save_file(new_state, missing)
+    expect create_blocked.ok to be no
+    expect files.read(missing) to be "created by someone else\n"
+    for each candidate in [path, lock, missing, missing + ".lock", path + ".bak", missing + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume final: writes reject symlinked parent directories"
+    import MarkdownStore
+    import MarkdownEditor
+    set target to "tests/fixtures/symlink-dir/escape_write.md"
+    set escaped to "tests/fixtures/real-dir/escape_write.md"
+    if files.exists(escaped) then
+        files.delete(escaped)
+    end
+    if files.exists(target) then
+        files.delete(target)
+    end
+    set written to MarkdownStore.write_atomic(target, "x")
+    expect written.ok to be no
+    expect contains(written.error, "symlink") to be yes
+    expect files.exists(escaped) to be no
+    expect MarkdownStore.save_document(target, "y").ok to be no
+    expect files.exists(escaped) to be no
+    set state to MarkdownEditor.new_editor("z", target)
+    set saved to MarkdownEditor.save_file(state, target)
+    expect saved.ok to be no
+    expect files.exists(escaped) to be no
+    expect MarkdownStore.parent_chain_unsafe("tests/fixtures/real-dir/ok.md") to be no
+    expect MarkdownStore.parent_chain_unsafe("tests/fixtures/symlink-dir/escape.md") to be yes
+    expect MarkdownStore.parent_chain_unsafe(nothing) to be yes
+end

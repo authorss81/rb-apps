@@ -1,0 +1,102 @@
+test "slice2 remaining: lock clock skew helper rejects malformed epochs and futures"
+    import MarkdownStore
+    set now to 1000000
+    expect MarkdownStore.lock_clock_skewed(nothing, now) to be no
+    expect MarkdownStore.lock_clock_skewed("bad", now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: nothing}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: "NaN"}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: "bad"}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: now + 300}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: now + 301}, now) to be yes
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: now - 500}, now) to be no
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: 9007199254740990}, "NaN") to be yes
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: 9007199254740990}, nothing) to be yes
+    expect MarkdownStore.lock_clock_skewed({pid: 1, epoch: now + 1000}, "NaN") to be no
+end
+
+test "slice2 remaining: zero limits, empty reads and atomic failure preservation"
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.md_remaining_edge.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "")
+    expect MarkdownStore.read_bounded(path, 0).ok to be yes
+    expect MarkdownStore.read_bounded(path, 0).text to be ""
+    expect MarkdownStore.read_bounded(path, -1).ok to be no
+    expect MarkdownStore.read_bounded(path, nothing).ok to be no
+    expect MarkdownStore.read_bounded(path, "NaN").ok to be no
+    files.write(path, "x")
+    expect MarkdownStore.read_bounded(path, 0).ok to be no
+    expect MarkdownStore.read_bounded(path, 1).ok to be yes
+    expect MarkdownStore.read_regular(path, 0).ok to be no
+    expect MarkdownStore.save_document_limited(path, "y", nothing).ok to be no
+    expect MarkdownStore.save_document_limited(path, "y", "NaN").ok to be no
+    expect MarkdownStore.save_document_with_backup_limited(path, "y", nothing).ok to be no
+    expect MarkdownStore.save_document_with_backup_limited(path, "y", "NaN").ok to be no
+    expect files.read(path) to be "x"
+    set before_failure to files.read(path)
+    set failed to MarkdownStore.write_atomic("tests/no_such_dir_md/file.md", "z")
+    expect failed.ok to be no
+    expect files.read(path) to be before_failure
+    expect MarkdownStore.write_atomic(path, "ok").ok to be yes
+    expect files.read(path) to be "ok"
+    expect MarkdownStore.write_atomic(path, 42).ok to be no
+    expect files.read(path) to be "ok"
+    set bad_editor to MarkdownEditor.new_editor("a", path)
+    expect MarkdownEditor.save_file(nothing, path).ok to be no
+    expect MarkdownEditor.open_file(nothing).ok to be no
+    expect MarkdownEditor.open_file("").ok to be no
+    for each candidate in [path, backup]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 remaining: session schema rejects invalid fields and traversal artifacts"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.md_remaining_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.load_session(nothing).ok to be no
+    expect MarkdownStore.load_session("").ok to be no
+    expect MarkdownStore.load_session("tests/.md_remaining_missing.json").kind to be "missing"
+    files.write(session_path, "")
+    expect MarkdownStore.load_session(session_path).kind to be "empty"
+    files.write(session_path, "{broken")
+    expect MarkdownStore.load_session(session_path).kind to be "parse"
+    files.write(session_path, "[]")
+    expect MarkdownStore.load_session(session_path).kind to be "schema"
+    set base to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+    set base.integrity to MarkdownStore.session_integrity({path: base.path, cursor_line: base.cursor_line, cursor_col: base.cursor_col, dirty: base.dirty, text: base.text})
+    files.write(session_path, json.stringify(base))
+    expect MarkdownStore.load_session(session_path).ok to be yes
+    set bad_dirty to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: "no", text: "x"}
+    set bad_dirty.integrity to MarkdownStore.session_integrity({path: bad_dirty.path, cursor_line: bad_dirty.cursor_line, cursor_col: bad_dirty.cursor_col, dirty: bad_dirty.dirty, text: bad_dirty.text})
+    files.write(session_path, json.stringify(bad_dirty))
+    expect MarkdownStore.load_session(session_path).ok to be no
+    set bad_cursor to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: -1, cursor_col: 0, dirty: no, text: "x"}
+    set bad_cursor.integrity to MarkdownStore.session_integrity({path: bad_cursor.path, cursor_line: bad_cursor.cursor_line, cursor_col: bad_cursor.cursor_col, dirty: bad_cursor.dirty, text: bad_cursor.text})
+    files.write(session_path, json.stringify(bad_cursor))
+    expect MarkdownStore.load_session(session_path).ok to be no
+    expect MarkdownStore.clear_session(nothing).ok to be no
+    expect MarkdownStore.clear_session("").ok to be no
+    set clear_result to MarkdownStore.clear_session(session_path)
+    expect clear_result.ok to be yes
+    expect files.exists(session_path) to be no
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

@@ -1,0 +1,166 @@
+test "slice2 resume review: terminal rendering strips escape and control characters"
+    import MarkdownIde
+    import MarkdownParser
+    import MarkdownEditor
+    set esc to bytes.text([27])
+    set doc to MarkdownParser.parse("# Ti" + esc + "[31mtle" + esc + "]0;evil\n\nBody " + esc + "[2J text\n")
+    set outline to MarkdownIde.render_outline(doc)
+    expect contains(outline, esc) to be no
+    expect contains(outline, "evil") to be yes
+    set preview to MarkdownIde.render_preview(doc)
+    expect contains(preview, esc) to be no
+    expect contains(preview, "Body") to be yes
+    set state to MarkdownEditor.new_editor("line" + esc + "[31mred\nsecond", "f" + esc + "x.md")
+    set state.message to "status " + esc + "[7m hidden"
+    set editor to MarkdownIde.render_editor(state)
+    expect contains(editor, esc) to be no
+    expect contains(editor, "line") to be yes
+    expect contains(editor, "STATUS: status") to be yes
+    set screen to MarkdownIde.render_screen(state)
+    expect contains(screen, esc) to be no
+    set result to MarkdownIde.ok_result("out" + esc + "[2J", no)
+    expect contains(result.output, esc) to be no
+    set err to MarkdownIde.error_result("bad" + esc + "[31m")
+    expect contains(err.message, esc) to be no
+    set weird to MarkdownEditor.new_editor("ok", nothing)
+    set weird.lines to [42, "two"]
+    set rendered to MarkdownIde.render_editor(weird)
+    expect contains(rendered, "42") to be yes
+end
+
+test "slice2 resume review: delete_line marks multi-line documents dirty"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("one\ntwo\nthree", "doc.md")
+    set state to MarkdownEditor.goto_line(state, 2)
+    set state to MarkdownEditor.delete_line(state)
+    expect state.dirty to be yes
+    expect MarkdownEditor.text_of(state) to be "one\nthree"
+    expect state.message to be "Deleted line"
+    set single to MarkdownEditor.new_editor("only", nothing)
+    set single to MarkdownEditor.delete_line(single)
+    expect single.dirty to be yes
+    expect MarkdownEditor.text_of(single) to be ""
+end
+
+test "slice2 resume review: corrupt documents recover but oversized and transient errors do not"
+    import MarkdownStore
+    set path to "tests/.md_review_recovery.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
+    expect MarkdownStore.backup_document(path).ok to be yes
+    files.write(path, "bad" + bytes.text([0]) + "bytes")
+    expect MarkdownStore.load_document(path).kind to be "corrupt"
+    set recovered to MarkdownStore.load_document_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect recovered.text to be "# Good\n"
+    expect recovered.quarantine is not "" to be yes
+    if files.exists(recovered.quarantine) then
+        files.delete(recovered.quarantine)
+    end
+    expect MarkdownStore.document_kind_recoverable("too_large") to be no
+    expect MarkdownStore.document_kind_recoverable("io") to be no
+    expect MarkdownStore.session_kind_recoverable("too_large") to be no
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume review: lock epoch age and atomic release behavior"
+    import MarkdownStore
+    set pid to MarkdownStore.current_pid()
+    set now to time.now().seconds
+    expect MarkdownStore.lock_owner_stale({pid: pid, session: "fresh", epoch: now}, now) to be no
+    expect MarkdownStore.lock_owner_stale({pid: pid, session: "old", epoch: now - 10000}, now) to be no
+    set lock_path to "tests/.md_review_lock.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    expect MarkdownStore.acquire_lock(lock_path, pid, "owner").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "wrong").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "owner").ok to be yes
+    expect files.exists(lock_path) to be no
+    set escaped_items to path.list("tests")
+    for each item in escaped_items
+        set item_text to to_text(item)
+        if starts_with(item_text, ".md_review_lock.lock.release") then
+            files.delete("tests/" + item_text)
+        end
+    end
+end
+
+test "slice2 resume review: checked saves hold the lock and clean it up"
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.md_review_checked.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "v1").ok to be yes
+    set expected to MarkdownStore.load_document(path).hash
+    expect MarkdownStore.save_document_checked_limited(path, "v2", expected, 100).ok to be yes
+    expect files.read(path) to be "v2"
+    expect files.exists(lock_path) to be no
+    set stale to MarkdownStore.save_document_checked_limited(path, "v3", expected, 100)
+    expect stale.ok to be no
+    expect stale.conflict to be yes
+    expect files.read(path) to be "v2"
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.save_document_checked(path, "v4", MarkdownStore.load_document(path).hash).ok to be yes
+    expect MarkdownStore.save_document_checked_with_backup(path, "v5", MarkdownStore.load_document(path).hash).ok to be yes
+    expect files.read(path) to be "v5"
+    expect files.exists(lock_path) to be no
+    set state to MarkdownEditor.new_editor("saved via editor", path)
+    set saved to MarkdownEditor.save_file(state, path)
+    expect saved.ok to be yes
+    expect files.read(path) to be "saved via editor"
+    expect files.exists(lock_path) to be no
+    for each candidate in [path, path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume review: replacement expansion is bounded and slug counters stay linear"
+    import MarkdownEditor
+    import MarkdownParser
+    set chunk to text.pad("", 1000000, "x")
+    set huge to ""
+    set i to 0
+    while i < 17
+        set huge to huge + chunk
+        set i to i + 1
+    end
+    set state to MarkdownEditor.new_editor("a", nothing)
+    set blocked to MarkdownEditor.replace_all_text(state, "a", huge)
+    expect blocked.message to be "Replacement result is too large"
+    expect MarkdownEditor.text_of(blocked) to be "a"
+    set repeated to "# Same\n# Same\n# Same\n# Same\n# Same\n"
+    set doc to MarkdownParser.parse(repeated)
+    expect doc.outline[0].slug to be "same"
+    expect doc.outline[1].slug to be "same-2"
+    expect doc.outline[2].slug to be "same-3"
+    expect doc.outline[4].slug to be "same-5"
+    set used to collections.defaultdict(no)
+    set next_map to collections.defaultdict(no)
+    set first to MarkdownParser.unique_slug_counted("Hello", used, next_map)
+    expect first.slug to be "hello"
+    set used to collections.put(used, "hello", yes)
+    set second to MarkdownParser.unique_slug_counted("Hello", used, first.next)
+    expect second.slug to be "hello-2"
+    set used to collections.put(used, "hello-2", yes)
+    set third to MarkdownParser.unique_slug_counted("Hello", used, second.next)
+    expect third.slug to be "hello-3"
+end

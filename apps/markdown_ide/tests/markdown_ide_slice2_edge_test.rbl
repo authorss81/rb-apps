@@ -263,10 +263,14 @@ test "slice2 session: explicit backup restore and artifact clearing"
     files.write(lock_path, "lock")
     set cleared to MarkdownStore.clear_session(session_path)
     expect cleared.ok to be yes
-    expect cleared.removed to be 3
+    expect cleared.removed to be 2
     expect files.exists(session_path) to be no
     expect files.exists(backup) to be no
-    expect files.exists(lock_path) to be no
+    expect files.exists(lock_path) to be yes
+    expect files.read(lock_path) to be "lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
     set absent to MarkdownStore.session_restore_backup(session_path)
     expect absent.ok to be no
     expect contains(absent.error, "backup not found") to be yes

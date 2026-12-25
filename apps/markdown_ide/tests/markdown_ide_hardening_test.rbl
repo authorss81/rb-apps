@@ -151,13 +151,15 @@ test "concurrency: lock tokens, stale reclaim and live-owner refusal"
     expect stale.ok to be yes
     expect stale.stale to be yes
     expect MarkdownStore.release_lock_token(lock_path, pid, "mine").ok to be yes
-    if MarkdownStore.pid_alive(1) then
-        files.write(lock_path, json.stringify({app: "markdown_ide", pid: 1, session: "other", epoch: time.now().seconds}) + "\n")
-        set refused to MarkdownStore.acquire_lock(lock_path, pid, "mine")
-        expect refused.ok to be no
-        expect contains(refused.error, "already using") to be yes
-        files.delete(lock_path)
+    set live_pid to MarkdownStore.current_pid()
+    if live_pid <= 0 then
+        set live_pid to pid
     end
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: live_pid, session: "other", epoch: time.now().seconds}) + "\n")
+    set refused to MarkdownStore.acquire_lock(lock_path, live_pid, "mine")
+    expect refused.ok to be no
+    expect contains(refused.error, "already using") to be yes
+    files.delete(lock_path)
     expect files.exists(lock_path) to be no
 end
 

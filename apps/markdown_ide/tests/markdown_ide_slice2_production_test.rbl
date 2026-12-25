@@ -182,14 +182,7 @@ test "slice2 production: document recovery quarantines corrupt bytes and is idem
     end
     expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
     expect MarkdownStore.backup_document(path).ok to be yes
-    set chunk to text.pad("", 1000000, "x")
-    set oversized to ""
-    set piece to 0
-    while piece < 17
-        set oversized to oversized + chunk
-        set piece to piece + 1
-    end
-    files.write(path, oversized)
+    files.write(path, "corrupt" + bytes.text([0]) + "bytes")
     set recovered to MarkdownStore.load_document_with_recovery(path)
     expect recovered.ok to be yes
     expect recovered.recovered to be yes
@@ -197,7 +190,7 @@ test "slice2 production: document recovery quarantines corrupt bytes and is idem
     expect recovered.text to be "# Good\n"
     expect recovered.quarantine is not "" to be yes
     expect files.exists(recovered.quarantine) to be yes
-    expect MarkdownStore.load_document(recovered.quarantine).kind to be "too_large"
+    expect MarkdownStore.load_document(recovered.quarantine).kind to be "corrupt"
     expect MarkdownStore.load_document(path).text to be "# Good\n"
     set healthy to MarkdownStore.load_document_with_recovery(path)
     expect healthy.ok to be yes

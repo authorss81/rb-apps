@@ -1,0 +1,598 @@
+test "adversarial inline: stray brackets, deep nesting and frame helpers"
+    import MarkdownInline
+    set mixed to MarkdownInline.render(MarkdownInline.parse("[broken and [ok](u) and ![img](p) and [**b**](q)"))
+    expect contains(mixed, "href=\"u\"") to be yes
+    expect contains(mixed, "src=\"p\"") to be yes
+    expect contains(mixed, "href=\"q\"") to be yes
+    expect contains(mixed, "<strong>b</strong>") to be yes
+    set code_bracket to MarkdownInline.render(MarkdownInline.parse("[bad `]` [ok](u)"))
+    expect contains(code_bracket, "href=\"u\"") to be yes
+    set escaped_bracket to MarkdownInline.render(MarkdownInline.parse("\\[bad [ok](u)"))
+    expect contains(escaped_bracket, "href=\"u\"") to be yes
+    set stray to ""
+    set stray_i to 0
+    while stray_i < 72
+        set stray to stray + "["
+        set stray_i to stray_i + 1
+    end
+    set stray_html to MarkdownInline.render(MarkdownInline.parse(stray + "[ok](u)"))
+    expect contains(stray_html, "href=\"u\"") to be yes
+
+    set deep to ""
+    set deep_i to 0
+    while deep_i < 200
+        set deep to deep + "*a "
+        set deep_i to deep_i + 1
+    end
+    set deep_nodes to MarkdownInline.parse_full(deep)
+    set deep_simple to MarkdownInline.parse_simple_impl(deep)
+    expect length(deep_nodes) > 0 to be yes
+    expect length(deep_simple) > 0 to be yes
+    set deep_html to MarkdownInline.render(deep_nodes)
+    expect contains(deep_html, "a") to be yes
+    expect length(deep_html) < 5000 to be yes
+
+    expect length(MarkdownInline.flush_frames([])) to be 0
+    expect length(MarkdownInline.flush_frames("bad")) to be 0
+    set flushed_frames to MarkdownInline.flush_frames([{nodes: [], buffer: "x", close: "*"}])
+    expect MarkdownInline.render(flushed_frames) to be "x"
+    expect MarkdownInline.render(MarkdownInline.flush_current("*", [], "hi", [])) to be "hi"
+    expect MarkdownInline.render(MarkdownInline.flush_current("", [{type: "text", text: "a"}], "b", "bad")) to be "ab"
+    expect MarkdownInline.render(MarkdownInline.flush_current("", [], "", [])) to be ""
+
+    set replaced to MarkdownInline.set_last(["a", "b"], "c")
+    expect length(replaced) to be 2
+    expect replaced[0] to be "a"
+    expect replaced[1] to be "c"
+    set replaced_empty to MarkdownInline.set_last([], "x")
+    expect length(replaced_empty) to be 1
+    expect replaced_empty[0] to be "x"
+    set replaced_nil to MarkdownInline.set_last(nothing, "x")
+    expect length(replaced_nil) to be 1
+    expect replaced_nil[0] to be "x"
+    set dropped to MarkdownInline.drop_last(["a", "b"])
+    expect length(dropped) to be 1
+    expect dropped[0] to be "a"
+    expect length(MarkdownInline.drop_last([])) to be 0
+    expect length(MarkdownInline.drop_last(nothing)) to be 0
+    expect length(MarkdownInline.push_children(nothing, "bad")) to be 0
+    set children to MarkdownInline.push_children("bad", [1, 2])
+    expect length(children) to be 2
+    expect children[0].node to be 2
+    expect children[1].node to be 1
+    set appended_children to MarkdownInline.push_children([{kind: "keep", node: 0}], [7])
+    expect length(appended_children) to be 2
+    expect appended_children[1].node to be 7
+
+    expect MarkdownInline.safe_url(nothing) to be ""
+    expect MarkdownInline.safe_url("javascript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url(" java\tscript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("data:text/html,x") to be "#"
+    expect MarkdownInline.safe_url("https://example.test/a?b=1") to be "https://example.test/a?b=1"
+    expect MarkdownInline.safe_url("relative/path.md") to be "relative/path.md"
+end
+
+test "adversarial parser: duplicate slugs, continuation accumulation and helper maps"
+    import MarkdownParser
+    import MarkdownInline
+    set duplicate_doc to MarkdownParser.parse("# A B\n# A-B\n# Same\n# Same\n# Same\n")
+    expect length(duplicate_doc.outline) to be 5
+    expect duplicate_doc.outline[0].slug to be "a-b"
+    expect duplicate_doc.outline[1].slug to be "a-b-2"
+    expect duplicate_doc.outline[2].slug to be "same"
+    expect duplicate_doc.outline[3].slug to be "same-2"
+    expect duplicate_doc.outline[4].slug to be "same-3"
+    set slug_map to collections.defaultdict(no)
+    set slug_map to collections.put(slug_map, "hello", yes)
+    set slug_map to collections.put(slug_map, "hello-2", yes)
+    expect MarkdownParser.unique_slug_map("Hello", slug_map) to be "hello-3"
+    expect MarkdownParser.unique_slug_map("Hello", nothing) to be "hello"
+    expect MarkdownParser.unique_slug_map(nothing, slug_map) to be "section"
+    set parsed_list to MarkdownParser.parse_list(["- alpha", "  continued", "- **bold**", "  tail"], 0, no, 1)
+    expect length(parsed_list.block.items) to be 2
+    expect parsed_list.block.items[0].text to be "alpha continued"
+    expect parsed_list.block.items[1].text to be "**bold** tail"
+    expect MarkdownInline.render(parsed_list.block.items[1].inlines) to be "<strong>bold</strong> tail"
+    set long_lines to ["- head"]
+    set long_i to 0
+    while long_i < 180
+        set long_lines to push(long_lines, "  cont")
+        set long_i to long_i + 1
+    end
+    set long_list to MarkdownParser.parse_list(long_lines, 0, no, 1)
+    expect length(long_list.block.items) to be 1
+    expect starts_with(long_list.block.items[0].text, "head cont") to be yes
+    expect length(long_list.block.items[0].text) > 500 to be yes
+    set parsed_document to MarkdownParser.parse("- alpha\n  continued\n- **bold**\n  tail\n")
+    expect length(parsed_document.blocks) to be 1
+    expect parsed_document.blocks[0].items[0].text to be "alpha continued"
+    expect parsed_document.blocks[0].items[1].text to be "**bold** tail"
+end
+
+test "adversarial store: symlink, special-path and zero-limit defenses"
+    import MarkdownStore
+    import MarkdownEditor
+    set target to "tests/fixtures/symlink-target.md"
+    set symlink_doc to "tests/fixtures/symlink-doc.md"
+    set doc_path to "tests/.markdown_ide_adv_store.md"
+    set backup_path to doc_path + ".bak"
+    for each candidate in [doc_path, backup_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.load_document(target).ok to be yes
+    expect contains(MarkdownStore.load_document(target).text, "safe fixture") to be yes
+    expect MarkdownStore.path_is_special(symlink_doc) to be yes
+    expect MarkdownStore.path_is_special("/dev/null") to be yes
+    expect MarkdownStore.path_is_special("/proc/self/stat") to be yes
+    expect MarkdownStore.path_is_special("tests") to be no
+    expect MarkdownStore.metadata_is_special({kind: "fifo", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "char_device", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "block_device", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "socket", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "file", is_symlink: yes}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "file", is_symlink: no}) to be no
+    expect MarkdownStore.metadata_is_special({kind: "directory", is_symlink: no}) to be no
+    expect MarkdownStore.metadata_is_special(nothing) to be no
+    expect MarkdownStore.read_status(symlink_doc).ok to be no
+    expect MarkdownStore.read_bounded(symlink_doc, 100).ok to be no
+    expect MarkdownStore.read_regular(symlink_doc, 100).ok to be no
+    expect MarkdownStore.read_bounded("/proc/self/stat", 100).ok to be no
+    expect MarkdownStore.read_regular("/dev/null", 100).ok to be no
+    expect MarkdownStore.read_status("tests").ok to be no
+    expect MarkdownStore.load_document("tests").ok to be no
+    expect MarkdownStore.load_document(symlink_doc).kind to be "io"
+    expect MarkdownStore.load_document("/dev/null").ok to be no
+    expect MarkdownStore.save_document(symlink_doc, "x").ok to be no
+    expect MarkdownStore.save_document_limited(symlink_doc, "x", 100).ok to be no
+    expect MarkdownStore.write_atomic(symlink_doc, "x").ok to be no
+    expect MarkdownStore.backup_document(symlink_doc).ok to be no
+    expect MarkdownStore.quarantine_file(symlink_doc, ".corrupt") to be ""
+    expect files.exists(symlink_doc) to be yes
+    expect contains(files.read(target), "safe fixture") to be yes
+    expect MarkdownEditor.open_file(symlink_doc).ok to be no
+    expect MarkdownEditor.save_file(MarkdownEditor.new_editor("x", nothing), symlink_doc).ok to be no
+    expect MarkdownEditor.open_file("/dev/null").ok to be no
+    expect MarkdownEditor.open_file("tests").ok to be no
+    MarkdownEditor.delete_quiet(symlink_doc)
+    expect files.exists(symlink_doc) to be yes
+    expect contains(files.read(target), "safe fixture") to be yes
+    expect MarkdownStore.write_atomic("tests", "x").ok to be no
+    expect MarkdownStore.write_atomic(doc_path, 42).ok to be no
+    expect MarkdownStore.save_document_limited(doc_path, "x", 0).ok to be no
+    expect files.exists(doc_path) to be no
+    expect MarkdownStore.save_document_limited(doc_path, "", 0).ok to be yes
+    expect files.read(doc_path) to be ""
+    expect MarkdownStore.save_document_limited(doc_path, "abc", 3).ok to be yes
+    expect MarkdownStore.save_document_limited(doc_path, "abcd", 3).ok to be no
+    expect files.read(doc_path) to be "abc"
+    expect MarkdownStore.save_document_limited(doc_path, "x", -1).ok to be no
+    expect MarkdownStore.save_document_limited(doc_path, "x", "NaN").ok to be no
+    set backed to MarkdownStore.save_document_with_backup_limited(doc_path, "next", 4)
+    expect backed.ok to be yes
+    expect files.read(backup_path) to be "abc"
+    expect files.read(doc_path) to be "next"
+    expect MarkdownStore.save_document_with_backup_limited(doc_path, "x", 0).ok to be no
+    expect files.read(doc_path) to be "next"
+    expect files.read(backup_path) to be "abc"
+    for each candidate in [doc_path, backup_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "adversarial store: lock exclusivity, PID guards and live/malformed preservation"
+    import MarkdownStore
+    import MarkdownEditor
+    set doc_path to "tests/.markdown_ide_adv_lock.md"
+    set lock_path to MarkdownStore.default_lock_path(doc_path)
+    set session_path to "tests/.markdown_ide_adv_clear.json"
+    set session_lock to session_path + ".lock"
+    for each candidate in [doc_path, lock_path, session_path, session_path + ".bak", session_lock]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    expect MarkdownStore.acquire_lock(lock_path, "0", "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, -1, "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, 1.5, "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, "bad", "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, nothing, "s").ok to be no
+    expect files.exists(lock_path) to be no
+    set first to MarkdownStore.acquire_lock(lock_path, pid, "owner")
+    expect first.ok to be yes
+    expect first.acquired to be yes
+    expect files.exists(lock_path) to be yes
+    set owner_bytes to files.read(lock_path)
+    expect MarkdownStore.acquire_lock(lock_path, pid, "other").ok to be no
+    expect files.read(lock_path) to be owner_bytes
+    expect MarkdownStore.refresh_lock(lock_path, pid, "other").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, 0, "owner").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, "bad", "owner").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "owner").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "other").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, 0, "owner").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, "bad", "owner").ok to be no
+    expect files.exists(lock_path) to be yes
+    set same_owner to MarkdownStore.acquire_lock(lock_path, pid, "owner")
+    expect same_owner.ok to be yes
+    expect same_owner.acquired to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "owner").ok to be yes
+    expect files.exists(lock_path) to be no
+
+    set foreign_payload to json.stringify({app: "markdown_ide", version: "0.1.0", pid: pid, session: "foreign", epoch: time.now().seconds}) + "\n"
+    files.write(lock_path, foreign_payload)
+    set other_pid to pid + 1
+    expect MarkdownStore.acquire_lock(lock_path, other_pid, "mine").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, other_pid, "foreign").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, other_pid, "foreign").ok to be no
+    set foreign_removed to MarkdownStore.remove_stale_lock(doc_path)
+    expect foreign_removed.ok to be yes
+    expect foreign_removed.removed to be no
+    expect files.read(lock_path) to be foreign_payload
+    files.delete(lock_path)
+
+    set future_epoch to time.now().seconds + 1000
+    set future_payload to json.stringify({app: "markdown_ide", version: "0.1.0", pid: pid, session: "future", epoch: future_epoch}) + "\n"
+    files.write(lock_path, future_payload)
+    set future_status to MarkdownStore.lock_status(doc_path)
+    expect future_status.ok to be yes
+    expect future_status.stale to be yes
+    expect MarkdownStore.lock_owner_stale({pid: pid, session: "future", epoch: future_epoch}, time.now().seconds) to be no
+    expect MarkdownStore.acquire_lock(lock_path, pid, "mine").ok to be no
+    expect files.read(lock_path) to be future_payload
+    set future_removed to MarkdownStore.remove_stale_lock(doc_path)
+    expect future_removed.ok to be yes
+    expect future_removed.removed to be no
+    expect contains(future_removed.error, "live") to be yes
+    expect files.read(lock_path) to be future_payload
+    files.delete(lock_path)
+
+    files.write(lock_path, json.stringify({app: "markdown_ide", version: "0.1.0", pid: 999999, session: "dead", epoch: 1}) + "\n")
+    set reclaimed to MarkdownStore.acquire_lock(lock_path, pid, "fresh")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "fresh").ok to be yes
+
+    files.write(lock_path, "{bad json")
+    set malformed_bytes to files.read(lock_path)
+    expect MarkdownStore.release_lock_token(lock_path, pid, "x").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "x").ok to be no
+    set malformed_removed to MarkdownStore.remove_stale_lock(doc_path)
+    expect malformed_removed.ok to be no
+    expect malformed_removed.removed to be no
+    expect files.read(lock_path) to be malformed_bytes
+    set malformed_status to MarkdownStore.lock_status(doc_path)
+    expect malformed_status.ok to be no
+    expect malformed_status.present to be yes
+    expect malformed_status.stale to be yes
+    files.delete(lock_path)
+    expect MarkdownStore.acquire_lock("tests", pid, "x").ok to be no
+    expect MarkdownStore.refresh_lock("tests", pid, "x").ok to be no
+    expect MarkdownStore.release_lock_token("tests", pid, "x").ok to be no
+
+    set state to MarkdownEditor.new_editor("live session", "doc.md")
+    expect MarkdownStore.save_session(state, session_path).ok to be yes
+    expect MarkdownStore.acquire_lock(session_lock, pid, "clear-owner").ok to be yes
+    set session_lock_bytes to files.read(session_lock)
+    set cleared to MarkdownStore.clear_session(session_path)
+    expect cleared.ok to be yes
+    expect files.exists(session_path) to be no
+    expect files.exists(session_lock) to be yes
+    expect files.read(session_lock) to be session_lock_bytes
+    expect MarkdownStore.release_lock_token(session_lock, pid, "clear-owner").ok to be yes
+    for each candidate in [session_path, session_path + ".bak", session_lock]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "adversarial session: forged paths, tamper, symlink and helper guards"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.markdown_ide_adv_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.constant_time_equal("abc", "abc") to be yes
+    expect MarkdownStore.constant_time_equal("abc", "abd") to be no
+    expect MarkdownStore.constant_time_equal("abc", "abcd") to be no
+    expect MarkdownStore.constant_time_equal(nothing, "abc") to be no
+    expect MarkdownStore.constant_time_equal(42, "42") to be no
+    set slash to bytes.text([92])
+    expect MarkdownStore.session_path_safe(nothing) to be yes
+    expect MarkdownStore.session_path_safe("") to be yes
+    expect MarkdownStore.session_path_safe("doc.md") to be yes
+    expect MarkdownStore.session_path_safe("sub/doc.md") to be yes
+    expect MarkdownStore.session_path_safe(42) to be no
+    expect MarkdownStore.session_path_safe("/abs.md") to be no
+    expect MarkdownStore.session_path_safe(slash + "abs.md") to be no
+    expect MarkdownStore.session_path_safe("a" + slash + "b") to be no
+    expect MarkdownStore.session_path_safe("a/../b") to be no
+    expect MarkdownStore.session_path_safe("a" + bytes.text([0])) to be no
+    expect MarkdownStore.session_path_unsafe("doc.md") to be no
+    expect MarkdownStore.session_path_unsafe(nothing) to be no
+    expect MarkdownStore.session_path_unsafe("tests/fixtures/symlink-doc.md") to be yes
+    expect MarkdownStore.session_path_unsafe("tests/fixtures/symlink-dir/escape.md") to be yes
+    expect MarkdownStore.session_path_unsafe("/abs.md") to be yes
+    expect MarkdownStore.process_env(nothing) to be ""
+    expect MarkdownStore.process_env("") to be ""
+    expect MarkdownStore.process_env(42) to be ""
+
+    set bad_paths to ["../escape.md", "/tmp/escape.md", "tests" + slash + "escape.md", "tests/a" + bytes.text([0]), "tests/fixtures/symlink-doc.md", "tests/fixtures/symlink-dir/escape.md"]
+    for each bad_path in bad_paths
+        set bad_core to {path: bad_path, cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+        set bad_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: bad_core.path, cursor_line: bad_core.cursor_line, cursor_col: bad_core.cursor_col, dirty: bad_core.dirty, text: bad_core.text, integrity: MarkdownStore.session_integrity(bad_core)}
+        files.write(session_path, json.stringify(bad_payload))
+        set rejected to MarkdownStore.load_session(session_path)
+        expect rejected.ok to be no
+        expect rejected.kind to be "schema"
+        expect length(rejected.error) > 0 to be yes
+    end
+
+    set good_core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "hello"}
+    set good_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: good_core.path, cursor_line: good_core.cursor_line, cursor_col: good_core.cursor_col, dirty: good_core.dirty, text: good_core.text, integrity: MarkdownStore.session_integrity(good_core)}
+    files.write(session_path, json.stringify(good_payload))
+    expect MarkdownStore.load_session(session_path).ok to be yes
+    expect MarkdownStore.read_session_integrity(session_path).ok to be yes
+    set tampered_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "evil", integrity: good_payload.integrity}
+    files.write(session_path, json.stringify(tampered_payload))
+    set tampered to MarkdownStore.load_session(session_path)
+    expect tampered.ok to be no
+    expect tampered.kind to be "integrity"
+    expect contains(tampered.error, "does not match") to be yes
+    set upper_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: "sha256:" + text.pad("", 64, "A")}
+    files.write(session_path, json.stringify(upper_payload))
+    set upper_result to MarkdownStore.load_session(session_path)
+    expect upper_result.ok to be no
+    expect upper_result.kind to be "integrity"
+    expect contains(upper_result.error, "malformed") to be yes
+
+    files.delete(session_path)
+    set bad_state to MarkdownEditor.new_editor("secret", "../escape.md")
+    set saved_bad to MarkdownStore.save_session(bad_state, session_path)
+    expect saved_bad.ok to be no
+    expect contains(saved_bad.error, "stay inside") to be yes
+    expect files.exists(session_path) to be no
+    set symlink_state to MarkdownEditor.new_editor("secret", "tests/fixtures/symlink-doc.md")
+    expect MarkdownStore.save_session(symlink_state, session_path).ok to be no
+    expect files.exists(session_path) to be no
+    expect MarkdownStore.load_session("tests/fixtures/symlink-doc.md").kind to be "io"
+    set good_state to MarkdownEditor.new_editor("ok", "doc.md")
+    expect MarkdownStore.save_session(good_state, "tests/fixtures/symlink-doc.md").ok to be no
+    expect files.exists("tests/fixtures/symlink-doc.md") to be yes
+    expect contains(files.read("tests/fixtures/symlink-target.md"), "safe fixture") to be yes
+end
+
+test "adversarial editor and CLI: save guards, malformed lock preservation and forged restore refusal"
+    import MarkdownEditor
+    import MarkdownStore
+    import MarkdownIde
+    set path to "tests/.markdown_ide_adv_editor.md"
+    set backup_path to path + ".bak"
+    set lock_path to path + ".lock"
+    set forged_path to "tests/.markdown_ide_adv_forged.json"
+    for each candidate in [path, backup_path, lock_path, forged_path, forged_path + ".bak", forged_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set nul_state to MarkdownEditor.new_editor("a" + bytes.text([0]), nothing)
+    expect MarkdownEditor.save_file(nul_state, path).ok to be no
+    expect files.exists(path) to be no
+    set saved to MarkdownEditor.save_file(MarkdownEditor.new_editor("alpha", nothing), path)
+    expect saved.ok to be yes
+    expect files.read(path) to be "alpha"
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be yes
+    expect opened.state.lines[0] to be "alpha"
+    expect MarkdownEditor.save_file(MarkdownEditor.new_editor("x", nothing), "tests").ok to be no
+    expect MarkdownEditor.save_file(MarkdownEditor.new_editor("x", nothing), "/dev/null").ok to be no
+
+    files.write(lock_path, "{bad json")
+    set malformed_before to files.read(lock_path)
+    set cli_clean to MarkdownIde.run(["--lock-remove-stale", path])
+    expect cli_clean.ok to be no
+    expect files.read(lock_path) to be malformed_before
+    files.delete(lock_path)
+
+    set forged_core to {path: "../escape.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "forged"}
+    set forged_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: forged_core.path, cursor_line: forged_core.cursor_line, cursor_col: forged_core.cursor_col, dirty: forged_core.dirty, text: forged_core.text, integrity: MarkdownStore.session_integrity(forged_core)}
+    files.write(forged_path, json.stringify(forged_payload))
+    set state to MarkdownEditor.new_editor("original", "doc.md")
+    set restored to MarkdownIde.apply_command(state, ":restore " + forged_path)
+    expect restored.ok to be no
+    expect files.exists("../escape.md") to be no
+    set names to path.list("tests")
+    for each name in names
+        set name_text to to_text(name)
+        if starts_with(name_text, ".markdown_ide_adv_forged.json") then
+            set artifact to "tests/" + name_text
+            if files.exists(artifact) then
+                files.delete(artifact)
+            end
+        end
+    end
+    for each candidate in [path, backup_path, lock_path, forged_path, forged_path + ".bak", forged_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "adversarial review: malformed locks are never deleted by cleanup or reclaim"
+    import MarkdownStore
+    import MarkdownEditor
+    set doc_path to "tests/.markdown_ide_adv_review_clean.md"
+    set lock_path to MarkdownStore.default_lock_path(doc_path)
+    set session_path to "tests/.markdown_ide_adv_review_clean.json"
+    set backup_path to session_path + ".bak"
+    set session_lock to session_path + ".lock"
+    for each candidate in [doc_path, lock_path, session_path, backup_path, session_lock, session_lock + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.lock_owner_valid(nothing) to be no
+    expect MarkdownStore.lock_owner_valid(42) to be no
+    expect MarkdownStore.lock_owner_valid({}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 0, session: "x"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: -2, session: "x"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: "NaN", session: "x"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x"}) to be yes
+
+    set pid to MarkdownStore.current_pid()
+    set bad_payloads to ["{bad json", "[]", json.stringify({app: "markdown_ide", epoch: 1}), json.stringify({app: "markdown_ide", pid: 0, session: "zero", epoch: 1}), json.stringify({app: "markdown_ide", pid: -1, session: "neg", epoch: 1}), json.stringify({app: "markdown_ide", pid: 1})]
+    set payload_i to 0
+    while payload_i < length(bad_payloads)
+        files.write(lock_path, bad_payloads[payload_i])
+        set before to files.read(lock_path)
+        expect MarkdownStore.release_lock_token(lock_path, pid, "x").ok to be no
+        expect files.exists(lock_path) to be yes
+        expect files.read(lock_path) is before to be yes
+        expect MarkdownStore.refresh_lock(lock_path, pid, "x").ok to be no
+        expect files.read(lock_path) is before to be yes
+        expect MarkdownStore.remove_stale_lock(doc_path).ok to be no
+        expect files.exists(lock_path) to be yes
+        expect files.read(lock_path) is before to be yes
+        expect MarkdownStore.acquire_lock(lock_path, pid, "x").ok to be no
+        expect files.exists(lock_path) to be yes
+        expect files.read(lock_path) is before to be yes
+        set payload_i to payload_i + 1
+    end
+    files.write(lock_path, "")
+    expect MarkdownStore.release_lock_token(lock_path, pid, "x").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "x").ok to be no
+    expect MarkdownStore.remove_stale_lock(doc_path).ok to be no
+    expect files.exists(lock_path) to be yes
+    expect files.read(lock_path) to be ""
+    set reclaimed_empty to MarkdownStore.acquire_lock(lock_path, pid, "empty-reclaim")
+    expect reclaimed_empty.ok to be yes
+    expect reclaimed_empty.stale to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "empty-reclaim").ok to be yes
+    expect files.exists(lock_path) to be no
+
+    set state to MarkdownEditor.new_editor("keep session", "doc.md")
+    expect MarkdownStore.save_session_with_backup(state, session_path).ok to be yes
+    expect MarkdownStore.save_session_with_backup(state, session_path).ok to be yes
+    files.write(session_lock, "{bad json")
+    set cleared_malformed to MarkdownStore.clear_session(session_path)
+    expect cleared_malformed.ok to be yes
+    expect files.exists(session_path) to be no
+    expect files.exists(backup_path) to be no
+    expect files.exists(session_lock) to be yes
+    expect files.read(session_lock) to be "{bad json"
+
+    files.write(session_lock, json.stringify({app: "markdown_ide", pid: 0, session: "bad", epoch: 1}))
+    set state to MarkdownEditor.new_editor("second", "doc.md")
+    expect MarkdownStore.save_session(state, session_path).ok to be yes
+    set cleared_bad_owner to MarkdownStore.clear_session(session_path)
+    expect cleared_bad_owner.ok to be yes
+    expect files.exists(session_lock) to be yes
+    expect files.read(session_lock) is json.stringify({app: "markdown_ide", pid: 0, session: "bad", epoch: 1}) to be yes
+
+    files.write(session_lock, json.stringify(MarkdownStore.lock_payload(999999, "dead-owner")))
+    set state to MarkdownEditor.new_editor("third", "doc.md")
+    expect MarkdownStore.save_session(state, session_path).ok to be yes
+    set cleared_stale to MarkdownStore.clear_session(session_path)
+    expect cleared_stale.ok to be yes
+    expect files.exists(session_lock) to be no
+
+    for each candidate in [doc_path, lock_path, session_path, backup_path, session_lock, session_lock + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "adversarial review: live lock stays live past stale age and sessions reject raw hashes"
+    import MarkdownStore
+    import MarkdownEditor
+    set doc_path to "tests/.markdown_ide_adv_review_live.md"
+    set lock_path to MarkdownStore.default_lock_path(doc_path)
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to MarkdownStore.current_pid()
+    set old_epoch to time.now().seconds - 10000
+    set live_old to {app: "markdown_ide", version: "0.1.0", pid: pid, session: "live", epoch: old_epoch}
+    files.write(lock_path, json.stringify(live_old) + "\n")
+    expect MarkdownStore.lock_owner_stale(live_old, time.now().seconds) to be no
+    set reclaimed to MarkdownStore.acquire_lock(lock_path, pid, "intruder")
+    expect reclaimed.ok to be no
+    expect reclaimed.stale to be no
+    expect MarkdownStore.release_lock_token(lock_path, pid, "intruder").ok to be no
+    set live_owner to {app: "markdown_ide", version: "0.1.0", pid: pid, session: "live", epoch: old_epoch, start_time: MarkdownStore.process_start_time(pid)}
+    expect MarkdownStore.lock_owner_stale(live_owner, time.now().seconds) to be no
+    expect MarkdownStore.release_lock_token(lock_path, pid, "live").ok to be yes
+    expect files.exists(lock_path) to be no
+
+    set session_path to "tests/.markdown_ide_adv_review_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe"}
+    set body to json.stringify(core)
+    set raw_hash to "sha256:" + hash.sha256(bytes.from_text(body))
+    set raw_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: 0, cursor_col: 0, dirty: no, text: core.text, integrity: raw_hash}
+    files.write(session_path, json.stringify(raw_payload))
+    set raw_rejected to MarkdownStore.load_session(session_path)
+    expect raw_rejected.ok to be no
+    expect raw_rejected.kind to be "integrity"
+    expect MarkdownStore.constant_time_equal(MarkdownStore.session_integrity(core), raw_hash) to be no
+    if files.exists(session_path) then
+        files.delete(session_path)
+    end
+end
+
+test "adversarial review: open_file rejects oversized recovery input while store reports too large"
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.markdown_ide_adv_review_large.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
+    expect MarkdownStore.backup_document(path).ok to be yes
+    set chunk to text.pad("", 1000000, "x")
+    set oversized to ""
+    set piece to 0
+    while piece < 17
+        set oversized to oversized + chunk
+        set piece to piece + 1
+    end
+    files.write(path, oversized)
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be no
+    expect contains(opened.message, "too large") to be yes
+    set loaded to MarkdownStore.load_document(path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "too_large"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "adversarial review: a single stray bracket does not poison later links or images"
+    import MarkdownInline
+    set html to MarkdownInline.render(MarkdownInline.parse("[stray text and [ok](https://e.test) and ![img](pic.png)"))
+    expect contains(html, "href=\"https://e.test\"") to be yes
+    expect contains(html, "src=\"pic.png\"") to be yes
+    set only_stray to MarkdownInline.render(MarkdownInline.parse("[stray"))
+    expect only_stray to be "[stray"
+end

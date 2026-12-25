@@ -101,7 +101,7 @@ test "review fixes: binary and NUL files are rejected and unicode byte sizes sta
     files.copy("/bin/true", binary_path)
     set binary_loaded to MarkdownStore.load_document(binary_path)
     expect binary_loaded.ok to be no
-    expect binary_loaded.kind to be "io"
+    expect binary_loaded.kind to be "corrupt"
     expect contains(binary_loaded.error, "UTF-8") to be yes
     set binary_verify to MarkdownStore.verify_document(binary_path)
     expect binary_verify.ok to be no

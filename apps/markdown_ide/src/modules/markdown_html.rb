@@ -1,5 +1,27 @@
 module MarkdownHtml
 
+    to field_text(ft_value)
+        if is_text(ft_value) is yes then
+            give back ft_value
+        end
+        if ft_value is nothing then
+            give back ""
+        end
+        try
+            give back to_text(ft_value)
+        catch error
+            give back ""
+        end
+    end
+
+    to alignment_attr(aa_value)
+        set aa_text to MarkdownHtml.field_text(aa_value)
+        if aa_text is "left" or aa_text is "center" or aa_text is "right" then
+            give back " style=\"text-align:" + aa_text + "\""
+        end
+        give back ""
+    end
+
     to render_block(f0_block)
         import MarkdownInline
         import MarkdownParser
@@ -16,7 +38,7 @@ module MarkdownHtml
                 end
             end
             set f0_tag to "h" + to_text(f0_level)
-            set f0_slug to to_text(f0_block.slug)
+            set f0_slug to MarkdownHtml.field_text(f0_block.slug)
             give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_slug) + "\">" + MarkdownInline.render(f0_block.inlines) + "</" + f0_tag + ">"
         end
         if f0_block.type is "paragraph" then
@@ -24,11 +46,11 @@ module MarkdownHtml
         end
         if f0_block.type is "code" then
             set f0_class_attr to ""
-            set f0_language to to_text(f0_block.language)
+            set f0_language to MarkdownHtml.field_text(f0_block.language)
             if f0_language is not "" then
                 set f0_class_attr to " class=\"language-" + MarkdownInline.escape_html(f0_language) + "\""
             end
-            give back "<pre><code" + f0_class_attr + ">" + MarkdownInline.escape_html(f0_block.text) + "</code></pre>"
+            give back "<pre><code" + f0_class_attr + ">" + MarkdownInline.escape_html(MarkdownHtml.field_text(f0_block.text)) + "</code></pre>"
         end
         if f0_block.type is "blockquote" then
             give back "<blockquote><p>" + MarkdownInline.render(f0_block.inlines) + "</p></blockquote>"
@@ -47,56 +69,52 @@ module MarkdownHtml
                     end
                 end
             end
-            set f0_items_html to ""
+            set f0_item_parts to []
             if type_of(f0_block.items) is "list" then
                 for each f0_item in f0_block.items
                     if is_record(f0_item) is yes then
-                        set f0_items_html to f0_items_html + "<li>" + MarkdownInline.render(f0_item.inlines) + "</li>"
+                        set f0_item_parts to push(f0_item_parts, "<li>" + MarkdownInline.render(f0_item.inlines) + "</li>")
                     end
                 end
             end
-            give back "<" + f0_tag + f0_start_attr + ">" + f0_items_html + "</" + f0_tag + ">"
+            give back "<" + f0_tag + f0_start_attr + ">" + join(f0_item_parts, "") + "</" + f0_tag + ">"
         end
         if f0_block.type is "table" then
             set f0_aligns to []
             if type_of(f0_block.aligns) is "list" then
                 set f0_aligns to f0_block.aligns
             end
-            set f0_header_html to ""
+            set f0_header_parts to []
             set f0_col to 0
             if type_of(f0_block.header) is "list" then
                 for each f0_cell in f0_block.header
                     set f0_align_html to ""
                     if f0_col < length(f0_aligns) then
-                        if to_text(f0_aligns[f0_col]) is not "" then
-                            set f0_align_html to " style=\"text-align:" + MarkdownInline.escape_html(f0_aligns[f0_col]) + "\""
-                        end
+                        set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
                     end
-                    set f0_header_html to f0_header_html + "<th" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</th>"
+                    set f0_header_parts to push(f0_header_parts, "<th" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</th>")
                     set f0_col to f0_col + 1
                 end
             end
-            set f0_body_html to ""
+            set f0_body_parts to []
             if type_of(f0_block.rows) is "list" then
                 for each f0_row in f0_block.rows
-                    set f0_row_html to ""
+                    set f0_row_parts to []
                     set f0_col to 0
                     if type_of(f0_row) is "list" then
                         for each f0_cell in f0_row
                             set f0_align_html to ""
                             if f0_col < length(f0_aligns) then
-                                if to_text(f0_aligns[f0_col]) is not "" then
-                                    set f0_align_html to " style=\"text-align:" + MarkdownInline.escape_html(f0_aligns[f0_col]) + "\""
-                                end
+                                set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
                             end
-                            set f0_row_html to f0_row_html + "<td" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</td>"
+                            set f0_row_parts to push(f0_row_parts, "<td" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</td>")
                             set f0_col to f0_col + 1
                         end
                     end
-                    set f0_body_html to f0_body_html + "<tr>" + f0_row_html + "</tr>"
+                    set f0_body_parts to push(f0_body_parts, "<tr>" + join(f0_row_parts, "") + "</tr>")
                 end
             end
-            give back "<table><thead><tr>" + f0_header_html + "</tr></thead><tbody>" + f0_body_html + "</tbody></table>"
+            give back "<table><thead><tr>" + join(f0_header_parts, "") + "</tr></thead><tbody>" + join(f0_body_parts, "") + "</tbody></table>"
         end
         if f0_block.type is "hr" then
             give back "<hr>"
@@ -138,7 +156,7 @@ module MarkdownHtml
         end
         for each f2_heading in f2_document.outline
             if is_record(f2_heading) is yes then
-                set f2_text to to_text(f2_heading.text)
+                set f2_text to MarkdownHtml.field_text(f2_heading.text)
                 if trim(f2_text) is not "" and f2_heading.level is 1 then
                     give back f2_text
                 end
@@ -146,7 +164,7 @@ module MarkdownHtml
         end
         for each f2_heading in f2_document.outline
             if is_record(f2_heading) is yes then
-                set f2_text to to_text(f2_heading.text)
+                set f2_text to MarkdownHtml.field_text(f2_heading.text)
                 if trim(f2_text) is not "" then
                     give back f2_text
                 end
@@ -165,8 +183,8 @@ module MarkdownHtml
         if f3_document is nothing or is_record(f3_document) is no then
             set f3_document to {blocks: [], outline: []}
         end
-        set f3_page_title to f3_title
-        if f3_page_title is nothing or trim(to_text(f3_page_title)) is "" then
+        set f3_page_title to MarkdownHtml.field_text(f3_title)
+        if trim(f3_page_title) is "" then
             set f3_page_title to MarkdownHtml.document_title(f3_document)
         end
         set f3_lines to []

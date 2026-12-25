@@ -15,6 +15,49 @@ module MarkdownStore
     constant MAX_SAFE_INTEGER to 9007199254740991
     constant MAX_INT_DIGITS to 16
     constant MAX_CURSOR_POSITION to 100000000
+    constant MAX_PATH_CHARS to 4096
+    constant MAX_PROCENV_BYTES to 1048576
+    constant MAX_PROCENV_ENTRIES to 4096
+    constant MAX_PROCENV_NAME_CHARS to 256
+    constant CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    constant TERMINAL_TEXT_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    constant PATH_CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+
+    // safe_char/safe_slice use Redblue text character indices (Unicode scalar
+    // positions), while text_size/max byte limits use bytes.from_text counts.
+    to path_text_invalid(pv_value)
+        if is_text(pv_value) is no then
+            give back yes
+        end
+        if length(pv_value) > MAX_PATH_CHARS then
+            give back yes
+        end
+        if regex.is_match(pv_value, PATH_CONTROL_PATTERN) then
+            give back yes
+        end
+        give back no
+    end
+
+    to path_exists_safe(pe_value)
+        if MarkdownStore.path_text_invalid(pe_value) is yes then
+            give back no
+        end
+        try
+            give back files.exists(pe_value)
+        catch error
+            give back no
+        end
+    end
+
+    to fresh_token(ft_value)
+        set ft_prefix to to_text(ft_value) + "-"
+        try
+            give back ft_prefix + uuid.generate()
+        catch error
+            set ft_now to time.now()
+            give back ft_prefix + to_text(ft_now.seconds) + "-" + to_text(ft_now.nanoseconds)
+        end
+    end
 
     to safe_char(sc_value, sc_index)
         if is_text(sc_value) is no then
@@ -65,6 +108,43 @@ module MarkdownStore
             give back yes
         end
         give back trim(m0_value) is ""
+    end
+
+    to safe_text(st_value)
+        if is_text(st_value) is yes then
+            give back st_value
+        end
+        if st_value is nothing then
+            give back ""
+        end
+        try
+            give back to_text(st_value)
+        catch error
+            give back ""
+        end
+    end
+
+    to display_path(dp_value)
+        give back MarkdownStore.sanitize_message(MarkdownStore.safe_text(dp_value))
+    end
+
+    to sanitize_message(sm_value)
+        if is_text(sm_value) is no then
+            give back MarkdownStore.sanitize_message(MarkdownStore.safe_text(sm_value))
+        end
+        give back regex.replace(sm_value, CONTROL_PATTERN, "")
+    end
+
+    to runtime_error_code(rc_error)
+        // Newer core builds should expose structured error codes; until then,
+        // isolate the unavoidable decode-message check in one place so all
+        // callers classify from validation results and returned codes.
+        if is_text(rc_error.message) is yes then
+            if text.contains(rc_error.message, "UTF-8") or text.contains(rc_error.message, "utf-8") or text.contains(rc_error.message, "utf8") then
+                give back "invalid_utf8"
+            end
+        end
+        give back "io"
     end
 
     to finite_number_or_nothing(fn_value)
@@ -129,22 +209,109 @@ module MarkdownStore
         give back MarkdownStore.whole_number_or_nothing(m1_parsed)
     end
 
+    to read_proc_text(rp_file_path)
+        if MarkdownStore.path_text_invalid(rp_file_path) is yes or trim(rp_file_path) is "" then
+            give back {ok: no, text: "", error: "invalid internal proc path", code: "invalid_path"}
+        end
+        try
+            set rp_text to files.read(rp_file_path)
+            if MarkdownStore.text_is_utf8(rp_text) is no then
+                give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+            end
+            if length(bytes.from_text(rp_text)) > MAX_PROCENV_BYTES then
+                give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_PROCENV_BYTES) + " bytes)", code: "too_large"}
+            end
+            give back {ok: yes, text: rp_text, error: "", code: ""}
+        catch error of Error rp_problem
+            set rp_message to MarkdownStore.sanitize_message(rp_problem.message)
+            if rp_message is "" then
+                set rp_message to "cannot read file"
+            end
+            give back {ok: no, text: "", error: rp_message, code: MarkdownStore.runtime_error_code(rp_problem)}
+        end
+    end
+
     to read_status(m2_file_path)
+        if is_text(m2_file_path) is no then
+            give back {ok: no, text: "", error: "path is not text", code: "invalid_path"}
+        end
+        if trim(m2_file_path) is "" then
+            give back {ok: no, text: "", error: "no path given", code: "invalid_path"}
+        end
+        if MarkdownStore.path_text_invalid(m2_file_path) is yes then
+            give back {ok: no, text: "", error: "invalid path", code: "invalid_path"}
+        end
+        if MarkdownStore.parent_chain_unsafe(m2_file_path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+        end
+        if MarkdownStore.path_is_special(m2_file_path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+        end
+        set m2_meta to nothing
+        try
+            set m2_meta to path.lstat(m2_file_path)
+        catch error
+            set m2_meta to nothing
+        end
+        if is_record(m2_meta) is yes then
+            if m2_meta.is_symlink is yes then
+                give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+            end
+            if is_text(m2_meta.kind) is yes then
+                if m2_meta.kind is not "file" then
+                    give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+                end
+            end
+            if is_number(m2_meta.size) is yes then
+                if m2_meta.size > MAX_DOCUMENT_BYTES then
+                    give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_DOCUMENT_BYTES) + " bytes)", code: "too_large"}
+                end
+            end
+        end
         try
             set m2_text to files.read(m2_file_path)
+            if MarkdownStore.parent_chain_unsafe(m2_file_path) is yes then
+                give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+            end
+            set m2_post_meta to nothing
+            try
+                set m2_post_meta to path.lstat(m2_file_path)
+            catch error
+                set m2_post_meta to nothing
+            end
+            if is_record(m2_post_meta) is yes then
+                if m2_post_meta.is_symlink is yes then
+                    give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+                end
+                if is_text(m2_post_meta.kind) is yes and m2_post_meta.kind is not "file" then
+                    give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+                end
+            else
+                give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+            end
             if MarkdownStore.text_is_utf8(m2_text) is no then
-                give back {ok: no, text: "", error: "file is not valid UTF-8 text"}
+                give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+            end
+            if length(bytes.from_text(m2_text)) > MAX_DOCUMENT_BYTES then
+                give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_DOCUMENT_BYTES) + " bytes)", code: "too_large"}
             end
             if MarkdownStore.text_has_nul(m2_text) is yes then
-                give back {ok: no, text: "", error: "file is not text (contains NUL bytes)"}
+                give back {ok: no, text: "", error: "file is not text (contains NUL bytes)", code: "nul"}
             end
-            give back {ok: yes, text: m2_text, error: ""}
+            give back {ok: yes, text: m2_text, error: "", code: ""}
         catch error of Error m2_problem
-            set m2_message to to_text(m2_problem.message)
-            if text.contains(m2_message, "UTF-8") or text.contains(m2_message, "utf-8") or text.contains(m2_message, "utf8") then
-                give back {ok: no, text: "", error: "file is not valid UTF-8 text"}
+            set m2_message to MarkdownStore.sanitize_message(m2_problem.message)
+            if m2_message is "" then
+                set m2_message to "cannot read file"
             end
-            give back {ok: no, text: "", error: m2_message}
+            set m2_code to MarkdownStore.runtime_error_code(m2_problem)
+            if m2_code is "invalid_utf8" then
+                give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+            end
+            if MarkdownStore.path_exists_safe(m2_file_path) is no then
+                give back {ok: no, text: "", error: m2_message, code: "missing"}
+            end
+            give back {ok: no, text: "", error: m2_message, code: m2_code}
         end
     end
 
@@ -158,15 +325,37 @@ module MarkdownStore
         give back length(bytes.from_text(m3_value))
     end
 
+    to metadata_is_special(ms_meta)
+        if is_record(ms_meta) is no then
+            give back no
+        end
+        if ms_meta.is_symlink is yes then
+            give back yes
+        end
+        if is_text(ms_meta.kind) is yes then
+            if ms_meta.kind is not "file" and ms_meta.kind is not "directory" then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     to path_is_special(m4_file_path)
         if is_text(m4_file_path) is no then
             give back no
+        end
+        if MarkdownStore.path_text_invalid(m4_file_path) is yes then
+            give back yes
         end
         set m4_resolved to m4_file_path
         try
             set m4_resolved to to_text(path.resolve(m4_file_path))
         catch error
-            set m4_resolved to to_text(path.normalize(m4_file_path))
+            try
+                set m4_resolved to to_text(path.normalize(m4_file_path))
+            catch error
+                set m4_resolved to m4_file_path
+            end
         end
         if m4_resolved is "/dev" or starts_with(m4_resolved, "/dev/") then
             give back yes
@@ -177,6 +366,19 @@ module MarkdownStore
         if m4_resolved is "/sys" or starts_with(m4_resolved, "/sys/") then
             give back yes
         end
+        if MarkdownStore.parent_chain_unsafe(m4_file_path) is yes then
+            give back yes
+        end
+        try
+            set m4_meta to path.lstat(m4_file_path)
+            if MarkdownStore.metadata_is_special(m4_meta) is yes then
+                give back yes
+            end
+        catch error
+            if MarkdownStore.path_exists_safe(m4_file_path) is yes then
+                give back yes
+            end
+        end
         give back no
     end
 
@@ -184,7 +386,10 @@ module MarkdownStore
         if is_text(m5_file_path) is no then
             give back no
         end
-        if files.exists(m5_file_path) is no then
+        if MarkdownStore.path_text_invalid(m5_file_path) is yes then
+            give back no
+        end
+        if MarkdownStore.path_exists_safe(m5_file_path) is no then
             give back no
         end
         try
@@ -197,20 +402,41 @@ module MarkdownStore
 
     to read_bounded(m6_file_path, m6_limit)
         if MarkdownStore.finite_number_or_nothing(m6_limit) is nothing then
-            give back {ok: no, text: "", error: "invalid size limit"}
+            give back {ok: no, text: "", error: "invalid size limit", code: "invalid_limit"}
         end
         if m6_limit < 0 then
-            give back {ok: no, text: "", error: "invalid size limit"}
+            give back {ok: no, text: "", error: "invalid size limit", code: "invalid_limit"}
+        end
+        set m6_limit to floor(m6_limit)
+        if MarkdownStore.path_text_invalid(m6_file_path) is yes then
+            give back {ok: no, text: "", error: "invalid path", code: "invalid_path"}
+        end
+        if MarkdownStore.path_is_special(m6_file_path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+        end
+        if MarkdownStore.path_is_directory(m6_file_path) is yes then
+            give back {ok: no, text: "", error: "path is a directory", code: "is_directory"}
         end
         set m6_pre_size to -1
         try
-            set m6_pre_size to files.size(m6_file_path)
+            set m6_meta to path.lstat(m6_file_path)
+            if is_record(m6_meta) is yes then
+                if m6_meta.is_symlink is yes then
+                    give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+                end
+                if is_text(m6_meta.kind) is yes and m6_meta.kind is not "file" then
+                    give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
+                end
+                if is_number(m6_meta.size) is yes then
+                    set m6_pre_size to m6_meta.size
+                end
+            end
         catch error
             set m6_pre_size to -1
         end
         if is_number(m6_pre_size) is yes then
             if m6_pre_size > m6_limit then
-                give back {ok: no, text: "", error: "file is too large (limit " + to_text(m6_limit) + " bytes)"}
+                give back {ok: no, text: "", error: "file is too large (limit " + to_text(m6_limit) + " bytes)", code: "too_large"}
             end
         end
         set m6_result to MarkdownStore.read_status(m6_file_path)
@@ -218,20 +444,23 @@ module MarkdownStore
             give back m6_result
         end
         if MarkdownStore.text_size(m6_result.text) > m6_limit then
-            give back {ok: no, text: "", error: "file is too large (limit " + to_text(m6_limit) + " bytes)"}
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(m6_limit) + " bytes)", code: "too_large"}
         end
         give back m6_result
     end
 
     to read_regular(m7_file_path, m7_limit)
+        if MarkdownStore.path_text_invalid(m7_file_path) is yes then
+            give back {ok: no, text: "", error: "invalid path", code: "invalid_path"}
+        end
         if MarkdownStore.path_is_special(m7_file_path) is yes then
-            give back {ok: no, text: "", error: "path is not a regular file"}
+            give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
         end
         give back MarkdownStore.read_bounded(m7_file_path, m7_limit)
     end
 
     to current_pid()
-        set m8_status to MarkdownStore.read_status("/proc/self/stat")
+        set m8_status to MarkdownStore.read_proc_text("/proc/self/stat")
         if m8_status.ok is yes then
             set m8_words to []
             for each m8_word in text.split(m8_status.text, " ")
@@ -251,6 +480,92 @@ module MarkdownStore
         give back 0
     end
 
+    to proc_mounts_restricted()
+        set pm_status to MarkdownStore.read_proc_text("/proc/mounts")
+        if pm_status.ok is no then
+            give back no
+        end
+        set pm_text to pm_status.text
+        if text.index_of(pm_text, "hidepid=") is not nothing then
+            if text.index_of(pm_text, "hidepid=0") is nothing then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to pid_above_max(pa_pid)
+        set pa_status to MarkdownStore.read_proc_text("/proc/sys/kernel/pid_max")
+        if pa_status.ok is no then
+            give back no
+        end
+        set pa_max to MarkdownStore.number_or_nothing(trim(pa_status.text))
+        if pa_max is nothing or pa_max <= 0 then
+            give back no
+        end
+        give back pa_pid > floor(pa_max)
+    end
+
+    to process_identity(pi_value)
+        set pi_pid to MarkdownStore.number_or_nothing(pi_value)
+        if pi_pid is nothing then
+            give back {ok: no, alive: no, start_time: nothing, unknown: no}
+        end
+        if pi_pid <= 0 then
+            give back {ok: no, alive: no, start_time: nothing, unknown: no}
+        end
+        set pi_pid to floor(pi_pid)
+        if MarkdownStore.pid_above_max(pi_pid) is yes then
+            give back {ok: no, alive: no, start_time: nothing, unknown: no}
+        end
+        set pi_stat_path to "/proc/" + to_text(pi_pid) + "/stat"
+        if MarkdownStore.path_exists_safe(pi_stat_path) is no then
+            if MarkdownStore.proc_mounts_restricted() is yes then
+                give back {ok: no, alive: yes, start_time: nothing, unknown: yes}
+            end
+            give back {ok: no, alive: no, start_time: nothing, unknown: no}
+        end
+        set pi_status to MarkdownStore.read_proc_text(pi_stat_path)
+        if pi_status.ok is no then
+            // Inaccessible, hidden, or transiently unreadable proc state is
+            // unknown; fail closed and keep treating the owner as live.
+            give back {ok: no, alive: yes, start_time: nothing, unknown: yes}
+        end
+        set pi_raw to pi_status.text
+        set pi_close to text.last_index_of(pi_raw, ")")
+        if pi_close is nothing then
+            give back {ok: no, alive: yes, start_time: nothing, unknown: yes}
+        end
+        set pi_rest to text.slice(pi_raw, pi_close + 1, length(pi_raw) - pi_close - 1)
+        set pi_words to []
+        for each pi_part in text.split(pi_rest, " ")
+            if pi_part is not "" then
+                set pi_words to push(pi_words, pi_part)
+            end
+        end
+        if length(pi_words) < 20 then
+            give back {ok: no, alive: yes, start_time: nothing, unknown: yes}
+        end
+        set pi_state to pi_words[0]
+        set pi_alive to yes
+        if pi_state is "Z" or pi_state is "X" or pi_state is "x" then
+            set pi_alive to no
+        end
+        set pi_start to MarkdownStore.number_or_nothing(pi_words[19])
+        if pi_start is nothing then
+            give back {ok: no, alive: yes, start_time: nothing, unknown: yes}
+        end
+        give back {ok: yes, alive: pi_alive, start_time: pi_start, unknown: no}
+    end
+
+    to process_start_time(pst_value)
+        set pst_identity to MarkdownStore.process_identity(pst_value)
+        if pst_identity.ok is no then
+            give back nothing
+        end
+        give back pst_identity.start_time
+    end
+
     to pid_alive(m9_value)
         set m9_number_value to MarkdownStore.number_or_nothing(m9_value)
         if m9_number_value is nothing then
@@ -259,25 +574,55 @@ module MarkdownStore
         if m9_number_value <= 0 then
             give back no
         end
-        give back files.exists("/proc/" + to_text(floor(m9_number_value)))
+        set m9_identity to MarkdownStore.process_identity(m9_number_value)
+        if m9_identity.ok is yes then
+            give back m9_identity.alive
+        end
+        if m9_identity.unknown is yes then
+            give back yes
+        end
+        if MarkdownStore.path_exists_safe("/proc") is no then
+            give back MarkdownStore.path_exists_safe("/proc/" + to_text(floor(m9_number_value)))
+        end
+        give back no
     end
 
     to unique_path(m10_file_path, m10_suffix)
-        if MarkdownStore.blank(m10_file_path) or is_text(m10_suffix) is no then
+        if MarkdownStore.blank(m10_file_path) or is_text(m10_file_path) is no then
             give back nothing
         end
-        set m10_now to time.now()
-        set m10_base to m10_file_path + m10_suffix + "." + to_text(MarkdownStore.current_pid()) + "." + to_text(m10_now.seconds) + "." + to_text(m10_now.nanoseconds)
+        if is_text(m10_suffix) is no then
+            give back nothing
+        end
+        if MarkdownStore.text_has_nul(m10_file_path) is yes or MarkdownStore.text_has_nul(m10_suffix) is yes then
+            give back nothing
+        end
+        if text.index_of(m10_suffix, "/") is not nothing or text.index_of(m10_suffix, "\\") is not nothing then
+            give back nothing
+        end
+        if MarkdownStore.path_text_invalid(m10_file_path) is yes or MarkdownStore.path_text_invalid(m10_suffix) is yes then
+            give back nothing
+        end
+        if MarkdownStore.parent_chain_unsafe(m10_file_path) is yes then
+            give back nothing
+        end
+        set m10_base to m10_file_path + m10_suffix + "." + MarkdownStore.fresh_token(MarkdownStore.current_pid())
         set m10_candidate to m10_base
         set m10_attempt to 0
-        while files.exists(m10_candidate) and m10_attempt < 100
+        while m10_attempt < 100
+            set m10_created to no
+            try
+                set m10_created to files.create_exclusive(m10_candidate, "")
+            catch error
+                set m10_created to no
+            end
+            if m10_created is yes then
+                give back m10_candidate
+            end
             set m10_attempt to m10_attempt + 1
             set m10_candidate to m10_base + "-" + to_text(m10_attempt)
         end
-        if files.exists(m10_candidate) then
-            give back nothing
-        end
-        give back m10_candidate
+        give back nothing
     end
 
     to remove_quiet(m11_file_path)
@@ -287,7 +632,13 @@ module MarkdownStore
         if trim(m11_file_path) is "" then
             give back nothing
         end
-        if files.exists(m11_file_path) is no then
+        if MarkdownStore.path_exists_safe(m11_file_path) is no then
+            give back nothing
+        end
+        if MarkdownStore.path_is_directory(m11_file_path) is yes then
+            give back nothing
+        end
+        if MarkdownStore.path_is_special(m11_file_path) is yes then
             give back nothing
         end
         try
@@ -298,24 +649,80 @@ module MarkdownStore
         give back nothing
     end
 
+    to parent_chain_unsafe(pc_file_path)
+        if is_text(pc_file_path) is no then
+            give back yes
+        end
+        if trim(pc_file_path) is "" then
+            give back yes
+        end
+        set pc_parts to text.split(pc_file_path, "/")
+        if length(pc_parts) < 2 then
+            give back no
+        end
+        set pc_current to ""
+        set pc_i to 0
+        while pc_i < length(pc_parts) - 1
+            set pc_part to pc_parts[pc_i]
+            if pc_part is not "" and pc_part is not "." then
+                if pc_current is "" then
+                    set pc_current to pc_part
+                else if pc_current is "/" then
+                    set pc_current to "/" + pc_part
+                else
+                    set pc_current to pc_current + "/" + pc_part
+                end
+                set pc_meta to nothing
+                try
+                    set pc_meta to path.lstat(pc_current)
+                catch error
+                    set pc_meta to nothing
+                end
+                if is_record(pc_meta) is yes then
+                    if pc_meta.is_symlink is yes then
+                        give back yes
+                    end
+                    if is_text(pc_meta.kind) is yes and pc_meta.kind is not "directory" then
+                        give back yes
+                    end
+                end
+            else if pc_part is "" and pc_i is 0 then
+                set pc_current to "/"
+            end
+            set pc_i to pc_i + 1
+        end
+        give back no
+    end
+
     to write_atomic(m12_file_path, m12_content)
+        give back MarkdownStore.write_atomic_ex(m12_file_path, m12_content, no)
+    end
+
+    to write_atomic_ex(m12_file_path, m12_content, m12_create_only)
+        if is_text(m12_file_path) is no then
+            give back {ok: no, path: "", error: "no output path given", code: "invalid_path"}
+        end
         if MarkdownStore.blank(m12_file_path) then
-            give back {ok: no, path: "", error: "no output path given"}
+            give back {ok: no, path: "", error: "no output path given", code: "invalid_path"}
         end
-        if MarkdownStore.path_is_directory(m12_file_path) is yes then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": path is a directory"}
+        if MarkdownStore.path_text_invalid(m12_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + MarkdownStore.display_path(m12_file_path) + ": invalid path", code: "invalid_path"}
         end
-        if MarkdownStore.path_is_special(m12_file_path) is yes then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": path is not a regular file"}
-        end
+        set m12_path_safe to MarkdownStore.display_path(m12_file_path)
         if is_text(m12_content) is no then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content is not text"}
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": content is not text", code: "invalid_content"}
         end
         if MarkdownStore.text_is_utf8(m12_content) is no then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content is not valid UTF-8 text"}
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": content is not valid UTF-8 text", code: "invalid_utf8"}
         end
         if MarkdownStore.text_has_nul(m12_content) is yes then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": content contains NUL bytes"}
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": content contains NUL bytes", code: "nul"}
+        end
+        if MarkdownStore.path_is_directory(m12_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path is a directory", code: "is_directory"}
+        end
+        if MarkdownStore.path_is_special(m12_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path is not a regular file", code: "not_regular"}
         end
         set m12_parent to nothing
         try
@@ -324,39 +731,144 @@ module MarkdownStore
             set m12_parent to nothing
         end
         if m12_parent is not nothing then
-            if to_text(m12_parent) is not "" and files.exists(to_text(m12_parent)) is no then
-                give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": output directory does not exist: " + to_text(m12_parent)}
+            if is_text(m12_parent) is yes and MarkdownStore.path_text_invalid(m12_parent) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": invalid output directory", code: "invalid_path"}
+            end
+            if to_text(m12_parent) is not "" and MarkdownStore.path_exists_safe(to_text(m12_parent)) is no then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": output directory does not exist: " + MarkdownStore.display_path(m12_parent), code: "missing_parent"}
             end
         end
-        set m12_temporary to MarkdownStore.unique_path(m12_file_path, ".tmp")
-        if m12_temporary is nothing then
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": no unique temporary path available"}
+        if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path contains a symlink or non-directory parent", code: "unsafe_parent"}
         end
-        try
-            files.write(m12_temporary, m12_content)
-        catch error of Error m12_write_problem
+        if m12_create_only is yes then
+            if MarkdownStore.path_exists_safe(m12_file_path) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": file already exists", code: "already_exists"}
+            end
+            if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed", code: "unsafe_race"}
+            end
+            set m12_exclusive_created to no
+            try
+                set m12_exclusive_created to files.create_exclusive(m12_file_path, m12_content)
+            catch error of Error m12_create_problem
+                if MarkdownStore.path_exists_safe(m12_file_path) is yes then
+                    give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": file already exists", code: "already_exists"}
+                end
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": " + MarkdownStore.sanitize_message(m12_create_problem.message), code: "io"}
+            end
+            if m12_exclusive_created is no then
+                if MarkdownStore.path_exists_safe(m12_file_path) is yes then
+                    give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": file already exists", code: "already_exists"}
+                end
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": file already exists", code: "already_exists"}
+            end
+            if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed during creation", code: "unsafe_race"}
+            end
+            set m12_post_meta to nothing
+            try
+                set m12_post_meta to path.lstat(m12_file_path)
+            catch error
+                set m12_post_meta to nothing
+            end
+            if is_record(m12_post_meta) is no or m12_post_meta.is_symlink is yes or (is_text(m12_post_meta.kind) is yes and m12_post_meta.kind is not "file") then
+                MarkdownStore.remove_quiet(m12_file_path)
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": created path is not a regular file", code: "not_regular"}
+            end
+            give back {ok: yes, path: m12_file_path, error: "", code: ""}
+        end
+        set m12_base to m12_file_path + ".tmp." + MarkdownStore.fresh_token(MarkdownStore.current_pid())
+        set m12_temporary to nothing
+        set m12_attempt to 0
+        while m12_attempt < 100 and m12_temporary is nothing
+            set m12_candidate to m12_base
+            if m12_attempt > 0 then
+                set m12_candidate to m12_base + "-" + to_text(m12_attempt)
+            end
+            if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed", code: "unsafe_race"}
+            end
+            if MarkdownStore.path_is_special(m12_file_path) is yes then
+                give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path is not a regular file", code: "not_regular"}
+            end
+            set m12_created to no
+            try
+                set m12_created to files.create_exclusive(m12_candidate, m12_content)
+            catch error
+                set m12_created to no
+            end
+            if m12_created is yes then
+                if MarkdownStore.parent_chain_unsafe(m12_candidate) is yes then
+                    give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed during creation", code: "unsafe_race"}
+                end
+                set m12_temp_meta to nothing
+                try
+                    set m12_temp_meta to path.lstat(m12_candidate)
+                catch error
+                    set m12_temp_meta to nothing
+                end
+                if is_record(m12_temp_meta) is no or m12_temp_meta.is_symlink is yes or (is_text(m12_temp_meta.kind) is yes and m12_temp_meta.kind is not "file") then
+                    MarkdownStore.remove_quiet(m12_candidate)
+                    give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": temporary path is not a regular file", code: "not_regular"}
+                end
+                set m12_temporary to m12_candidate
+            end
+            set m12_attempt to m12_attempt + 1
+        end
+        if m12_temporary is nothing then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": no unique temporary path available", code: "no_temp_path"}
+        end
+        if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes or MarkdownStore.parent_chain_unsafe(m12_temporary) is yes then
             MarkdownStore.remove_quiet(m12_temporary)
-            give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": " + to_text(m12_write_problem.message)}
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed before rename", code: "unsafe_race"}
+        end
+        if MarkdownStore.path_is_directory(m12_file_path) is yes then
+            MarkdownStore.remove_quiet(m12_temporary)
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path is a directory", code: "is_directory"}
+        end
+        if MarkdownStore.path_is_special(m12_file_path) is yes then
+            MarkdownStore.remove_quiet(m12_temporary)
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": path is not a regular file", code: "not_regular"}
+        end
+        set m12_pre_rename_meta to nothing
+        try
+            set m12_pre_rename_meta to path.lstat(m12_temporary)
+        catch error
+            set m12_pre_rename_meta to nothing
+        end
+        if is_record(m12_pre_rename_meta) is no or m12_pre_rename_meta.is_symlink is yes or (is_text(m12_pre_rename_meta.kind) is yes and m12_pre_rename_meta.kind is not "file") then
+            MarkdownStore.remove_quiet(m12_temporary)
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": temporary path is not a regular file", code: "not_regular"}
         end
         try
             files.rename(m12_temporary, m12_file_path)
         catch error of Error m12_rename_problem
-            try
-                files.write(m12_file_path, m12_content)
-            catch error of Error m12_fallback_problem
-                MarkdownStore.remove_quiet(m12_temporary)
-                give back {ok: no, path: "", error: "cannot write " + m12_file_path + ": " + to_text(m12_fallback_problem.message)}
-            end
             MarkdownStore.remove_quiet(m12_temporary)
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": " + MarkdownStore.sanitize_message(m12_rename_problem.message), code: "rename_failed"}
         end
-        give back {ok: yes, path: m12_file_path, error: ""}
+        if MarkdownStore.parent_chain_unsafe(m12_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": parent path changed during rename", code: "unsafe_race"}
+        end
+        set m12_final_meta to nothing
+        try
+            set m12_final_meta to path.lstat(m12_file_path)
+        catch error
+            set m12_final_meta to nothing
+        end
+        if is_record(m12_final_meta) is no or m12_final_meta.is_symlink is yes or (is_text(m12_final_meta.kind) is yes and m12_final_meta.kind is not "file") then
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": final path is not a regular file", code: "not_regular"}
+        end
+        give back {ok: yes, path: m12_file_path, error: "", code: ""}
     end
 
     to document_hash(m13_value)
-        if is_text(m13_value) is no then
-            give back "sha256:" + hash.sha256(bytes.from_text(to_text(m13_value)))
+        set m13_text to MarkdownStore.safe_text(m13_value)
+        try
+            give back "sha256:" + hash.sha256(bytes.from_text(m13_text))
+        catch error
+            give back "sha256:" + hash.sha256(bytes.from_text(""))
         end
-        give back "sha256:" + hash.sha256(bytes.from_text(m13_value))
     end
 
     to hash_format_ok(m14_value)
@@ -380,84 +892,289 @@ module MarkdownStore
         give back yes
     end
 
+    to constant_time_equal(ct_left, ct_right)
+        if is_text(ct_left) is no or is_text(ct_right) is no then
+            give back no
+        end
+        set ct_left_len to length(ct_left)
+        set ct_right_len to length(ct_right)
+        set ct_limit to ct_left_len
+        if ct_right_len > ct_limit then
+            set ct_limit to ct_right_len
+        end
+        set ct_diff to 0
+        if ct_left_len is not ct_right_len then
+            set ct_diff to 1
+        end
+        set ct_i to 0
+        while ct_i < ct_limit
+            set ct_lch to ""
+            if ct_i < ct_left_len then
+                set ct_lch to MarkdownStore.safe_char(ct_left, ct_i)
+            end
+            set ct_rch to ""
+            if ct_i < ct_right_len then
+                set ct_rch to MarkdownStore.safe_char(ct_right, ct_i)
+            end
+            if ct_lch is not ct_rch then
+                set ct_diff to 1
+            end
+            set ct_i to ct_i + 1
+        end
+        give back ct_diff is 0
+    end
+
+    to session_path_safe(sp_value)
+        if sp_value is nothing then
+            give back yes
+        end
+        if is_text(sp_value) is no then
+            give back no
+        end
+        if MarkdownStore.text_has_nul(sp_value) is yes or MarkdownStore.path_text_invalid(sp_value) is yes then
+            give back no
+        end
+        if sp_value is "" then
+            give back yes
+        end
+        if starts_with(sp_value, "/") or starts_with(sp_value, "\\") then
+            give back no
+        end
+        if text.index_of(sp_value, "\\") is not nothing then
+            give back no
+        end
+        for each sp_part in text.split(sp_value, "/")
+            if sp_part is ".." then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to session_target_unsafe(stu_path)
+        if MarkdownStore.blank(stu_path) then
+            give back yes
+        end
+        if is_text(stu_path) is no then
+            give back yes
+        end
+        if MarkdownStore.session_path_safe(stu_path) is no then
+            give back yes
+        end
+        if MarkdownStore.session_path_unsafe(stu_path) is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    to session_path_unsafe(spu_path)
+        if MarkdownStore.session_path_safe(spu_path) is no then
+            give back yes
+        end
+        if spu_path is nothing then
+            give back no
+        end
+        if is_text(spu_path) is no then
+            give back yes
+        end
+        if spu_path is "" then
+            give back no
+        end
+        set spu_parts to text.split(spu_path, "/")
+        set spu_current to ""
+        set spu_i to 0
+        while spu_i < length(spu_parts) - 1
+            set spu_part to spu_parts[spu_i]
+            if spu_part is not "" and spu_part is not "." then
+                if spu_current is "" then
+                    set spu_current to spu_part
+                else
+                    set spu_current to spu_current + "/" + spu_part
+                end
+                set spu_meta to nothing
+                try
+                    set spu_meta to path.lstat(spu_current)
+                catch error
+                    set spu_meta to nothing
+                end
+                if is_record(spu_meta) is yes then
+                    if spu_meta.is_symlink is yes then
+                        give back yes
+                    end
+                    if is_text(spu_meta.kind) is yes then
+                        if spu_meta.kind is not "directory" then
+                            give back yes
+                        end
+                    end
+                end
+            end
+            set spu_i to spu_i + 1
+        end
+        set spu_leaf_meta to nothing
+        try
+            set spu_leaf_meta to path.lstat(spu_path)
+        catch error
+            set spu_leaf_meta to nothing
+        end
+        if is_record(spu_leaf_meta) is yes then
+            if spu_leaf_meta.is_symlink is yes then
+                give back yes
+            end
+            if is_text(spu_leaf_meta.kind) is yes then
+                if spu_leaf_meta.kind is not "file" then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to process_env(pe_name)
+        if is_text(pe_name) is no or pe_name is "" then
+            give back ""
+        end
+        if length(pe_name) > MAX_PROCENV_NAME_CHARS then
+            give back ""
+        end
+        if MarkdownStore.text_has_nul(pe_name) is yes or text.index_of(pe_name, "=") is not nothing then
+            give back ""
+        end
+        set pe_result to MarkdownStore.read_proc_text("/proc/self/environ")
+        if pe_result.ok is no then
+            give back ""
+        end
+        set pe_entries to text.split(pe_result.text, "\u0000")
+        if length(pe_entries) > MAX_PROCENV_ENTRIES then
+                give back ""
+        end
+        set pe_seen to 0
+        for each pe_entry in pe_entries
+            if pe_seen >= MAX_PROCENV_ENTRIES then
+                break
+            end
+            set pe_seen to pe_seen + 1
+            if starts_with(pe_entry, pe_name + "=") then
+                give back text.slice(pe_entry, length(pe_name) + 1, length(pe_entry) - length(pe_name) - 1)
+            end
+        end
+        give back ""
+    end
+
     to load_document(m15_file_path)
         if MarkdownStore.blank(m15_file_path) then
             give back {ok: no, kind: "missing", text: "", hash: "", error: "no document path given"}
         end
-        if files.exists(m15_file_path) is no then
-            give back {ok: no, kind: "missing", text: "", hash: "", error: "document not found: " + m15_file_path}
+        if MarkdownStore.path_is_special(m15_file_path) is yes then
+            give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: path is not a regular file"}
+        end
+        if MarkdownStore.path_exists_safe(m15_file_path) is no then
+            give back {ok: no, kind: "missing", text: "", hash: "", error: "document not found: " + MarkdownStore.sanitize_message(m15_file_path)}
         end
         if MarkdownStore.path_is_directory(m15_file_path) is yes then
             give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: path is a directory"}
         end
-        if MarkdownStore.path_is_special(m15_file_path) is yes then
-            give back {ok: no, kind: "io", text: "", hash: "", error: "cannot read document: path is not a regular file"}
-        end
         set m15_result to MarkdownStore.read_bounded(m15_file_path, MAX_DOCUMENT_BYTES)
         if m15_result.ok is no then
             set m15_kind to "io"
-            if starts_with(m15_result.error, "file is too large") then
+            if m15_result.code is "too_large" then
                 set m15_kind to "too_large"
+            else if m15_result.code is "invalid_utf8" or m15_result.code is "nul" then
+                set m15_kind to "corrupt"
             end
-            give back {ok: no, kind: m15_kind, text: "", hash: "", error: "cannot read document: " + m15_result.error}
+            give back {ok: no, kind: m15_kind, code: m15_result.code, text: "", hash: "", error: "cannot read document: " + m15_result.error}
         end
-        give back {ok: yes, kind: "", text: m15_result.text, hash: MarkdownStore.document_hash(m15_result.text), error: ""}
+        give back {ok: yes, kind: "", code: "", text: m15_result.text, hash: MarkdownStore.document_hash(m15_result.text), error: ""}
     end
 
     to read_document_hash(m16_file_path)
         set m16_loaded to MarkdownStore.load_document(m16_file_path)
         if m16_loaded.ok is no then
-            give back {ok: no, hash: "", error: m16_loaded.error}
+            give back {ok: no, hash: "", kind: m16_loaded.kind, code: m16_loaded.code, error: m16_loaded.error}
         end
-        give back {ok: yes, hash: m16_loaded.hash, error: ""}
+        give back {ok: yes, hash: m16_loaded.hash, kind: "", code: "", error: ""}
+    end
+
+    to save_document_limited_mode(m17_file_path, m17_content, m17_limit, m17_create_only)
+        if is_text(m17_content) is no then
+            give back {ok: no, path: "", error: "cannot save document: content is not text", code: "invalid_content"}
+        end
+        if MarkdownStore.text_is_utf8(m17_content) is no then
+            give back {ok: no, path: "", error: "cannot save document: content is not valid UTF-8 text", code: "invalid_utf8"}
+        end
+        if MarkdownStore.text_has_nul(m17_content) is yes then
+            give back {ok: no, path: "", error: "cannot save document: content contains NUL bytes", code: "nul"}
+        end
+        if MarkdownStore.finite_number_or_nothing(m17_limit) is nothing then
+            give back {ok: no, path: "", error: "cannot save document: invalid size limit", code: "invalid_limit"}
+        end
+        if m17_limit < 0 then
+            give back {ok: no, path: "", error: "cannot save document: invalid size limit", code: "invalid_limit"}
+        end
+        if MarkdownStore.text_size(m17_content) > floor(m17_limit) then
+            give back {ok: no, path: "", error: "cannot save document: content is too large (limit " + to_text(m17_limit) + " bytes)", code: "too_large"}
+        end
+        set m17_mode to no
+        if m17_create_only is yes then
+            set m17_mode to yes
+        end
+        set m17_written to MarkdownStore.write_atomic_ex(m17_file_path, m17_content, m17_mode)
+        if m17_written.ok is no then
+            give back {ok: no, path: "", error: "cannot save document: " + m17_written.error, code: m17_written.code}
+        end
+        give back {ok: yes, path: m17_file_path, error: "", code: ""}
     end
 
     to save_document_limited(m17_file_path, m17_content, m17_limit)
-        if is_text(m17_content) is no then
-            give back {ok: no, path: "", error: "cannot save document: content is not text"}
-        end
-        if MarkdownStore.text_is_utf8(m17_content) is no then
-            give back {ok: no, path: "", error: "cannot save document: content is not valid UTF-8 text"}
-        end
-        if MarkdownStore.text_has_nul(m17_content) is yes then
-            give back {ok: no, path: "", error: "cannot save document: content contains NUL bytes"}
-        end
-        if MarkdownStore.finite_number_or_nothing(m17_limit) is nothing then
-            give back {ok: no, path: "", error: "cannot save document: invalid size limit"}
-        end
-        if m17_limit < 0 then
-            give back {ok: no, path: "", error: "cannot save document: invalid size limit"}
-        end
-        if m17_limit > 0 and MarkdownStore.text_size(m17_content) > m17_limit then
-            give back {ok: no, path: "", error: "cannot save document: content is too large (limit " + to_text(m17_limit) + " bytes)"}
-        end
-        set m17_written to MarkdownStore.write_atomic(m17_file_path, m17_content)
-        if m17_written.ok is no then
-            give back {ok: no, path: "", error: "cannot save document: " + m17_written.error}
-        end
-        give back {ok: yes, path: m17_file_path, error: ""}
+        give back MarkdownStore.save_document_limited_mode(m17_file_path, m17_content, m17_limit, no)
+    end
+
+    to save_document_create_limited(m17c_file_path, m17c_content, m17c_limit)
+        give back MarkdownStore.save_document_limited_mode(m17c_file_path, m17c_content, m17c_limit, yes)
     end
 
     to save_document(m17_file_path, m17_content)
         give back MarkdownStore.save_document_limited(m17_file_path, m17_content, MAX_DOCUMENT_BYTES)
     end
 
+    to save_document_create(m17d_file_path, m17d_content)
+        give back MarkdownStore.save_document_create_limited(m17d_file_path, m17d_content, MAX_DOCUMENT_BYTES)
+    end
+
     to save_document_checked_limited(m18_file_path, m18_content, m18_expected_hash, m18_limit)
-        if m18_expected_hash is nothing or MarkdownStore.blank(to_text(m18_expected_hash)) then
+        if MarkdownStore.blank(m18_file_path) then
+            give back {ok: no, path: "", conflict: yes, released: no, kind: "missing", code: "invalid_path", warning: "", error: "cannot save document: no document path given"}
+        end
+        if MarkdownStore.path_text_invalid(m18_file_path) is yes or MarkdownStore.parent_chain_unsafe(m18_file_path) is yes then
+            give back {ok: no, path: "", conflict: yes, released: no, kind: "missing", code: "invalid_path", warning: "", error: "cannot save document: invalid document path"}
+        end
+        if m18_expected_hash is nothing or MarkdownStore.blank(MarkdownStore.safe_text(m18_expected_hash)) then
             give back MarkdownStore.save_document_limited(m18_file_path, m18_content, m18_limit)
+        end
+        set m18_lock_path to MarkdownStore.default_lock_path(m18_file_path)
+        set m18_pid to MarkdownStore.current_pid()
+        set m18_token to MarkdownStore.fresh_token("doc-" + to_text(m18_pid))
+        set m18_acquired to MarkdownStore.acquire_lock(m18_lock_path, m18_pid, m18_token)
+        if m18_acquired.ok is no then
+            give back {ok: no, path: "", conflict: no, released: no, kind: "lock", code: "lock_failed", warning: "", error: "cannot save document: " + m18_acquired.error}
         end
         set m18_current to MarkdownStore.read_document_hash(m18_file_path)
         if m18_current.ok is no then
-            give back {ok: no, path: "", conflict: yes, error: "cannot save document: " + m18_current.error}
+            set m18_released to MarkdownStore.release_lock_token(m18_lock_path, m18_pid, m18_token)
+            give back {ok: no, path: "", conflict: yes, released: m18_released.ok, kind: m18_current.kind, code: m18_current.code, warning: m18_released.error, error: "cannot save document: " + m18_current.error}
         end
         if m18_current.hash is not m18_expected_hash then
-            give back {ok: no, path: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
+            set m18_released to MarkdownStore.release_lock_token(m18_lock_path, m18_pid, m18_token)
+            give back {ok: no, path: "", conflict: yes, released: m18_released.ok, kind: "conflict", code: "changed", warning: m18_released.error, error: "cannot save document: the file changed since it was loaded"}
         end
         set m18_saved to MarkdownStore.save_document_limited(m18_file_path, m18_content, m18_limit)
+        set m18_release_result to MarkdownStore.release_lock_token(m18_lock_path, m18_pid, m18_token)
         if m18_saved.ok is no then
-            give back {ok: no, path: "", conflict: no, error: m18_saved.error}
+            give back {ok: no, path: "", conflict: no, released: m18_release_result.ok, kind: "io", code: m18_saved.code, warning: m18_release_result.error, error: m18_saved.error}
         end
-        give back {ok: yes, path: m18_saved.path, conflict: no, error: ""}
+        if m18_release_result.ok is no then
+            give back {ok: yes, path: m18_saved.path, conflict: no, released: no, kind: "saved_lock_release_failed", code: "lock_release_failed", warning: m18_release_result.error, error: ""}
+        end
+        give back {ok: yes, path: m18_saved.path, conflict: no, released: yes, kind: "", code: "", warning: "", error: ""}
     end
 
     to save_document_checked(m18_file_path, m18_content, m18_expected_hash)
@@ -468,7 +1185,7 @@ module MarkdownStore
         if MarkdownStore.blank(m19_file_path) then
             give back {ok: no, path: "", error: "no document path given"}
         end
-        if files.exists(m19_file_path) is no then
+        if MarkdownStore.path_exists_safe(m19_file_path) is no then
             give back {ok: yes, path: "", error: ""}
         end
         if MarkdownStore.path_is_directory(m19_file_path) is yes then
@@ -491,32 +1208,32 @@ module MarkdownStore
 
     to save_document_with_backup_limited(m20_file_path, m20_content, m20_limit)
         if is_text(m20_content) is no then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not text"}
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not text", code: "invalid_content"}
         end
         if MarkdownStore.text_is_utf8(m20_content) is no then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not valid UTF-8 text"}
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is not valid UTF-8 text", code: "invalid_utf8"}
         end
         if MarkdownStore.text_has_nul(m20_content) is yes then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: content contains NUL bytes"}
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content contains NUL bytes", code: "nul"}
         end
         if MarkdownStore.finite_number_or_nothing(m20_limit) is nothing then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit"}
+            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit", code: "invalid_limit"}
         end
         if m20_limit < 0 then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit"}
+            give back {ok: no, path: "", backup: "", error: "cannot save document: invalid size limit", code: "invalid_limit"}
         end
-        if m20_limit > 0 and MarkdownStore.text_size(m20_content) > m20_limit then
-            give back {ok: no, path: "", backup: "", error: "cannot save document: content is too large (limit " + to_text(m20_limit) + " bytes)"}
+        if MarkdownStore.text_size(m20_content) > floor(m20_limit) then
+            give back {ok: no, path: "", backup: "", error: "cannot save document: content is too large (limit " + to_text(m20_limit) + " bytes)", code: "too_large"}
         end
         set m20_backup to MarkdownStore.backup_document(m20_file_path)
         if m20_backup.ok is no then
-            give back {ok: no, path: "", backup: "", error: m20_backup.error}
+            give back {ok: no, path: "", backup: "", error: m20_backup.error, code: "backup_failed"}
         end
         set m20_saved to MarkdownStore.save_document_limited(m20_file_path, m20_content, m20_limit)
         if m20_saved.ok is no then
-            give back {ok: no, path: "", backup: m20_backup.path, error: m20_saved.error}
+            give back {ok: no, path: "", backup: m20_backup.path, error: m20_saved.error, code: m20_saved.code}
         end
-        give back {ok: yes, path: m20_file_path, backup: m20_backup.path, error: ""}
+        give back {ok: yes, path: m20_file_path, backup: m20_backup.path, error: "", code: ""}
     end
 
     to save_document_with_backup(m20_file_path, m20_content)
@@ -524,28 +1241,21 @@ module MarkdownStore
     end
 
     to save_document_checked_with_backup(m20_file_path, m20_content, m20_expected_hash)
-        if m20_expected_hash is nothing or MarkdownStore.blank(to_text(m20_expected_hash)) then
+        if m20_expected_hash is nothing or MarkdownStore.blank(MarkdownStore.safe_text(m20_expected_hash)) then
             give back MarkdownStore.save_document_with_backup(m20_file_path, m20_content)
         end
-        set m20_current to MarkdownStore.read_document_hash(m20_file_path)
-        if m20_current.ok is no then
-            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: " + m20_current.error}
+        set m20_locked to MarkdownStore.save_document_locked(m20_file_path, m20_content, {expected_hash: m20_expected_hash, backup: yes})
+        if m20_locked.ok is no then
+            give back {ok: no, path: m20_locked.path, backup: m20_locked.backup, conflict: m20_locked.conflict, released: m20_locked.released, kind: m20_locked.kind, code: m20_locked.code, warning: m20_locked.warning, error: m20_locked.error}
         end
-        if m20_current.hash is not m20_expected_hash then
-            give back {ok: no, path: "", backup: "", conflict: yes, error: "cannot save document: the file changed since it was loaded"}
-        end
-        set m20_saved to MarkdownStore.save_document_with_backup(m20_file_path, m20_content)
-        if m20_saved.ok is no then
-            give back {ok: no, path: "", backup: m20_saved.backup, conflict: no, error: m20_saved.error}
-        end
-        give back {ok: yes, path: m20_saved.path, backup: m20_saved.backup, conflict: no, error: ""}
+        give back {ok: yes, path: m20_locked.path, backup: m20_locked.backup, conflict: no, released: m20_locked.released, kind: "", code: m20_locked.code, warning: m20_locked.warning, error: ""}
     end
 
     to quarantine_file(m21_file_path, m21_suffix)
         if MarkdownStore.blank(m21_file_path) then
             give back ""
         end
-        if files.exists(m21_file_path) is no then
+        if MarkdownStore.path_exists_safe(m21_file_path) is no then
             give back ""
         end
         if MarkdownStore.path_is_directory(m21_file_path) is yes then
@@ -561,13 +1271,14 @@ module MarkdownStore
         try
             files.rename(m21_file_path, m21_destination)
         catch error
+            MarkdownStore.remove_quiet(m21_destination)
             give back ""
         end
         give back m21_destination
     end
 
     to document_kind_recoverable(m22_kind)
-        if m22_kind is "missing" or m22_kind is "too_large" or m22_kind is "io" then
+        if m22_kind is "missing" or m22_kind is "corrupt" then
             give back yes
         end
         give back no
@@ -586,7 +1297,7 @@ module MarkdownStore
             give back {ok: no, kind: m23_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: "", backup: m23_backup_path, error: m23_primary.error}
         end
         set m23_quarantine to ""
-        if files.exists(m23_file_path) is yes then
+        if MarkdownStore.path_exists_safe(m23_file_path) is yes then
             if MarkdownStore.path_is_directory(m23_file_path) is yes then
                 give back {ok: no, kind: m23_primary.kind, text: "", hash: "", recovered: no, source: "", quarantine: "", backup: m23_backup_path, error: m23_primary.error}
             end
@@ -618,63 +1329,99 @@ module MarkdownStore
 
     to lock_payload(m25_pid, m25_session)
         set m25_epoch to time.now().seconds
-        give back {app: APP_NAME, version: STORE_VERSION, pid: m25_pid, session: m25_session, epoch: m25_epoch}
+        set m25_start to MarkdownStore.process_start_time(m25_pid)
+        if m25_start is nothing then
+            set m25_start to 0
+        end
+        give back {app: APP_NAME, version: STORE_VERSION, pid: m25_pid, session: m25_session, epoch: m25_epoch, start_time: m25_start}
     end
 
     to read_lock(m26_file_path)
+        if MarkdownStore.path_text_invalid(m26_file_path) is yes then
+            give back {ok: no, owner: nothing, error: "invalid lock path", code: "invalid_path"}
+        end
         set m26_read to MarkdownStore.read_regular(m26_file_path, MAX_LOCK_BYTES)
         if m26_read.ok is no then
-            give back {ok: no, owner: nothing, error: m26_read.error}
+            give back {ok: no, owner: nothing, error: m26_read.error, code: m26_read.code}
         end
         if trim(m26_read.text) is "" then
-            give back {ok: no, owner: nothing, error: "lock is empty"}
+            give back {ok: no, owner: nothing, error: "lock is empty", code: "empty"}
         end
         set m26_owner to nothing
         try
             set m26_owner to json.parse(trim(m26_read.text))
         catch error
-            give back {ok: no, owner: nothing, error: "lock is not valid JSON"}
+            give back {ok: no, owner: nothing, error: "lock is not valid JSON", code: "parse"}
         end
         if is_record(m26_owner) is no then
-            give back {ok: no, owner: nothing, error: "lock payload is not an object"}
+            give back {ok: no, owner: nothing, error: "lock payload is not an object", code: "parse"}
         end
-        give back {ok: yes, owner: m26_owner, error: ""}
+        give back {ok: yes, owner: m26_owner, error: "", code: ""}
+    end
+
+    to lock_clock_skewed(m27c_owner, m27c_now)
+        if is_record(m27c_owner) is no then
+            give back no
+        end
+        set m27c_now_value to MarkdownStore.finite_number_or_nothing(m27c_now)
+        if m27c_now_value is nothing then
+            set m27c_now_value to time.now().seconds
+        end
+        set m27c_epoch to MarkdownStore.number_or_nothing(m27c_owner.epoch)
+        if m27c_epoch is nothing then
+            give back no
+        end
+        if m27c_epoch > m27c_now_value + LOCK_STALE_SECONDS then
+            give back yes
+        end
+        give back no
+    end
+
+    to lock_owner_valid(lo_owner)
+        if is_record(lo_owner) is no then
+            give back no
+        end
+        set lo_pid to MarkdownStore.number_or_nothing(lo_owner.pid)
+        if lo_pid is nothing then
+            give back no
+        end
+        if lo_pid <= 0 then
+            give back no
+        end
+        if is_text(lo_owner.session) is no then
+            give back no
+        end
+        give back yes
     end
 
     to lock_owner_stale(m27_owner, m27_now)
         if is_record(m27_owner) is no then
             give back yes
         end
-        set m27_now_value to MarkdownStore.finite_number_or_nothing(m27_now)
-        if m27_now_value is nothing then
-            set m27_now_value to time.now().seconds
-        end
-        set m27_epoch to MarkdownStore.number_or_nothing(m27_owner.epoch)
-        if m27_epoch is not nothing then
-            if m27_epoch > 0 then
-                if m27_now_value - m27_epoch > LOCK_STALE_SECONDS then
-                    give back yes
-                end
-                if m27_epoch > m27_now_value + LOCK_STALE_SECONDS then
-                    give back yes
-                end
-            end
-        end
         set m27_owner_pid to MarkdownStore.number_or_nothing(m27_owner.pid)
-        if m27_owner_pid is not nothing then
-            if m27_owner_pid > 0 then
-                if MarkdownStore.pid_alive(m27_owner_pid) is yes then
+        if m27_owner_pid is nothing then
+            give back yes
+        end
+        if m27_owner_pid <= 0 then
+            give back yes
+        end
+        if MarkdownStore.pid_alive(m27_owner_pid) is no then
+            give back yes
+        end
+        set m27_owner_start to MarkdownStore.number_or_nothing(m27_owner.start_time)
+        if m27_owner_start is not nothing then
+            if m27_owner_start > 0 then
+                set m27_live_start to MarkdownStore.process_start_time(m27_owner_pid)
+                if m27_live_start is nothing then
+                    // Cannot prove a live owner was replaced; never steal on age alone.
                     give back no
                 end
-                give back yes
+                if m27_live_start is not m27_owner_start then
+                    give back yes
+                end
             end
         end
-        if m27_epoch is not nothing then
-            if m27_epoch > 0 then
-                give back no
-            end
-        end
-        give back yes
+        give back no
     end
 
     to lock_stale(m28_file_path)
@@ -682,7 +1429,11 @@ module MarkdownStore
         if m28_current.ok is no then
             give back yes
         end
-        give back MarkdownStore.lock_owner_stale(m28_current.owner, time.now().seconds)
+        set m28_now to time.now().seconds
+        if MarkdownStore.lock_clock_skewed(m28_current.owner, m28_now) is yes then
+            give back yes
+        end
+        give back MarkdownStore.lock_owner_stale(m28_current.owner, m28_now)
     end
 
     to default_lock_path(m29_file_path)
@@ -700,19 +1451,33 @@ module MarkdownStore
         if MarkdownStore.blank(m31_file_path) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
         end
+        set m31_path_safe to MarkdownStore.display_path(m31_file_path)
+        if MarkdownStore.path_text_invalid(m31_file_path) is yes or MarkdownStore.parent_chain_unsafe(m31_file_path) is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_path_safe + " is not a regular file"}
+        end
+        set m31_pid_value to MarkdownStore.number_or_nothing(m31_pid)
+        if m31_pid_value is nothing then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "invalid lock pid"}
+        end
+        if m31_pid_value <= 0 then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "invalid lock pid"}
+        end
+        set m31_pid to floor(m31_pid_value)
         if m31_session is nothing then
             set m31_session to ""
         else if is_text(m31_session) is no then
             set m31_session to to_text(m31_session)
         end
         if MarkdownStore.path_is_special(m31_file_path) is yes then
-            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_file_path + " is not a regular file"}
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_path_safe + " is not a regular file"}
+        end
+        if MarkdownStore.path_is_directory(m31_file_path) is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_path_safe + " exists but cannot be read safely"}
         end
         set m31_stale to no
-        if files.exists(m31_file_path) is yes then
-            if MarkdownStore.path_is_directory(m31_file_path) is yes then
-                give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_file_path + " exists but cannot be read safely"}
-            end
+        set m31_payload to MarkdownStore.lock_payload(m31_pid, m31_session)
+        set m31_retire to no
+        if MarkdownStore.path_exists_safe(m31_file_path) is yes then
             set m31_current to MarkdownStore.read_lock(m31_file_path)
             if m31_current.ok is yes then
                 set m31_owner_pid to MarkdownStore.number_or_nothing(m31_current.owner.pid)
@@ -722,10 +1487,17 @@ module MarkdownStore
                         set m31_owner_known to yes
                     end
                 end
-                if m31_owner_known is yes and m31_owner_pid is m31_pid then
+                if m31_owner_known is no then
+                    give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "lock " + m31_path_safe + " is malformed or has no valid owner"}
+                end
+                if m31_owner_pid is m31_pid then
                     set m31_same_session to no
                     if MarkdownStore.blank(to_text(m31_session)) is yes then
-                        set m31_same_session to yes
+                        if is_text(m31_current.owner.session) is no then
+                            set m31_same_session to yes
+                        else if MarkdownStore.blank(m31_current.owner.session) is yes then
+                            set m31_same_session to yes
+                        end
                     else if is_text(m31_current.owner.session) is no then
                         set m31_same_session to yes
                     else if MarkdownStore.blank(m31_current.owner.session) is yes then
@@ -734,37 +1506,131 @@ module MarkdownStore
                         set m31_same_session to yes
                     end
                     if m31_same_session is yes then
-                        set m31_stale to no
-                    else if MarkdownStore.lock_owner_stale(m31_current.owner, time.now().seconds) is yes then
+                        set m31_refreshed to MarkdownStore.refresh_lock(m31_file_path, m31_pid, m31_session)
+                        if m31_refreshed.ok is no then
+                            give back {ok: no, acquired: no, stale: no, owner: m31_refreshed.owner, error: m31_refreshed.error}
+                        end
+                        give back {ok: yes, acquired: yes, stale: no, owner: m31_refreshed.owner, error: ""}
+                    end
+                    if MarkdownStore.lock_owner_stale(m31_current.owner, time.now().seconds) is yes then
                         set m31_stale to yes
+                        set m31_retire to yes
                     else
-                        give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "another markdown_ide command is already using " + m31_file_path + " (pid " + to_text(m31_owner_pid) + ")"}
+                        give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "another markdown_ide command is already using " + m31_path_safe + " (pid " + to_text(m31_owner_pid) + ")"}
                     end
                 else if MarkdownStore.lock_owner_stale(m31_current.owner, time.now().seconds) is yes then
                     set m31_stale to yes
-                else if m31_owner_known is yes then
-                    give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "another markdown_ide command is already using " + m31_file_path + " (pid " + to_text(m31_owner_pid) + ")"}
+                    set m31_retire to yes
                 else
-                    give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "lock " + m31_file_path + " is held by an unknown process"}
+                    give back {ok: no, acquired: no, stale: no, owner: m31_current.owner, error: "another markdown_ide command is already using " + m31_path_safe + " (pid " + to_text(m31_owner_pid) + ")"}
                 end
             else
-                if MarkdownStore.lock_stale(m31_file_path) is no then
-                    give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_file_path + " exists but cannot be read safely"}
+                if m31_current.error is not "lock is empty" then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_path_safe + " is malformed and cannot be reclaimed safely: " + m31_current.error}
                 end
                 set m31_stale to yes
+                set m31_retire to yes
             end
         end
-        set m31_payload to MarkdownStore.lock_payload(m31_pid, m31_session)
-        set m31_written to MarkdownStore.write_atomic(m31_file_path, json.stringify(m31_payload) + "\n")
-        if m31_written.ok is no then
-            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_payload, error: m31_written.error}
+        if m31_retire is yes then
+            set m31_recheck to MarkdownStore.read_lock(m31_file_path)
+            if m31_current.ok is yes then
+                if m31_recheck.ok is yes then
+                    if to_text(m31_recheck.owner.pid) is not to_text(m31_current.owner.pid) or to_text(m31_recheck.owner.session) is not to_text(m31_current.owner.session) or to_text(m31_recheck.owner.epoch) is not to_text(m31_current.owner.epoch) then
+                        give back {ok: no, acquired: no, stale: m31_stale, owner: m31_recheck.owner, error: "lock " + m31_path_safe + " changed while recovering it"}
+                    end
+                else
+                    set m31_retire to no
+                end
+            else
+                if m31_recheck.ok is yes then
+                    give back {ok: no, acquired: no, stale: m31_stale, owner: m31_recheck.owner, error: "another markdown_ide command acquired lock " + m31_path_safe}
+                end
+            end
+        end
+        if m31_retire is yes then
+            set m31_retired to MarkdownStore.unique_path(m31_file_path, ".retired")
+            if m31_retired is nothing then
+                give back {ok: no, acquired: no, stale: m31_stale, owner: nothing, error: "cannot retire stale lock " + m31_path_safe}
+            end
+            try
+                files.rename(m31_file_path, m31_retired)
+            catch error of Error m31_retire_problem
+                give back {ok: no, acquired: no, stale: m31_stale, owner: nothing, error: "cannot retire stale lock " + m31_path_safe + ": " + MarkdownStore.sanitize_message(m31_retire_problem.message)}
+            end
+            if m31_current.ok is yes then
+                set m31_detached to MarkdownStore.read_lock(m31_retired)
+                set m31_detached_ok to no
+                if m31_detached.ok is yes then
+                    if to_text(m31_detached.owner.pid) is to_text(m31_current.owner.pid) and to_text(m31_detached.owner.session) is to_text(m31_current.owner.session) and to_text(m31_detached.owner.epoch) is to_text(m31_current.owner.epoch) then
+                        set m31_detached_ok to yes
+                    end
+                end
+                if m31_detached_ok is no then
+                    if MarkdownStore.path_exists_safe(m31_file_path) is no then
+                        try
+                            files.rename(m31_retired, m31_file_path)
+                        catch error
+                            give back {ok: no, acquired: no, stale: m31_stale, owner: nothing, error: "lock " + m31_path_safe + " changed while recovering it"}
+                        end
+                    end
+                    give back {ok: no, acquired: no, stale: m31_stale, owner: m31_current.owner, error: "lock " + m31_path_safe + " changed while recovering it"}
+                end
+            else
+                set m31_detached_empty to MarkdownStore.read_lock(m31_retired)
+                if m31_detached_empty.ok is yes or m31_detached_empty.error is not "lock is empty" then
+                    if MarkdownStore.path_exists_safe(m31_file_path) is no then
+                        try
+                            files.rename(m31_retired, m31_file_path)
+                        catch error
+                            MarkdownStore.remove_quiet(m31_retired)
+                        end
+                    else
+                        MarkdownStore.remove_quiet(m31_retired)
+                    end
+                    set m31_empty_owner to nothing
+                    if m31_detached_empty.ok is yes then
+                        set m31_empty_owner to m31_detached_empty.owner
+                    end
+                    give back {ok: no, acquired: no, stale: m31_stale, owner: m31_empty_owner, error: "lock " + m31_path_safe + " changed while recovering it"}
+                end
+            end
+            MarkdownStore.remove_quiet(m31_retired)
+        end
+        set m31_created to no
+        try
+            set m31_created to files.create_exclusive(m31_file_path, json.stringify(m31_payload) + "\n")
+        catch error
+            set m31_created to no
+        end
+        if m31_created is no then
+            set m31_owner_now to nothing
+            if MarkdownStore.path_exists_safe(m31_file_path) is yes then
+                set m31_race to MarkdownStore.read_lock(m31_file_path)
+                if m31_race.ok is yes then
+                    set m31_owner_now to m31_race.owner
+                end
+            end
+            if m31_owner_now is not nothing then
+                set m31_race_pid to MarkdownStore.number_or_nothing(m31_owner_now.pid)
+                if m31_race_pid is not nothing and m31_race_pid is m31_pid then
+                    if is_text(m31_owner_now.session) is yes and m31_owner_now.session is to_text(m31_session) then
+                        give back {ok: yes, acquired: yes, stale: m31_stale, owner: m31_owner_now, error: ""}
+                    end
+                end
+            end
+            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_owner_now, error: "another markdown_ide command acquired lock " + m31_path_safe}
         end
         set m31_verified to MarkdownStore.read_lock(m31_file_path)
         if m31_verified.ok is no then
-            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_payload, error: "cannot verify lock " + m31_file_path + ": " + m31_verified.error}
+            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_payload, error: "cannot verify lock " + m31_path_safe + ": " + m31_verified.error}
+        end
+        set m31_verified_pid to MarkdownStore.number_or_nothing(m31_verified.owner.pid)
+        if m31_verified_pid is nothing or m31_verified_pid is not m31_pid then
+            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_verified.owner, error: "another markdown_ide command acquired lock " + m31_path_safe}
         end
         if is_text(m31_verified.owner.session) is no or m31_verified.owner.session is not to_text(m31_session) then
-            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_verified.owner, error: "another markdown_ide command acquired lock " + m31_file_path}
+            give back {ok: no, acquired: no, stale: m31_stale, owner: m31_verified.owner, error: "another markdown_ide command acquired lock " + m31_path_safe}
         end
         give back {ok: yes, acquired: yes, stale: m31_stale, owner: m31_payload, error: ""}
     end
@@ -773,33 +1639,115 @@ module MarkdownStore
         if MarkdownStore.blank(m32_file_path) then
             give back {ok: no, error: "no lock path given"}
         end
-        if files.exists(m32_file_path) is no then
+        set m32_path_safe to MarkdownStore.display_path(m32_file_path)
+        if MarkdownStore.path_text_invalid(m32_file_path) is yes or MarkdownStore.parent_chain_unsafe(m32_file_path) is yes then
+            give back {ok: no, error: "cannot remove lock " + m32_path_safe + ": path is not a regular file"}
+        end
+        if MarkdownStore.path_exists_safe(m32_file_path) is no then
             give back {ok: yes, error: ""}
         end
+        set m32_pid_value to MarkdownStore.number_or_nothing(m32_pid)
+        if m32_pid_value is nothing then
+            give back {ok: no, error: "invalid process id"}
+        end
+        if m32_pid_value <= 0 then
+            give back {ok: no, error: "invalid process id"}
+        end
+        set m32_pid_value to floor(m32_pid_value)
         if MarkdownStore.path_is_directory(m32_file_path) is yes then
-            give back {ok: no, error: "cannot remove lock " + m32_file_path + ": path is a directory"}
+            give back {ok: no, error: "cannot remove lock " + m32_path_safe + ": path is a directory"}
         end
         if MarkdownStore.path_is_special(m32_file_path) is yes then
-            give back {ok: no, error: "cannot remove lock " + m32_file_path + ": path is not a regular file"}
+            give back {ok: no, error: "cannot remove lock " + m32_path_safe + ": path is not a regular file"}
         end
         set m32_current to MarkdownStore.read_lock(m32_file_path)
-        if m32_current.ok is yes then
-            set m32_owner_pid to MarkdownStore.number_or_nothing(m32_current.owner.pid)
-            if m32_owner_pid is not nothing then
-                if m32_owner_pid > 0 and m32_owner_pid is not m32_pid then
-                    give back {ok: no, error: "lock is owned by pid " + to_text(m32_owner_pid)}
+        if m32_current.ok is no then
+            give back {ok: no, error: "cannot release lock " + m32_path_safe + ": " + m32_current.error}
+        end
+        set m32_owner_pid to MarkdownStore.number_or_nothing(m32_current.owner.pid)
+        if m32_owner_pid is nothing then
+            give back {ok: no, error: "cannot release lock " + m32_path_safe + ": invalid lock owner"}
+        end
+        if m32_owner_pid <= 0 then
+            give back {ok: no, error: "cannot release lock " + m32_path_safe + ": invalid lock owner"}
+        end
+        if m32_owner_pid is not m32_pid_value then
+            give back {ok: no, error: "lock is owned by pid " + to_text(m32_owner_pid)}
+        end
+        if is_text(m32_current.owner.session) is no then
+            if m32_session is not nothing then
+                give back {ok: no, error: "lock session does not match the current owner"}
+            end
+        else if m32_session is not nothing then
+            if m32_current.owner.session is not to_text(m32_session) then
+                give back {ok: no, error: "lock session does not match the current owner"}
+            end
+        end
+        set m32_owner_start to MarkdownStore.number_or_nothing(m32_current.owner.start_time)
+        if m32_owner_start is not nothing then
+            if m32_owner_start > 0 then
+                set m32_live_start to MarkdownStore.process_start_time(m32_pid_value)
+                if m32_live_start is nothing then
+                    give back {ok: no, error: "lock owner process identity does not match"}
+                end
+                if m32_live_start is not m32_owner_start then
+                    give back {ok: no, error: "lock owner process identity does not match"}
                 end
             end
-            if m32_session is not nothing and is_text(m32_current.owner.session) then
-                if m32_current.owner.session is not to_text(m32_session) then
-                    give back {ok: no, error: "lock session does not match the current owner"}
-                end
+        end
+        set m32_detached to MarkdownStore.unique_path(m32_file_path, ".release")
+        if m32_detached is nothing then
+            give back {ok: no, error: "cannot release lock " + m32_path_safe + ": no temporary path available"}
+        end
+        set m32_recheck to MarkdownStore.read_lock(m32_file_path)
+        if m32_recheck.ok is no then
+            give back {ok: no, error: "lock changed while releasing"}
+        end
+        set m32_recheck_pid to MarkdownStore.number_or_nothing(m32_recheck.owner.pid)
+        if m32_recheck_pid is nothing or m32_recheck_pid is not m32_pid_value then
+            give back {ok: no, error: "lock changed while releasing"}
+        end
+        if is_text(m32_recheck.owner.session) is yes and is_text(m32_current.owner.session) is yes then
+            if m32_recheck.owner.session is not m32_current.owner.session then
+                give back {ok: no, error: "lock changed while releasing"}
             end
         end
         try
-            files.delete(m32_file_path)
-        catch error of Error m32_problem
-            give back {ok: no, error: "cannot remove lock " + m32_file_path + ": " + to_text(m32_problem.message)}
+            files.rename(m32_file_path, m32_detached)
+        catch error of Error m32_release_problem
+            give back {ok: no, error: "cannot remove lock " + m32_path_safe + ": " + MarkdownStore.sanitize_message(m32_release_problem.message)}
+        end
+        set m32_checked to MarkdownStore.read_lock(m32_detached)
+        set m32_identity_ok to no
+        if m32_checked.ok is yes then
+            set m32_checked_pid to MarkdownStore.number_or_nothing(m32_checked.owner.pid)
+            if m32_checked_pid is m32_pid_value then
+                if is_text(m32_checked.owner.session) is no then
+                    if m32_session is nothing then
+                        set m32_identity_ok to yes
+                    end
+                else if m32_session is nothing then
+                    if m32_checked.owner.session is m32_current.owner.session then
+                        set m32_identity_ok to yes
+                    end
+                else if m32_checked.owner.session is to_text(m32_session) then
+                    set m32_identity_ok to yes
+                end
+            end
+        end
+        if m32_identity_ok is no then
+            if MarkdownStore.path_exists_safe(m32_file_path) is no then
+                try
+                    files.rename(m32_detached, m32_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(m32_detached)
+                end
+            end
+            give back {ok: no, error: "lock changed while releasing"}
+        end
+        MarkdownStore.remove_quiet(m32_detached)
+        if MarkdownStore.path_exists_safe(m32_detached) is yes then
+            give back {ok: no, error: "cannot remove lock " + m32_path_safe}
         end
         give back {ok: yes, error: ""}
     end
@@ -813,31 +1761,48 @@ module MarkdownStore
         if m34_opts is nothing then
             set m34_opts to {}
         end
+        if is_record(m34_opts) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "schema", code: "invalid_options", warning: "", error: "invalid save options"}
+        end
         if MarkdownStore.blank(m34_file_path) then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "no document path given"}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "missing", code: "invalid_path", warning: "", error: "no document path given"}
+        end
+        if MarkdownStore.path_text_invalid(m34_file_path) is yes or MarkdownStore.parent_chain_unsafe(m34_file_path) is yes then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "missing", code: "invalid_path", warning: "", error: "cannot save document: invalid document path"}
         end
         set m34_lock_path to MarkdownStore.default_lock_path(m34_file_path)
         set m34_pid to MarkdownStore.current_pid()
-        set m34_session to to_text(m34_pid) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
+        set m34_session to MarkdownStore.fresh_token("doc-" + to_text(m34_pid))
         set m34_acquired to MarkdownStore.acquire_lock(m34_lock_path, m34_pid, m34_session)
         if m34_acquired.ok is no then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: m34_lock_path, owner: m34_acquired.owner, released: no, conflict: no, error: m34_acquired.error}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: m34_lock_path, owner: m34_acquired.owner, released: no, conflict: no, kind: "lock", code: "lock_failed", warning: "", error: m34_acquired.error}
         end
         set m34_block_error to ""
-        if m34_opts.expected_hash is not nothing and MarkdownStore.blank(to_text(m34_opts.expected_hash)) is no then
+        set m34_block_kind to ""
+        set m34_block_code to ""
+        if m34_block_error is "" and m34_opts.expected_hash is not nothing and MarkdownStore.blank(MarkdownStore.safe_text(m34_opts.expected_hash)) is no then
             set m34_current to MarkdownStore.read_document_hash(m34_file_path)
             if m34_current.ok is no then
                 set m34_block_error to "cannot save document: " + m34_current.error
+                set m34_block_kind to m34_current.kind
+                set m34_block_code to m34_current.code
             else if m34_current.hash is not m34_opts.expected_hash then
                 set m34_block_error to "cannot save document: the file changed since it was loaded"
+                set m34_block_kind to "conflict"
+                set m34_block_code to "changed"
             end
         end
         if m34_block_error is not "" then
             set m34_blocked_release to MarkdownStore.release_lock_token(m34_lock_path, m34_pid, m34_session)
-            give back {ok: no, locked: yes, path: "", backup: "", lock_path: m34_lock_path, owner: m34_acquired.owner, released: m34_blocked_release.ok, conflict: yes, error: m34_block_error}
+            give back {ok: no, locked: yes, path: "", backup: "", lock_path: m34_lock_path, owner: m34_acquired.owner, released: m34_blocked_release.ok, conflict: yes, kind: m34_block_kind, code: m34_block_code, warning: m34_blocked_release.error, error: m34_block_error}
         end
-        set m34_saved to {ok: no, path: "", backup: "", error: ""}
-        if m34_opts.backup is yes then
+        set m34_saved to {ok: no, path: "", backup: "", error: "", code: ""}
+        if m34_opts.create_only is yes then
+            set m34_saved to MarkdownStore.save_document_create(m34_file_path, m34_content)
+            if m34_saved.ok is no and m34_saved.code is "already_exists" then
+                set m34_saved to {ok: no, path: "", backup: "", error: "cannot create document: file already exists", code: "already_exists"}
+            end
+        else if m34_opts.backup is yes then
             set m34_saved to MarkdownStore.save_document_with_backup(m34_file_path, m34_content)
         else
             set m34_saved to MarkdownStore.save_document(m34_file_path, m34_content)
@@ -845,12 +1810,12 @@ module MarkdownStore
         set m34_released_result to MarkdownStore.release_lock_token(m34_lock_path, m34_pid, m34_session)
         set m34_released to m34_released_result.ok
         if m34_saved.ok is no then
-            give back {ok: no, locked: yes, path: "", backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: m34_released, conflict: no, error: m34_saved.error}
+            give back {ok: no, locked: yes, path: "", backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: m34_released, conflict: no, kind: "io", code: m34_saved.code, warning: m34_released_result.error, error: m34_saved.error}
         end
         if m34_released_result.ok is no then
-            give back {ok: no, locked: yes, path: m34_file_path, backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: no, conflict: no, error: m34_released_result.error}
+            give back {ok: yes, locked: yes, path: m34_file_path, backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: no, conflict: no, kind: "saved_lock_release_failed", code: "lock_release_failed", warning: m34_released_result.error, error: ""}
         end
-        give back {ok: yes, locked: yes, path: m34_file_path, backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: yes, conflict: no, error: ""}
+        give back {ok: yes, locked: yes, path: m34_file_path, backup: m34_saved.backup, lock_path: m34_lock_path, owner: m34_acquired.owner, released: yes, conflict: no, kind: "", code: "", warning: "", error: ""}
     end
 
     to save_editor_locked(m35_state, m35_options)
@@ -859,6 +1824,15 @@ module MarkdownStore
         if m35_opts is nothing then
             set m35_opts to {}
         end
+        if is_record(m35_opts) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "invalid save options", state: m35_state}
+        end
+        if is_record(m35_state) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "cannot save: invalid editor state", state: m35_state}
+        end
+        if type_of(m35_state.lines) is not "list" then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "cannot save: invalid editor state", state: m35_state}
+        end
         set m35_target to m35_opts.path
         if m35_target is nothing then
             set m35_target to m35_state.path
@@ -866,11 +1840,37 @@ module MarkdownStore
         if m35_target is nothing then
             give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "No file path to save.", state: m35_state}
         end
-        set m35_saved to MarkdownStore.save_document_locked(m35_target, MarkdownEditor.text_of(m35_state), m35_opts)
+        set m35_effective to {backup: m35_opts.backup, expected_hash: m35_opts.expected_hash, create_only: m35_opts.create_only}
+        if m35_effective.backup is not yes then
+            set m35_effective.backup to no
+        end
+        if m35_effective.create_only is not yes then
+            set m35_effective.create_only to no
+        end
+        set m35_same_target to no
+        if is_text(m35_state.path) is yes and m35_state.path is m35_target then
+            set m35_same_target to yes
+        end
+        if m35_same_target is yes then
+            if m35_state.baseline_kind is "unreadable" then
+                give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: yes, error: "cannot save: existing document is not a readable regular file", state: m35_state}
+            end
+            if m35_effective.expected_hash is nothing then
+                if m35_state.baseline_kind is "file" and is_text(m35_state.baseline_hash) is yes and m35_state.baseline_hash is not "" then
+                    set m35_effective.expected_hash to m35_state.baseline_hash
+                else if m35_state.baseline_kind is "missing" then
+                    set m35_effective.create_only to yes
+                end
+            end
+        end
+        set m35_content to MarkdownEditor.text_of(m35_state)
+        set m35_saved to MarkdownStore.save_document_locked(m35_target, m35_content, m35_effective)
         if m35_saved.ok is yes then
             set m35_state.path to m35_saved.path
             set m35_state.dirty to no
             set m35_state.message to "Saved " + m35_saved.path
+            set m35_state.baseline_kind to "file"
+            set m35_state.baseline_hash to MarkdownStore.document_hash(m35_content)
         end
         set m35_saved.state to m35_state
         give back m35_saved
@@ -912,7 +1912,10 @@ module MarkdownStore
     end
 
     to session_integrity(m38_core)
-        give back "sha256:" + hash.sha256(json.stringify(m38_core))
+        // Unkeyed corruption checksum (see MDI-010): detects accidental edits and
+        // powers optimistic concurrency, but is not a tamper-authentication MAC.
+        set m38_body to json.stringify(m38_core)
+        give back "sha256:" + hash.sha256(bytes.from_text("markdown_ide-session-check-v1\n" + m38_body))
     end
 
     to session_payload(m39_state)
@@ -943,6 +1946,9 @@ module MarkdownStore
         end
         if is_text(m40_raw.path) is yes and MarkdownStore.text_has_nul(m40_raw.path) is yes then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path contains NUL bytes"}
+        end
+        if MarkdownStore.session_path_unsafe(m40_raw.path) is yes then
+            give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path must stay inside the working directory"}
         end
         if MarkdownStore.whole_number_or_nothing(m40_raw.cursor_line) is nothing then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor line is not a number"}
@@ -978,7 +1984,7 @@ module MarkdownStore
             give back {ok: no, kind: "integrity", state: nothing, integrity: "", error: "session integrity hash is malformed"}
         end
         set m40_core to {path: m40_raw.path, cursor_line: m40_raw.cursor_line, cursor_col: m40_raw.cursor_col, dirty: m40_raw.dirty, text: m40_raw.text}
-        if MarkdownStore.session_integrity(m40_core) is not m40_raw.integrity then
+        if MarkdownStore.constant_time_equal(MarkdownStore.session_integrity(m40_core), m40_raw.integrity) is no then
             give back {ok: no, kind: "integrity", state: nothing, integrity: "", error: "session integrity does not match"}
         end
         set m40_state to MarkdownEditor.new_editor(m40_raw.text, m40_raw.path)
@@ -992,8 +1998,8 @@ module MarkdownStore
         if MarkdownStore.blank(m41_file_path) then
             give back {ok: no, kind: "missing", state: nothing, integrity: "", error: "no session path given"}
         end
-        if files.exists(m41_file_path) is no then
-            give back {ok: no, kind: "missing", state: nothing, integrity: "", error: "session not found: " + m41_file_path}
+        if MarkdownStore.path_exists_safe(m41_file_path) is no then
+            give back {ok: no, kind: "missing", code: "missing", state: nothing, integrity: "", error: "session not found: " + MarkdownStore.sanitize_message(m41_file_path)}
         end
         if MarkdownStore.path_is_directory(m41_file_path) is yes then
             give back {ok: no, kind: "io", state: nothing, integrity: "", error: "cannot read session: path is a directory"}
@@ -1003,16 +2009,20 @@ module MarkdownStore
         end
         set m41_read to MarkdownStore.read_bounded(m41_file_path, MAX_SESSION_BYTES)
         if m41_read.ok is no then
-            give back {ok: no, kind: "io", state: nothing, integrity: "", error: "cannot read session: " + m41_read.error}
+            set m41_kind to "io"
+            if m41_read.code is "too_large" then
+                set m41_kind to "too_large"
+            end
+            give back {ok: no, kind: m41_kind, code: m41_read.code, state: nothing, integrity: "", error: "cannot read session: " + m41_read.error}
         end
         if trim(m41_read.text) is "" then
-            give back {ok: no, kind: "empty", state: nothing, integrity: "", error: "session is empty: " + m41_file_path}
+            give back {ok: no, kind: "empty", code: "empty", state: nothing, integrity: "", error: "session is empty: " + MarkdownStore.sanitize_message(m41_file_path)}
         end
         set m41_raw to nothing
         try
             set m41_raw to json.parse(m41_read.text)
         catch error of Error m41_problem
-            give back {ok: no, kind: "parse", state: nothing, integrity: "", error: "cannot parse session: " + to_text(m41_problem.message)}
+            give back {ok: no, kind: "parse", code: "parse", state: nothing, integrity: "", error: "cannot parse session: " + MarkdownStore.sanitize_message(m41_problem.message)}
         end
         give back MarkdownStore.session_shape(m41_raw)
     end
@@ -1020,9 +2030,9 @@ module MarkdownStore
     to read_session_integrity(m42_file_path)
         set m42_loaded to MarkdownStore.load_session(m42_file_path)
         if m42_loaded.ok is no then
-            give back {ok: no, integrity: "", error: m42_loaded.error}
+            give back {ok: no, integrity: "", kind: m42_loaded.kind, code: m42_loaded.code, error: m42_loaded.error}
         end
-        give back {ok: yes, integrity: m42_loaded.integrity, error: ""}
+        give back {ok: yes, integrity: m42_loaded.integrity, kind: "", code: "", error: ""}
     end
 
     to save_session(m43_state, m43_file_path)
@@ -1030,17 +2040,28 @@ module MarkdownStore
         if MarkdownStore.blank(m43_file_path) then
             give back {ok: no, path: "", error: "no session path given"}
         end
+        if MarkdownStore.session_target_unsafe(m43_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot save session: path must stay inside the working directory"}
+        end
         if is_record(m43_state) is no then
             give back {ok: no, path: "", error: "cannot save session: state is not an editor state"}
         end
         if type_of(m43_state.lines) is not "list" then
             give back {ok: no, path: "", error: "cannot save session: state has no lines"}
         end
+        for each m43_line in m43_state.lines
+            if is_text(m43_line) is no then
+                give back {ok: no, path: "", error: "cannot save session: state lines must be text"}
+            end
+        end
         if m43_state.path is not nothing and is_text(m43_state.path) is yes and MarkdownStore.text_has_nul(m43_state.path) is yes then
             give back {ok: no, path: "", error: "cannot save session: path contains NUL bytes"}
         end
         if is_text(m43_state.path) is no and m43_state.path is not nothing then
             give back {ok: no, path: "", error: "cannot save session: path is not text"}
+        end
+        if MarkdownStore.session_path_unsafe(m43_state.path) is yes then
+            give back {ok: no, path: "", error: "cannot save session: path must stay inside the working directory"}
         end
         set m43_text to MarkdownEditor.text_of(m43_state)
         if MarkdownStore.text_is_utf8(m43_text) is no then
@@ -1064,7 +2085,10 @@ module MarkdownStore
         if MarkdownStore.blank(m44_file_path) then
             give back {ok: no, path: "", error: "no session path given"}
         end
-        if files.exists(m44_file_path) is no then
+        if MarkdownStore.session_target_unsafe(m44_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up session: path must stay inside the working directory"}
+        end
+        if MarkdownStore.path_exists_safe(m44_file_path) is no then
             give back {ok: yes, path: "", error: ""}
         end
         set m44_loaded to MarkdownStore.load_session(m44_file_path)
@@ -1078,7 +2102,10 @@ module MarkdownStore
         if MarkdownStore.blank(m44r_file_path) then
             give back {ok: no, path: "", error: "no session path given"}
         end
-        if files.exists(m44r_file_path) is no then
+        if MarkdownStore.session_target_unsafe(m44r_file_path) is yes then
+            give back {ok: no, path: "", error: "cannot back up session: path must stay inside the working directory"}
+        end
+        if MarkdownStore.path_exists_safe(m44r_file_path) is no then
             give back {ok: yes, path: "", error: ""}
         end
         if MarkdownStore.path_is_directory(m44r_file_path) is yes then
@@ -1112,7 +2139,7 @@ module MarkdownStore
     end
 
     to session_kind_recoverable(m46_kind)
-        if m46_kind is "parse" or m46_kind is "schema" or m46_kind is "version" or m46_kind is "integrity" or m46_kind is "empty" or m46_kind is "too_large" then
+        if m46_kind is "parse" or m46_kind is "schema" or m46_kind is "version" or m46_kind is "integrity" or m46_kind is "empty" then
             give back yes
         end
         give back no
@@ -1161,30 +2188,45 @@ module MarkdownStore
         if m48_opts is nothing then
             set m48_opts to {}
         end
+        if is_record(m48_opts) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "schema", code: "invalid_options", warning: "", error: "invalid save options", state: m48_state}
+        end
         if MarkdownStore.blank(m48_file_path) then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "no session path given", state: m48_state}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "missing", code: "invalid_path", warning: "", error: "no session path given", state: m48_state}
+        end
+        if MarkdownStore.path_text_invalid(m48_file_path) is yes then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "schema", code: "unsafe_path", warning: "", error: "cannot save session: invalid session path", state: m48_state}
+        end
+        if MarkdownStore.session_target_unsafe(m48_file_path) is yes then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, kind: "schema", code: "unsafe_path", warning: "", error: "cannot save session: path must stay inside the working directory", state: m48_state}
         end
         set m48_lock_path to MarkdownStore.default_lock_path(m48_file_path)
         set m48_pid to MarkdownStore.current_pid()
-        set m48_token to to_text(m48_pid) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
+        set m48_token to MarkdownStore.fresh_token("session-" + to_text(m48_pid))
         set m48_acquired to MarkdownStore.acquire_lock(m48_lock_path, m48_pid, m48_token)
         if m48_acquired.ok is no then
-            give back {ok: no, locked: no, path: "", backup: "", lock_path: m48_lock_path, owner: m48_acquired.owner, released: no, conflict: no, error: m48_acquired.error, state: m48_state}
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: m48_lock_path, owner: m48_acquired.owner, released: no, conflict: no, kind: "lock", code: "lock_failed", warning: "", error: m48_acquired.error, state: m48_state}
         end
         set m48_block_error to ""
-        if m48_opts.expected_integrity is not nothing and MarkdownStore.blank(to_text(m48_opts.expected_integrity)) is no then
+        set m48_block_kind to ""
+        set m48_block_code to ""
+        if m48_opts.expected_integrity is not nothing and MarkdownStore.blank(MarkdownStore.safe_text(m48_opts.expected_integrity)) is no then
             set m48_current to MarkdownStore.read_session_integrity(m48_file_path)
             if m48_current.ok is no then
                 set m48_block_error to "cannot save session: " + m48_current.error
+                set m48_block_kind to m48_current.kind
+                set m48_block_code to m48_current.code
             else if m48_current.integrity is not m48_opts.expected_integrity then
                 set m48_block_error to "cannot save session: the session changed since it was loaded"
+                set m48_block_kind to "conflict"
+                set m48_block_code to "changed"
             end
         end
         if m48_block_error is not "" then
             set m48_blocked_release to MarkdownStore.release_lock_token(m48_lock_path, m48_pid, m48_token)
-            give back {ok: no, locked: yes, path: "", backup: "", lock_path: m48_lock_path, owner: m48_acquired.owner, released: m48_blocked_release.ok, conflict: yes, error: m48_block_error, state: m48_state}
+            give back {ok: no, locked: yes, path: "", backup: "", lock_path: m48_lock_path, owner: m48_acquired.owner, released: m48_blocked_release.ok, conflict: yes, kind: m48_block_kind, code: m48_block_code, warning: m48_blocked_release.error, error: m48_block_error, state: m48_state}
         end
-        set m48_saved to {ok: no, path: "", backup: "", error: ""}
+        set m48_saved to {ok: no, path: "", backup: "", error: "", code: ""}
         if m48_opts.backup is yes then
             set m48_saved to MarkdownStore.save_session_with_backup(m48_state, m48_file_path)
         else
@@ -1192,26 +2234,45 @@ module MarkdownStore
         end
         set m48_released_result to MarkdownStore.release_lock_token(m48_lock_path, m48_pid, m48_token)
         if m48_saved.ok is no then
-            give back {ok: no, locked: yes, path: "", backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: m48_released_result.ok, conflict: no, error: m48_saved.error, state: m48_state}
+            give back {ok: no, locked: yes, path: "", backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: m48_released_result.ok, conflict: no, kind: "io", code: m48_saved.code, warning: m48_released_result.error, error: m48_saved.error, state: m48_state}
         end
         if m48_released_result.ok is no then
-            give back {ok: no, locked: yes, path: m48_file_path, backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: no, conflict: no, error: m48_released_result.error, state: m48_state}
+            give back {ok: yes, locked: yes, path: m48_file_path, backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: no, conflict: no, kind: "saved_lock_release_failed", code: "lock_release_failed", warning: m48_released_result.error, error: "", state: m48_state}
         end
-        give back {ok: yes, locked: yes, path: m48_file_path, backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: yes, conflict: no, error: "", state: m48_state}
+        give back {ok: yes, locked: yes, path: m48_file_path, backup: m48_saved.backup, lock_path: m48_lock_path, owner: m48_acquired.owner, released: yes, conflict: no, kind: "", code: "", warning: "", error: "", state: m48_state}
     end
 
     to clear_session(m49_file_path)
         if MarkdownStore.blank(m49_file_path) then
             give back {ok: no, removed: 0, error: "no session path given"}
         end
-        if files.exists(m49_file_path) is yes and MarkdownStore.path_is_directory(m49_file_path) is yes then
+        if MarkdownStore.session_path_safe(m49_file_path) is no or MarkdownStore.parent_chain_unsafe(m49_file_path) is yes then
+            give back {ok: no, removed: 0, error: "cannot clear session: path must stay inside the working directory"}
+        end
+        if MarkdownStore.path_exists_safe(m49_file_path) is yes and MarkdownStore.path_is_directory(m49_file_path) is yes then
             give back {ok: no, removed: 0, error: "cannot clear session: path is a directory"}
         end
         set m49_removed to 0
-        for each m49_candidate in [m49_file_path, m49_file_path + BACKUP_SUFFIX, m49_file_path + LOCK_SUFFIX]
-            if files.exists(m49_candidate) is yes and MarkdownStore.path_is_directory(m49_candidate) is no and MarkdownStore.path_is_special(m49_candidate) is no then
+        set m49_lock_path to m49_file_path + LOCK_SUFFIX
+        if MarkdownStore.path_exists_safe(m49_lock_path) is yes and MarkdownStore.path_is_directory(m49_lock_path) is no and MarkdownStore.path_is_special(m49_lock_path) is no then
+            set m49_lock_removable to no
+            set m49_lock_data to MarkdownStore.read_lock(m49_lock_path)
+            if m49_lock_data.ok is yes then
+                if MarkdownStore.lock_owner_valid(m49_lock_data.owner) is yes and MarkdownStore.lock_owner_stale(m49_lock_data.owner, time.now().seconds) is yes then
+                    set m49_lock_removable to yes
+                end
+            end
+            if m49_lock_removable is yes then
+                MarkdownStore.remove_quiet(m49_lock_path)
+                if MarkdownStore.path_exists_safe(m49_lock_path) is no then
+                    set m49_removed to m49_removed + 1
+                end
+            end
+        end
+        for each m49_candidate in [m49_file_path, m49_file_path + BACKUP_SUFFIX]
+            if MarkdownStore.path_exists_safe(m49_candidate) is yes and MarkdownStore.path_is_directory(m49_candidate) is no and MarkdownStore.path_is_special(m49_candidate) is no then
                 MarkdownStore.remove_quiet(m49_candidate)
-                if files.exists(m49_candidate) is no then
+                if MarkdownStore.path_exists_safe(m49_candidate) is no then
                     set m49_removed to m49_removed + 1
                 end
             end
@@ -1234,9 +2295,12 @@ module MarkdownStore
         if MarkdownStore.blank(rb_file_path) then
             give back {ok: no, path: "", backup: "", hash: "", error: "no document path given"}
         end
+        if MarkdownStore.path_text_invalid(rb_file_path) is yes or MarkdownStore.parent_chain_unsafe(rb_file_path) is yes then
+            give back {ok: no, path: "", backup: "", hash: "", code: "invalid_path", error: "cannot restore backup: invalid document path"}
+        end
         set rb_backup to MarkdownStore.backup_path(rb_file_path)
-        if files.exists(rb_backup) is no then
-            give back {ok: no, path: "", backup: rb_backup, hash: "", error: "backup not found: " + rb_backup}
+        if MarkdownStore.path_exists_safe(rb_backup) is no then
+            give back {ok: no, path: "", backup: rb_backup, hash: "", error: "backup not found: " + MarkdownStore.display_path(rb_backup)}
         end
         set rb_loaded to MarkdownStore.load_document(rb_backup)
         if rb_loaded.ok is no then
@@ -1279,11 +2343,19 @@ module MarkdownStore
         if sc_current.ok is yes and sc_current.text is sc_content then
             give back {ok: yes, changed: no, path: sc_file_path, hash: sc_hash, error: ""}
         end
-        set sc_saved to MarkdownStore.save_document(sc_file_path, sc_content)
-        if sc_saved.ok is no then
-            give back {ok: no, changed: no, path: "", hash: "", error: sc_saved.error}
+        if sc_current.ok is no and sc_current.kind is not "missing" then
+            give back {ok: no, kind: sc_current.kind, changed: no, path: "", hash: "", error: sc_current.error}
         end
-        give back {ok: yes, changed: yes, path: sc_file_path, hash: sc_hash, error: ""}
+        set sc_saved to {ok: no, path: "", error: ""}
+        if sc_current.ok is no and sc_current.kind is "missing" then
+            set sc_saved to MarkdownStore.save_document_create(sc_file_path, sc_content)
+        else
+            set sc_saved to MarkdownStore.save_document(sc_file_path, sc_content)
+        end
+        if sc_saved.ok is no then
+            give back {ok: no, kind: "io", changed: no, path: "", hash: "", error: sc_saved.error}
+        end
+        give back {ok: yes, kind: "", changed: yes, path: sc_file_path, hash: sc_hash, error: ""}
     end
 
     to document_stats(ds_file_path)
@@ -1311,8 +2383,11 @@ module MarkdownStore
         if MarkdownStore.blank(ls_file_path) then
             give back {ok: no, present: no, stale: no, lock_path: "", owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: "no lock path given"}
         end
+        if MarkdownStore.path_text_invalid(ls_file_path) is yes or MarkdownStore.parent_chain_unsafe(ls_file_path) is yes then
+            give back {ok: no, present: no, stale: no, lock_path: "", owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: "invalid or unsafe lock path"}
+        end
         set ls_lock_path to MarkdownStore.default_lock_path(ls_file_path)
-        if files.exists(ls_lock_path) is no then
+        if MarkdownStore.path_exists_safe(ls_lock_path) is no then
             give back {ok: yes, present: no, stale: no, lock_path: ls_lock_path, owner: nothing, pid: 0, session: "", epoch: 0, age: 0, error: ""}
         end
         if MarkdownStore.path_is_directory(ls_lock_path) is yes then
@@ -1341,38 +2416,179 @@ module MarkdownStore
                 set ls_owner_age to 0
             end
         end
-        give back {ok: yes, present: yes, stale: MarkdownStore.lock_owner_stale(ls_current.owner, time.now().seconds), lock_path: ls_lock_path, owner: ls_current.owner, pid: ls_owner_pid, session: ls_owner_session, epoch: ls_owner_epoch, age: ls_owner_age, error: ""}
+        set ls_now to time.now().seconds
+        set ls_stale_value to MarkdownStore.lock_owner_stale(ls_current.owner, ls_now)
+        if MarkdownStore.lock_clock_skewed(ls_current.owner, ls_now) is yes then
+            set ls_stale_value to yes
+        end
+        give back {ok: yes, present: yes, stale: ls_stale_value, lock_path: ls_lock_path, owner: ls_current.owner, pid: ls_owner_pid, session: ls_owner_session, epoch: ls_owner_epoch, age: ls_owner_age, error: ""}
     end
 
     to refresh_lock(rl_file_path, rl_pid, rl_session)
         if MarkdownStore.blank(rl_file_path) then
             give back {ok: no, refreshed: no, owner: nothing, error: "no lock path given"}
         end
-        if files.exists(rl_file_path) is no then
-            give back {ok: no, refreshed: no, owner: nothing, error: "lock not found: " + rl_file_path}
+        set rl_path_safe to MarkdownStore.display_path(rl_file_path)
+        if MarkdownStore.path_text_invalid(rl_file_path) is yes or MarkdownStore.parent_chain_unsafe(rl_file_path) is yes then
+            give back {ok: no, refreshed: no, owner: nothing, error: "lock " + rl_path_safe + " is not a regular file"}
+        end
+        if MarkdownStore.path_exists_safe(rl_file_path) is no then
+            give back {ok: no, refreshed: no, owner: nothing, error: "lock not found: " + rl_path_safe}
+        end
+        if MarkdownStore.path_is_special(rl_file_path) is yes then
+            give back {ok: no, refreshed: no, owner: nothing, error: "lock " + rl_path_safe + " is not a regular file"}
+        end
+        set rl_pid_value to MarkdownStore.number_or_nothing(rl_pid)
+        if rl_pid_value is nothing then
+            give back {ok: no, refreshed: no, owner: nothing, error: "invalid process id"}
+        end
+        if rl_pid_value <= 0 then
+            give back {ok: no, refreshed: no, owner: nothing, error: "invalid process id"}
         end
         set rl_current to MarkdownStore.read_lock(rl_file_path)
         if rl_current.ok is no then
             give back {ok: no, refreshed: no, owner: nothing, error: rl_current.error}
         end
         set rl_owner_pid to MarkdownStore.number_or_nothing(rl_current.owner.pid)
-        if rl_owner_pid is nothing or rl_owner_pid is not rl_pid then
+        if rl_owner_pid is nothing or rl_owner_pid is not rl_pid_value then
             give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock is owned by another process"}
         end
-        if rl_session is not nothing and is_text(rl_current.owner.session) then
-            if rl_current.owner.session is not to_text(rl_session) then
+        if is_text(rl_current.owner.session) is no then
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock session is malformed"}
+        end
+        if rl_session is nothing then
+            if MarkdownStore.blank(rl_current.owner.session) is no then
                 give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock session does not match the current owner"}
+            end
+        else if rl_current.owner.session is not to_text(rl_session) then
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock session does not match the current owner"}
+        end
+        set rl_owner_start to MarkdownStore.number_or_nothing(rl_current.owner.start_time)
+        if rl_owner_start is not nothing then
+            if rl_owner_start > 0 then
+                set rl_live_start to MarkdownStore.process_start_time(rl_owner_pid)
+                if rl_live_start is nothing then
+                    give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock owner process identity does not match"}
+                end
+                if rl_live_start is not rl_owner_start then
+                    give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock owner process identity does not match"}
+                end
             end
         end
         set rl_payload_session to ""
         if rl_session is not nothing then
             set rl_payload_session to to_text(rl_session)
         end
-        set rl_payload to MarkdownStore.lock_payload(rl_pid, rl_payload_session)
-        set rl_written to MarkdownStore.write_atomic(rl_file_path, json.stringify(rl_payload) + "\n")
-        if rl_written.ok is no then
-            give back {ok: no, refreshed: no, owner: rl_payload, error: rl_written.error}
+        set rl_payload to MarkdownStore.lock_payload(rl_pid_value, rl_payload_session)
+        set rl_retired to MarkdownStore.unique_path(rl_file_path, ".refresh")
+        if rl_retired is nothing then
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "cannot refresh lock " + rl_path_safe + ": no temporary path available"}
         end
+        set rl_recheck to MarkdownStore.read_lock(rl_file_path)
+        if rl_recheck.ok is no then
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock changed while refreshing"}
+        end
+        set rl_recheck_pid to MarkdownStore.number_or_nothing(rl_recheck.owner.pid)
+        if rl_recheck_pid is nothing or rl_recheck_pid is not rl_pid_value then
+            give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock is owned by another process"}
+        end
+        if is_text(rl_recheck.owner.session) is no then
+            give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session is malformed"}
+        end
+        if rl_session is nothing then
+            if MarkdownStore.blank(rl_recheck.owner.session) is no then
+                give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session does not match the current owner"}
+            end
+        else if rl_recheck.owner.session is not to_text(rl_session) then
+            give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session does not match the current owner"}
+        end
+        try
+            files.rename(rl_file_path, rl_retired)
+        catch error of Error rl_detach_problem
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "cannot refresh lock " + rl_path_safe + ": " + MarkdownStore.sanitize_message(rl_detach_problem.message)}
+        end
+        set rl_detached to MarkdownStore.read_lock(rl_retired)
+        if rl_detached.ok is no then
+            if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                try
+                    files.rename(rl_retired, rl_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+            else
+                MarkdownStore.remove_quiet(rl_retired)
+            end
+            give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock changed while refreshing"}
+        end
+        set rl_detached_pid to MarkdownStore.number_or_nothing(rl_detached.owner.pid)
+        if rl_detached_pid is nothing or rl_detached_pid is not rl_pid_value then
+            if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                try
+                    files.rename(rl_retired, rl_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+            else
+                MarkdownStore.remove_quiet(rl_retired)
+            end
+            give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock is owned by another process"}
+        end
+        if is_text(rl_detached.owner.session) is no then
+            if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                try
+                    files.rename(rl_retired, rl_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+            else
+                MarkdownStore.remove_quiet(rl_retired)
+            end
+            give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session is malformed"}
+        end
+        if rl_session is nothing then
+            if MarkdownStore.blank(rl_detached.owner.session) is no then
+                if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                    try
+                        files.rename(rl_retired, rl_file_path)
+                    catch error
+                        MarkdownStore.remove_quiet(rl_retired)
+                    end
+                else
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+                give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session does not match the current owner"}
+            end
+        else if rl_detached.owner.session is not to_text(rl_session) then
+            if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                try
+                    files.rename(rl_retired, rl_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+            else
+                MarkdownStore.remove_quiet(rl_retired)
+            end
+            give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session does not match the current owner"}
+        end
+        set rl_created to no
+        try
+            set rl_created to files.create_exclusive(rl_file_path, json.stringify(rl_payload) + "\n")
+        catch error
+            set rl_created to no
+        end
+        if rl_created is no then
+            if MarkdownStore.path_exists_safe(rl_file_path) is no then
+                try
+                    files.rename(rl_retired, rl_file_path)
+                catch error
+                    MarkdownStore.remove_quiet(rl_retired)
+                end
+            else
+                MarkdownStore.remove_quiet(rl_retired)
+            end
+            give back {ok: no, refreshed: no, owner: rl_payload, error: "another markdown_ide command acquired lock " + rl_path_safe}
+        end
+        MarkdownStore.remove_quiet(rl_retired)
         give back {ok: yes, refreshed: yes, owner: rl_payload, error: ""}
     end
 
@@ -1400,7 +2616,7 @@ module MarkdownStore
         try
             set ct_names to path.list(ct_parent)
         catch error
-            give back {ok: no, removed: 0, error: "cannot list " + ct_parent}
+            give back {ok: no, removed: 0, error: "cannot list " + MarkdownStore.display_path(ct_parent)}
         end
         for each ct_name in ct_names
             set ct_full to to_text(path.join(ct_parent, to_text(ct_name)))
@@ -1411,7 +2627,7 @@ module MarkdownStore
             if starts_with(ct_full, ct_prefix) or starts_with(ct_trimmed_full, ct_prefix) or starts_with(ct_full, ct_lock_prefix) or starts_with(ct_trimmed_full, ct_lock_prefix) or starts_with(ct_full, ct_backup_prefix) or starts_with(ct_trimmed_full, ct_backup_prefix) then
                 if MarkdownStore.path_is_directory(ct_full) is no and MarkdownStore.path_is_special(ct_full) is no then
                     MarkdownStore.remove_quiet(ct_full)
-                    if files.exists(ct_full) is no then
+                    if MarkdownStore.path_exists_safe(ct_full) is no then
                         set ct_removed to ct_removed + 1
                     end
                 end
@@ -1424,16 +2640,30 @@ module MarkdownStore
         if MarkdownStore.blank(rs_file_path) then
             give back {ok: no, removed: no, error: "no path given"}
         end
+        set rs_path_safe to MarkdownStore.display_path(rs_file_path)
+        if MarkdownStore.path_text_invalid(rs_file_path) is yes or MarkdownStore.parent_chain_unsafe(rs_file_path) is yes then
+            give back {ok: no, removed: no, error: "cannot inspect lock " + rs_path_safe}
+        end
         set rs_lock_path to MarkdownStore.default_lock_path(rs_file_path)
-        if files.exists(rs_lock_path) is no then
+        if MarkdownStore.path_exists_safe(rs_lock_path) is no then
             give back {ok: yes, removed: no, error: ""}
         end
-        if MarkdownStore.lock_stale(rs_lock_path) is no then
+        if MarkdownStore.path_is_directory(rs_lock_path) is yes or MarkdownStore.path_is_special(rs_lock_path) is yes then
+            give back {ok: no, removed: no, error: "cannot inspect lock " + rs_path_safe}
+        end
+        set rs_current to MarkdownStore.read_lock(rs_lock_path)
+        if rs_current.ok is no then
+            give back {ok: no, removed: no, error: "cannot read lock " + rs_path_safe + ": " + rs_current.error}
+        end
+        if MarkdownStore.lock_owner_valid(rs_current.owner) is no then
+            give back {ok: no, removed: no, error: "cannot remove malformed lock " + rs_path_safe}
+        end
+        if MarkdownStore.lock_owner_stale(rs_current.owner, time.now().seconds) is no then
             give back {ok: yes, removed: no, error: "lock is held by a live owner"}
         end
         MarkdownStore.remove_quiet(rs_lock_path)
-        if files.exists(rs_lock_path) is yes then
-            give back {ok: no, removed: no, error: "cannot remove stale lock " + rs_lock_path}
+        if MarkdownStore.path_exists_safe(rs_lock_path) is yes then
+            give back {ok: no, removed: no, error: "cannot remove stale lock " + rs_path_safe}
         end
         give back {ok: yes, removed: yes, error: ""}
     end
@@ -1442,9 +2672,12 @@ module MarkdownStore
         if MarkdownStore.blank(sr_file_path) then
             give back {ok: no, state: nothing, backup: "", integrity: "", error: "no session path given"}
         end
+        if MarkdownStore.session_target_unsafe(sr_file_path) is yes then
+            give back {ok: no, state: nothing, backup: "", integrity: "", code: "unsafe_path", error: "cannot restore session backup: path must stay inside the working directory"}
+        end
         set sr_backup to sr_file_path + BACKUP_SUFFIX
-        if files.exists(sr_backup) is no then
-            give back {ok: no, state: nothing, backup: sr_backup, integrity: "", error: "backup not found: " + sr_backup}
+        if MarkdownStore.path_exists_safe(sr_backup) is no then
+            give back {ok: no, state: nothing, backup: sr_backup, integrity: "", error: "backup not found: " + MarkdownStore.display_path(sr_backup)}
         end
         set sr_loaded to MarkdownStore.load_session(sr_backup)
         if sr_loaded.ok is no then

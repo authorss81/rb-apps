@@ -499,7 +499,8 @@ test "edge: store primitives, bounded reads and atomic writes reject invalid inp
     set unique_candidate to MarkdownStore.unique_path("tests/.edge_unique.md", ".tmp")
     expect unique_candidate is not nothing to be yes
     expect starts_with(unique_candidate, "tests/.edge_unique.md.tmp.") to be yes
-    expect files.exists(unique_candidate) to be no
+    expect files.exists(unique_candidate) to be yes
+    files.delete(unique_candidate)
     MarkdownStore.remove_quiet(nothing)
     MarkdownStore.remove_quiet("")
     MarkdownStore.remove_quiet("tests/.edge_absent_store.md")
@@ -548,8 +549,9 @@ test "edge: store primitives, bounded reads and atomic writes reject invalid inp
         end
     end
     expect MarkdownStore.document_kind_recoverable("missing") to be yes
-    expect MarkdownStore.document_kind_recoverable("too_large") to be yes
-    expect MarkdownStore.document_kind_recoverable("io") to be yes
+    expect MarkdownStore.document_kind_recoverable("corrupt") to be yes
+    expect MarkdownStore.document_kind_recoverable("too_large") to be no
+    expect MarkdownStore.document_kind_recoverable("io") to be no
     expect MarkdownStore.document_kind_recoverable("schema") to be no
     expect MarkdownStore.document_kind_recoverable(nothing) to be no
     set now_sec to time.now().seconds
@@ -612,7 +614,7 @@ test "edge: store sessions validate integrity, NUL text and raw backup"
     expect MarkdownStore.session_kind_recoverable("version") to be yes
     expect MarkdownStore.session_kind_recoverable("integrity") to be yes
     expect MarkdownStore.session_kind_recoverable("empty") to be yes
-    expect MarkdownStore.session_kind_recoverable("too_large") to be yes
+    expect MarkdownStore.session_kind_recoverable("too_large") to be no
     expect MarkdownStore.session_kind_recoverable("missing") to be no
     expect MarkdownStore.session_kind_recoverable("io") to be no
     expect MarkdownStore.session_kind_recoverable(nothing) to be no

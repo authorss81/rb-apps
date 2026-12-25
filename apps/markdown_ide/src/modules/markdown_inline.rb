@@ -1,5 +1,22 @@
 module MarkdownInline
 
+    constant MAX_EMPHASIS_DEPTH to 64
+    constant MI_INLINE_CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+
+    to text_or_empty(te_value)
+        if is_text(te_value) is yes then
+            give back te_value
+        end
+        if te_value is nothing then
+            give back ""
+        end
+        try
+            give back to_text(te_value)
+        catch error
+            give back ""
+        end
+    end
+
     to safe_slice(f0_value, f0_start, f0_count)
         if is_text(f0_value) is no then
             give back ""
@@ -125,6 +142,44 @@ module MarkdownInline
         give back nothing
     end
 
+    to find_unescaped_cached(fuc_haystack, fuc_needle, fuc_start, fuc_cache)
+        if is_text(fuc_haystack) is no or is_text(fuc_needle) is no or fuc_needle is "" then
+            give back {at: nothing, cache: fuc_cache}
+        end
+        if is_number(fuc_start) is no or fuc_start is not fuc_start then
+            give back {at: nothing, cache: fuc_cache}
+        end
+        if fuc_start > 9007199254740991 or fuc_start < -9007199254740991 then
+            give back {at: nothing, cache: fuc_cache}
+        end
+        set fuc_from to floor(fuc_start)
+        if fuc_from < 0 then
+            set fuc_from to 0
+        end
+        set fuc_cache_ok to no
+        if is_record(fuc_cache) is yes then
+            set fuc_cache_ok to yes
+        end
+        if fuc_cache_ok is no then
+            set fuc_cache to collections.defaultdict(nothing)
+        end
+        set fuc_entry to collections.get(fuc_cache, fuc_needle).value
+        if is_record(fuc_entry) is yes then
+            if is_number(fuc_entry.started_at) is yes and is_number(fuc_entry.at) is yes then
+                if fuc_from >= fuc_entry.started_at and fuc_from <= fuc_entry.at then
+                    give back {at: floor(fuc_entry.at), cache: fuc_cache}
+                end
+            else if is_number(fuc_entry.started_at) is yes and fuc_entry.at is nothing then
+                if fuc_from >= fuc_entry.started_at then
+                    give back {at: nothing, cache: fuc_cache}
+                end
+            end
+        end
+        set fuc_found to MarkdownInline.find_unescaped(fuc_haystack, fuc_needle, fuc_from)
+        set fuc_cache to collections.put(fuc_cache, fuc_needle, {started_at: fuc_from, at: fuc_found})
+        give back {at: fuc_found, cache: fuc_cache}
+    end
+
     to opens_emphasis(oe_source, oe_index, oe_length)
         if is_text(oe_source) is no then
             give back no
@@ -158,7 +213,10 @@ module MarkdownInline
     end
 
     to add_text(f2_nodes, f2_buffer)
-        if f2_buffer is "" then
+        if type_of(f2_nodes) is not "list" then
+            set f2_nodes to []
+        end
+        if is_text(f2_buffer) is no or f2_buffer is "" then
             give back f2_nodes
         end
         give back push(f2_nodes, {type: "text", text: f2_buffer})
@@ -280,6 +338,58 @@ module MarkdownInline
         end
         if is_record(f3_cache) is no then
             set f3_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        end
+        if type_of(f3_cache.no_label) is not "yes/no" then
+            set f3_cache.no_label to no
+        end
+        if is_number(f3_cache.label_from) is no then
+            set f3_cache.label_from to -1
+        else if f3_cache.label_from is not f3_cache.label_from then
+            set f3_cache.label_from to -1
+        else if f3_cache.label_from > 9007199254740991 then
+            set f3_cache.label_from to -1
+        else if f3_cache.label_from < -9007199254740991 then
+            set f3_cache.label_from to -1
+        end
+        if f3_cache.label_at is not nothing then
+            if is_number(f3_cache.label_at) is no then
+                set f3_cache.label_at to nothing
+            else if f3_cache.label_at is not f3_cache.label_at then
+                set f3_cache.label_at to nothing
+            else if f3_cache.label_at > 9007199254740991 then
+                set f3_cache.label_at to nothing
+            else if f3_cache.label_at < -9007199254740991 then
+                set f3_cache.label_at to nothing
+            end
+        end
+        if is_number(f3_cache.paren_from) is no then
+            set f3_cache.paren_from to -1
+        else if f3_cache.paren_from is not f3_cache.paren_from then
+            set f3_cache.paren_from to -1
+        else if f3_cache.paren_from > 9007199254740991 then
+            set f3_cache.paren_from to -1
+        else if f3_cache.paren_from < -9007199254740991 then
+            set f3_cache.paren_from to -1
+        end
+        if f3_cache.paren_at is not nothing then
+            if is_number(f3_cache.paren_at) is no then
+                set f3_cache.paren_at to nothing
+            else if f3_cache.paren_at is not f3_cache.paren_at then
+                set f3_cache.paren_at to nothing
+            else if f3_cache.paren_at > 9007199254740991 then
+                set f3_cache.paren_at to nothing
+            else if f3_cache.paren_at < -9007199254740991 then
+                set f3_cache.paren_at to nothing
+            end
+        end
+        if type_of(f3_cache.paren_failed) is not "yes/no" then
+            set f3_cache.paren_failed to no
+        end
+        if type_of(f3_cache.paren_check) is not "yes/no" then
+            set f3_cache.paren_check to no
+        end
+        if type_of(f3_cache.no_close_paren) is not "yes/no" then
+            set f3_cache.no_close_paren to no
         end
         if is_number(f3_open_index) is no then
             give back {ok: no, node: nothing, next: 0, reason: "invalid"}
@@ -450,106 +560,160 @@ module MarkdownInline
         if type_of(fl_frames) is not "list" then
             give back []
         end
-        set fl_work to fl_frames
-        if length(fl_work) is 0 then
+        if length(fl_frames) is 0 then
             give back []
         end
-        while length(fl_work) > 1
-            set fl_top_index to length(fl_work) - 1
-            set fl_frame to fl_work[fl_top_index]
-            set fl_frame.nodes to MarkdownInline.add_text(fl_frame.nodes, fl_frame.buffer)
-            set fl_frame.buffer to ""
-            set fl_parent to fl_work[fl_top_index - 1]
-            if fl_frame.close is not "" then
-                set fl_parent.nodes to push(fl_parent.nodes, {type: "text", text: fl_frame.close})
+        set fl_last_index to length(fl_frames) - 1
+        set fl_top to fl_frames[fl_last_index]
+        set fl_work_nodes to MarkdownInline.add_text(fl_top.nodes, fl_top.buffer)
+        set fl_work_close to fl_top.close
+        set fl_i to fl_last_index - 1
+        while fl_i >= 0
+            set fl_parent to fl_frames[fl_i]
+            if fl_work_close is not "" then
+                set fl_parent.nodes to push(fl_parent.nodes, {type: "text", text: fl_work_close})
             end
-            for each fl_child in fl_frame.nodes
+            for each fl_child in fl_work_nodes
                 set fl_parent.nodes to push(fl_parent.nodes, fl_child)
             end
-            set fl_work to MarkdownInline.set_last(MarkdownInline.drop_last(fl_work), fl_parent)
+            set fl_parent.nodes to MarkdownInline.add_text(fl_parent.nodes, fl_parent.buffer)
+            set fl_work_nodes to fl_parent.nodes
+            set fl_work_close to fl_parent.close
+            set fl_i to fl_i - 1
         end
-        set fl_root to fl_work[0]
-        set fl_root.nodes to MarkdownInline.add_text(fl_root.nodes, fl_root.buffer)
-        give back fl_root.nodes
+        give back fl_work_nodes
     end
 
-    to parse(f4_source)
-        if is_text(f4_source) is no then
+    to buffer_text(bt_value)
+        if type_of(bt_value) is "list" then
+            give back join(bt_value, "")
+        end
+        if is_text(bt_value) is yes then
+            give back bt_value
+        end
+        give back ""
+    end
+
+    to flush_current(fc_close, fc_nodes, fc_buffer, fc_parents)
+        if type_of(fc_parents) is not "list" then
+            set fc_parents to []
+        end
+        set fc_current_nodes to MarkdownInline.add_text(fc_nodes, MarkdownInline.buffer_text(fc_buffer))
+        set fc_current_close to fc_close
+        while length(fc_parents) > 0
+            set fc_last_index to length(fc_parents) - 1
+            set fc_parent to fc_parents[fc_last_index]
+            set fc_parents to MarkdownInline.drop_last(fc_parents)
+            if fc_current_close is not "" then
+                set fc_parent.nodes to push(fc_parent.nodes, {type: "text", text: fc_current_close})
+            end
+            for each fc_child in fc_current_nodes
+                set fc_parent.nodes to push(fc_parent.nodes, fc_child)
+            end
+            set fc_parent.nodes to MarkdownInline.add_text(fc_parent.nodes, MarkdownInline.buffer_text(fc_parent.buffer))
+            set fc_current_nodes to fc_parent.nodes
+            set fc_current_close to fc_parent.close
+        end
+        give back fc_current_nodes
+    end
+
+    to parse_full(ip_source)
+        if is_text(ip_source) is no then
             give back []
         end
-        set ip_frames to []
-        set ip_frames to push(ip_frames, {kind: "root", close: "", nodes: [], buffer: ""})
+        set ip_kind to "root"
+        set ip_close to ""
+        set ip_nodes to []
+        set ip_buffer to []
+        set ip_parents to []
         set ip_i to 0
-        set ip_total to length(f4_source)
+        set ip_total to length(ip_source)
         set ip_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set ip_emphasis_cache to collections.defaultdict(nothing)
         set ip_link_budget to 64
         set ip_no_links to no
         set ip_skip_until to -1
         while ip_i < ip_total
-            set ip_frame to ip_frames[length(ip_frames) - 1]
             set ip_closed to no
-            if ip_frame.close is not "" then
-                if MarkdownInline.safe_slice(f4_source, ip_i, length(ip_frame.close)) is ip_frame.close then
-                    set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                    set ip_frame.buffer to ""
-                    set ip_frames to MarkdownInline.drop_last(ip_frames)
-                    set ip_parent to ip_frames[length(ip_frames) - 1]
-                    set ip_node to {type: ip_frame.kind, children: ip_frame.nodes}
-                    if ip_frame.kind is "strong_em" then
-                        set ip_node to {type: "strong", children: [{type: "em", children: ip_frame.nodes}]}
+            if ip_close is not "" then
+                if MarkdownInline.safe_slice(ip_source, ip_i, length(ip_close)) is ip_close then
+                    set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                    set ip_buffer to []
+                    set ip_closing_close to ip_close
+                    set ip_closing_kind to ip_kind
+                    set ip_closing_nodes to ip_nodes
+                    set ip_closed_length to length(ip_close)
+                    if length(ip_parents) > 0 then
+                        set ip_parent_index to length(ip_parents) - 1
+                        set ip_parent to ip_parents[ip_parent_index]
+                        set ip_parents to MarkdownInline.drop_last(ip_parents)
+                        set ip_kind to ip_parent.kind
+                        set ip_close to ip_parent.close
+                        set ip_buffer to ip_parent.buffer
+                        set ip_nodes to ip_parent.nodes
+                    else
+                        set ip_kind to "root"
+                        set ip_close to ""
+                        set ip_nodes to []
+                        set ip_buffer to []
+                        set ip_closing_kind to "root"
+                        set ip_closing_nodes to []
                     end
-                    set ip_parent.nodes to push(ip_parent.nodes, ip_node)
-                    set ip_frames to MarkdownInline.set_last(ip_frames, ip_parent)
-                    set ip_i to ip_i + length(ip_frame.close)
+                    set ip_node to {type: ip_closing_kind, children: ip_closing_nodes}
+                    if ip_closing_kind is "strong_em" then
+                        set ip_node to {type: "strong", children: [{type: "em", children: ip_closing_nodes}]}
+                    end
+                    if length(ip_parents) > 0 or ip_closing_kind is not "root" then
+                        set ip_nodes to push(ip_nodes, ip_node)
+                    end
+                    set ip_i to ip_i + ip_closed_length
                     set ip_closed to yes
                 end
             end
             if ip_closed is no then
-                set ip_frame to ip_frames[length(ip_frames) - 1]
-                set ip_pushed to no
-                set ip_ch to MarkdownInline.safe_slice(f4_source, ip_i, 1)
+                set ip_ch to MarkdownInline.safe_slice(ip_source, ip_i, 1)
                 if ip_ch is "\\" then
                     if ip_i + 1 < ip_total then
-                        set ip_frame.buffer to ip_frame.buffer + MarkdownInline.safe_slice(f4_source, ip_i + 1, 1)
+                        set ip_buffer to push(ip_buffer, MarkdownInline.safe_slice(ip_source, ip_i + 1, 1))
                         set ip_i to ip_i + 2
                     else
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                        set ip_buffer to push(ip_buffer, ip_ch)
                         set ip_i to ip_i + 1
                     end
                 else if ip_ch is "<" then
-                    set ip_auto to MarkdownInline.autolink_at(f4_source, ip_i)
+                    set ip_auto to MarkdownInline.autolink_at(ip_source, ip_i)
                     if ip_auto.ok is yes then
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frame.nodes to push(ip_frame.nodes, ip_auto.node)
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_nodes to push(ip_nodes, ip_auto.node)
                         set ip_i to ip_auto.next
                     else
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                        set ip_buffer to push(ip_buffer, ip_ch)
                         set ip_i to ip_i + 1
                     end
                 else if ip_ch is "`" then
-                    set ip_run to MarkdownInline.backtick_run(f4_source, ip_i)
-                    set ip_close_at to MarkdownInline.find_code_close(f4_source, ip_i + ip_run, ip_run)
+                    set ip_run to MarkdownInline.backtick_run(ip_source, ip_i)
+                    set ip_close_at to MarkdownInline.find_code_close(ip_source, ip_i + ip_run, ip_run)
                     if ip_close_at is nothing then
-                        set ip_frame.buffer to ip_frame.buffer + MarkdownInline.safe_slice(f4_source, ip_i, ip_run)
+                        set ip_buffer to push(ip_buffer, MarkdownInline.safe_slice(ip_source, ip_i, ip_run))
                         set ip_i to ip_i + ip_run
                     else
-                        set ip_code_text to MarkdownInline.safe_slice(f4_source, ip_i + ip_run, ip_close_at - ip_i - ip_run)
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frame.nodes to push(ip_frame.nodes, {type: "code", text: MarkdownInline.code_span_text(ip_code_text)})
+                        set ip_code_text to MarkdownInline.safe_slice(ip_source, ip_i + ip_run, ip_close_at - ip_i - ip_run)
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_nodes to push(ip_nodes, {type: "code", text: MarkdownInline.code_span_text(ip_code_text)})
                         set ip_i to ip_close_at + ip_run
                     end
-                else if ip_ch is "!" and ip_no_links is no and ip_i + 1 < ip_total and MarkdownInline.safe_slice(f4_source, ip_i + 1, 1) is "[" and ip_i + 1 >= ip_skip_until then
-                    set ip_parsed to MarkdownInline.parse_link_cached(f4_source, ip_i + 1, yes, ip_link_cache)
+                else if ip_ch is "!" and yes and ip_no_links is no and ip_i + 1 < ip_total and MarkdownInline.safe_slice(ip_source, ip_i + 1, 1) is "[" and ip_i + 1 >= ip_skip_until then
+                    set ip_parsed to MarkdownInline.parse_link_cached(ip_source, ip_i + 1, yes, ip_link_cache)
                     if ip_parsed.ok is yes then
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frame.nodes to push(ip_frame.nodes, ip_parsed.node)
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_nodes to push(ip_nodes, ip_parsed.node)
                         set ip_i to ip_parsed.next
                     else
                         if ip_parsed.reason is "no_label" then
-                            set ip_no_links to yes
+                            set ip_skip_until to ip_i + 1
                         else if ip_parsed.reason is "no_paren" then
                             if ip_parsed.at is not nothing then
                                 set ip_skip_until to ip_parsed.at + 1
@@ -563,19 +727,19 @@ module MarkdownInline
                                 set ip_skip_until to ip_parsed.at + 1
                             end
                         end
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                        set ip_buffer to push(ip_buffer, ip_ch)
                         set ip_i to ip_i + 1
                     end
-                else if ip_ch is "[" and ip_no_links is no and ip_i >= ip_skip_until then
-                    set ip_parsed to MarkdownInline.parse_link_cached(f4_source, ip_i, no, ip_link_cache)
+                else if ip_ch is "[" and yes and ip_no_links is no and ip_i >= ip_skip_until then
+                    set ip_parsed to MarkdownInline.parse_link_cached(ip_source, ip_i, no, ip_link_cache)
                     if ip_parsed.ok is yes then
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frame.nodes to push(ip_frame.nodes, ip_parsed.node)
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_nodes to push(ip_nodes, ip_parsed.node)
                         set ip_i to ip_parsed.next
                     else
                         if ip_parsed.reason is "no_label" then
-                            set ip_no_links to yes
+                            set ip_skip_until to ip_i + 1
                         else if ip_parsed.reason is "no_paren" then
                             if ip_parsed.at is not nothing then
                                 set ip_skip_until to ip_parsed.at + 1
@@ -589,202 +753,362 @@ module MarkdownInline
                                 set ip_skip_until to ip_parsed.at + 1
                             end
                         end
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                        set ip_buffer to push(ip_buffer, ip_ch)
                         set ip_i to ip_i + 1
                     end
-                else if MarkdownInline.safe_slice(f4_source, ip_i, 2) is "~~" then
-                    set ip_strike_close to MarkdownInline.find_unescaped(f4_source, "~~", ip_i + 2)
-                    if ip_strike_close is nothing or ip_strike_close is ip_i + 2 or MarkdownInline.opens_emphasis(f4_source, ip_i, 2) is no then
-                        set ip_frame.buffer to ip_frame.buffer + "~~"
+                else if MarkdownInline.safe_slice(ip_source, ip_i, 2) is "~~" then
+                    set ip_strike_close to nothing
+                    if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_emphasis_cache_result to MarkdownInline.find_unescaped_cached(ip_source, "~~", ip_i + 2, ip_emphasis_cache)
+                        set ip_emphasis_cache to ip_emphasis_cache_result.cache
+                        set ip_strike_close to ip_emphasis_cache_result.at
+                    end
+                    if ip_strike_close is nothing or ip_strike_close is ip_i + 2 or MarkdownInline.opens_emphasis(ip_source, ip_i, 2) is no then
+                        set ip_buffer to push(ip_buffer, "~~")
+                        set ip_i to ip_i + 2
+                    else if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_parents to push(ip_parents, {kind: ip_kind, close: ip_close, nodes: ip_nodes, buffer: []})
+                        set ip_kind to "del"
+                        set ip_close to "~~"
+                        set ip_nodes to []
                         set ip_i to ip_i + 2
                     else
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
-                        set ip_frames to push(ip_frames, {kind: "del", close: "~~", nodes: [], buffer: ""})
+                        set ip_buffer to push(ip_buffer, "~~")
                         set ip_i to ip_i + 2
-                        set ip_pushed to yes
                     end
-                else if MarkdownInline.safe_slice(f4_source, ip_i, 3) is "***" then
-                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, "***", ip_i + 3)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 3 or MarkdownInline.opens_emphasis(f4_source, ip_i, 3) is no then
-                        set ip_frame.buffer to ip_frame.buffer + "***"
+                else if MarkdownInline.safe_slice(ip_source, ip_i, 3) is "***" then
+                    set ip_close_at to nothing
+                    if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_emphasis_cache_result to MarkdownInline.find_unescaped_cached(ip_source, "***", ip_i + 3, ip_emphasis_cache)
+                        set ip_emphasis_cache to ip_emphasis_cache_result.cache
+                        set ip_close_at to ip_emphasis_cache_result.at
+                    end
+                    if ip_close_at is nothing or ip_close_at is ip_i + 3 or MarkdownInline.opens_emphasis(ip_source, ip_i, 3) is no then
+                        set ip_buffer to push(ip_buffer, "***")
+                        set ip_i to ip_i + 3
+                    else if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_parents to push(ip_parents, {kind: ip_kind, close: ip_close, nodes: ip_nodes, buffer: []})
+                        set ip_kind to "strong_em"
+                        set ip_close to "***"
+                        set ip_nodes to []
                         set ip_i to ip_i + 3
                     else
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
-                        set ip_frames to push(ip_frames, {kind: "strong_em", close: "***", nodes: [], buffer: ""})
+                        set ip_buffer to push(ip_buffer, "***")
                         set ip_i to ip_i + 3
-                        set ip_pushed to yes
                     end
-                else if MarkdownInline.safe_slice(f4_source, ip_i, 2) is "**" then
-                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, "**", ip_i + 2)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 2 or MarkdownInline.opens_emphasis(f4_source, ip_i, 2) is no then
-                        set ip_frame.buffer to ip_frame.buffer + "**"
+                else if MarkdownInline.safe_slice(ip_source, ip_i, 2) is "**" then
+                    set ip_close_at to nothing
+                    if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_emphasis_cache_result to MarkdownInline.find_unescaped_cached(ip_source, "**", ip_i + 2, ip_emphasis_cache)
+                        set ip_emphasis_cache to ip_emphasis_cache_result.cache
+                        set ip_close_at to ip_emphasis_cache_result.at
+                    end
+                    if ip_close_at is nothing or ip_close_at is ip_i + 2 or MarkdownInline.opens_emphasis(ip_source, ip_i, 2) is no then
+                        set ip_buffer to push(ip_buffer, "**")
+                        set ip_i to ip_i + 2
+                    else if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_parents to push(ip_parents, {kind: ip_kind, close: ip_close, nodes: ip_nodes, buffer: []})
+                        set ip_kind to "strong"
+                        set ip_close to "**"
+                        set ip_nodes to []
                         set ip_i to ip_i + 2
                     else
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
-                        set ip_frames to push(ip_frames, {kind: "strong", close: "**", nodes: [], buffer: ""})
+                        set ip_buffer to push(ip_buffer, "**")
                         set ip_i to ip_i + 2
-                        set ip_pushed to yes
                     end
                 else if ip_ch is "*" or ip_ch is "_" then
-                    set ip_close_at to MarkdownInline.find_unescaped(f4_source, ip_ch, ip_i + 1)
-                    if ip_close_at is nothing or ip_close_at is ip_i + 1 or MarkdownInline.opens_emphasis(f4_source, ip_i, 1) is no then
-                        set ip_frame.buffer to ip_frame.buffer + ip_ch
+                    set ip_close_at to nothing
+                    if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_emphasis_cache_result to MarkdownInline.find_unescaped_cached(ip_source, ip_ch, ip_i + 1, ip_emphasis_cache)
+                        set ip_emphasis_cache to ip_emphasis_cache_result.cache
+                        set ip_close_at to ip_emphasis_cache_result.at
+                    end
+                    if ip_close_at is nothing or ip_close_at is ip_i + 1 or MarkdownInline.opens_emphasis(ip_source, ip_i, 1) is no then
+                        set ip_buffer to push(ip_buffer, ip_ch)
+                        set ip_i to ip_i + 1
+                    else if length(ip_parents) < MAX_EMPHASIS_DEPTH then
+                        set ip_nodes to MarkdownInline.add_text(ip_nodes, MarkdownInline.buffer_text(ip_buffer))
+                        set ip_buffer to []
+                        set ip_parents to push(ip_parents, {kind: ip_kind, close: ip_close, nodes: ip_nodes, buffer: []})
+                        set ip_kind to "em"
+                        set ip_close to ip_ch
+                        set ip_nodes to []
                         set ip_i to ip_i + 1
                     else
-                        set ip_frame.nodes to MarkdownInline.add_text(ip_frame.nodes, ip_frame.buffer)
-                        set ip_frame.buffer to ""
-                        set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
-                        set ip_frames to push(ip_frames, {kind: "em", close: ip_ch, nodes: [], buffer: ""})
+                        set ip_buffer to push(ip_buffer, ip_ch)
                         set ip_i to ip_i + 1
-                        set ip_pushed to yes
                     end
                 else
-                    set ip_frame.buffer to ip_frame.buffer + ip_ch
+                    set ip_buffer to push(ip_buffer, ip_ch)
                     set ip_i to ip_i + 1
-                end
-                if ip_pushed is no then
-                    set ip_frames to MarkdownInline.set_last(ip_frames, ip_frame)
                 end
             end
         end
-        give back MarkdownInline.flush_frames(ip_frames)
+        give back MarkdownInline.flush_current(ip_close, ip_nodes, ip_buffer, ip_parents)
     end
 
-    to parse_simple(is_source)
+    to parse_simple_impl(is_source)
         if is_text(is_source) is no then
             give back []
         end
-        set is_frames to []
-        set is_frames to push(is_frames, {kind: "root", close: "", nodes: [], buffer: ""})
+        set is_kind to "root"
+        set is_close to ""
+        set is_nodes to []
+        set is_buffer to []
+        set is_parents to []
         set is_i to 0
         set is_total to length(is_source)
+        set is_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set is_emphasis_cache to collections.defaultdict(nothing)
+        set is_link_budget to 64
+        set is_no_links to no
+        set is_skip_until to -1
         while is_i < is_total
-            set is_frame to is_frames[length(is_frames) - 1]
             set is_closed to no
-            if is_frame.close is not "" then
-                if MarkdownInline.safe_slice(is_source, is_i, length(is_frame.close)) is is_frame.close then
-                    set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                    set is_frame.buffer to ""
-                    set is_frames to MarkdownInline.drop_last(is_frames)
-                    set is_parent to is_frames[length(is_frames) - 1]
-                    set is_node to {type: is_frame.kind, children: is_frame.nodes}
-                    if is_frame.kind is "strong_em" then
-                        set is_node to {type: "strong", children: [{type: "em", children: is_frame.nodes}]}
+            if is_close is not "" then
+                if MarkdownInline.safe_slice(is_source, is_i, length(is_close)) is is_close then
+                    set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                    set is_buffer to []
+                    set is_closing_close to is_close
+                    set is_closing_kind to is_kind
+                    set is_closing_nodes to is_nodes
+                    set is_closed_length to length(is_close)
+                    if length(is_parents) > 0 then
+                        set is_parent_index to length(is_parents) - 1
+                        set is_parent to is_parents[is_parent_index]
+                        set is_parents to MarkdownInline.drop_last(is_parents)
+                        set is_kind to is_parent.kind
+                        set is_close to is_parent.close
+                        set is_buffer to is_parent.buffer
+                        set is_nodes to is_parent.nodes
+                    else
+                        set is_kind to "root"
+                        set is_close to ""
+                        set is_nodes to []
+                        set is_buffer to []
+                        set is_closing_kind to "root"
+                        set is_closing_nodes to []
                     end
-                    set is_parent.nodes to push(is_parent.nodes, is_node)
-                    set is_frames to MarkdownInline.set_last(is_frames, is_parent)
-                    set is_i to is_i + length(is_frame.close)
+                    set is_node to {type: is_closing_kind, children: is_closing_nodes}
+                    if is_closing_kind is "strong_em" then
+                        set is_node to {type: "strong", children: [{type: "em", children: is_closing_nodes}]}
+                    end
+                    if length(is_parents) > 0 or is_closing_kind is not "root" then
+                        set is_nodes to push(is_nodes, is_node)
+                    end
+                    set is_i to is_i + is_closed_length
                     set is_closed to yes
                 end
             end
             if is_closed is no then
-                set is_frame to is_frames[length(is_frames) - 1]
-                set is_pushed to no
                 set is_ch to MarkdownInline.safe_slice(is_source, is_i, 1)
                 if is_ch is "\\" then
                     if is_i + 1 < is_total then
-                        set is_frame.buffer to is_frame.buffer + MarkdownInline.safe_slice(is_source, is_i + 1, 1)
+                        set is_buffer to push(is_buffer, MarkdownInline.safe_slice(is_source, is_i + 1, 1))
                         set is_i to is_i + 2
                     else
-                        set is_frame.buffer to is_frame.buffer + is_ch
+                        set is_buffer to push(is_buffer, is_ch)
                         set is_i to is_i + 1
                     end
                 else if is_ch is "<" then
                     set is_auto to MarkdownInline.autolink_at(is_source, is_i)
                     if is_auto.ok is yes then
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frame.nodes to push(is_frame.nodes, is_auto.node)
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_nodes to push(is_nodes, is_auto.node)
                         set is_i to is_auto.next
                     else
-                        set is_frame.buffer to is_frame.buffer + is_ch
+                        set is_buffer to push(is_buffer, is_ch)
                         set is_i to is_i + 1
                     end
                 else if is_ch is "`" then
                     set is_run to MarkdownInline.backtick_run(is_source, is_i)
                     set is_close_at to MarkdownInline.find_code_close(is_source, is_i + is_run, is_run)
                     if is_close_at is nothing then
-                        set is_frame.buffer to is_frame.buffer + MarkdownInline.safe_slice(is_source, is_i, is_run)
+                        set is_buffer to push(is_buffer, MarkdownInline.safe_slice(is_source, is_i, is_run))
                         set is_i to is_i + is_run
                     else
                         set is_code_text to MarkdownInline.safe_slice(is_source, is_i + is_run, is_close_at - is_i - is_run)
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frame.nodes to push(is_frame.nodes, {type: "code", text: MarkdownInline.code_span_text(is_code_text)})
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_nodes to push(is_nodes, {type: "code", text: MarkdownInline.code_span_text(is_code_text)})
                         set is_i to is_close_at + is_run
                     end
+                else if is_ch is "!" and no and is_no_links is no and is_i + 1 < is_total and MarkdownInline.safe_slice(is_source, is_i + 1, 1) is "[" and is_i + 1 >= is_skip_until then
+                    set is_parsed to MarkdownInline.parse_link_cached(is_source, is_i + 1, yes, is_link_cache)
+                    if is_parsed.ok is yes then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_nodes to push(is_nodes, is_parsed.node)
+                        set is_i to is_parsed.next
+                    else
+                        if is_parsed.reason is "no_label" then
+                            set is_skip_until to is_i + 1
+                        else if is_parsed.reason is "no_paren" then
+                            if is_parsed.at is not nothing then
+                                set is_skip_until to is_parsed.at + 1
+                            end
+                        else if is_parsed.reason is "unclosed_paren" then
+                            set is_link_budget to is_link_budget - 1
+                            if is_link_budget <= 0 then
+                                set is_no_links to yes
+                            end
+                            if is_parsed.at is not nothing then
+                                set is_skip_until to is_parsed.at + 1
+                            end
+                        end
+                        set is_buffer to push(is_buffer, is_ch)
+                        set is_i to is_i + 1
+                    end
+                else if is_ch is "[" and no and is_no_links is no and is_i >= is_skip_until then
+                    set is_parsed to MarkdownInline.parse_link_cached(is_source, is_i, no, is_link_cache)
+                    if is_parsed.ok is yes then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_nodes to push(is_nodes, is_parsed.node)
+                        set is_i to is_parsed.next
+                    else
+                        if is_parsed.reason is "no_label" then
+                            set is_skip_until to is_i + 1
+                        else if is_parsed.reason is "no_paren" then
+                            if is_parsed.at is not nothing then
+                                set is_skip_until to is_parsed.at + 1
+                            end
+                        else if is_parsed.reason is "unclosed_paren" then
+                            set is_link_budget to is_link_budget - 1
+                            if is_link_budget <= 0 then
+                                set is_no_links to yes
+                            end
+                            if is_parsed.at is not nothing then
+                                set is_skip_until to is_parsed.at + 1
+                            end
+                        end
+                        set is_buffer to push(is_buffer, is_ch)
+                        set is_i to is_i + 1
+                    end
                 else if MarkdownInline.safe_slice(is_source, is_i, 2) is "~~" then
-                    set is_strike_close to MarkdownInline.find_unescaped(is_source, "~~", is_i + 2)
+                    set is_strike_close to nothing
+                    if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_emphasis_cache_result to MarkdownInline.find_unescaped_cached(is_source, "~~", is_i + 2, is_emphasis_cache)
+                        set is_emphasis_cache to is_emphasis_cache_result.cache
+                        set is_strike_close to is_emphasis_cache_result.at
+                    end
                     if is_strike_close is nothing or is_strike_close is is_i + 2 or MarkdownInline.opens_emphasis(is_source, is_i, 2) is no then
-                        set is_frame.buffer to is_frame.buffer + "~~"
+                        set is_buffer to push(is_buffer, "~~")
+                        set is_i to is_i + 2
+                    else if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_parents to push(is_parents, {kind: is_kind, close: is_close, nodes: is_nodes, buffer: []})
+                        set is_kind to "del"
+                        set is_close to "~~"
+                        set is_nodes to []
                         set is_i to is_i + 2
                     else
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frames to MarkdownInline.set_last(is_frames, is_frame)
-                        set is_frames to push(is_frames, {kind: "del", close: "~~", nodes: [], buffer: ""})
+                        set is_buffer to push(is_buffer, "~~")
                         set is_i to is_i + 2
-                        set is_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 3) is "***" then
-                    set is_close_at to MarkdownInline.find_unescaped(is_source, "***", is_i + 3)
+                    set is_close_at to nothing
+                    if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_emphasis_cache_result to MarkdownInline.find_unescaped_cached(is_source, "***", is_i + 3, is_emphasis_cache)
+                        set is_emphasis_cache to is_emphasis_cache_result.cache
+                        set is_close_at to is_emphasis_cache_result.at
+                    end
                     if is_close_at is nothing or is_close_at is is_i + 3 or MarkdownInline.opens_emphasis(is_source, is_i, 3) is no then
-                        set is_frame.buffer to is_frame.buffer + "***"
+                        set is_buffer to push(is_buffer, "***")
+                        set is_i to is_i + 3
+                    else if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_parents to push(is_parents, {kind: is_kind, close: is_close, nodes: is_nodes, buffer: []})
+                        set is_kind to "strong_em"
+                        set is_close to "***"
+                        set is_nodes to []
                         set is_i to is_i + 3
                     else
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frames to MarkdownInline.set_last(is_frames, is_frame)
-                        set is_frames to push(is_frames, {kind: "strong_em", close: "***", nodes: [], buffer: ""})
+                        set is_buffer to push(is_buffer, "***")
                         set is_i to is_i + 3
-                        set is_pushed to yes
                     end
                 else if MarkdownInline.safe_slice(is_source, is_i, 2) is "**" then
-                    set is_close_at to MarkdownInline.find_unescaped(is_source, "**", is_i + 2)
+                    set is_close_at to nothing
+                    if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_emphasis_cache_result to MarkdownInline.find_unescaped_cached(is_source, "**", is_i + 2, is_emphasis_cache)
+                        set is_emphasis_cache to is_emphasis_cache_result.cache
+                        set is_close_at to is_emphasis_cache_result.at
+                    end
                     if is_close_at is nothing or is_close_at is is_i + 2 or MarkdownInline.opens_emphasis(is_source, is_i, 2) is no then
-                        set is_frame.buffer to is_frame.buffer + "**"
+                        set is_buffer to push(is_buffer, "**")
+                        set is_i to is_i + 2
+                    else if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_parents to push(is_parents, {kind: is_kind, close: is_close, nodes: is_nodes, buffer: []})
+                        set is_kind to "strong"
+                        set is_close to "**"
+                        set is_nodes to []
                         set is_i to is_i + 2
                     else
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frames to MarkdownInline.set_last(is_frames, is_frame)
-                        set is_frames to push(is_frames, {kind: "strong", close: "**", nodes: [], buffer: ""})
+                        set is_buffer to push(is_buffer, "**")
                         set is_i to is_i + 2
-                        set is_pushed to yes
                     end
                 else if is_ch is "*" or is_ch is "_" then
-                    set is_close_at to MarkdownInline.find_unescaped(is_source, is_ch, is_i + 1)
+                    set is_close_at to nothing
+                    if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_emphasis_cache_result to MarkdownInline.find_unescaped_cached(is_source, is_ch, is_i + 1, is_emphasis_cache)
+                        set is_emphasis_cache to is_emphasis_cache_result.cache
+                        set is_close_at to is_emphasis_cache_result.at
+                    end
                     if is_close_at is nothing or is_close_at is is_i + 1 or MarkdownInline.opens_emphasis(is_source, is_i, 1) is no then
-                        set is_frame.buffer to is_frame.buffer + is_ch
+                        set is_buffer to push(is_buffer, is_ch)
+                        set is_i to is_i + 1
+                    else if length(is_parents) < MAX_EMPHASIS_DEPTH then
+                        set is_nodes to MarkdownInline.add_text(is_nodes, MarkdownInline.buffer_text(is_buffer))
+                        set is_buffer to []
+                        set is_parents to push(is_parents, {kind: is_kind, close: is_close, nodes: is_nodes, buffer: []})
+                        set is_kind to "em"
+                        set is_close to is_ch
+                        set is_nodes to []
                         set is_i to is_i + 1
                     else
-                        set is_frame.nodes to MarkdownInline.add_text(is_frame.nodes, is_frame.buffer)
-                        set is_frame.buffer to ""
-                        set is_frames to MarkdownInline.set_last(is_frames, is_frame)
-                        set is_frames to push(is_frames, {kind: "em", close: is_ch, nodes: [], buffer: ""})
+                        set is_buffer to push(is_buffer, is_ch)
                         set is_i to is_i + 1
-                        set is_pushed to yes
                     end
                 else
-                    set is_frame.buffer to is_frame.buffer + is_ch
+                    set is_buffer to push(is_buffer, is_ch)
                     set is_i to is_i + 1
-                end
-                if is_pushed is no then
-                    set is_frames to MarkdownInline.set_last(is_frames, is_frame)
                 end
             end
         end
-        give back MarkdownInline.flush_frames(is_frames)
+        give back MarkdownInline.flush_current(is_close, is_nodes, is_buffer, is_parents)
+    end
+
+    to parse(f4_source)
+        give back MarkdownInline.parse_full(f4_source)
+    end
+
+    to parse_simple(is_source)
+        give back MarkdownInline.parse_simple_impl(is_source)
     end
 
     to escape_html(f5_value)
-        set f5_escaped to text.replace(to_text(f5_value), "&", "&amp;")
+        set f5_source to ""
+        if is_text(f5_value) is yes then
+            set f5_source to f5_value
+        else
+            try
+                set f5_source to to_text(f5_value)
+            catch error
+                set f5_source to ""
+            end
+        end
+        set f5_escaped to text.replace(f5_source, "&", "&amp;")
         set f5_escaped to text.replace(f5_escaped, "<", "&lt;")
         set f5_escaped to text.replace(f5_escaped, ">", "&gt;")
         set f5_escaped to text.replace(f5_escaped, "\"", "&quot;")
@@ -796,7 +1120,7 @@ module MarkdownInline
         if is_text(hc_value) is no then
             give back no
         end
-        if regex.is_match(hc_value, "[\u0000-\u001f\u007f]") then
+        if regex.is_match(hc_value, MI_INLINE_CONTROL_PATTERN) then
             give back yes
         end
         give back no
@@ -806,7 +1130,7 @@ module MarkdownInline
         if is_text(sc_value) is no then
             give back ""
         end
-        give back regex.replace(sc_value, "[\u0000-\u001f\u007f]", "")
+        give back regex.replace(sc_value, MI_INLINE_CONTROL_PATTERN, "")
     end
 
     to escape_attr(ea_value)
@@ -814,7 +1138,7 @@ module MarkdownInline
             give back ""
         end
         if is_text(ea_value) is no then
-            set ea_value to to_text(ea_value)
+            set ea_value to MarkdownInline.text_or_empty(ea_value)
         end
         give back MarkdownInline.escape_html(MarkdownInline.strip_controls(ea_value))
     end
@@ -936,51 +1260,53 @@ module MarkdownInline
             set ir_work to push(ir_work, {kind: "node", node: f6_nodes[ir_i]})
             set ir_i to ir_i - 1
         end
-        set ir_output to ""
+        set ir_parts to []
         while length(ir_work) > 0
             set ir_item to ir_work[length(ir_work) - 1]
             set ir_work to MarkdownInline.drop_last(ir_work)
             if ir_item.kind is "html" then
-                set ir_output to ir_output + ir_item.value
+                set ir_parts to push(ir_parts, ir_item.value)
             else
                 set ir_node to ir_item.node
                 if is_record(ir_node) is no then
                     set ir_node to {type: "text", text: ""}
                 end
                 if ir_node.type is "text" then
-                    set ir_output to ir_output + MarkdownInline.escape_html(ir_node.text)
+                    set ir_parts to push(ir_parts, MarkdownInline.escape_html(MarkdownInline.text_or_empty(ir_node.text)))
                 else if ir_node.type is "strong" then
-                    set ir_output to ir_output + "<strong>"
+                    set ir_parts to push(ir_parts, "<strong>")
                     set ir_work to push(ir_work, {kind: "html", value: "</strong>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "em" then
-                    set ir_output to ir_output + "<em>"
+                    set ir_parts to push(ir_parts, "<em>")
                     set ir_work to push(ir_work, {kind: "html", value: "</em>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "del" then
-                    set ir_output to ir_output + "<del>"
+                    set ir_parts to push(ir_parts, "<del>")
                     set ir_work to push(ir_work, {kind: "html", value: "</del>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "code" then
-                    set ir_output to ir_output + "<code>" + MarkdownInline.escape_html(ir_node.text) + "</code>"
+                    set ir_parts to push(ir_parts, "<code>" + MarkdownInline.escape_html(MarkdownInline.text_or_empty(ir_node.text)) + "</code>")
                 else if ir_node.type is "link" then
-                    set ir_output to ir_output + "<a href=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.href)) + "\""
+                    set ir_link to "<a href=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.href)) + "\""
                     if ir_node.title is not nothing then
-                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
+                        set ir_link to ir_link + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
                     end
-                    set ir_output to ir_output + ">"
+                    set ir_link to ir_link + ">"
+                    set ir_parts to push(ir_parts, ir_link)
                     set ir_work to push(ir_work, {kind: "html", value: "</a>"})
                     set ir_work to MarkdownInline.push_children(ir_work, ir_node.children)
                 else if ir_node.type is "image" then
-                    set ir_output to ir_output + "<img src=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.src)) + "\" alt=\"" + MarkdownInline.escape_attr(ir_node.alt) + "\""
+                    set ir_image to "<img src=\"" + MarkdownInline.escape_attr(MarkdownInline.safe_url(ir_node.src)) + "\" alt=\"" + MarkdownInline.escape_attr(ir_node.alt) + "\""
                     if ir_node.title is not nothing then
-                        set ir_output to ir_output + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
+                        set ir_image to ir_image + " title=\"" + MarkdownInline.escape_attr(ir_node.title) + "\""
                     end
-                    set ir_output to ir_output + ">"
+                    set ir_image to ir_image + ">"
+                    set ir_parts to push(ir_parts, ir_image)
                 end
             end
         end
-        give back ir_output
+        give back join(ir_parts, "")
     end
 
     to plain(f7_nodes)
@@ -993,7 +1319,7 @@ module MarkdownInline
             set il_work to push(il_work, {kind: "node", node: f7_nodes[il_i]})
             set il_i to il_i - 1
         end
-        set il_output to ""
+        set il_parts to []
         while length(il_work) > 0
             set il_item to il_work[length(il_work) - 1]
             set il_work to MarkdownInline.drop_last(il_work)
@@ -1002,7 +1328,7 @@ module MarkdownInline
                 set il_node to {type: "text", text: ""}
             end
             if il_node.type is "text" then
-                set il_output to il_output + to_text(il_node.text)
+                set il_parts to push(il_parts, MarkdownInline.text_or_empty(il_node.text))
             else if il_node.type is "strong" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "em" then
@@ -1010,14 +1336,14 @@ module MarkdownInline
             else if il_node.type is "del" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "code" then
-                set il_output to il_output + to_text(il_node.text)
+                set il_parts to push(il_parts, MarkdownInline.text_or_empty(il_node.text))
             else if il_node.type is "link" then
                 set il_work to MarkdownInline.push_children(il_work, il_node.children)
             else if il_node.type is "image" then
-                set il_output to il_output + to_text(il_node.alt)
+                set il_parts to push(il_parts, MarkdownInline.text_or_empty(il_node.alt))
             end
         end
-        give back il_output
+        give back join(il_parts, "")
     end
 
     export all

@@ -1,0 +1,232 @@
+test "final review: session integrity is an honest unkeyed checksum and comparison checks full width"
+    import MarkdownStore
+    import MarkdownEditor
+    expect MarkdownStore.constant_time_equal("", "") to be yes
+    expect MarkdownStore.constant_time_equal("short", "much-longer-value") to be no
+    expect MarkdownStore.constant_time_equal("same-prefix-a", "same-prefix-b") to be no
+    expect MarkdownStore.constant_time_equal("prefix", "prefix-extra") to be no
+    expect MarkdownStore.constant_time_equal(nothing, nothing) to be no
+    set core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe"}
+    set checksum to MarkdownStore.session_integrity(core)
+    expect starts_with(checksum, "sha256:") to be yes
+    expect length(checksum) to be 71
+    expect checksum is not ("sha256:" + hash.sha256(bytes.from_text(json.stringify(core)))) to be yes
+    set changed to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "changed"}
+    expect MarkdownStore.session_integrity(changed) is not checksum to be yes
+    set session_path to "tests/.md_final_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: 0, cursor_col: 0, dirty: no, text: core.text, integrity: checksum}
+    files.write(session_path, json.stringify(payload))
+    expect MarkdownStore.load_session(session_path).ok to be yes
+    files.write(session_path, "{\"format\":\"markdown-ide-session\",\"version\":1,\"app\":\"markdown_ide\",\"path\":\"doc.md\",\"cursor_line\":0,\"cursor_col\":0,\"dirty\":false,\"text\":\"safe\",\"integrity\":\"sha256:" + text.pad("", 64, "A") + "\"}")
+    expect MarkdownStore.load_session(session_path).ok to be no
+    files.delete(session_path)
+end
+
+test "final review: transient io and oversized recovery inputs are never quarantined or overwritten"
+    import MarkdownStore
+    expect MarkdownStore.document_kind_recoverable("io") to be no
+    expect MarkdownStore.document_kind_recoverable("too_large") to be no
+    expect MarkdownStore.document_kind_recoverable("missing") to be yes
+    expect MarkdownStore.document_kind_recoverable("corrupt") to be yes
+    expect MarkdownStore.session_kind_recoverable("io") to be no
+    expect MarkdownStore.session_kind_recoverable("too_large") to be no
+    set directory to "tests/fixtures/real-dir"
+    set io_result to MarkdownStore.load_document_with_recovery(directory)
+    expect io_result.ok to be no
+    expect io_result.kind to be "io"
+    expect files.exists(directory) to be yes
+    set huge to ""
+    set chunk to text.pad("", 1000000, "x")
+    set piece to 0
+    while piece < 17
+        set huge to huge + chunk
+        set piece to piece + 1
+    end
+    set path to "tests/.md_final_recover_large.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
+    expect MarkdownStore.backup_document(path).ok to be yes
+    files.write(path, huge)
+    set large_result to MarkdownStore.load_document_with_recovery(path)
+    expect large_result.ok to be no
+    expect large_result.kind to be "too_large"
+    expect length(files.read(path)) is length(huge) to be yes
+    expect MarkdownStore.load_document(backup).ok to be yes
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "final review: inline emphasis cache and list continuation accumulation stay linear"
+    import MarkdownInline
+    import MarkdownParser
+    set cache to collections.defaultdict(nothing)
+    set lookup1 to MarkdownInline.find_unescaped_cached("a\\*b*c", "*", 0, cache)
+    set cache to lookup1.cache
+    expect lookup1.at to be 4
+    set lookup2 to MarkdownInline.find_unescaped_cached("a\\*b*c", "*", 4, cache)
+    set cache to lookup2.cache
+    expect lookup2.at to be 4
+    set lookup3 to MarkdownInline.find_unescaped_cached("a\\*b*c", "*", 5, cache)
+    set cache to lookup3.cache
+    expect lookup3.at to be nothing
+    set lookup4 to MarkdownInline.find_unescaped_cached("abc", "**", 0, cache)
+    set cache to lookup4.cache
+    expect lookup4.at to be nothing
+    set lookup5 to MarkdownInline.find_unescaped_cached("abc", "**", 2, cache)
+    set cache to lookup5.cache
+    expect lookup5.at to be nothing
+    expect is_record(collections.get(cache, "*").value) to be yes
+    expect is_record(collections.get(cache, "**").value) to be yes
+    set lookup6 to MarkdownInline.find_unescaped_cached(nothing, "*", 0, cache)
+    expect lookup6.at to be nothing
+    set unmatched to ""
+    set i to 0
+    while i < 3000
+        set unmatched to unmatched + "*"
+        set i to i + 1
+    end
+    set unmatched_html to MarkdownInline.render(MarkdownInline.parse(unmatched))
+    expect length(unmatched_html) > 0 to be yes
+    expect contains(unmatched_html, "*") to be yes
+    set deep to ""
+    set j to 0
+    while j < 500
+        set deep to deep + "*a "
+        set j to j + 1
+    end
+    expect length(MarkdownInline.render(MarkdownInline.parse(deep))) > 0 to be yes
+    set lines to ["- head"]
+    set k to 0
+    while k < 2500
+        set lines to push(lines, "  cont")
+        set k to k + 1
+    end
+    set parsed to MarkdownParser.parse_list(lines, 0, no, 1)
+    expect length(parsed.block.items) to be 1
+    expect contains(parsed.block.items[0].text, "head cont") to be yes
+    expect starts_with(parsed.block.items[0].text, "head cont") to be yes
+    expect length(parsed.block.items[0].text) > 5000 to be yes
+    expect parsed.next is length(lines) to be yes
+end
+
+test "final review: malformed editor state and oversized edits are bounded safely"
+    import MarkdownEditor
+    import MarkdownIde
+    set bad_render_state to {lines: [{bad: 1}, nothing, "ok"], cursor_line: 99, cursor_col: "NaN", path: nothing, dirty: no, message: {odd: yes}}
+    set rendered to MarkdownIde.render_editor(bad_render_state)
+    expect contains(rendered, "EDITOR") to be yes
+    expect contains(rendered, "ok") to be yes
+    set goto_missing to MarkdownEditor.goto_line(nothing, 5)
+    expect is_record(goto_missing) to be yes
+    expect goto_missing.cursor_line to be 0
+    set goto_weird to MarkdownEditor.goto_line({lines: [1, 2], cursor_line: "NaN", cursor_col: nothing}, 2)
+    expect goto_weird.lines[0] to be "1"
+    expect goto_weird.cursor_line to be 1
+    set replaced_missing to MarkdownEditor.replace_text(nothing, "fallback")
+    expect MarkdownEditor.text_of(replaced_missing) to be "fallback"
+    set state to MarkdownEditor.new_editor("alpha", "doc.md")
+    set replaced_num to MarkdownEditor.replace_text(state, 42)
+    expect MarkdownEditor.text_of(replaced_num) to be "42"
+    set huge to ""
+    set chunk to text.pad("", 1000000, "x")
+    set piece to 0
+    while piece < 17
+        set huge to huge + chunk
+        set piece to piece + 1
+    end
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set blocked_replace to MarkdownEditor.replace_text(state, huge)
+    expect MarkdownEditor.text_of(blocked_replace) to be "keep"
+    expect contains(blocked_replace.message, "too large") to be yes
+    set blocked_insert to MarkdownEditor.insert_text(state, huge)
+    expect MarkdownEditor.text_of(blocked_insert) to be "keep"
+    expect contains(blocked_insert.message, "too large") to be yes
+    set blocked_set to MarkdownEditor.set_current_line(state, huge)
+    expect MarkdownEditor.text_of(blocked_set) to be "keep"
+    expect contains(blocked_set.message, "too large") to be yes
+    set blocked_open to MarkdownEditor.open_line_below(state, huge)
+    expect MarkdownEditor.text_of(blocked_open) to be "keep"
+    expect contains(blocked_open.message, "too large") to be yes
+end
+
+test "final review: terminal control filtering, dirty delete, lock races and save replacements"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set esc to bytes.text([27])
+    set bel to bytes.text([7])
+    set del to bytes.text([127])
+    set ctl_state to MarkdownEditor.new_editor("line" + esc + "[31mred" + bel + "\nsecond", "a" + esc + "]0;title" + bel + ".md")
+    set ctl_state.message to "status" + esc + "[2J" + del
+    set editor_view to MarkdownIde.render_editor(ctl_state)
+    expect contains(editor_view, esc) to be no
+    expect contains(editor_view, bel) to be no
+    expect contains(editor_view, del) to be no
+    expect contains(editor_view, "line") to be yes
+    set screen_view to MarkdownIde.render_screen(ctl_state)
+    expect contains(screen_view, esc) to be no
+    expect contains(screen_view, bel) to be no
+    set deleted to MarkdownEditor.delete_line(MarkdownEditor.new_editor("one\ntwo", "d.md"))
+    expect deleted.dirty to be yes
+    expect MarkdownEditor.text_of(deleted) to be "two"
+    set path to "tests/.md_final_lock_race.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    if pid <= 0 then
+        set pid to 12345
+    end
+    set now to time.now().seconds
+    expect MarkdownStore.acquire_lock(lock_path, pid, "owner").ok to be yes
+    set owner_bytes to files.read(lock_path)
+    expect MarkdownStore.release_lock_token(lock_path, pid, "wrong").ok to be no
+    expect files.read(lock_path) is owner_bytes to be yes
+    files.write(lock_path, json.stringify({app: "markdown_ide", version: "0.1.0", pid: pid, session: "replacement", epoch: now}) + "\n")
+    set replacement_bytes to files.read(lock_path)
+    expect MarkdownStore.release_lock_token(lock_path, pid, "owner").ok to be no
+    expect files.read(lock_path) is replacement_bytes to be yes
+    set live_old_payload to json.stringify({app: "markdown_ide", version: "0.1.0", pid: pid, session: "stale", epoch: now - 10000}) + "\n"
+    files.write(lock_path, live_old_payload)
+    set reclaimed to MarkdownStore.acquire_lock(lock_path, pid, "fresh")
+    expect reclaimed.ok to be no
+    expect reclaimed.stale to be no
+    expect files.read(lock_path) is live_old_payload to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "stale").ok to be yes
+    expect files.exists(lock_path) to be no
+    expect MarkdownStore.save_document(path, "first").ok to be yes
+    set saved to MarkdownEditor.save_file(MarkdownEditor.new_editor("second", path), path)
+    expect saved.ok to be yes
+    expect files.read(path) to be "second"
+    expect files.exists(lock_path) to be no
+    set leftovers to path.list("tests")
+    set leftover_count to 0
+    for each item in leftovers
+        set item_text to to_text(item)
+        if starts_with(item_text, ".md_final_lock_race.md.tmp.") then
+            set leftover_count to leftover_count + 1
+        end
+    end
+    expect leftover_count to be 0
+    for each candidate in [path, path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

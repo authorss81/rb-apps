@@ -1,0 +1,139 @@
+test "final fixes: create-only save and append are atomic no-replace"
+    import MarkdownStore
+    import MarkdownIde
+    set path to "tests/.md_final_fixes_create.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set created to MarkdownStore.save_document_locked(path, "first", {create_only: yes})
+    expect created.ok to be yes
+    set duplicate to MarkdownStore.save_document_locked(path, "second", {create_only: yes})
+    expect duplicate.ok to be no
+    expect contains(duplicate.error, "already exists") to be yes
+    expect files.read(path) to be "first"
+    files.delete(path)
+    set appended to MarkdownIde.append_to_file(path, "# A")
+    expect appended.ok to be yes
+    set appended_again to MarkdownIde.append_to_file(path, "B")
+    expect appended_again.ok to be yes
+    expect files.read(path) to be "# A\nB"
+    expect MarkdownStore.save_document_locked(path, "raced", {create_only: yes}).ok to be no
+    expect files.read(path) to be "# A\nB"
+    files.delete(path)
+end
+
+test "final fixes: unique paths are exclusively reserved and collision safe"
+    import MarkdownStore
+    set base to "tests/.md_final_fixes_unique.md"
+    set first to MarkdownStore.unique_path(base, ".lock")
+    set second to MarkdownStore.unique_path(base, ".lock")
+    expect first is not nothing to be yes
+    expect second is not nothing to be yes
+    expect first is not second to be yes
+    expect files.exists(first) to be yes
+    expect files.exists(second) to be yes
+    files.delete(first)
+    files.delete(second)
+    expect MarkdownStore.quarantine_file(base, ".corrupt") to be ""
+end
+
+test "final fixes: lock identity binds process start time and defuses PID reuse"
+    import MarkdownStore
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    set start_time to MarkdownStore.process_start_time(pid)
+    expect start_time is not nothing to be yes
+    set now to time.now().seconds
+    set payload to MarkdownStore.lock_payload(pid, "owner")
+    expect payload.start_time is start_time to be yes
+    expect MarkdownStore.lock_owner_stale(payload, now) to be no
+    set old_live to {app: "markdown_ide", version: "0.1.0", pid: pid, session: "old", epoch: now - 10000, start_time: start_time}
+    expect MarkdownStore.lock_owner_stale(old_live, now) to be no
+    set reused to {app: "markdown_ide", version: "0.1.0", pid: pid, session: "reused", epoch: now, start_time: start_time + 1}
+    expect MarkdownStore.lock_owner_stale(reused, now) to be yes
+    set lock_path to "tests/.md_final_fixes_lock.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    files.write(lock_path, json.stringify(reused) + "\n")
+    expect MarkdownStore.release_lock_token(lock_path, pid, "reused").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "reused").ok to be no
+    set reclaimed to MarkdownStore.acquire_lock(lock_path, pid, "fresh")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "fresh").ok to be yes
+    expect files.exists(lock_path) to be no
+end
+
+test "final fixes: save_document_if_changed preserves unreadable and oversized documents"
+    import MarkdownStore
+    set path to "tests/.md_final_fixes_changed.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set binary to "a" + bytes.text([0]) + "b"
+    files.write(path, binary)
+    set corrupt_save to MarkdownStore.save_document_if_changed(path, "replacement")
+    expect corrupt_save.ok to be no
+    expect corrupt_save.kind is "corrupt" to be yes
+    expect files.read(path) is binary to be yes
+    files.delete(path)
+    set dir_save to MarkdownStore.save_document_if_changed("tests", "replacement")
+    expect dir_save.ok to be no
+    expect dir_save.kind is "io" to be yes
+    set missing_save to MarkdownStore.save_document_if_changed(path, "fresh")
+    expect missing_save.ok to be yes
+    expect missing_save.changed to be yes
+    expect files.read(path) to be "fresh"
+    files.delete(path)
+end
+
+test "final fixes: open errors are sanitized and session writes stay confined"
+    import MarkdownStore
+    import MarkdownEditor
+    set esc to bytes.text([27])
+    set bel to bytes.text([7])
+    expect MarkdownStore.sanitize_message("bad" + esc + "[31m" + bel + "end") to be "bad[31mend"
+    set directory_open to MarkdownEditor.open_file("tests/fixtures/real-dir")
+    expect directory_open.ok to be no
+    expect contains(directory_open.message, esc) to be no
+    expect contains(directory_open.message, "directory") to be yes
+    set state to MarkdownEditor.new_editor("secret", "doc.md")
+    set escaped_session to "../.md_final_fixes_escape.json"
+    if files.exists(escaped_session) then
+        files.delete(escaped_session)
+    end
+    expect MarkdownStore.save_session(state, escaped_session).ok to be no
+    expect MarkdownStore.save_session_locked(state, escaped_session, {}).ok to be no
+    expect MarkdownStore.clear_session(escaped_session).ok to be no
+    expect MarkdownStore.backup_session(escaped_session).ok to be no
+    expect files.exists(escaped_session) to be no
+    set absolute_session to "/tmp/.md_final_fixes_escape.json"
+    if files.exists(absolute_session) then
+        files.delete(absolute_session)
+    end
+    expect MarkdownStore.save_session(state, absolute_session).ok to be no
+    expect files.exists(absolute_session) to be no
+end
+
+test "final fixes: replace and search stay linear and bounded on repeated matches"
+    import MarkdownEditor
+    set source to ""
+    set piece to 0
+    while piece < 4000
+        set source to source + "ab"
+        set piece to piece + 1
+    end
+    set state to MarkdownEditor.new_editor(source, nothing)
+    set matches to MarkdownEditor.find_matches(state, "ab")
+    expect length(matches) is 4000 to be yes
+    expect matches[1].column is 2 to be yes
+    expect matches[3999].column is 7998 to be yes
+    set replaced to MarkdownEditor.replace_all_text(state, "ab", "c")
+    expect MarkdownEditor.text_of(replaced) is text.pad("", 4000, "c") to be yes
+    expect contains(replaced.message, "4000") to be yes
+    set huge_replace to text.pad("", 10000, "x")
+    set blocked to MarkdownEditor.replace_all_text(state, "ab", huge_replace)
+    expect contains(blocked.message, "too large") to be yes
+    expect MarkdownEditor.text_of(blocked) is source to be yes
+end

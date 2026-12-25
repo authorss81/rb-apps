@@ -1,0 +1,208 @@
+test "slice2 resume: inline uncovered helpers and malformed link cache"
+    import MarkdownInline
+    expect MarkdownInline.has_control_char(nothing) to be no
+    expect MarkdownInline.has_control_char(42) to be no
+    expect MarkdownInline.has_control_char("plain text") to be no
+    expect MarkdownInline.has_control_char("a" + bytes.text([0]) + "b") to be yes
+    expect MarkdownInline.has_control_char("a\nb") to be yes
+    expect MarkdownInline.has_control_char("a" + bytes.text([127]) + "b") to be yes
+    expect MarkdownInline.strip_controls(nothing) to be ""
+    expect MarkdownInline.strip_controls(42) to be ""
+    expect MarkdownInline.strip_controls("a" + bytes.text([1]) + "b" + bytes.text([127]) + "c") to be "abc"
+    expect MarkdownInline.strip_controls("a\nb\tc") to be "abc"
+    expect MarkdownInline.escape_attr(nothing) to be ""
+    expect MarkdownInline.escape_attr(42) to be "42"
+    expect MarkdownInline.escape_attr("a\"b'c<&>" + bytes.text([0])) to be "a&quot;b&#39;c&lt;&amp;&gt;"
+    set cache to {}
+    set link_result to MarkdownInline.parse_link_cached("[a](b)", 0, no, cache)
+    expect link_result.ok to be yes
+    expect link_result.node.type to be "link"
+    expect link_result.node.text to be "a"
+    expect link_result.node.href to be "b"
+    expect link_result.next to be 6
+    set image_result to MarkdownInline.parse_link_cached("![x](y \"t\")", 1, yes, {})
+    expect image_result.ok to be yes
+    expect image_result.node.type to be "image"
+    expect image_result.node.alt to be "x"
+    expect image_result.node.src to be "y"
+    expect image_result.node.title to be "t"
+    expect image_result.next to be 11
+    set bad_cache to {no_label: "bad", label_from: "NaN", label_at: "x", paren_from: nothing, paren_at: -5, paren_failed: "no", paren_check: "yes", no_close_paren: 3}
+    set recovered to MarkdownInline.parse_link_cached("[a](b)", 0, no, bad_cache)
+    expect recovered.ok to be yes
+    expect recovered.node.href to be "b"
+    expect MarkdownInline.parse_link_cached(nothing, 0, no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("[a](b)", "NaN", no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("[a](b)", -1, no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("[a](b)", 9007199254740991, no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("abc", 0, no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("[a]x", 0, no, {}).ok to be no
+    expect MarkdownInline.parse_link_cached("[a](b", 0, no, {}).reason to be "unclosed_paren"
+end
+
+test "slice2 resume: editor malformed state, helper guards and safe deletes"
+    import MarkdownEditor
+    import MarkdownStore
+    set empty_state to MarkdownEditor.new_editor("a", nothing)
+    set empty_state.lines to []
+    set empty_state to MarkdownEditor.clamp_column(empty_state)
+    expect length(empty_state.lines) to be 1
+    expect empty_state.lines[0] to be ""
+    expect empty_state.cursor_line to be 0
+    expect empty_state.cursor_col to be 0
+    set mixed_state to MarkdownEditor.new_editor("a", nothing)
+    set mixed_state.lines to [1, "b"]
+    set mixed_state.cursor_line to 99
+    set mixed_state.cursor_col to 99
+    set mixed_state to MarkdownEditor.clamp_column(mixed_state)
+    expect mixed_state.lines[0] to be "1"
+    expect mixed_state.lines[1] to be "b"
+    expect mixed_state.cursor_line to be 1
+    expect mixed_state.cursor_col to be 1
+    set moved_state to MarkdownEditor.move_left(empty_state)
+    expect moved_state.cursor_col to be 0
+    set goto_empty to MarkdownEditor.goto_position({lines: []}, 5, 5)
+    expect length(goto_empty.lines) to be 1
+    expect goto_empty.cursor_line to be 0
+    expect goto_empty.cursor_col to be 0
+    expect MarkdownEditor.text_of({lines: [1, 2]}) to be "1\n2"
+    expect length(MarkdownEditor.replace_line(nothing, 0, "x")) to be 0
+    expect length(MarkdownEditor.replace_line(42, 0, "x")) to be 0
+    expect length(MarkdownEditor.remove_line(nothing, 0)) to be 0
+    expect length(MarkdownEditor.remove_line("bad", 0)) to be 0
+    set search_state to MarkdownEditor.new_editor("a", nothing)
+    set search_state.lines to [7, "aXa"]
+    set matches to MarkdownEditor.find_matches(search_state, "a")
+    expect length(matches) to be 2
+    expect matches[0].line to be 1
+    expect matches[0].column to be 0
+    expect matches[1].column to be 2
+    expect length(MarkdownEditor.find_matches({lines: "bad"}, "a")) to be 0
+    expect length(MarkdownEditor.find_matches(nothing, "a")) to be 0
+    set replaced_nil to MarkdownEditor.replace_all_text(nothing, "a", "b")
+    expect MarkdownEditor.text_of(replaced_nil) to be ""
+    MarkdownEditor.delete_quiet("tests")
+    MarkdownStore.remove_quiet("tests")
+    expect files.exists("tests/markdown_ide_slice2_resume_hardening_test.rbl") to be yes
+end
+
+test "slice2 resume: store lock pid validation, save guards and session line validation"
+    import MarkdownStore
+    import MarkdownEditor
+    set lock_path to "tests/.md_resume_lock.lock"
+    set session_path to "tests/.md_resume_session.json"
+    for each candidate in [lock_path, session_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownStore.acquire_lock(lock_path, "abc", "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, 1.5, "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, -2, "s").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, nothing, "s").ok to be no
+    set acquired to MarkdownStore.acquire_lock(lock_path, "123", "s")
+    expect acquired.ok to be yes
+    expect MarkdownStore.refresh_lock(lock_path, "bad", "s").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, 999, "s").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, "123", "other").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, "123", nothing).ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, "123", "s").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, "bad", "s").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, "123", "other").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, "123", "s").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, "123", "s").ok to be yes
+    set bad_state to {lines: [1, 2], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: ""}
+    set saved_session to MarkdownStore.save_session(bad_state, session_path)
+    expect saved_session.ok to be no
+    expect contains(saved_session.error, "text") to be yes
+    expect files.exists(session_path) to be no
+    set doc_path to "tests/.md_resume_save_guard.md"
+    if files.exists(doc_path) then
+        files.delete(doc_path)
+    end
+    expect MarkdownStore.save_document_locked(doc_path, "x", "bad").ok to be no
+    expect MarkdownStore.save_document_locked(doc_path, "x", {create_only: yes}).ok to be yes
+    expect files.read(doc_path) to be "x"
+    set duplicate to MarkdownStore.save_document_locked(doc_path, "y", {create_only: yes})
+    expect duplicate.ok to be no
+    expect contains(duplicate.error, "already exists") to be yes
+    expect files.read(doc_path) to be "x"
+    expect MarkdownStore.save_editor_locked(nothing, {}).ok to be no
+    expect MarkdownStore.save_editor_locked(MarkdownEditor.new_editor("a", doc_path), "bad").ok to be no
+    expect MarkdownStore.save_session_locked(bad_state, session_path, "bad").ok to be no
+    set escaped_path to MarkdownStore.unique_path(doc_path, "../escape")
+    expect escaped_path to be nothing
+    set nested_path to MarkdownStore.unique_path(doc_path, "x/y")
+    expect nested_path to be nothing
+    set nul_path to MarkdownStore.unique_path(doc_path, "a" + bytes.text([0]))
+    expect nul_path to be nothing
+    MarkdownStore.remove_quiet("tests")
+    if files.exists(doc_path) then
+        files.delete(doc_path)
+    end
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    if files.exists(session_path) then
+        files.delete(session_path)
+    end
+end
+
+test "slice2 resume: parser helper bounds and non-list inputs"
+    import MarkdownParser
+    expect length(MarkdownParser.list_without_first(nothing)) to be 0
+    expect length(MarkdownParser.list_without_first("bad")) to be 0
+    expect length(MarkdownParser.list_without_last(nothing)) to be 0
+    expect length(MarkdownParser.list_without_last(42)) to be 0
+    expect length(MarkdownParser.table_pad_cells(["a"], 2.9)) to be 2
+    expect length(MarkdownParser.table_pad_cells(["a"], 0)) to be 0
+    expect length(MarkdownParser.table_pad_cells(["a"], -1)) to be 0
+    expect length(MarkdownParser.table_pad_cells(["a"], "NaN")) to be 0
+    expect length(MarkdownParser.table_pad_cells(["a"], 10001)) to be 0
+    expect length(MarkdownParser.table_pad_cells(nothing, 2)) to be 2
+    expect MarkdownParser.table_info(nothing, 0).ok to be no
+    expect MarkdownParser.table_info([], "NaN").ok to be no
+    expect MarkdownParser.table_info(["| a |", "| --- |", "| b |"], "NaN").ok to be no
+    set parsed_list to MarkdownParser.parse_list(nothing, "NaN", no, "NaN")
+    expect length(parsed_list.block.items) to be 0
+    expect parsed_list.block.line to be 1
+    expect parsed_list.block.start to be 1
+    expect parsed_list.next to be 0
+    expect MarkdownParser.unique_slug("a", nothing) to be "a"
+    expect MarkdownParser.unique_slug("a", "bad") to be "a"
+    expect MarkdownParser.unique_slug("a", ["a", "a-2"]) to be "a-3"
+end
+
+test "slice2 resume: ide argument guards and atomic init"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set path to "tests/.md_resume_cli_init.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(nothing).ok to be no
+    expect MarkdownIde.run("bad").ok to be no
+    expect MarkdownIde.run(42).message to be "arguments must be a list."
+    expect MarkdownIde.run(["--version"]).ok to be yes
+    expect MarkdownIde.apply_command(nothing, ":outline").ok to be no
+    set state to MarkdownEditor.new_editor("# T", "doc.md")
+    expect MarkdownIde.apply_command(state, nothing).ok to be no
+    expect MarkdownIde.apply_command(state, 42).ok to be no
+    expect MarkdownIde.apply_command(state, ":stats").ok to be yes
+    expect MarkdownIde.run(["--init", path, "Race"]).ok to be yes
+    expect MarkdownStore.load_document(path).text to be "# Race\n"
+    set second to MarkdownIde.run(["--init", path, "Again"])
+    expect second.ok to be no
+    expect contains(second.message, "already exists") to be yes
+    expect MarkdownStore.load_document(path).text to be "# Race\n"
+    expect MarkdownIde.run(["--", path]).interactive to be yes
+    for each candidate in [path, path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
