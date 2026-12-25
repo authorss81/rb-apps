@@ -1,0 +1,232 @@
+// Vector Canvas Slice 19 review hardening: restore never treats unreadable or
+// oversized regular files as blank, verification reads stay bounded through
+// pinned descriptors, caller-supplied /proc/self/fd paths are not trusted,
+// and snapshot/orphan scans pin the directory before enumeration/deletion.
+
+test "blank diagram classification distinguishes unreadable oversized regular files"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc19_oversized_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc19_oversized_" + suffix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.vc_text_is_blank_diagram("tests/.vc19_missing_" + suffix) to be yes
+        expect VectorCanvas.vc_text_is_blank_diagram("tests/fixtures/hardening/realdir") to be yes
+        files.write(path, "")
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be yes
+        set status_empty to VectorCanvas.vc_blank_diagram_status(path)
+        expect status_empty.readable to be yes
+        expect status_empty.confirmed to be yes
+        expect status_empty.blank to be yes
+        files.write(path, "# comment only\n")
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be yes
+        // Oversized regular files are not blank even though bounded read fails.
+        set block to text.pad("", 10000, "a")
+        set blocks to []
+        set i to 0
+        while i < 840
+            set blocks to push(blocks, block)
+            set i to i + 1
+        end
+        files.write(path, text.join(blocks, ""))
+        expect VectorCanvas.vc_text_is_blank_diagram(path) to be no
+        set status_big to VectorCanvas.vc_blank_diagram_status(path)
+        expect status_big.readable to be no
+        expect status_big.confirmed to be no
+        expect status_big.blank to be no
+        expect contains(status_big.reason, "exceeds") to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc19_oversized_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "restore snapshot aborts instead of overwriting an oversized current diagram"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc19_restore_" + suffix + ".txt"
+    set snap to "tests/.vc19_restore_" + suffix + ".txt.bak.1-000000001"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc19_restore_" + suffix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(snap, "title Snapshot\n")
+        set block to text.pad("", 10000, "a")
+        set blocks to []
+        set i to 0
+        while i < 840
+            set blocks to push(blocks, block)
+            set i to i + 1
+        end
+        set oversized to text.join(blocks, "")
+        files.write(path, oversized)
+        set restored to VectorCanvas.restore_snapshot(path, "latest")
+        expect restored.ok to be no
+        expect restored.backup to be ""
+        expect contains(restored.error, "cannot be safely read") to be yes
+        set current_stat to VectorCanvas.vc_path_lstat_safe(path)
+        expect current_stat.size > 8388608 to be yes
+        expect files.exists(path + ".bak") to be no
+        // Confirmed blank current files still restore directly without backup.
+        files.write(path, "")
+        set direct to VectorCanvas.restore_snapshot(path, "latest")
+        expect direct.ok to be yes
+        expect direct.backup to be ""
+        expect contains(files.read(path), "title Snapshot") to be yes
+        // A valid current diagram is backed up before overwrite.
+        files.write(path, "title Changed\n")
+        set backed to VectorCanvas.restore_snapshot(path, "latest")
+        expect backed.ok to be yes
+        expect backed.backup to be path + ".bak"
+        expect contains(files.read(path + ".bak"), "title Changed") to be yes
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc19_restore_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "caller supplied proc fd paths are not trusted"
+    import VectorCanvas
+    expect VectorCanvas.vc_is_proc_fd_path("/proc/self/fd/0") to be yes
+    expect VectorCanvas.vc_is_proc_fd_path("/proc/self/fd/1") to be yes
+    expect VectorCanvas.vc_is_proc_fd_path("/proc/self/fd/notanumber") to be no
+    expect VectorCanvas.vc_is_proc_fd_path("/proc/self/fd/0/child") to be no
+    expect VectorCanvas.vc_is_proc_fd_path("/tmp/5") to be no
+    expect VectorCanvas.vc_pin_dir_fd("/proc/self/fd/0").ok to be no
+    expect VectorCanvas.vc_pin_dir_fd("/proc/self/fd/1").ok to be no
+    expect VectorCanvas.vc_pin_exact_fd("/proc/self/fd/0", "/dev/null", no).ok to be no
+    expect VectorCanvas.vc_fd_identity_info("/tmp/0") to be ""
+    expect VectorCanvas.vc_fd_identity_info("/proc/self/fd/0/child") to be ""
+    expect VectorCanvas.vc_fd_link("/tmp/0") to be ""
+    expect VectorCanvas.vc_read_pinned_bounded("/proc/self/fd/0", 1, "/dev/null").ok to be no
+    expect VectorCanvas.vc_read_anchored_regular("/proc/self/fd/0").ok to be no
+    expect VectorCanvas.vc_remove_anchored_simple("/proc/self/fd/0") to be no
+    expect VectorCanvas.vc_remove_quiet("/proc/self/fd/1") is nothing to be yes
+    expect files.exists("/proc/self/fd/1") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/stat") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/fd/0") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("/proc/self/fd/0/leaf") to be no
+    expect VectorCanvas.vc_path_is_forbidden_input("/dev/null") to be yes
+    expect VectorCanvas.vc_path_is_forbidden_input("tests") to be no
+    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/leaf") to be yes
+    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/../leaf") to be no
+    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/0/a/b") to be no
+    expect VectorCanvas.vc_is_proc_fd_child_path("/proc/self/fd/00/leaf") to be no
+    expect VectorCanvas.vc_is_proc_fd_path("/proc/self/fd/00") to be no
+    expect VectorCanvas.vc_pin_dir_fd("/proc").ok to be no
+    expect VectorCanvas.vc_pin_exact_fd("/proc/self/fd/0/", "/dev/null", no).ok to be no
+    expect VectorCanvas.vc_read_anchored_regular("/proc/self/stat").ok to be no
+    expect VectorCanvas.vc_remove_anchored_simple("/proc/self/fd/0/leaf") to be no
+    expect VectorCanvas.vc_remove_quiet("/proc/self/fd/0/leaf") is nothing to be yes
+end
+
+test "snapshot and orphan scans pin directories before list and delete"
+    import VectorCanvas
+    set fixture to "tests/fixtures/hardening"
+    set linkdir to fixture + "/linkdir"
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to fixture + "/.vc19_pin_" + suffix + ".txt"
+    set beat to fixture + "/.vc19_pin_" + suffix + ".txt.bak.1-000000001"
+    set beat2 to fixture + "/.vc19_pin_" + suffix + ".txt.bak.2-000000002"
+    set orphan to fixture + "/.vc19_pin_" + suffix + ".txt.tmp.999999999.1.1"
+    for each name in path.list(fixture)
+        if starts_with(name, ".vc19_pin_" + suffix) then
+            files.delete(fixture + "/" + name)
+        end
+    end
+    try
+        files.write(path, "title Current\n")
+        files.write(beat, "title One\n")
+        files.write(beat2, "title Two\n")
+        files.write(orphan, "orphan")
+        expect VectorCanvas.list_snapshots(path) to be [beat, beat2]
+        // A symlinked parent is rejected before enumeration.
+        expect length(VectorCanvas.list_snapshots(linkdir + "/.vc19_pin_" + suffix + ".txt")) to be 0
+        set pruned_link to VectorCanvas.prune_snapshots(linkdir + "/.vc19_pin_" + suffix + ".txt", 1)
+        expect pruned_link.removed to be 0
+        expect files.exists(beat) to be yes
+        set gc_link to VectorCanvas.gc_orphans(linkdir + "/.vc19_pin_" + suffix + ".txt", "/proc")
+        expect gc_link.ok to be no
+        expect files.exists(orphan) to be yes
+        // Anchored enumeration deletes only entries under the pinned directory.
+        set pruned to VectorCanvas.prune_snapshots(path, 1)
+        expect pruned.removed to be 1
+        expect files.exists(beat) to be no
+        expect files.exists(beat2) to be yes
+        set gc_real to VectorCanvas.gc_orphans(path, "/proc")
+        expect gc_real.ok to be yes
+        expect gc_real.removed to be 1
+        expect files.exists(orphan) to be no
+    finally
+        for each name in path.list(fixture)
+            if starts_with(name, ".vc19_pin_" + suffix) then
+                files.delete(fixture + "/" + name)
+            end
+        end
+    end
+end
+
+test "directory listing caps oversized limits and rejects invalid entries"
+    import VectorCanvas
+    set capped to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 999999)
+    expect capped.ok to be yes
+    expect capped.names to be ["keep.txt"]
+    expect VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 1.5).ok to be yes
+    expect VectorCanvas.vc_directory_names_bounded("tests", "10").ok to be no
+    expect VectorCanvas.vc_directory_names_bounded(nothing, 1).ok to be no
+end
+
+test "verification helper bounds reads and writes stay verified"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set prefix to ".vc19_verify_" + suffix
+    set path to "tests/" + prefix + ".txt"
+    set dest to "tests/" + prefix + "_dest.txt"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        expect VectorCanvas.write_text_atomic(path, "title Verify\n").ok to be yes
+        expect files.read(path) to be "title Verify\n"
+        expect VectorCanvas.vc_verify_anchored_text(path, "title Verify\n") to be yes
+        expect VectorCanvas.vc_verify_anchored_text(path, "title Other\n") to be no
+        expect VectorCanvas.vc_verify_anchored_text(path, "") to be no
+        expect VectorCanvas.vc_verify_anchored_text("", "x") to be no
+        expect VectorCanvas.vc_verify_anchored_text(nothing, "x") to be no
+        expect VectorCanvas.vc_verify_anchored_text(path, nothing) to be no
+        files.write(dest, "title Existing\n")
+        expect VectorCanvas.vc_restore_no_replace(path, dest) to be no
+        expect files.read(dest) to be "title Existing\n"
+        set oversized to "tests/" + prefix + "_big.txt"
+        set block to text.pad("", 10000, "a")
+        set blocks to []
+        set i to 0
+        while i < 840
+            set blocks to push(blocks, block)
+            set i to i + 1
+        end
+        files.write(oversized, text.join(blocks, ""))
+        expect VectorCanvas.vc_restore_no_replace(oversized, dest) to be no
+        expect files.read(dest) to be "title Existing\n"
+        expect VectorCanvas.vc_verify_anchored_text(oversized, "small") to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

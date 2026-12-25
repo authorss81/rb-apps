@@ -44,6 +44,7 @@ module VectorCanvas
     constant MAX_LOCK_BYTES to 16384
     constant MAX_LOCK_SESSION_CHARS to 128
     constant MAX_LOCK_FIELD_CHARS to 64
+    constant MAX_PROC_START_BYTES to 4096
     constant MAX_CLI_DIAGNOSTIC_CHARS to 256
     constant MAX_POINTS to 100000
     constant MAX_SVG_BYTES to 1048576
@@ -828,25 +829,47 @@ module VectorCanvas
         give back strip_control_chars(vcl_out)
     end
 
+    // Keep diagnostic and whitespace tokenization bounded before any
+    // whole-string replacement or escaping work runs on public input.
     to vc_cli_diagnostic(value)
-        set vcd_text to vc_cli_line(value)
+        set vcd_raw to to_text(value)
+        set vcd_truncated to no
+        if length(vcd_raw) > MAX_CLI_DIAGNOSTIC_CHARS then
+            set vcd_raw to text.slice(vcd_raw, 0, MAX_CLI_DIAGNOSTIC_CHARS)
+            set vcd_truncated to yes
+        end
+        set vcd_text to vc_cli_line(vcd_raw)
         if length(vcd_text) > MAX_CLI_DIAGNOSTIC_CHARS then
-            give back text.slice(vcd_text, 0, MAX_CLI_DIAGNOSTIC_CHARS) + "..."
+            set vcd_text to text.slice(vcd_text, 0, MAX_CLI_DIAGNOSTIC_CHARS)
+            set vcd_truncated to yes
+        end
+        if vcd_truncated is yes then
+            give back vcd_text + "..."
         end
         give back vcd_text
     end
 
     // path.list materializes every directory name before any caller-side cap
-    // can run. Reject oversized directories immediately after listing so
-    // callers never sort, scan, or retain an unbounded candidate set.
+    // can run; core exposes no streaming/readdir-with-limit primitive. The
+    // bounded caller still caps requested limits and rejects oversized
+    // directories immediately after listing so callers never sort, scan, or
+    // retain an unbounded candidate set. See [BLOCKED_BY_CORE] VC-008 in
+    // docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the residual pre-materialization
+    // allocation limit.
     to vc_directory_names_bounded(parent, limit)
         if not is_text(parent) or parent is "" then
             give back {ok: no, names: [], error: "invalid directory path"}
         end
-        if not is_finite_number(limit) or limit < 1 then
+        if not is_finite_number(limit) then
+            give back {ok: no, names: [], error: "invalid directory entry limit"}
+        end
+        if limit < 1 then
             give back {ok: no, names: [], error: "invalid directory entry limit"}
         end
         set vdnb_limit to floor(limit)
+        if vdnb_limit > MAX_DIRECTORY_ENTRIES then
+            set vdnb_limit to MAX_DIRECTORY_ENTRIES
+        end
         set vdnb_names to []
         try
             set vdnb_names to path.list(parent)
@@ -1374,12 +1397,13 @@ module VectorCanvas
     end
 
     to split_ws(f6_value)
-        set f6_normalized to text.replace(to_text(f6_value), "\t", " ")
+        set f6_raw to to_text(f6_value)
+        if length(f6_raw) > MAX_LINE_CHARS then
+            set f6_raw to text.slice(f6_raw, 0, MAX_LINE_CHARS)
+        end
+        set f6_normalized to text.replace(f6_raw, "\t", " ")
         set f6_normalized to text.replace(f6_normalized, "\r", " ")
         set f6_normalized to text.replace(f6_normalized, "\n", " ")
-        if length(f6_normalized) > MAX_LINE_CHARS then
-            set f6_normalized to text.slice(f6_normalized, 0, MAX_LINE_CHARS)
-        end
         set f6_parts to text.split(f6_normalized, " ")
         set f6_out to []
         for each f6_part in f6_parts
@@ -1952,16 +1976,25 @@ module VectorCanvas
         if not is_record(f32_doc) then
             give back f32_out
         end
-        if not is_list(f32_doc.edges) then
-            give back f32_out
-        end
+        // Normalize through the same caps as every other public boundary so a
+        // programmatic caller cannot hand in an unbounded raw document.
+        set f32_doc to vc_as_document(f32_doc)
+        set f32_seen to collections.defaultdict(no)
         for each f32_edge in f32_doc.edges
             if is_record(f32_edge) and is_text(f32_edge.source) and is_text(f32_edge.target) then
-                if f32_edge.source is f32_id and not (f32_edge.target is in f32_out) then
-                    set f32_out to push(f32_out, f32_edge.target)
+                if f32_edge.source is f32_id then
+                    set f32_slot to collections.get(f32_seen, f32_edge.target)
+                    if f32_slot.value is no then
+                        set f32_seen to collections.put(f32_slot.dict, f32_edge.target, yes)
+                        set f32_out to push(f32_out, f32_edge.target)
+                    end
                 end
-                if f32_edge.target is f32_id and not (f32_edge.source is in f32_out) then
-                    set f32_out to push(f32_out, f32_edge.source)
+                if f32_edge.target is f32_id then
+                    set f32_slot to collections.get(f32_seen, f32_edge.source)
+                    if f32_slot.value is no then
+                        set f32_seen to collections.put(f32_slot.dict, f32_edge.source, yes)
+                        set f32_out to push(f32_out, f32_edge.source)
+                    end
                 end
             end
         end
@@ -3658,11 +3691,11 @@ module VectorCanvas
         set vd_issues to []
         set vd_raw_nodes to []
         if is_list(doc.nodes) then
-            set vd_raw_nodes to doc.nodes
+            set vd_raw_nodes to take(doc.nodes, MAX_NODES)
         end
         set vd_raw_edges to []
         if is_list(doc.edges) then
-            set vd_raw_edges to doc.edges
+            set vd_raw_edges to take(doc.edges, MAX_EDGES)
         end
         // Geometry issues are reported against raw values before
         // normalization clamps them.
@@ -4164,8 +4197,77 @@ module VectorCanvas
         give back no
     end
 
+    // Only canonical /proc/self/fd/<number> spellings are descriptors. Any
+    // other caller-supplied path is rejected instead of being trusted as an
+    // open descriptor reference.
+    to vc_is_proc_fd_path(fd_path)
+        if not is_text(fd_path) then
+            give back no
+        end
+        if starts_with(fd_path, "/proc/self/fd/") is no then
+            give back no
+        end
+        set vpf_leaf to text.slice(fd_path, 14, length(fd_path) - 14)
+        if vpf_leaf is "" then
+            give back no
+        end
+        if length(vpf_leaf) > 10 then
+            give back no
+        end
+        if is_integer_text(vpf_leaf) is no then
+            give back no
+        end
+        set vpf_num to to_int_or(vpf_leaf, -1)
+        if vpf_num < 0 then
+            give back no
+        end
+        if to_text(vpf_num) is not vpf_leaf then
+            give back no
+        end
+        give back yes
+    end
+
+    // A verified anchored child path has exactly the canonical shape
+    // /proc/self/fd/<number>/<single-leaf>. Internal pinned operations append
+    // one validated leaf to an anchor descriptor; anything else under /proc,
+    // /dev, or /sys is not a caller-trusted input.
+    to vc_is_proc_fd_child_path(value)
+        if not is_text(value) then
+            give back no
+        end
+        if starts_with(value, "/proc/self/fd/") is no then
+            give back no
+        end
+        set vpfcp_rest to text.slice(value, 14, length(value) - 14)
+        set vpfcp_parts to text.split(vpfcp_rest, "/")
+        if length(vpfcp_parts) is not 2 then
+            give back no
+        end
+        if vc_is_proc_fd_path("/proc/self/fd/" + vpfcp_parts[0]) is no then
+            give back no
+        end
+        if vpfcp_parts[1] is "" or vpfcp_parts[1] is "." or vpfcp_parts[1] is ".." then
+            give back no
+        end
+        give back yes
+    end
+
+    to vc_path_is_forbidden_input(value)
+        if not is_text(value) or value is "" then
+            give back no
+        end
+        set vpfi_norm to to_text(path.normalize(value))
+        if vc_path_is_virtual_prefix(vpfi_norm) is no then
+            give back no
+        end
+        if starts_with(vpfi_norm, "/proc/self/fd/") is yes and vc_is_proc_fd_child_path(vpfi_norm) is yes then
+            give back no
+        end
+        give back yes
+    end
+
     to vc_fd_link(fd_path)
-        if not is_text(fd_path) or fd_path is "" then
+        if vc_is_proc_fd_path(fd_path) is no then
             give back ""
         end
         try
@@ -4196,6 +4298,9 @@ module VectorCanvas
     end
 
     to vc_fd_identity_info(fd_path)
+        if vc_is_proc_fd_path(fd_path) is no then
+            give back ""
+        end
         set vfi_num to vc_leaf_name(fd_path)
         if vfi_num is "" or is_integer_text(vfi_num) is no then
             give back ""
@@ -4229,7 +4334,7 @@ module VectorCanvas
         if not is_text(fd_path) or not is_text(expected_real) or expected_real is "" then
             give back nothing
         end
-        if not starts_with(fd_path, "/proc/self/fd/") then
+        if vc_is_proc_fd_path(fd_path) is no then
             give back nothing
         end
         if vc_fd_link(fd_path) is not expected_real then
@@ -4259,15 +4364,24 @@ module VectorCanvas
         give back pfs_stat
     end
 
-    // Identify the exact descriptor belonging to the newly opened handle.
-    // Selecting by enumeration alone can pick an unrelated pre-existing
-    // descriptor for the same directory/file; instead close the handle, note
-    // which descriptor disappeared, then reopen and verify the same fd number
-    // and inode/mount identity are restored.
+    // Open the exact descriptor belonging to the newly opened handle. Never
+    // trust descriptor-number disappearance across close/reopen: snapshot the
+    // matching descriptors before opening, identify the single newly added
+    // descriptor while the returned handle is still open, and verify its
+    // identity against the expected canonical file. Concurrent same-inode
+    // opens make the delta ambiguous, so fail closed and close our handle.
     to vc_pin_exact_fd(open_path, expected_real, want_dir)
         if not is_text(open_path) or open_path is "" or not is_text(expected_real) or expected_real is "" then
             give back {ok: no, fd_path: "", handle: nothing}
         end
+        // Never treat a caller-supplied direct /proc/self/fd/N spelling (or
+        // any other virtual-filesystem spelling) as a path to open; anchored
+        // child paths /proc/self/fd/N/leaf remain valid only after their
+        // pinned parent and opened inode are verified.
+        if vc_path_is_forbidden_input(open_path) is yes then
+            give back {ok: no, fd_path: "", handle: nothing}
+        end
+        set pef_before_paths to vc_fd_candidates(expected_real)
         set pef_handle to nothing
         try
             set pef_handle to files.open_lines(open_path)
@@ -4277,76 +4391,58 @@ module VectorCanvas
         if pef_handle is nothing then
             give back {ok: no, fd_path: "", handle: nothing}
         end
-        set pef_before_paths to vc_fd_candidates(expected_real)
-        set pef_before to []
-        for each pef_cand in pef_before_paths
-            set pef_info to vc_fd_identity_info(pef_cand)
-            if pef_info is not "" then
-                set pef_before to push(pef_before, {path: pef_cand, info: pef_info})
+        set pef_after_paths to vc_fd_candidates(expected_real)
+        set pef_new to []
+        for each pef_cand in pef_after_paths
+            if vc_text_list_has(pef_before_paths, pef_cand) is no then
+                set pef_new to push(pef_new, pef_cand)
             end
         end
-        if length(pef_before) is 0 then
+        if length(pef_new) is not 1 then
             vc_close_handle_quiet(pef_handle)
             give back {ok: no, fd_path: "", handle: nothing}
         end
-        vc_close_handle_quiet(pef_handle)
-        set pef_after_paths to vc_fd_candidates(expected_real)
-        set pef_vanished to []
-        for each pef_entry in pef_before
-            if vc_text_list_has(pef_after_paths, pef_entry.path) is no then
-                set pef_vanished to push(pef_vanished, pef_entry)
-            end
-        end
-        if length(pef_vanished) is not 1 then
+        set pef_exact_path to pef_new[0]
+        set pef_exact_info to vc_fd_identity_info(pef_exact_path)
+        if pef_exact_info is "" then
+            vc_close_handle_quiet(pef_handle)
             give back {ok: no, fd_path: "", handle: nothing}
         end
-        set pef_exact_path to pef_vanished[0].path
-        set pef_exact_info to pef_vanished[0].info
-        set pef_reopened to nothing
-        try
-            set pef_reopened to files.open_lines(open_path)
-        catch pef_reopen_error
-            give back {ok: no, fd_path: "", handle: nothing}
-        end
-        if pef_reopened is nothing then
-            give back {ok: no, fd_path: "", handle: nothing}
-        end
-        set pef_reopened_paths to vc_fd_candidates(expected_real)
-        if vc_text_list_has(pef_reopened_paths, pef_exact_path) is no then
-            vc_close_handle_quiet(pef_reopened)
-            give back {ok: no, fd_path: "", handle: nothing}
-        end
-        if vc_fd_identity_info(pef_exact_path) is not pef_exact_info then
-            vc_close_handle_quiet(pef_reopened)
+        if vc_fd_link(pef_exact_path) is not expected_real then
+            vc_close_handle_quiet(pef_handle)
             give back {ok: no, fd_path: "", handle: nothing}
         end
         if want_dir is yes then
             set pef_stat to vc_path_lstat_safe(pef_exact_path + "/")
             if pef_stat is nothing then
-                vc_close_handle_quiet(pef_reopened)
+                vc_close_handle_quiet(pef_handle)
                 give back {ok: no, fd_path: "", handle: nothing}
             end
             if pef_stat.kind is not "directory" then
-                vc_close_handle_quiet(pef_reopened)
+                vc_close_handle_quiet(pef_handle)
                 give back {ok: no, fd_path: "", handle: nothing}
             end
         else
             set pef_stat to vc_pinned_fd_stat(pef_exact_path, expected_real)
             if vc_stat_is_regular(pef_stat) is no then
-                vc_close_handle_quiet(pef_reopened)
+                vc_close_handle_quiet(pef_handle)
                 give back {ok: no, fd_path: "", handle: nothing}
             end
         end
         try
             if path.same_file(pef_exact_path, expected_real) is no then
-                vc_close_handle_quiet(pef_reopened)
+                vc_close_handle_quiet(pef_handle)
                 give back {ok: no, fd_path: "", handle: nothing}
             end
         catch pef_same_error
-            vc_close_handle_quiet(pef_reopened)
+            vc_close_handle_quiet(pef_handle)
             give back {ok: no, fd_path: "", handle: nothing}
         end
-        give back {ok: yes, fd_path: pef_exact_path, identity: pef_exact_info, handle: pef_reopened}
+        if vc_fd_identity_info(pef_exact_path) is not pef_exact_info then
+            vc_close_handle_quiet(pef_handle)
+            give back {ok: no, fd_path: "", handle: nothing}
+        end
+        give back {ok: yes, fd_path: pef_exact_path, identity: pef_exact_info, handle: pef_handle}
     end
 
     // Capture the device/mount + inode identity of a path by pinning an exact
@@ -4385,32 +4481,31 @@ module VectorCanvas
         if not is_text(dir_path) or dir_path is "" then
             give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
+        // Never trust caller-supplied /proc/self/fd spellings as directories;
+        // every pin starts from a validated filesystem path.
+        if vc_path_is_forbidden_input(dir_path) is yes then
+            give back {ok: no, fd_path: "", dir: "", handle: nothing}
+        end
         // Check the lexical path before canonicalization: resolving both
         // sides makes an ancestor symlink compare equal to its target.
-        if not starts_with(dir_path, "/proc/self/fd/") and vc_path_has_unsafe_ancestor(dir_path) is yes then
+        if vc_path_has_unsafe_ancestor(dir_path) is yes then
             give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
         set pdf_real to vc_realpath_safe(dir_path)
         if pdf_real is "" then
             give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
-        // A /proc/self/fd/N spelling is a magic symlink to a pinned directory,
-        // so its canonical target is verified instead of its literal spelling.
         // Relative paths are allowed when they resolve to their own canonical
         // path without traversing a symlink.
-        if pdf_real is not dir_path and not starts_with(dir_path, "/proc/self/fd/") then
-            if vc_same_path(dir_path, pdf_real) is no then
-                give back {ok: no, fd_path: "", dir: "", handle: nothing}
-            end
+        if vc_same_path(dir_path, pdf_real) is no then
+            give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
-        if not starts_with(dir_path, "/proc/self/fd/") then
-            set pdf_self_stat to vc_path_lstat_safe(dir_path)
-            if pdf_self_stat is nothing then
-                give back {ok: no, fd_path: "", dir: "", handle: nothing}
-            end
-            if pdf_self_stat.is_symlink is yes or pdf_self_stat.kind is not "directory" then
-                give back {ok: no, fd_path: "", dir: "", handle: nothing}
-            end
+        set pdf_self_stat to vc_path_lstat_safe(dir_path)
+        if pdf_self_stat is nothing then
+            give back {ok: no, fd_path: "", dir: "", handle: nothing}
+        end
+        if pdf_self_stat.is_symlink is yes or pdf_self_stat.kind is not "directory" then
+            give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
         set pdf_stat to vc_path_lstat_safe(pdf_real)
         if pdf_stat is nothing then
@@ -4448,6 +4543,67 @@ module VectorCanvas
             give back {ok: no, fd_path: "", dir: "", handle: nothing}
         end
         give back {ok: yes, fd_path: pdf_pin.fd_path, dir: pdf_real, identity: pdf_identity, handle: pdf_pin.handle}
+    end
+
+    // Verify a directory anchor is still valid and points at the same inode
+    // before any anchored enumeration or mutation proceeds.
+    to vc_dir_anchor_valid(anchor)
+        if not is_record(anchor) then
+            give back no
+        end
+        if anchor.ok is not yes then
+            give back no
+        end
+        if not is_text(anchor.fd_path) or vc_is_proc_fd_path(anchor.fd_path) is no then
+            give back no
+        end
+        if not is_text(anchor.dir) or anchor.dir is "" then
+            give back no
+        end
+        if not is_text(anchor.identity) or anchor.identity is "" then
+            give back no
+        end
+        if vc_fd_identity_info(anchor.fd_path) is not anchor.identity then
+            give back no
+        end
+        if vc_fd_link(anchor.fd_path) is not anchor.dir then
+            give back no
+        end
+        set dav_stat to vc_path_lstat_safe(anchor.fd_path + "/")
+        if dav_stat is nothing or vc_stat_is_directory_kind(dav_stat) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to vc_stat_is_directory_kind(stat)
+        if not is_record(stat) then
+            give back no
+        end
+        if stat.is_symlink is yes or stat.kind is "symlink" then
+            give back no
+        end
+        if stat.kind is "directory" then
+            give back yes
+        end
+        give back no
+    end
+
+    // Enumerate a pinned directory through its descriptor and verify the
+    // directory identity again after listing. Callers fail closed if the
+    // anchor disappears or changes while entries are read.
+    to vc_directory_names_anchored(anchor, limit)
+        if vc_dir_anchor_valid(anchor) is no then
+            give back {ok: no, names: [], error: "cannot verify pinned directory"}
+        end
+        set dna_listing to vc_directory_names_bounded(anchor.fd_path, limit)
+        if dna_listing.ok is no then
+            give back dna_listing
+        end
+        if vc_dir_anchor_valid(anchor) is no then
+            give back {ok: no, names: [], error: "pinned directory changed while listing"}
+        end
+        give back dna_listing
     end
 
     // Open a validated regular file and pin its exact descriptor, verifying
@@ -4488,7 +4644,7 @@ module VectorCanvas
     // reader allocates it; CRLF fallback reads while the exact handle remains
     // open and verifies identity both before and after.
     to vc_read_pinned_bounded(fd_path, expected_size, expected_real)
-        if not is_text(fd_path) or fd_path is "" then
+        if vc_is_proc_fd_path(fd_path) is no then
             give back {ok: no, text: "", message: "invalid pinned descriptor"}
         end
         if is_finite_number(expected_size) is no or floor(expected_size) is not expected_size or expected_size < 0 or expected_size > MAX_FILE_BYTES then
@@ -4819,13 +4975,27 @@ module VectorCanvas
         give back {ok: yes, text: vrt_text, message: ""}
     end
 
-    to vc_text_is_blank_diagram(value)
-        set vbd_read to vc_read_text_status(value)
-        if vbd_read.ok is no then
-            give back yes
+    // Distinguish a confirmed small readable file with a blank/corrupt parse
+    // from an existing regular file whose read failed or exceeded the size cap.
+    // `blank` keeps the legacy predicate used by copy/recovery helpers (missing
+    // or non-regular paths count as unusable/blank) while `confirmed` is only
+    // yes for a successful bounded read that parsed as blank.
+    to vc_blank_diagram_status(value)
+        set bds_stat to vc_path_lstat_safe(value)
+        set bds_read to vc_read_text_status(value)
+        if bds_read.ok is no then
+            if vc_stat_is_regular(bds_stat) is yes then
+                give back {blank: no, confirmed: no, readable: no, reason: bds_read.message}
+            end
+            give back {blank: yes, confirmed: no, readable: no, reason: bds_read.message}
         end
-        set vbd_report to parse_report(vbd_read.text)
-        give back vc_report_is_blank(vbd_report)
+        set bds_report to parse_report(bds_read.text)
+        set bds_blank to vc_report_is_blank(bds_report)
+        give back {blank: bds_blank, confirmed: yes, readable: yes, reason: ""}
+    end
+
+    to vc_text_is_blank_diagram(value)
+        give back vc_blank_diagram_status(value).blank
     end
 
     // Read a regular file strictly through a pinned parent descriptor. The
@@ -4833,6 +5003,9 @@ module VectorCanvas
     // opened descriptor must still name the same inode afterward.
     to vc_read_anchored_regular(anchored)
         if not is_text(anchored) or anchored is "" then
+            give back {ok: no, text: "", message: "invalid anchored path"}
+        end
+        if vc_path_is_forbidden_input(anchored) is yes then
             give back {ok: no, text: "", message: "invalid anchored path"}
         end
         set rar_stat to vc_path_lstat_safe(anchored)
@@ -4892,6 +5065,36 @@ module VectorCanvas
             set rar_out to {ok: yes, text: rar_text, message: ""}
         end
         give back rar_out
+    end
+
+    // Verify an anchored/pinned regular file against already bounded text
+    // using the pinned-descriptor bounded reader instead of files.read.
+    to vc_verify_anchored_text(anchored, expected_text)
+        if not is_text(anchored) or anchored is "" or not is_text(expected_text) then
+            give back no
+        end
+        if vc_path_is_forbidden_input(anchored) is yes then
+            give back no
+        end
+        set vat_expected_size to vc_text_byte_length_safe(expected_text)
+        if vat_expected_size < 0 or vat_expected_size > MAX_FILE_BYTES then
+            give back no
+        end
+        set vat_stat to vc_path_lstat_safe(anchored)
+        if vc_stat_is_regular(vat_stat) is no then
+            give back no
+        end
+        if not is_number(vat_stat.size) or vat_stat.size is not vat_expected_size then
+            give back no
+        end
+        set vat_read to vc_read_anchored_regular(anchored)
+        if vat_read.ok is no then
+            give back no
+        end
+        if vat_read.text is not expected_text then
+            give back no
+        end
+        give back yes
     end
 
     to vc_proc_root(root)
@@ -5037,19 +5240,8 @@ module VectorCanvas
             give back {ok: no, path: "", token: ""}
         end
         set rcp_verified to no
-        set rcp_real to vc_realpath_safe(rcp_anchored)
-        if rcp_real is not "" and vc_stat_is_regular(vc_path_lstat_safe(rcp_anchored)) is yes then
-            set rcp_pin to vc_pin_file_fd(rcp_anchored, rcp_real)
-            if rcp_pin.ok is yes then
-                try
-                    if files.read(rcp_pin.fd_path) is rcp_token then
-                        set rcp_verified to yes
-                    end
-                catch rcp_verify_error
-                    set rcp_verified to no
-                end
-                vc_close_handle_quiet(rcp_pin.handle)
-            end
+        if vc_verify_anchored_text(rcp_anchored, rcp_token) is yes then
+            set rcp_verified to yes
         end
         if rcp_verified is no then
             give back {ok: no, path: "", token: ""}
@@ -5083,7 +5275,7 @@ module VectorCanvas
         set rnr_body to ""
         set rnr_read_ok to no
         if is_finite_number(rnr_src_stat.size) and rnr_src_stat.size >= 0 and rnr_src_stat.size <= MAX_FILE_BYTES then
-            set rnr_bounded to vc_read_pinned_file_status(rnr_src_pin.fd_path, rnr_src_real, rnr_src_stat.size)
+            set rnr_bounded to vc_read_pinned_file_status_checked(rnr_src_pin.fd_path, rnr_src_real, rnr_src_stat.size, rnr_src_pin.identity)
             if rnr_bounded.ok is yes then
                 set rnr_body to rnr_bounded.text
                 set rnr_read_ok to yes
@@ -5106,14 +5298,8 @@ module VectorCanvas
             give back no
         end
         set rnr_verified to no
-        if vc_stat_is_regular(vc_path_lstat_safe(destination_anchored)) is yes then
-            try
-                if files.read(destination_anchored) is rnr_body then
-                    set rnr_verified to yes
-                end
-            catch rnr_read_error
-                set rnr_verified to no
-            end
+        if vc_verify_anchored_text(destination_anchored, rnr_body) is yes then
+            set rnr_verified to yes
         end
         if rnr_verified is no then
             vc_close_handle_quiet(rnr_src_pin.handle)
@@ -5164,6 +5350,9 @@ module VectorCanvas
     // absent-name race infeasible without a core renameat2 primitive.
     to vc_remove_anchored_inner_mode(anchored, expected_fd_path, allow_restore)
         if not is_text(anchored) or anchored is "" then
+            give back no
+        end
+        if vc_path_is_forbidden_input(anchored) is yes then
             give back no
         end
         set rmar_stat to vc_path_lstat_safe(anchored)
@@ -5265,9 +5454,12 @@ module VectorCanvas
         if trim(value) is "" then
             give back nothing
         end
-        // Internal pinned-descriptor spellings are allowed; public paths may
-        // not traverse symlinked ancestors.
-        if starts_with(value, "/proc/self/fd/") is no and vc_path_has_unsafe_ancestor(value) is yes then
+        // Public removal never trusts caller-supplied /proc/self/fd paths and
+        // never traverses symlinked ancestors.
+        if vc_path_is_virtual_prefix(to_text(path.normalize(value))) is yes then
+            give back nothing
+        end
+        if vc_path_has_unsafe_ancestor(value) is yes then
             give back nothing
         end
         set vrq_parent to vc_real_parent_safe(value)
@@ -5421,15 +5613,13 @@ module VectorCanvas
             vc_close_handle_quiet(wta_temp_pin_handle)
             give back vc_write_atomic_fail(value, wta_anchor, "", "", "temporary content is too large")
         end
-        set wta_staged to ""
-        try
-            set wta_staged to files.read(wta_temp_fd_path)
-        catch error of Error problem
+        set wta_staged_read to vc_read_pinned_file_status_checked(wta_temp_fd_path, wta_temp_real, wta_temp_stat.size, wta_temp_pin.identity)
+        if wta_staged_read.ok is no then
             vc_write_atomic_cleanup_owned(wta_temp_anchored, wta_temp_fd_path)
             vc_close_handle_quiet(wta_temp_pin_handle)
-            give back vc_write_atomic_fail(value, wta_anchor, "", "", "cannot verify temporary file: " + vc_cli_diagnostic(problem.message))
+            give back vc_write_atomic_fail(value, wta_anchor, "", "", "cannot verify temporary file: " + vc_cli_diagnostic(wta_staged_read.message))
         end
-        if wta_staged is not wta_body then
+        if wta_staged_read.text is not wta_body then
             vc_write_atomic_cleanup_owned(wta_temp_anchored, wta_temp_fd_path)
             vc_close_handle_quiet(wta_temp_pin_handle)
             give back vc_write_atomic_fail(value, wta_anchor, "", "", "staged content verification failed")
@@ -5480,14 +5670,7 @@ module VectorCanvas
             vc_close_handle_quiet(wta_anchor.handle)
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": destination is not a regular file after rename"}
         end
-        set wta_final_text to ""
-        try
-            set wta_final_text to files.read(wta_dest_anchored)
-        catch error of Error problem
-            vc_close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": cannot verify written file: " + vc_cli_diagnostic(problem.message)}
-        end
-        if wta_final_text is not wta_body then
+        if vc_verify_anchored_text(wta_dest_anchored, wta_body) is no then
             vc_close_handle_quiet(wta_anchor.handle)
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": written file verification failed"}
         end
@@ -5577,15 +5760,7 @@ module VectorCanvas
             vc_close_handle_quiet(wte_anchor.handle)
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": created path is not a regular file", conflict: no}
         end
-        set wte_read to ""
-        try
-            set wte_read to files.read(wte_anchored)
-        catch error of Error problem
-            vc_remove_anchored_regular(wte_anchored)
-            vc_close_handle_quiet(wte_anchor.handle)
-            give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": cannot verify created file: " + vc_cli_diagnostic(problem.message), conflict: no}
-        end
-        if wte_read is not wte_body then
+        if vc_verify_anchored_text(wte_anchored, wte_body) is no then
             vc_remove_anchored_regular(wte_anchored)
             vc_close_handle_quiet(wte_anchor.handle)
             give back {ok: no, error: "cannot write " + vc_cli_diagnostic(value) + ": created file verification failed", conflict: no}
@@ -5597,6 +5772,106 @@ module VectorCanvas
         end
         vc_close_handle_quiet(wte_anchor.handle)
         give back {ok: yes, error: "", conflict: no}
+    end
+
+    // Pin and read a regular file exactly once through its parent directory
+    // descriptor and a pinned file descriptor. Callers that mutate the file
+    // keep the returned descriptors open so validation and mutation act on the
+    // same inode rather than reopening a mutable path spelling.
+    to vc_pin_regular_source(value)
+        if vc_is_blank_text(value) then
+            give back {ok: no, kind: "missing", error: "No such file: " + vc_cli_diagnostic(value), anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_display to vc_cli_diagnostic(value)
+        if files.exists(value) is no and vc_path_lstat_safe(value) is nothing then
+            give back {ok: no, kind: "missing", error: "No such file: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        if vc_path_has_unsafe_ancestor(value) is yes then
+            give back {ok: no, kind: "io", error: "refusing to read through a symlinked ancestor: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_stat to vc_path_lstat_safe(value)
+        if prs_stat is nothing then
+            give back {ok: no, kind: "missing", error: "No such file: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        if prs_stat.is_symlink is yes or prs_stat.kind is "symlink" then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: refusing to read symbolic link: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        if vc_stat_is_directory_kind(prs_stat) is yes then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: path is a directory", anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        if vc_stat_is_regular(prs_stat) is no then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: path is not a regular file", anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_real to vc_realpath_safe(value)
+        set prs_parent to vc_real_parent_safe(value)
+        set prs_leaf to vc_leaf_name(value)
+        if prs_real is "" or prs_parent is "" or prs_leaf is "" then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: cannot resolve path safely: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        if vc_real_parent_safe(prs_real) is not prs_parent then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: path left its parent directory: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_anchor to vc_pin_dir_fd(prs_parent)
+        if prs_anchor.ok is no then
+            give back {ok: no, kind: "io", error: "Cannot read diagram: cannot pin parent directory: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_anchored to prs_anchor.fd_path + "/" + prs_leaf
+        set prs_anchored_stat to vc_path_lstat_safe(prs_anchored)
+        if vc_stat_is_regular(prs_anchored_stat) is no then
+            vc_close_handle_quiet(prs_anchor.handle)
+            give back {ok: no, kind: "io", error: "Cannot read diagram: path is no longer a regular file: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_anchored_real to vc_realpath_safe(prs_anchored)
+        if prs_anchored_real is not prs_real or vc_real_parent_safe(prs_anchored_real) is not prs_parent then
+            vc_close_handle_quiet(prs_anchor.handle)
+            give back {ok: no, kind: "io", error: "Cannot read diagram: path changed during validation: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_identity to vc_path_identity(prs_anchored, no)
+        if prs_identity is "" then
+            vc_close_handle_quiet(prs_anchor.handle)
+            give back {ok: no, kind: "io", error: "Cannot read diagram: cannot verify file identity: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_pinned to vc_pin_file_fd_checked(prs_anchored, prs_real, prs_identity)
+        if prs_pinned.ok is no then
+            vc_close_handle_quiet(prs_anchor.handle)
+            give back {ok: no, kind: "io", error: "Cannot read diagram: cannot pin file descriptor: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        set prs_size to prs_anchored_stat.size
+        set prs_read_ok to no
+        set prs_text to ""
+        set prs_read_error to ""
+        if not is_number(prs_size) or prs_size < 0 then
+            set prs_read_error to "file size is unavailable"
+        else if prs_size > MAX_FILE_BYTES then
+            set prs_read_error to "file exceeds " + to_text(MAX_FILE_BYTES) + " bytes"
+        else
+            set prs_read to vc_read_pinned_file_status_checked(prs_pinned.fd_path, prs_real, prs_size, prs_identity)
+            if prs_read.ok is yes then
+                set prs_text to prs_read.text
+                set prs_read_ok to yes
+            else
+                set prs_read_error to prs_read.message
+            end
+        end
+        if vc_dir_anchor_valid(prs_anchor) is no then
+            vc_close_handle_quiet(prs_pinned.handle)
+            vc_close_handle_quiet(prs_anchor.handle)
+            give back {ok: no, kind: "io", error: "Cannot read diagram: pinned directory changed while reading: " + prs_display, anchor: nothing, pinned: nothing, anchored: "", real: "", parent_real: "", leaf: "", identity: "", size: 0, read_ok: no, text: "", read_error: ""}
+        end
+        give back {ok: yes, kind: "", error: "", anchor: prs_anchor, pinned: prs_pinned, anchored: prs_anchored, real: prs_real, parent_real: prs_parent, leaf: prs_leaf, identity: prs_identity, size: prs_size, read_ok: prs_read_ok, text: prs_text, read_error: prs_read_error}
+    end
+
+    to vc_close_source_pin(source)
+        if not is_record(source) then
+            give back nothing
+        end
+        if source.pinned is not nothing then
+            vc_close_handle_quiet(source.pinned.handle)
+        end
+        if source.anchor is not nothing then
+            vc_close_handle_quiet(source.anchor.handle)
+        end
+        give back nothing
     end
 
     to load_document(f48_path)
@@ -5679,18 +5954,26 @@ module VectorCanvas
         if vc_same_path(source, destination) is yes then
             give back {ok: no, error: "source and destination are the same path", warnings: []}
         end
-        if vc_text_is_blank_diagram(source) is yes then
+        // Validate and copy from one pinned read buffer so the source cannot
+        // be swapped between validation and the copy operation.
+        set cpy_source to vc_pin_regular_source(source)
+        if cpy_source.ok is no or cpy_source.read_ok is no then
+            vc_close_source_pin(cpy_source)
             give back {ok: no, error: "cannot copy diagram: source file is not a valid diagram", warnings: []}
         end
-        set cpy_loaded to load_document(source)
-        if cpy_loaded.ok is no then
-            give back {ok: no, error: cpy_loaded.error, warnings: cpy_loaded.warnings}
+        set cpy_report to parse_report(cpy_source.text)
+        if vc_report_is_blank(cpy_report) is yes then
+            vc_close_source_pin(cpy_source)
+            give back {ok: no, error: "cannot copy diagram: source file is not a valid diagram", warnings: []}
         end
-        set cpy_saved to save_document(destination, cpy_loaded.doc)
+        set cpy_doc to cpy_report.doc
+        set cpy_warnings to cpy_report.warnings
+        vc_close_source_pin(cpy_source)
+        set cpy_saved to save_document(destination, cpy_doc)
         if cpy_saved.ok is no then
-            give back {ok: no, error: cpy_saved.error, warnings: cpy_loaded.warnings}
+            give back {ok: no, error: cpy_saved.error, warnings: cpy_warnings}
         end
-        give back {ok: yes, error: "", warnings: cpy_loaded.warnings}
+        give back {ok: yes, error: "", warnings: cpy_warnings}
     end
 
     to snapshot_stamp()
@@ -5699,7 +5982,11 @@ module VectorCanvas
     end
 
     to snapshot_prefix(value)
-        give back path.filename(to_text(value)) + SNAPSHOT_SUFFIX
+        set sp_prefix_leaf to vc_leaf_name(value)
+        if sp_prefix_leaf is "" then
+            give back ""
+        end
+        give back sp_prefix_leaf + SNAPSHOT_SUFFIX
     end
 
     to vc_join_child(parent, name)
@@ -5726,55 +6013,116 @@ module VectorCanvas
         give back spn_parent
     end
 
-    to list_snapshots(value)
-        set lsn_base to snapshot_prefix(value)
-        set lsn_parent to snapshot_parent(value)
-        set lsn_out to []
-        set lsn_listing to vc_directory_names_bounded(lsn_parent, MAX_DIRECTORY_ENTRIES)
-        if lsn_listing.ok is no then
-            give back []
+    // Snapshot suffix validation without exact-count regex quantifiers, which
+    // the core regex engine does not support. Accept only unsigned decimal
+    // seconds(1..15) - nanos(1..12) optionally followed by attempt(1..9).
+    to vc_snapshot_rest_valid(value)
+        if not is_text(value) or value is "" then
+            give back no
         end
-        set lsn_names to lsn_listing.names
-        set lsn_entries to []
-        for each lsn_name in lsn_names
-            if starts_with(lsn_name, lsn_base) then
-                set lsn_rest to text.slice(lsn_name, length(lsn_base), length(lsn_name) - length(lsn_base))
-                if regex.is_match(lsn_rest, "^[0-9]{1,15}-[0-9]{1,12}(-[0-9]{1,9})?$") then
-                    set lsn_parts to text.split(lsn_rest, "-")
-                    set lsn_seconds to to_int_or(lsn_parts[0], 0)
-                    set lsn_nanos to to_int_or(lsn_parts[1], 0)
-                    set lsn_attempt to 0
-                    if length(lsn_parts) > 2 then
-                        set lsn_attempt to to_int_or(lsn_parts[2], 0)
+        set vsrv_parts to text.split(value, "-")
+        if length(vsrv_parts) is not 2 and length(vsrv_parts) is not 3 then
+            give back no
+        end
+        for each vsrv_part in vsrv_parts
+            if vsrv_part is "" or regex.is_match(vsrv_part, "^[0-9]+$") is no then
+                give back no
+            end
+        end
+        if length(vsrv_parts[0]) > 15 then
+            give back no
+        end
+        if length(vsrv_parts[1]) > 12 then
+            give back no
+        end
+        if length(vsrv_parts) > 2 then
+            if length(vsrv_parts[2]) > 9 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to vc_snapshot_entries_anchored(anchor, prefix, parent)
+        if vc_is_blank_text(prefix) or not is_text(parent) then
+            give back {ok: no, entries: [], error: "invalid snapshot selector"}
+        end
+        set sea_listing to vc_directory_names_anchored(anchor, MAX_DIRECTORY_ENTRIES)
+        if sea_listing.ok is no then
+            give back {ok: no, entries: [], error: sea_listing.error}
+        end
+        set sea_names to sea_listing.names
+        set sea_entries to []
+        for each sea_name in sea_names
+            if is_text(sea_name) and starts_with(sea_name, prefix) then
+                set sea_rest to text.slice(sea_name, length(prefix), length(sea_name) - length(prefix))
+                if vc_snapshot_rest_valid(sea_rest) is yes then
+                    set sea_parts to text.split(sea_rest, "-")
+                    set sea_seconds to to_int_or(sea_parts[0], 0)
+                    set sea_nanos to to_int_or(sea_parts[1], 0)
+                    set sea_attempt to 0
+                    if length(sea_parts) > 2 then
+                        set sea_attempt to to_int_or(sea_parts[2], 0)
                     end
-                    set lsn_entry_path to vc_join_child(lsn_parent, lsn_name)
-                    if vc_stat_is_regular(vc_path_lstat_safe(lsn_entry_path)) is yes then
-                        set lsn_sort_key to pad_left_text(lsn_seconds, 15, "0") + "-" + pad_left_text(lsn_nanos, 12, "0") + "-" + pad_left_text(lsn_attempt, 9, "0")
-                        set lsn_entry to {
-                            path: lsn_entry_path,
-                            rest: lsn_rest,
-                            seconds: lsn_seconds,
-                            nanos: lsn_nanos,
-                            attempt: lsn_attempt,
-                            sort_key: lsn_sort_key
-                        }
-                        set lsn_entries to push(lsn_entries, lsn_entry)
-                        // Keep only the newest bounded window while scanning so a
-                        // directory full of crafted names cannot grow memory or
-                        // sort work without bound.
-                        if length(lsn_entries) >= MAX_SNAPSHOT_SCAN * 2 then
-                            set lsn_entries to sort(lsn_entries, "sort_key")
-                            set lsn_entries to skip(lsn_entries, length(lsn_entries) - MAX_SNAPSHOT_SCAN)
+                    set sea_anchored_path to anchor.fd_path + "/" + sea_name
+                    if vc_stat_is_regular(vc_path_lstat_safe(sea_anchored_path)) is yes then
+                        set sea_identity to vc_path_identity(sea_anchored_path, no)
+                        if sea_identity is not "" then
+                            set sea_sort_key to pad_left_text(sea_seconds, 15, "0") + "-" + pad_left_text(sea_nanos, 12, "0") + "-" + pad_left_text(sea_attempt, 9, "0")
+                            set sea_entry to {
+                                path: vc_join_child(parent, sea_name),
+                                leaf: sea_name,
+                                anchored: sea_anchored_path,
+                                identity: sea_identity,
+                                rest: sea_rest,
+                                seconds: sea_seconds,
+                                nanos: sea_nanos,
+                                attempt: sea_attempt,
+                                sort_key: sea_sort_key
+                            }
+                            set sea_entries to push(sea_entries, sea_entry)
+                            // Keep only the newest bounded window while scanning so a
+                            // directory full of crafted names cannot grow memory or
+                            // sort work without bound.
+                            if length(sea_entries) >= MAX_SNAPSHOT_SCAN * 2 then
+                                set sea_entries to sort(sea_entries, "sort_key")
+                                set sea_entries to skip(sea_entries, length(sea_entries) - MAX_SNAPSHOT_SCAN)
+                            end
                         end
                     end
                 end
             end
         end
-        set lsn_sorted to sort(lsn_entries, "sort_key")
-        if length(lsn_sorted) > MAX_SNAPSHOT_SCAN then
-            set lsn_sorted to skip(lsn_sorted, length(lsn_sorted) - MAX_SNAPSHOT_SCAN)
+        set sea_sorted to sort(sea_entries, "sort_key")
+        if length(sea_sorted) > MAX_SNAPSHOT_SCAN then
+            set sea_sorted to skip(sea_sorted, length(sea_sorted) - MAX_SNAPSHOT_SCAN)
         end
-        for each lsn_entry in lsn_sorted
+        if vc_dir_anchor_valid(anchor) is no then
+            give back {ok: no, entries: [], error: "pinned directory changed while scanning"}
+        end
+        give back {ok: yes, entries: sea_sorted, error: ""}
+    end
+
+    to list_snapshots(value)
+        if vc_is_blank_text(value) then
+            give back []
+        end
+        set lsn_base to snapshot_prefix(value)
+        if lsn_base is "" then
+            give back []
+        end
+        set lsn_parent to snapshot_parent(value)
+        set lsn_anchor to vc_pin_dir_fd(lsn_parent)
+        if lsn_anchor.ok is no then
+            give back []
+        end
+        set lsn_result to vc_snapshot_entries_anchored(lsn_anchor, lsn_base, lsn_parent)
+        vc_close_handle_quiet(lsn_anchor.handle)
+        if lsn_result.ok is no then
+            give back []
+        end
+        set lsn_out to []
+        for each lsn_entry in lsn_result.entries
             set lsn_out to push(lsn_out, lsn_entry.path)
         end
         give back lsn_out
@@ -5866,7 +6214,6 @@ module VectorCanvas
     end
 
     to prune_snapshots(value, keep)
-        set prn_names_public to list_snapshots(value)
         set prn_keep_public to to_int_or(keep, DEFAULT_SNAPSHOT_COUNT)
         if prn_keep_public < 1 then
             set prn_keep_public to 1
@@ -5874,21 +6221,36 @@ module VectorCanvas
         if prn_keep_public > MAX_SNAPSHOT_COUNT then
             set prn_keep_public to MAX_SNAPSHOT_COUNT
         end
+        if vc_is_blank_text(value) then
+            give back {removed: 0, skipped: 0}
+        end
+        set prn_prefix_public to snapshot_prefix(value)
+        if prn_prefix_public is "" then
+            give back {removed: 0, skipped: 0}
+        end
+        set prn_parent_public to snapshot_parent(value)
+        // Pin and enumerate the directory before touching any entry so every
+        // deletion stays relative to the same pinned directory inode.
+        set prn_anchor_public to vc_pin_dir_fd(prn_parent_public)
+        if prn_anchor_public.ok is no then
+            give back {removed: 0, skipped: 0}
+        end
+        set prn_entries_public to vc_snapshot_entries_anchored(prn_anchor_public, prn_prefix_public, prn_parent_public)
+        if prn_entries_public.ok is no then
+            vc_close_handle_quiet(prn_anchor_public.handle)
+            give back {removed: 0, skipped: 0}
+        end
+        set prn_names_public to prn_entries_public.entries
         set prn_remove_public to length(prn_names_public) - prn_keep_public
         set prn_removed_public to 0
         set prn_skipped_public to 0
         if prn_remove_public > 0 then
-            set prn_parent_public to snapshot_parent(value)
-            set prn_anchor_public to vc_pin_dir_fd(prn_parent_public)
-            if prn_anchor_public.ok is no then
-                give back {removed: 0, skipped: prn_remove_public}
-            end
             set prn_i_public to 0
             while prn_i_public < prn_remove_public
-                set prn_target_public to prn_names_public[prn_i_public]
-                set prn_leaf_public to vc_leaf_name(prn_target_public)
+                set prn_entry_public to prn_names_public[prn_i_public]
+                set prn_leaf_public to prn_entry_public.leaf
                 set prn_anchored_public to prn_anchor_public.fd_path + "/" + prn_leaf_public
-                if prn_leaf_public is not "" and vc_stat_is_regular(vc_path_lstat_safe(prn_anchored_public)) is yes then
+                if prn_leaf_public is not "" and vc_dir_anchor_valid(prn_anchor_public) is yes and vc_stat_is_regular(vc_path_lstat_safe(prn_anchored_public)) is yes then
                     if vc_remove_anchored_regular(prn_anchored_public) is yes then
                         set prn_removed_public to prn_removed_public + 1
                     else
@@ -5899,8 +6261,8 @@ module VectorCanvas
                 end
                 set prn_i_public to prn_i_public + 1
             end
-            vc_close_handle_quiet(prn_anchor_public.handle)
         end
+        vc_close_handle_quiet(prn_anchor_public.handle)
         give back {removed: prn_removed_public, skipped: prn_skipped_public}
     end
 
@@ -5949,37 +6311,122 @@ module VectorCanvas
     end
 
     to snapshot_basename(value)
-        give back path.filename(to_text(value))
+        give back vc_leaf_name(value)
     end
 
     // Resolve a user-supplied snapshot selector to one of the snapshot files
     // that belong to this diagram. Accepts an exact path, a basename, an
     // integer index (oldest first), or the words "latest"/"newest"/"oldest".
+    to vc_select_snapshot_entry(entries, requested)
+        if not is_list(entries) or length(entries) is 0 then
+            give back nothing
+        end
+        set sse_want to trim(to_text(requested))
+        set sse_lower to lowercase(sse_want)
+        if sse_lower is "latest" or sse_lower is "newest" then
+            give back entries[length(entries) - 1]
+        end
+        if sse_lower is "oldest" then
+            give back entries[0]
+        end
+        for each sse_entry in entries
+            if sse_entry.path is sse_want or snapshot_basename(sse_entry.path) is sse_want or vc_same_path(sse_entry.path, sse_want) is yes then
+                give back sse_entry
+            end
+        end
+        if is_integer_text(sse_want) is yes then
+            set sse_index to to_int_or(sse_want, 0)
+            if sse_index >= 0 and sse_index < length(entries) then
+                give back entries[sse_index]
+            end
+        end
+        give back nothing
+    end
+
+    to vc_resolve_snapshot_pinned(value, requested)
+        if vc_is_blank_text(value) then
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_base to snapshot_prefix(value)
+        if rsp_base is "" then
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_parent to snapshot_parent(value)
+        set rsp_anchor to vc_pin_dir_fd(rsp_parent)
+        if rsp_anchor.ok is no then
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_entries to vc_snapshot_entries_anchored(rsp_anchor, rsp_base, rsp_parent)
+        if rsp_entries.ok is no then
+            vc_close_handle_quiet(rsp_anchor.handle)
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        set rsp_entry to vc_select_snapshot_entry(rsp_entries.entries, requested)
+        if rsp_entry is nothing then
+            vc_close_handle_quiet(rsp_anchor.handle)
+            give back {ok: no, entry: nothing, path: "", anchor: nothing}
+        end
+        give back {ok: yes, entry: rsp_entry, path: rsp_entry.path, anchor: rsp_anchor}
+    end
+
     to resolve_snapshot(value, requested)
-        set rs_names to list_snapshots(value)
-        if length(rs_names) is 0 then
+        set rs_pin to vc_resolve_snapshot_pinned(value, requested)
+        if rs_pin.ok is no then
             give back ""
         end
-        set rs_want to trim(to_text(requested))
-        set rs_lower to lowercase(rs_want)
-        if rs_lower is "latest" or rs_lower is "newest" then
-            give back rs_names[length(rs_names) - 1]
+        set rs_path to rs_pin.path
+        vc_close_handle_quiet(rs_pin.anchor.handle)
+        give back rs_path
+    end
+
+    to vc_read_snapshot_entry(anchor, entry)
+        if vc_dir_anchor_valid(anchor) is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: pinned snapshot directory changed", warnings: []}
         end
-        if rs_lower is "oldest" then
-            give back rs_names[0]
+        if not is_record(entry) or not is_text(entry.leaf) or entry.leaf is "" or not is_text(entry.identity) or entry.identity is "" then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: invalid snapshot entry", warnings: []}
         end
-        for each rs_name in rs_names
-            if rs_name is rs_want or snapshot_basename(rs_name) is rs_want or vc_same_path(rs_name, rs_want) is yes then
-                give back rs_name
+        set vse_anchored to anchor.fd_path + "/" + entry.leaf
+        set vse_stat to vc_path_lstat_safe(vse_anchored)
+        if vc_stat_is_regular(vse_stat) is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: snapshot is no longer a regular file", warnings: []}
+        end
+        if not is_number(vse_stat.size) or vse_stat.size < 0 or vse_stat.size > MAX_FILE_BYTES then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: snapshot size is unavailable or too large", warnings: []}
+        end
+        set vse_real to vc_realpath_safe(vse_anchored)
+        if vse_real is "" or vc_real_parent_safe(vse_real) is not anchor.dir then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: snapshot left its pinned directory", warnings: []}
+        end
+        set vse_pin to vc_pin_file_fd_checked(vse_anchored, vse_real, entry.identity)
+        if vse_pin.ok is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: snapshot changed before restore", warnings: []}
+        end
+        set vse_read to vc_read_pinned_file_status_checked(vse_pin.fd_path, vse_real, vse_stat.size, entry.identity)
+        set vse_same to no
+        if vse_read.ok is yes then
+            if vc_dir_anchor_valid(anchor) is yes and vc_fd_identity_info(vse_pin.fd_path) is entry.identity then
+                try
+                    if path.same_file(vse_pin.fd_path, vse_anchored) is yes and vc_realpath_safe(vse_anchored) is vse_real then
+                        set vse_same to yes
+                    end
+                catch vse_same_error
+                    set vse_same to no
+                end
             end
         end
-        if is_integer_text(rs_want) is yes then
-            set rs_index to to_int_or(rs_want, 0)
-            if rs_index >= 0 and rs_index < length(rs_names) then
-                give back rs_names[rs_index]
-            end
+        vc_close_handle_quiet(vse_pin.handle)
+        if vse_read.ok is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: " + vse_read.message, warnings: []}
         end
-        give back ""
+        if vse_same is no then
+            give back {ok: no, kind: "io", doc: new_document("Untitled"), error: "Cannot read diagram: snapshot changed while being read", warnings: []}
+        end
+        set vse_report to parse_report(vse_read.text)
+        if vse_report.recognized is 0 and vse_report.content > 0 then
+            give back {ok: no, kind: "parse", doc: new_document("Untitled"), error: "Cannot read diagram: no valid title, node, or edge lines", warnings: vse_report.warnings}
+        end
+        give back {ok: yes, kind: "", doc: vse_report.doc, error: "", warnings: vse_report.warnings}
     end
 
     to restore_snapshot(value, requested)
@@ -5995,23 +6442,35 @@ module VectorCanvas
         if vc_is_blank_text(requested) then
             give back {ok: no, path: "", backup: "", error: "no snapshot selector given", warnings: []}
         end
-        set rss_path to resolve_snapshot(value, requested)
-        if rss_path is "" then
+        set rss_pin to vc_resolve_snapshot_pinned(value, requested)
+        if rss_pin.ok is no then
             give back {ok: no, path: "", backup: "", error: "Unknown snapshot: " + vc_cli_diagnostic(requested), warnings: []}
         end
-        set rss_loaded to load_document(rss_path)
+        set rss_path to rss_pin.path
+        set rss_loaded to vc_read_snapshot_entry(rss_pin.anchor, rss_pin.entry)
+        vc_close_handle_quiet(rss_pin.anchor.handle)
         if rss_loaded.ok is no then
             give back {ok: no, path: rss_path, backup: "", error: "Cannot restore snapshot: " + rss_loaded.error, warnings: rss_loaded.warnings}
         end
-        if files.exists(value) is yes and vc_text_is_blank_diagram(value) is yes then
-            // The current file is empty/corrupt: do not let it overwrite a
-            // good backup. Restore directly and leave any existing backup
-            // untouched.
-            set rss_direct to save_document(value, rss_loaded.doc)
-            if rss_direct.ok is no then
-                give back {ok: no, path: rss_path, backup: "", error: rss_direct.error, warnings: rss_loaded.warnings}
+        if files.exists(value) is yes then
+            set rss_current_stat to vc_path_lstat_safe(value)
+            set rss_current_blank to vc_blank_diagram_status(value)
+            if vc_stat_is_regular(rss_current_stat) is yes and rss_current_blank.readable is no then
+                // The existing regular file could not be read or exceeded the
+                // size cap. Never classify it as blank and overwrite it
+                // without a backup: abort restore and leave it untouched.
+                give back {ok: no, path: rss_path, backup: "", error: "Cannot restore snapshot: current diagram cannot be safely read: " + rss_current_blank.reason, warnings: rss_loaded.warnings}
             end
-            give back {ok: yes, path: rss_path, backup: "", error: "", warnings: rss_loaded.warnings}
+            if rss_current_blank.confirmed is yes and rss_current_blank.blank is yes then
+                // The current file is confirmed empty/corrupt: do not let it
+                // overwrite a good backup. Restore directly and leave any
+                // existing backup untouched.
+                set rss_direct to save_document(value, rss_loaded.doc)
+                if rss_direct.ok is no then
+                    give back {ok: no, path: rss_path, backup: "", error: rss_direct.error, warnings: rss_loaded.warnings}
+                end
+                give back {ok: yes, path: rss_path, backup: "", error: "", warnings: rss_loaded.warnings}
+            end
         end
         set rss_saved to save_document_with_backup(value, rss_loaded.doc)
         if rss_saved.ok is no then
@@ -6039,10 +6498,35 @@ module VectorCanvas
         if vc_is_blank_text(value) then
             give back {ok: no, removed: 0, kept: 0, inspected: 0, error: "no diagram path given"}
         end
+        set gco_leaf_public to vc_leaf_name(value)
+        if gco_leaf_public is "" then
+            give back {ok: no, removed: 0, kept: 0, inspected: 0, error: "no diagram path given"}
+        end
         set gco_parent_public to snapshot_parent(value)
-        set gco_prefix_public to path.filename(to_text(value)) + TEMP_INFIX
-        set gco_listing_public to vc_directory_names_bounded(gco_parent_public, MAX_DIRECTORY_ENTRIES)
+        set gco_prefix_public to gco_leaf_public + TEMP_INFIX
+        // Pin the directory before enumerating and keep all candidate checks
+        // and deletions relative to that pinned descriptor.
+        set gco_anchor_public to vc_pin_dir_fd(gco_parent_public)
+        if gco_anchor_public.ok is no then
+            // Pin failed: never enumerate or delete through the untrusted path,
+            // but report candidate names as kept for caller compatibility.
+            set gco_fallback_kept to 0
+            set gco_fallback_listing to vc_directory_names_bounded(gco_parent_public, MAX_DIRECTORY_ENTRIES)
+            if gco_fallback_listing.ok is yes then
+                for each gco_fallback_name in gco_fallback_listing.names
+                    if is_text(gco_fallback_name) and starts_with(gco_fallback_name, gco_prefix_public) then
+                        set gco_fallback_rest to text.slice(gco_fallback_name, length(gco_prefix_public), length(gco_fallback_name) - length(gco_prefix_public))
+                        if regex.is_match(gco_fallback_rest, "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9]+)?$") then
+                            set gco_fallback_kept to gco_fallback_kept + 1
+                        end
+                    end
+                end
+            end
+            give back {ok: no, removed: 0, kept: gco_fallback_kept, inspected: gco_fallback_kept, error: "cannot scan orphan directory " + vc_cli_diagnostic(gco_parent_public) + ": cannot pin directory"}
+        end
+        set gco_listing_public to vc_directory_names_anchored(gco_anchor_public, MAX_DIRECTORY_ENTRIES)
         if gco_listing_public.ok is no then
+            vc_close_handle_quiet(gco_anchor_public.handle)
             give back {ok: no, removed: 0, kept: 0, inspected: 0, error: "cannot scan orphan directory " + vc_cli_diagnostic(gco_parent_public) + ": " + gco_listing_public.error}
         end
         set gco_names_public to gco_listing_public.names
@@ -6068,13 +6552,12 @@ module VectorCanvas
         set gco_removed_public to 0
         set gco_kept_public to 0
         set gco_inspected_public to 0
-        set gco_anchor_public to vc_pin_dir_fd(gco_parent_public)
         for each gco_match_public in gco_sorted_public
             set gco_name_public to gco_match_public.name
             set gco_inspected_public to gco_inspected_public + 1
             set gco_pid_public to temp_owner_pid(gco_name_public, gco_prefix_public)
             if gco_pid_public > 0 and pid_alive(gco_pid_public, root) is no then
-                if gco_anchor_public.ok is yes then
+                if vc_dir_anchor_valid(gco_anchor_public) is yes then
                     set gco_anchored_public to gco_anchor_public.fd_path + "/" + gco_name_public
                     if vc_stat_is_regular(vc_path_lstat_safe(gco_anchored_public)) is yes then
                         if vc_remove_anchored_regular(gco_anchored_public) is yes then
@@ -6092,9 +6575,7 @@ module VectorCanvas
                 set gco_kept_public to gco_kept_public + 1
             end
         end
-        if gco_anchor_public.ok is yes then
-            vc_close_handle_quiet(gco_anchor_public.handle)
-        end
+        vc_close_handle_quiet(gco_anchor_public.handle)
         give back {ok: yes, removed: gco_removed_public, kept: gco_kept_public, inspected: gco_inspected_public, error: ""}
     end
 
@@ -6116,222 +6597,254 @@ module VectorCanvas
         give back uqp_candidate
     end
 
+    to vc_quarantine_result_valid(public_path, anchored_path, parent_real)
+        if not is_text(public_path) or public_path is "" or not is_text(anchored_path) or anchored_path is "" then
+            give back ""
+        end
+        if vc_path_has_unsafe_ancestor(public_path) is yes then
+            give back ""
+        end
+        if vc_real_parent_safe(public_path) is not parent_real then
+            give back ""
+        end
+        if vc_realpath_safe(public_path) is not public_path then
+            give back ""
+        end
+        if vc_stat_is_regular(vc_path_lstat_safe(public_path)) is no then
+            give back ""
+        end
+        if vc_path_identity(public_path, no) is "" then
+            give back ""
+        end
+        set qrv_same to no
+        try
+            if path.same_file(public_path, anchored_path) is yes then
+                set qrv_same to yes
+            end
+        catch qrv_same_error
+            set qrv_same to no
+        end
+        if qrv_same is no then
+            give back ""
+        end
+        give back public_path
+    end
+
+    to vc_quarantine_from_source(path, source)
+        if not is_record(source) or source.ok is not yes then
+            give back ""
+        end
+        if source.anchor is nothing or source.pinned is nothing then
+            give back ""
+        end
+        if source.pinned.ok is not yes or source.anchor.ok is not yes then
+            give back ""
+        end
+        set qds_leaf to source.leaf
+        set qds_parent_real to source.parent_real
+        set qds_source_anchored to source.anchored
+        if vc_dir_anchor_valid(source.anchor) is no then
+            give back ""
+        end
+        if vc_real_parent_safe(path) is not qds_parent_real or vc_realpath_safe(source.anchor.fd_path) is not qds_parent_real then
+            give back ""
+        end
+        if vc_stat_is_regular(vc_path_lstat_safe(qds_source_anchored)) is no then
+            give back ""
+        end
+        set qds_source_same to no
+        try
+            if path.same_file(source.pinned.fd_path, qds_source_anchored) is yes then
+                set qds_source_same to yes
+            end
+        catch qds_same_error
+            set qds_source_same to no
+        end
+        if qds_source_same is no then
+            give back ""
+        end
+        set qds_read_ok to source.read_ok
+        set qds_source_text to source.text
+        set qds_now to time.now()
+        set qds_base_leaf to qds_leaf + ".corrupt." + to_text(qds_now.seconds) + "-" + to_text(qds_now.nanoseconds)
+        set qds_attempt to 0
+        set qds_result to ""
+        set qds_done to no
+        while qds_attempt <= 100 and qds_done is no
+            set qds_candidate_leaf to qds_base_leaf
+            if qds_attempt > 0 then
+                set qds_candidate_leaf to qds_base_leaf + "-" + to_text(qds_attempt)
+            end
+            set qds_dest_anchored to source.anchor.fd_path + "/" + qds_candidate_leaf
+            if vc_path_lstat_safe(qds_dest_anchored) is nothing then
+                if qds_read_ok is yes then
+                    set qds_created to no
+                    try
+                        if files.create_exclusive(qds_dest_anchored, qds_source_text) is yes then
+                            set qds_created to yes
+                        end
+                    catch qds_create_error
+                        set qds_created to no
+                    end
+                    if qds_created is yes then
+                        set qds_verified to no
+                        if vc_verify_anchored_text(qds_dest_anchored, qds_source_text) is yes then
+                            set qds_verified to yes
+                        end
+                        if qds_verified is yes and vc_real_parent_safe(path) is qds_parent_real and vc_realpath_safe(source.anchor.fd_path) is qds_parent_real then
+                            set qds_remove_same to no
+                            try
+                                if path.same_file(source.pinned.fd_path, qds_source_anchored) is yes then
+                                    set qds_remove_same to yes
+                                end
+                            catch qds_remove_error
+                                set qds_remove_same to no
+                            end
+                            if qds_remove_same is yes then
+                                set qds_deleted to no
+                                if vc_remove_anchored_inner(qds_source_anchored, source.pinned.fd_path) is yes then
+                                    set qds_deleted to yes
+                                end
+                                if qds_deleted is yes then
+                                    set qds_public_candidate to qds_parent_real + "/" + qds_candidate_leaf
+                                    set qds_result to vc_quarantine_result_valid(qds_public_candidate, qds_dest_anchored, qds_parent_real)
+                                else
+                                    vc_remove_anchored_simple(qds_dest_anchored)
+                                end
+                            else
+                                vc_remove_anchored_simple(qds_dest_anchored)
+                            end
+                        else
+                            vc_remove_anchored_simple(qds_dest_anchored)
+                        end
+                        set qds_done to yes
+                    end
+                else
+                    set qds_unique_suffix to ".corrupt.unique." + to_text(current_pid())
+                    set qds_unique_secret to vc_secure_token()
+                    if vc_secure_token_valid(qds_unique_secret) is yes then
+                        set qds_unique_suffix to qds_unique_suffix + "." + qds_unique_secret
+                        set qds_unique_leaf to qds_leaf + qds_unique_suffix
+                        set qds_unique_anchored to source.anchor.fd_path + "/" + qds_unique_leaf
+                        if vc_path_lstat_safe(qds_unique_anchored) is nothing then
+                            set qds_renamed to no
+                            try
+                                files.rename(qds_source_anchored, qds_unique_anchored)
+                                set qds_renamed to yes
+                            catch qds_rename_error
+                                set qds_renamed to no
+                            end
+                            if qds_renamed is yes then
+                                set qds_dest_stat to vc_path_lstat_safe(qds_unique_anchored)
+                                set qds_moved_same to no
+                                try
+                                    if path.same_file(source.pinned.fd_path, qds_unique_anchored) is yes then
+                                        set qds_moved_same to yes
+                                    end
+                                catch qds_moved_error
+                                    set qds_moved_same to no
+                                end
+                                if vc_stat_is_regular(qds_dest_stat) is yes and qds_moved_same is yes and vc_real_parent_safe(path) is qds_parent_real then
+                                    set qds_public_candidate to qds_parent_real + "/" + qds_unique_leaf
+                                    set qds_result to vc_quarantine_result_valid(qds_public_candidate, qds_unique_anchored, qds_parent_real)
+                                end
+                                set qds_done to yes
+                            end
+                        end
+                    end
+                end
+            end
+            set qds_attempt to qds_attempt + 1
+        end
+        give back qds_result
+    end
+
     to quarantine_document(path)
         if vc_is_blank_text(path) then
             give back ""
         end
-        if files.exists(path) is no and vc_path_lstat_safe(path) is nothing then
+        set qd_source to vc_pin_regular_source(path)
+        if qd_source.ok is no then
+            vc_close_source_pin(qd_source)
             give back ""
         end
-        if vc_path_appears_symlink(path) is yes then
-            give back ""
-        end
-        if vc_path_is_directory(path) is yes then
-            give back ""
-        end
-        if vc_path_is_special_device(path) is yes then
-            give back ""
-        end
-        set qd_stat to vc_path_lstat_safe(path)
-        if vc_stat_is_regular(qd_stat) is no then
-            give back ""
-        end
-        if vc_path_has_unsafe_ancestor(path) is yes then
-            give back ""
-        end
-        set qd_leaf to vc_leaf_name(path)
-        set qd_parent_real to vc_real_parent_safe(path)
-        if qd_leaf is "" or qd_parent_real is "" then
-            give back ""
-        end
-        set qd_anchor to vc_pin_dir_fd(qd_parent_real)
-        if qd_anchor.ok is no then
-            give back ""
-        end
-        set qd_source_anchored to qd_anchor.fd_path + "/" + qd_leaf
-        set qd_source_stat to vc_path_lstat_safe(qd_source_anchored)
-        if vc_stat_is_regular(qd_source_stat) is no then
-            vc_close_handle_quiet(qd_anchor.handle)
-            give back ""
-        end
-        set qd_source_real to vc_realpath_safe(qd_source_anchored)
-        if qd_source_real is "" or vc_real_parent_safe(qd_source_real) is not qd_parent_real then
-            vc_close_handle_quiet(qd_anchor.handle)
-            give back ""
-        end
-        set qd_pinned to vc_pin_file_fd(qd_source_anchored, qd_source_real)
-        set qd_read_ok to no
-        set qd_source_text to ""
-        if qd_pinned.ok is yes then
-            set qd_source_size to qd_source_stat.size
-            if is_number(qd_source_size) and qd_source_size >= 0 and qd_source_size <= MAX_FILE_BYTES then
-                set qd_bounded to vc_read_pinned_file_status(qd_pinned.fd_path, qd_source_real, qd_source_size)
-                if qd_bounded.ok is yes then
-                    set qd_source_text to qd_bounded.text
-                    set qd_read_ok to yes
-                end
-            end
-        end
-        set qd_now to time.now()
-        set qd_base_leaf to qd_leaf + ".corrupt." + to_text(qd_now.seconds) + "-" + to_text(qd_now.nanoseconds)
-        set qd_attempt to 0
-        set qd_result to ""
-        set qd_done to no
-        while qd_attempt <= 100 and qd_done is no
-            set qd_candidate_leaf to qd_base_leaf
-            if qd_attempt > 0 then
-                set qd_candidate_leaf to qd_base_leaf + "-" + to_text(qd_attempt)
-            end
-            set qd_candidate_public to path + ".corrupt." + to_text(qd_now.seconds) + "-" + to_text(qd_now.nanoseconds)
-            if qd_attempt > 0 then
-                set qd_candidate_public to qd_candidate_public + "-" + to_text(qd_attempt)
-            end
-            set qd_dest_anchored to qd_anchor.fd_path + "/" + qd_candidate_leaf
-            if vc_path_lstat_safe(qd_dest_anchored) is nothing then
-                if qd_read_ok is yes then
-                    // Final mutation is an O_EXCL create of the destination,
-                    // never a rename over a previously reserved path.
-                    set qd_created to no
-                    try
-                        if files.create_exclusive(qd_dest_anchored, qd_source_text) is yes then
-                            set qd_created to yes
-                        end
-                    catch qd_create_error
-                        set qd_created to no
-                    end
-                    if qd_created is yes then
-                        set qd_verified to no
-                        try
-                            if files.read(qd_dest_anchored) is qd_source_text then
-                                set qd_verified to yes
-                            end
-                        catch qd_verify_error
-                            set qd_verified to no
-                        end
-                        if qd_verified is yes and vc_real_parent_safe(path) is qd_parent_real and vc_realpath_safe(qd_anchor.fd_path) is qd_parent_real then
-                            set qd_source_same to no
-                            if qd_pinned.ok is yes then
-                                try
-                                    if path.same_file(qd_pinned.fd_path, qd_source_anchored) is yes then
-                                        set qd_source_same to yes
-                                    end
-                                catch qd_same_error
-                                    set qd_source_same to no
-                                end
-                            end
-                            if qd_source_same is yes then
-                                set qd_deleted to no
-                                if vc_remove_anchored_inner(qd_source_anchored, qd_pinned.fd_path) is yes then
-                                    set qd_deleted to yes
-                                end
-                                if qd_deleted is yes then
-                                    set qd_result to qd_candidate_public
-                                else
-                                    vc_remove_anchored_simple(qd_dest_anchored)
-                                end
-                            else
-                                vc_remove_anchored_simple(qd_dest_anchored)
-                            end
-                        else
-                            vc_remove_anchored_simple(qd_dest_anchored)
-                        end
-                        set qd_done to yes
-                    end
-                else
-                    // Unreadable/oversized regular source: move it to a fresh
-                    // still-absent random sibling, never over a placeholder.
-                    set qd_unique_suffix to ".corrupt.unique." + to_text(current_pid())
-                    set qd_unique_secret to vc_secure_token()
-                    if vc_secure_token_valid(qd_unique_secret) is yes then
-                        set qd_unique_suffix to qd_unique_suffix + "." + qd_unique_secret
-                        set qd_unique_leaf to qd_leaf + qd_unique_suffix
-                        set qd_unique_anchored to qd_anchor.fd_path + "/" + qd_unique_leaf
-                        if vc_path_lstat_safe(qd_unique_anchored) is nothing then
-                            set qd_renamed to no
-                            try
-                                files.rename(qd_source_anchored, qd_unique_anchored)
-                                set qd_renamed to yes
-                            catch qd_rename_error
-                                set qd_renamed to no
-                            end
-                            if qd_renamed is yes then
-                                set qd_dest_stat to vc_path_lstat_safe(qd_unique_anchored)
-                                set qd_moved_same to no
-                                if qd_pinned.ok is yes then
-                                    try
-                                        if path.same_file(qd_pinned.fd_path, qd_unique_anchored) is yes then
-                                            set qd_moved_same to yes
-                                        end
-                                    catch qd_moved_error
-                                        set qd_moved_same to no
-                                    end
-                                else
-                                    set qd_moved_same to yes
-                                end
-                                if vc_stat_is_regular(qd_dest_stat) is yes and qd_moved_same is yes and vc_real_parent_safe(path) is qd_parent_real then
-                                    set qd_result to path + qd_unique_suffix
-                                end
-                                set qd_done to yes
-                            end
-                        end
-                    end
-                end
-            end
-            set qd_attempt to qd_attempt + 1
-        end
-        if qd_pinned.ok is yes and qd_pinned.handle is not nothing then
-            vc_close_handle_quiet(qd_pinned.handle)
-        end
-        vc_close_handle_quiet(qd_anchor.handle)
+        set qd_result to vc_quarantine_from_source(path, qd_source)
+        vc_close_source_pin(qd_source)
         give back qd_result
     end
 
     to load_or_recover_document(path)
-        set lor_primary to load_document(path)
-        if lor_primary.ok is yes then
-            set lor_check to vc_read_text_status(path)
-            if lor_check.ok is yes and vc_report_is_blank(parse_report(lor_check.text)) is yes then
-                set lor_primary to {ok: no, kind: "parse", doc: new_document("Untitled"), error: "Cannot read diagram: no valid title, node, or edge lines", warnings: lor_check.warnings}
+        set lor_source to vc_pin_regular_source(path)
+        if lor_source.ok is no then
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_source.error, warnings: []}
+        end
+        set lor_primary_kind to ""
+        set lor_primary_error to ""
+        set lor_primary_warnings to []
+        set lor_valid to no
+        set lor_doc to new_document("Untitled")
+        if lor_source.read_ok is no then
+            set lor_primary_kind to "io"
+            set lor_primary_error to "Cannot read diagram: " + lor_source.read_error
+        else
+            set lor_report to parse_report(lor_source.text)
+            set lor_primary_warnings to lor_report.warnings
+            if vc_report_is_blank(lor_report) is yes then
+                set lor_primary_kind to "parse"
+                set lor_primary_error to "Cannot read diagram: no valid title, node, or edge lines"
             else
-                give back {ok: yes, doc: lor_primary.doc, recovered: no, source: "primary", quarantine: "", backup_quarantine: "", backup: "", message: "", warnings: lor_primary.warnings}
+                set lor_valid to yes
+                set lor_doc to lor_report.doc
             end
         end
-        set lor_recoverable to no
-        if lor_primary.kind is "parse" then
-            set lor_recoverable to yes
+        if lor_valid is yes then
+            vc_close_source_pin(lor_source)
+            give back {ok: yes, doc: lor_doc, recovered: no, source: "primary", quarantine: "", backup_quarantine: "", backup: "", message: "", warnings: lor_primary_warnings}
         end
-        if lor_primary.kind is "io" and vc_stat_is_regular(vc_path_lstat_safe(path)) is yes and vc_path_is_directory(path) is no and vc_path_is_special_device(path) is no and vc_path_appears_symlink(path) is no then
-            set lor_recoverable to yes
-        end
-        if lor_recoverable is no then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error, warnings: lor_primary.warnings}
-        end
-        set lor_quarantine to quarantine_document(path)
+        // Quarantine the exact pinned source inode that failed parse/read.
+        set lor_quarantine to vc_quarantine_from_source(path, lor_source)
+        vc_close_source_pin(lor_source)
         if lor_quarantine is "" then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary.error + " (cannot quarantine the corrupt diagram)", warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "", quarantine: "", backup_quarantine: "", backup: path + BACKUP_SUFFIX, message: lor_primary_error + " (cannot quarantine the corrupt diagram)", warnings: lor_primary_warnings}
         end
         set lor_backup_path to path + BACKUP_SUFFIX
-        set lor_backup to load_document(lor_backup_path)
-        if lor_backup.ok is yes and vc_text_is_blank_diagram(lor_backup_path) is yes then
-            set lor_backup to {ok: no, kind: "parse", doc: new_document("Untitled"), error: "Cannot read diagram backup: no valid title, node, or edge lines", warnings: lor_backup.warnings}
-        end
-        if lor_backup.ok is yes then
-            set lor_restored to save_document(path, lor_backup.doc)
-            if lor_restored.ok is yes then
-                give back {ok: yes, doc: lor_backup.doc, recovered: yes, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered from backup", warnings: lor_backup.warnings}
-            end
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered a backup but cannot restore the diagram: " + lor_restored.error, warnings: lor_primary.warnings}
-        end
+        set lor_backup_source to vc_pin_regular_source(lor_backup_path)
+        set lor_backup_ok to no
+        set lor_backup_doc to new_document("Untitled")
+        set lor_backup_warnings to []
+        set lor_backup_error to ""
         set lor_backup_quarantine to ""
-        if vc_stat_is_regular(vc_path_lstat_safe(lor_backup_path)) is yes and vc_path_is_directory(lor_backup_path) is no and vc_path_is_special_device(lor_backup_path) is no and vc_path_appears_symlink(lor_backup_path) is no then
-            set lor_backup_quarantine to quarantine_document(lor_backup_path)
+        if lor_backup_source.ok is yes then
+            if lor_backup_source.read_ok is no then
+                set lor_backup_error to "Cannot read diagram backup: " + lor_backup_source.read_error
+            else
+                set lor_backup_report to parse_report(lor_backup_source.text)
+                set lor_backup_warnings to lor_backup_report.warnings
+                if vc_report_is_blank(lor_backup_report) is yes then
+                    set lor_backup_error to "Cannot read diagram backup: no valid title, node, or edge lines"
+                else
+                    set lor_backup_ok to yes
+                    set lor_backup_doc to lor_backup_report.doc
+                end
+            end
+            if lor_backup_ok is no then
+                set lor_backup_quarantine to vc_quarantine_from_source(lor_backup_path, lor_backup_source)
+            end
+        end
+        vc_close_source_pin(lor_backup_source)
+        if lor_backup_ok is yes then
+            set lor_restored to save_document(path, lor_backup_doc)
+            if lor_restored.ok is yes then
+                give back {ok: yes, doc: lor_backup_doc, recovered: yes, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered from backup", warnings: lor_backup_warnings}
+            end
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "backup", quarantine: lor_quarantine, backup_quarantine: "", backup: lor_backup_path, message: "recovered a backup but cannot restore the diagram: " + lor_restored.error, warnings: lor_primary_warnings}
         end
         set lor_fresh to new_document("Untitled")
         set lor_fresh_saved to save_document(path, lor_fresh)
         if lor_fresh_saved.ok is no then
-            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary.error + " (quarantined but cannot write a fresh diagram: " + lor_fresh_saved.error + ")", warnings: lor_primary.warnings}
+            give back {ok: no, doc: new_document("Untitled"), recovered: no, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary_error + " (quarantined but cannot write a fresh diagram: " + lor_fresh_saved.error + ")", warnings: lor_primary_warnings}
         end
-        give back {ok: yes, doc: lor_fresh, recovered: yes, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary.error, warnings: lor_primary.warnings}
+        give back {ok: yes, doc: lor_fresh, recovered: yes, source: "quarantine", quarantine: lor_quarantine, backup_quarantine: lor_backup_quarantine, backup: lor_backup_path, message: lor_primary_error, warnings: lor_primary_warnings}
     end
 
     // ---- cooperative locking --------------------------------------------
@@ -6347,15 +6860,59 @@ module VectorCanvas
         give back to_text(pid) + "-" + to_text(ns_now.seconds) + "-" + to_text(ns_now.nanoseconds)
     end
 
+    // Read one procfs stat line with a fixed byte budget. /proc/<pid>/stat is
+    // normally generated by the kernel, but callers may pass an untrusted root
+    // alongside a PID from lock JSON, so reject oversized or non-regular files
+    // before reading a single bounded line.
+    to vc_read_proc_stat_line_bounded(pid, root)
+        set rpsl_pid to to_int_or(pid, 0)
+        if rpsl_pid <= 0 then
+            give back ""
+        end
+        set rpsl_path to vc_proc_file(root, to_text(rpsl_pid) + "/stat")
+        set rpsl_stat to vc_path_lstat_safe(rpsl_path)
+        if vc_stat_is_regular(rpsl_stat) is no then
+            give back ""
+        end
+        if is_number(rpsl_stat.size) and rpsl_stat.size > MAX_PROC_START_BYTES then
+            give back ""
+        end
+        set rpsl_handle to nothing
+        try
+            set rpsl_handle to files.open_lines(rpsl_path)
+        catch rpsl_open_error
+            give back ""
+        end
+        if rpsl_handle is nothing then
+            give back ""
+        end
+        set rpsl_line to nothing
+        try
+            set rpsl_line to files.next_line(rpsl_handle)
+        catch rpsl_read_error
+            set rpsl_line to nothing
+        end
+        vc_close_handle_quiet(rpsl_handle)
+        if rpsl_line is nothing then
+            give back ""
+        end
+        set rpsl_text to to_text(rpsl_line)
+        if length(rpsl_text) > MAX_PROC_START_BYTES then
+            give back ""
+        end
+        if vc_text_byte_length_safe(rpsl_text) > MAX_PROC_START_BYTES then
+            give back ""
+        end
+        give back rpsl_text
+    end
+
     to vc_proc_start_token(pid, root)
         set pst_pid to to_int_or(pid, 0)
         if pst_pid <= 0 then
             give back ""
         end
-        set pst_line to ""
-        try
-            set pst_line to files.read(vc_proc_file(root, to_text(pst_pid) + "/stat"))
-        catch pst_error
+        set pst_line to vc_read_proc_stat_line_bounded(pst_pid, root)
+        if pst_line is "" then
             give back ""
         end
         set pst_close to text.last_index_of(pst_line, ")")
@@ -6397,13 +6954,159 @@ module VectorCanvas
             give back no
         end
         set vap_lower to lowercase(to_text(path.normalize(value)))
-        if ends_with(vap_lower, "/apps/vector_canvas") then
-            give back yes
-        end
-        if contains(vap_lower, "/apps/vector_canvas/") is yes then
-            give back yes
+        set vap_parts to text.split(vap_lower, "/")
+        set vap_i to 0
+        while vap_i < length(vap_parts) - 1
+            if vap_parts[vap_i] is "apps" and vap_parts[vap_i + 1] is "vector_canvas" then
+                give back yes
+            end
+            set vap_i to vap_i + 1
         end
         give back no
+    end
+
+    to vc_is_app_root_dir(value)
+        if not is_text(value) or value is "" or not is_text(value) then
+            give back no
+        end
+        if vc_app_path_matches(value) is no then
+            give back no
+        end
+        if vc_leaf_name(value) is not "vector_canvas" then
+            give back no
+        end
+        if vc_leaf_name(vc_parent_of(value)) is not "apps" then
+            give back no
+        end
+        set iar_stat to vc_path_lstat_safe(value)
+        if iar_stat is nothing or iar_stat.kind is not "directory" or iar_stat.is_symlink is yes then
+            give back no
+        end
+        set iar_main to vc_path_lstat_safe(value + "/src/main.rb")
+        set iar_core to vc_path_lstat_safe(value + "/src/vector_canvas.rb")
+        if vc_stat_is_regular(iar_main) is no or vc_stat_is_regular(iar_core) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to vc_find_app_root_from(value)
+        if not is_text(value) or value is "" then
+            give back ""
+        end
+        set far_real to vc_realpath_safe(value)
+        if far_real is "" or starts_with(far_real, "/") is no then
+            give back ""
+        end
+        set far_stat to vc_path_lstat_safe(far_real)
+        if far_stat is nothing then
+            give back ""
+        end
+        set far_current to far_real
+        if vc_stat_is_regular(far_stat) is yes then
+            set far_parent_raw to path.parent(far_real)
+            if far_parent_raw is nothing then
+                give back ""
+            end
+            set far_current to to_text(far_parent_raw)
+        else if vc_stat_is_directory_kind(far_stat) is no then
+            give back ""
+        end
+        set far_guard to 0
+        while far_current is not "" and far_current is not "/" and far_guard < 64
+            if vc_is_app_root_dir(far_current) is yes then
+                give back far_current
+            end
+            set far_next_raw to path.parent(far_current)
+            if far_next_raw is nothing then
+                give back ""
+            end
+            set far_next to to_text(far_next_raw)
+            if far_next is far_current or far_next is "" then
+                give back ""
+            end
+            set far_current to far_next
+            set far_guard to far_guard + 1
+        end
+        give back ""
+    end
+
+    // Determine the canonical app root of the currently executing process from
+    // its working directory, argv script path, or executable path. Lock-owner
+    // identity is anchored to this same root/inode below so a separately
+    // planted .../apps/vector_canvas tree cannot impersonate live writers.
+    to vc_trusted_app_root()
+        set vtar_cwd to vc_realpath_safe(".")
+        if vtar_cwd is not "" then
+            set vtar_from_cwd to vc_find_app_root_from(vtar_cwd)
+            if vtar_from_cwd is not "" then
+                give back vtar_from_cwd
+            end
+        end
+        set vtar_cmd_raw to ""
+        try
+            set vtar_cmd_raw to files.read("/proc/self/cmdline")
+        catch vtar_cmd_error
+            set vtar_cmd_raw to ""
+        end
+        if vtar_cmd_raw is not "" then
+            set vtar_args to vc_cmdline_args(vtar_cmd_raw)
+            for each vtar_arg in vtar_args
+                if is_text(vtar_arg) and vtar_arg is not "" and starts_with(vtar_arg, "-") is no then
+                    set vtar_cand to vtar_arg
+                    if starts_with(vtar_cand, "/") is no and vtar_cwd is not "" then
+                        if vtar_cwd is "/" then
+                            set vtar_cand to "/" + vtar_cand
+                        else
+                            set vtar_cand to vtar_cwd + "/" + vtar_cand
+                        end
+                    end
+                    set vtar_from_arg to vc_find_app_root_from(vtar_cand)
+                    if vtar_from_arg is not "" then
+                        give back vtar_from_arg
+                    end
+                end
+            end
+        end
+        set vtar_exe to ""
+        try
+            set vtar_exe to to_text(path.readlink("/proc/self/exe"))
+        catch vtar_exe_error
+            set vtar_exe to ""
+        end
+        if vtar_exe is not "" then
+            set vtar_from_exe to vc_find_app_root_from(vtar_exe)
+            if vtar_from_exe is not "" then
+                give back vtar_from_exe
+            end
+        end
+        give back ""
+    end
+
+    // Resolve a path to the canonical vector_canvas app directory only when it
+    // belongs to the exact currently trusted app root/inode, not a fabricated
+    // directory that merely shares the .../apps/vector_canvas suffix.
+    to vc_real_app_root(value)
+        if not is_text(value) or value is "" then
+            give back ""
+        end
+        set vrar_root to vc_find_app_root_from(value)
+        if vrar_root is "" then
+            give back ""
+        end
+        set vrar_trusted to vc_trusted_app_root()
+        if vrar_trusted is "" then
+            give back ""
+        end
+        if vrar_root is not vrar_trusted then
+            give back ""
+        end
+        set vrar_root_identity to vc_path_identity(vrar_root, yes)
+        set vrar_trusted_identity to vc_path_identity(vrar_trusted, yes)
+        if vrar_root_identity is "" or vrar_root_identity is not vrar_trusted_identity then
+            give back ""
+        end
+        give back vrar_root
     end
 
     to vc_proc_is_vector_canvas_writer(pid, root)
@@ -6413,19 +7116,28 @@ module VectorCanvas
         end
         set vpw_exe to ""
         try
-            set vpw_exe to lowercase(to_text(path.readlink(vc_proc_file(root, to_text(vpw_pid) + "/exe"))))
+            set vpw_exe to to_text(path.readlink(vc_proc_file(root, to_text(vpw_pid) + "/exe")))
         catch vpw_exe_error
             set vpw_exe to ""
         end
         if vpw_exe is "" then
             give back no
         end
-        set vpw_exe_base to lowercase(vc_leaf_name(vpw_exe))
+        set vpw_exe_real to vc_realpath_safe(vpw_exe)
+        if vpw_exe_real is "" then
+            give back no
+        end
+        set vpw_exe_base to lowercase(vc_leaf_name(vpw_exe_real))
         set vpw_is_redblue to no
         if vpw_exe_base is "rb" or vpw_exe_base is "redblue" then
             set vpw_is_redblue to yes
         end
-        if vpw_is_redblue is no and vc_app_path_matches(vpw_exe) is no then
+        // A process whose real executable lives inside a real vector_canvas
+        // app tree is a direct app executable.
+        if vc_real_app_root(vpw_exe_real) is not "" then
+            give back yes
+        end
+        if vpw_is_redblue is no then
             give back no
         end
         set vpw_cmd_raw to ""
@@ -6438,31 +7150,36 @@ module VectorCanvas
         if length(vpw_args) is 0 then
             give back no
         end
-        if vc_app_path_matches(vpw_exe) is yes then
-            give back yes
-        end
-        // Require an exact /apps/vector_canvas path boundary in the runtime's
-        // working directory or in an argv path resolved against that cwd. A
-        // substring such as /tmp/vector_canvas/ or an unrelated rb process
-        // must never satisfy this check.
         set vpw_cwd to ""
         try
             set vpw_cwd to lowercase(to_text(path.readlink(vc_proc_file(root, to_text(vpw_pid) + "/cwd"))))
         catch vpw_cwd_error
             set vpw_cwd to ""
         end
-        if vc_app_path_matches(vpw_cwd) is yes then
-            give back yes
+        set vpw_cwd_real to ""
+        if vpw_cwd is not "" then
+            set vpw_cwd_real to vc_realpath_safe(vpw_cwd)
         end
+        // Interpreter processes (rb/redblue test or script runs) must execute
+        // an existing script path whose canonical realpath sits inside a real
+        // vector_canvas app tree. Substring cwd or argv matches alone are never
+        // accepted.
         for each vpw_arg in vpw_args
-            set vpw_arg_lower to lowercase(vpw_arg)
-            if starts_with(vpw_arg_lower, "/") is yes then
-                if vc_app_path_matches(vpw_arg_lower) is yes then
-                    give back yes
-                end
-            else if vpw_cwd is not "" then
-                if vc_app_path_matches(vpw_cwd + "/" + vpw_arg_lower) is yes then
-                    give back yes
+            set vpw_cand to ""
+            if starts_with(vpw_arg, "/") is yes then
+                set vpw_cand to to_text(path.normalize(vpw_arg))
+            else if vpw_cwd_real is not "" then
+                set vpw_cand to to_text(path.normalize(vpw_cwd_real + "/" + vpw_arg))
+            end
+            if vpw_cand is not "" then
+                set vpw_cand_real to vc_realpath_safe(vpw_cand)
+                if vpw_cand_real is not "" then
+                    set vpw_cand_root to vc_real_app_root(vpw_cand_real)
+                    if vpw_cand_root is not "" and starts_with(vpw_cand_real, vpw_cand_root + "/") is yes then
+                        if vc_stat_is_regular(vc_path_lstat_safe(vpw_cand_real)) is yes then
+                            give back yes
+                        end
+                    end
                 end
             end
         end
@@ -6832,14 +7549,8 @@ module VectorCanvas
             give back {ok: no, path: "", token: ""}
         end
         set rasb_verified to no
-        if vc_stat_is_regular(vc_path_lstat_safe(rasb_anchored)) is yes then
-            try
-                if files.read(rasb_anchored) is rasb_token then
-                    set rasb_verified to yes
-                end
-            catch rasb_verify_error
-                set rasb_verified to no
-            end
+        if vc_verify_anchored_text(rasb_anchored, rasb_token) is yes then
+            set rasb_verified to yes
         end
         if rasb_verified is no then
             give back {ok: no, path: "", token: ""}
@@ -6864,12 +7575,11 @@ module VectorCanvas
             give back no
         end
         set vdr_matches to no
-        try
-            if files.read(vdr_pin.fd_path) is token then
+        if is_number(vdr_stat.size) and vdr_stat.size >= 0 and vdr_stat.size <= MAX_FILE_BYTES then
+            set vdr_bounded to vc_read_pinned_file_status_checked(vdr_pin.fd_path, vdr_real, vdr_stat.size, vdr_pin.identity)
+            if vdr_bounded.ok is yes and vdr_bounded.text is token then
                 set vdr_matches to yes
             end
-        catch vdr_read_error
-            set vdr_matches to no
         end
         set vdr_removed to no
         if vdr_matches is yes then

@@ -1,0 +1,170 @@
+// Vector Canvas Slice 17 resumed edge hardening: direct failure/edge coverage
+// for the previously untested public helpers, plus blank/root path safety for
+// snapshot, lease and orphan-cleanup helpers.
+
+test "label codec preserves explicit empty and backslash-e markers"
+    import VectorCanvas
+    set slash to "\\"
+    set marker to slash + "e"
+    set slash_marker to slash + marker
+    set dbl_slash_marker to slash + slash_marker
+    expect VectorCanvas.vc_backslash_e_form("") to be no
+    expect VectorCanvas.vc_backslash_e_form(slash) to be no
+    expect VectorCanvas.vc_backslash_e_form("e") to be no
+    expect VectorCanvas.vc_backslash_e_form("a" + marker) to be no
+    expect VectorCanvas.vc_backslash_e_form(marker) to be yes
+    expect VectorCanvas.vc_backslash_e_form(slash_marker) to be yes
+    expect VectorCanvas.vc_backslash_e_form(dbl_slash_marker) to be yes
+    expect VectorCanvas.vc_is_empty_label_marker(marker) to be yes
+    expect VectorCanvas.vc_is_empty_label_marker(slash_marker) to be no
+    expect VectorCanvas.vc_is_empty_label_marker(slash) to be no
+    expect VectorCanvas.vc_encode_label("") to be marker
+    expect VectorCanvas.vc_decode_label(marker) to be ""
+    expect VectorCanvas.vc_encode_label(marker) to be slash_marker
+    expect VectorCanvas.vc_decode_label(slash_marker) to be marker
+    expect VectorCanvas.vc_encode_label(slash_marker) to be dbl_slash_marker
+    expect VectorCanvas.vc_decode_label(dbl_slash_marker) to be slash_marker
+    expect VectorCanvas.vc_decode_label("plain") to be "plain"
+    for each label in ["", "plain", marker, slash_marker, dbl_slash_marker, "a" + marker, slash]
+        expect VectorCanvas.vc_decode_label(VectorCanvas.vc_encode_label(label)) to be label
+    end
+    set doc to VectorCanvas.new_document("Codec")
+    set doc to VectorCanvas.add_node(doc, marker, 0, 0)
+    set doc to VectorCanvas.add_node(doc, slash_marker, 25, 0)
+    set doc to VectorCanvas.add_node(doc, dbl_slash_marker, 50, 0)
+    set doc to VectorCanvas.connect(doc, doc.nodes[0].id, doc.nodes[1].id, marker)
+    expect doc.nodes[0].label to be marker
+    set parsed to VectorCanvas.parse(VectorCanvas.serialize(doc))
+    expect parsed.nodes[0].label to be marker
+    expect parsed.nodes[1].label to be slash_marker
+    expect parsed.nodes[2].label to be dbl_slash_marker
+    expect parsed.edges[0].label to be marker
+end
+
+test "vc_split_directive handles blank input, odd counts and repeated inner spaces"
+    import VectorCanvas
+    set blank to VectorCanvas.vc_split_directive(" \t\r\n ", 3)
+    expect length(blank.tokens) to be 0
+    expect blank.rest to be ""
+    expect VectorCanvas.vc_split_directive("", 1).rest to be ""
+    set zero to VectorCanvas.vc_split_directive("   a  b  c  ", 0)
+    expect length(zero.tokens) to be 0
+    expect zero.rest to be "a  b  c  "
+    set negative to VectorCanvas.vc_split_directive("   a  b  c  ", -4)
+    expect length(negative.tokens) to be 0
+    expect negative.rest to be "a  b  c  "
+    set bad_count to VectorCanvas.vc_split_directive("   a  b  c  ", "not-a-count")
+    expect length(bad_count.tokens) to be 0
+    expect bad_count.rest to be "a  b  c  "
+    set two to VectorCanvas.vc_split_directive("  node\ta  0  0  A  B  ", 2)
+    expect length(two.tokens) to be 2
+    expect two.tokens[0] to be "node"
+    expect two.tokens[1] to be "a"
+    expect two.rest to be "0  0  A  B  "
+    set all to VectorCanvas.vc_split_directive("a b", 99)
+    expect length(all.tokens) to be 2
+    expect all.tokens[1] to be "b"
+    expect all.rest to be ""
+    set huge_count to VectorCanvas.vc_split_directive("a b c", "999999999999999999999999")
+    expect length(huge_count.tokens) to be 3
+    expect huge_count.rest to be ""
+end
+
+test "vc_text_byte_length_safe and bounded directory listing reject hostile bounds"
+    import VectorCanvas
+    expect VectorCanvas.vc_text_byte_length_safe("") to be 0
+    expect VectorCanvas.vc_text_byte_length_safe("abc") to be 3
+    expect VectorCanvas.vc_text_byte_length_safe("é") to be 2
+    expect VectorCanvas.vc_text_byte_length_safe("😀") to be 4
+    expect VectorCanvas.vc_directory_names_bounded("", 10).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded(nothing, 10).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests", 0).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests", -5).ok to be no
+    expect VectorCanvas.vc_directory_names_bounded("tests", "10").ok to be no
+    set missing to VectorCanvas.vc_directory_names_bounded("tests/no_such_dir_vc17", 10)
+    expect missing.ok to be no
+    expect missing.error to be "cannot list directory"
+    set one to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening/realdir", 10)
+    expect one.ok to be yes
+    expect length(one.names) to be 1
+    expect one.names[0] to be "keep.txt"
+    set overflow to VectorCanvas.vc_directory_names_bounded("tests/fixtures/hardening", 1)
+    expect overflow.ok to be no
+    expect contains(overflow.error, "too many entries") to be yes
+end
+
+test "node_center tolerates missing and malformed geometry without crashing"
+    import VectorCanvas
+    set none to VectorCanvas.node_center(nothing)
+    expect none.x to be 0
+    expect none.y to be 0
+    set mixed to VectorCanvas.node_center({x: "bad", y: nothing, width: "7", height: nothing})
+    expect mixed.x to be 0
+    expect mixed.y to be 0
+    set centered to VectorCanvas.node_center({x: -1, y: 2, width: 8, height: 4})
+    expect centered.x to be 3
+    expect centered.y to be 4
+    set empty to VectorCanvas.node_center({})
+    expect empty.x to be 0
+    expect empty.y to be 0
+end
+
+test "proc root and snapshot path helpers reject blank and root paths safely"
+    import VectorCanvas
+    expect VectorCanvas.vc_proc_root(nothing) to be "/proc"
+    expect VectorCanvas.vc_proc_root("   ") to be "/proc"
+    expect VectorCanvas.vc_proc_root(" /proc/// ") to be "/proc"
+    expect VectorCanvas.vc_proc_root("/") to be "/"
+    expect VectorCanvas.vc_proc_root("relative//") to be "relative"
+    expect VectorCanvas.vc_proc_file("/", "self/stat") to be "/self/stat"
+    expect VectorCanvas.vc_proc_file("/proc///", "self") to be "/proc/self"
+    expect VectorCanvas.snapshot_prefix("dir/flow.txt") to be "flow.txt.bak."
+    expect VectorCanvas.snapshot_basename("dir/flow.txt") to be "flow.txt"
+    expect VectorCanvas.snapshot_prefix("") to be ""
+    expect VectorCanvas.snapshot_prefix(nothing) to be ""
+    expect VectorCanvas.snapshot_prefix("/") to be ""
+    expect VectorCanvas.snapshot_basename("") to be ""
+    expect VectorCanvas.snapshot_basename(nothing) to be ""
+    expect VectorCanvas.snapshot_basename("/") to be ""
+    expect length(VectorCanvas.list_snapshots("")) to be 0
+    expect length(VectorCanvas.list_snapshots("/")) to be 0
+    expect VectorCanvas.resolve_snapshot("", "latest") to be ""
+    expect VectorCanvas.gc_orphans("/", "/proc").ok to be no
+end
+
+test "lock path and owner stale helpers reject malformed and forged values"
+    import VectorCanvas
+    expect VectorCanvas.vc_lock_document_path(nothing) to be ""
+    expect VectorCanvas.vc_lock_document_path(42) to be ""
+    expect VectorCanvas.vc_lock_document_path("dir/../diagram.txt.lock") to be "diagram.txt"
+    expect VectorCanvas.vc_lock_document_path("x.lock.lock") to be "x.lock"
+    expect VectorCanvas.vc_lock_owner_stale_for(nothing, "/proc", "x") to be yes
+    expect VectorCanvas.vc_lock_owner_stale_for({}, "/proc", "x") to be yes
+    expect VectorCanvas.vc_lock_owner_stale_for([], "/proc", "x") to be yes
+    expect VectorCanvas.vc_lock_owner_stale_for(VectorCanvas.lock_payload(1, "init"), "/proc", "x") to be yes
+    expect VectorCanvas.vc_lock_owner_stale_for(VectorCanvas.lock_payload(0, "zero"), "", "") to be yes
+end
+
+test "result constructors normalize diagnostics and isolate warning lists"
+    import VectorCanvas
+    set good to VectorCanvas.ok_result("hello")
+    expect good.ok to be yes
+    expect good.output to be "hello"
+    expect good.error to be ""
+    expect length(good.warnings) to be 0
+    set other to VectorCanvas.ok_result("other")
+    set good.warnings to push(good.warnings, "w")
+    expect length(other.warnings) to be 0
+    set esc to bytes.text([27])
+    set bad to VectorCanvas.error_result("bad" + esc + "[31m\r\n\tline")
+    expect bad.ok to be no
+    expect bad.output to be ""
+    expect contains(bad.error, esc) to be no
+    expect contains(bad.error, "\r") to be no
+    expect contains(bad.error, "\n") to be no
+    expect contains(bad.error, "\t") to be no
+    expect contains(bad.error, "bad") to be yes
+    expect length(bad.warnings) to be 0
+    set numeric to VectorCanvas.ok_result(42)
+    expect numeric.output to be 42
+end

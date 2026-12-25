@@ -1,0 +1,62 @@
+// Vector Canvas Slice 20 review hardening: lock-owner identity is anchored to
+// the real current app root/inode, proc stat reads are bounded, single pinned
+// source reads drive load/copy/quarantine, and quarantine returns only a
+// canonical revalidated path.
+
+test "spoofed app tree cannot impersonate the trusted app root"
+    import VectorCanvas
+    set root to VectorCanvas.vc_real_app_root(".")
+    set fake to "tests/fixtures/hardening/spoof_apps/apps/vector_canvas"
+    expect root is not "" to be yes
+    expect VectorCanvas.vc_real_app_root(fake) to be ""
+    expect VectorCanvas.vc_real_app_root(fake + "/src/main.rb") to be ""
+    expect VectorCanvas.vc_app_path_matches(fake) to be yes
+    expect VectorCanvas.vc_real_app_root("src/main.rb") to be root
+end
+
+test "proc stat start tokens use a bounded regular-file read"
+    import VectorCanvas
+    set root to "tests/fixtures/hardening/fakeproc"
+    set path to root + "/12345/stat"
+    set fields to ""
+    set i to 0
+    while i < 18
+        set fields to fields + "0 "
+        set i to i + 1
+    end
+    try
+        files.write(path, "12345 (proc) S " + fields + "98765\n")
+        expect VectorCanvas.vc_proc_start_token(12345, root) to be "98765"
+        files.write(path, text.pad("", 5000, "x"))
+        expect VectorCanvas.vc_proc_start_token(12345, root) to be ""
+    finally
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "quarantine returns a canonical revalidated path for relative aliases"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc20_quarantine_" + suffix + ".txt"
+    set alias_path to "./tests/../tests/.vc20_quarantine_" + suffix + ".txt"
+    for each name in path.list("tests")
+        if starts_with(name, ".vc20_quarantine_" + suffix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write(path, "corrupt payload\n")
+        set quarantined to VectorCanvas.quarantine_document(alias_path)
+        expect quarantined is not "" to be yes
+        expect starts_with(quarantined, "/") to be yes
+        expect quarantined is VectorCanvas.vc_realpath_safe(quarantined) to be yes
+        expect files.exists(quarantined) to be yes
+        expect files.exists(path) to be no
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, ".vc20_quarantine_" + suffix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end

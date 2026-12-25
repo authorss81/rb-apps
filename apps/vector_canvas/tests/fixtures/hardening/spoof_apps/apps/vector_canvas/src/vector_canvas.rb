@@ -1,0 +1,2 @@
+module VectorCanvas
+end

@@ -1,0 +1,160 @@
+// Vector Canvas Slice 18 review hardening tests: unsupported snapshot regex
+// quantifiers replaced by explicit token checks, bounded public diagnostics and
+// whitespace splitting, normalized/capped graph scans, ownership-safe pinned
+// descriptors under concurrent same-file handles, and canonical app identity.
+
+test "snapshot listing validates tokens without regex quantifiers"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc18_snap_" + suffix + ".txt"
+    set prefix to ".vc18_snap_" + suffix + ".txt.bak."
+    VectorCanvas.vc_remove_quiet(path)
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete("tests/" + name)
+        end
+    end
+    try
+        files.write("tests/" + prefix + "10-000000001", "title One\n")
+        files.write("tests/" + prefix + "20-000000002-3", "title Two\n")
+        files.write("tests/" + prefix + "abc-000000001", "bad")
+        files.write("tests/" + prefix + "30-xyz", "bad")
+        files.write("tests/" + prefix + "40-000000004-", "bad")
+        files.write("tests/" + prefix + "50-000000005-1234567890", "bad")
+        files.write("tests/" + prefix + "1234567890123456-000000006", "bad")
+        files.write("tests/" + prefix + "60-1234567890123", "bad")
+        files.write("tests/" + prefix + "70-000000007-1-2", "bad")
+        set names to VectorCanvas.list_snapshots(path)
+        expect length(names) to be 2
+        expect path.filename(names[0]) to be prefix + "10-000000001"
+        expect path.filename(names[1]) to be prefix + "20-000000002-3"
+        expect path.filename(VectorCanvas.resolve_snapshot(path, "latest")) to be prefix + "20-000000002-3"
+        set pruned to VectorCanvas.prune_snapshots(path, 1)
+        expect pruned.removed to be 1
+        expect path.filename(VectorCanvas.list_snapshots(path)[0]) to be prefix + "20-000000002-3"
+    finally
+        for each name in path.list("tests")
+            if starts_with(name, prefix) then
+                files.delete("tests/" + name)
+            end
+        end
+    end
+end
+
+test "whitespace splitting and CLI diagnostics bound work before normalization"
+    import VectorCanvas
+    set huge to text.pad("", 100000, "x")
+    set words to VectorCanvas.split_ws(huge)
+    expect length(words) to be 1
+    expect length(words[0]) to be 16384
+    set tabbed to text.pad("", 20000, "\t")
+    expect VectorCanvas.split_ws(tabbed) to be []
+    set control to "a\nb" + bytes.text([27]) + "[31m" + huge
+    set diag to VectorCanvas.vc_cli_diagnostic(control)
+    expect length(diag) <= 259 to be yes
+    expect ends_with(diag, "...") to be yes
+    expect contains(diag, "\n") to be no
+    expect contains(diag, bytes.text([27])) to be no
+end
+
+test "neighbors and validate_document cap raw programmatic graph inputs"
+    import VectorCanvas
+    set nodes to []
+    set i to 0
+    while i < 4100
+        set nodes to push(nodes, {id: "n" + to_text(i), label: "N", x: 0, y: 0, width: 7, height: 3})
+        set i to i + 1
+    end
+    set edges to []
+    set j to 0
+    while j < 9000
+        set target to "n2"
+        if j % 2 is 1 then
+            set target to "n3"
+        end
+        set edges to push(edges, {id: "e" + to_text(j), source: "n1", target: target, label: ""})
+        set j to j + 1
+    end
+    set doc to {title: "Caps", nodes: nodes, edges: edges, next_node: 5000, next_edge: 9500}
+    expect length(VectorCanvas.validate_document(doc)) to be 0
+    set near to VectorCanvas.neighbors(doc, "n1")
+    expect near to be ["n2", "n3"]
+    expect VectorCanvas.neighbors({title: "Raw", nodes: [], edges: [{id: "e1", source: "", target: "b"}]}, "a") to be []
+end
+
+test "pinned descriptors keep the returned handle bound to the new exact fd"
+    import VectorCanvas
+    set suffix to to_text(VectorCanvas.current_pid())
+    set path to "tests/.vc18_pin_" + suffix + ".txt"
+    VectorCanvas.vc_remove_quiet(path)
+    set h1 to nothing
+    set h2 to nothing
+    set pin1 to nothing
+    set pin2 to nothing
+    try
+        files.write(path, "title Pin\n")
+        set real to VectorCanvas.vc_realpath_safe(path)
+        set identity to VectorCanvas.vc_path_identity(path, no)
+        expect identity is not "" to be yes
+        set h1 to files.open_lines(path)
+        set h2 to files.open_lines(path)
+        set before to []
+        set listing to VectorCanvas.vc_directory_names_bounded("/proc/self/fd", 4096)
+        expect listing.ok to be yes
+        for each name in listing.names
+            set cand to "/proc/self/fd/" + to_text(name)
+            try
+                if to_text(path.readlink(cand)) is real then
+                    set before to push(before, cand)
+                end
+            catch readlink_error
+            end
+        end
+        set pin1 to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect pin1.ok to be yes
+        expect pin1.identity to be identity
+        expect VectorCanvas.vc_text_list_has(before, pin1.fd_path) to be no
+        set pin2 to VectorCanvas.vc_pin_exact_fd(path, real, no)
+        expect pin2.ok to be yes
+        expect pin2.fd_path is not pin1.fd_path to be yes
+        expect pin2.identity to be identity
+        set read1 to VectorCanvas.vc_read_pinned_bounded(pin1.fd_path, 10, real)
+        expect read1.ok to be yes
+        expect read1.text to be "title Pin\n"
+        set read2 to VectorCanvas.vc_read_pinned_bounded(pin2.fd_path, 10, real)
+        expect read2.ok to be yes
+        expect read2.text to be "title Pin\n"
+        VectorCanvas.vc_close_handle_quiet(pin1.handle)
+        set pin1 to nothing
+        expect VectorCanvas.vc_read_pinned_bounded(pin2.fd_path, 10, real).ok to be yes
+        expect VectorCanvas.vc_fd_identity_info(pin2.fd_path) to be identity
+    finally
+        if pin1 is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin1.handle)
+        end
+        if pin2 is not nothing then
+            VectorCanvas.vc_close_handle_quiet(pin2.handle)
+        end
+        if h1 is not nothing then
+            VectorCanvas.vc_close_handle_quiet(h1)
+        end
+        if h2 is not nothing then
+            VectorCanvas.vc_close_handle_quiet(h2)
+        end
+        VectorCanvas.vc_remove_quiet(path)
+    end
+end
+
+test "canonical app root rejects substring paths while keeping live writer match"
+    import VectorCanvas
+    set root to VectorCanvas.vc_real_app_root(".")
+    expect root is not "" to be yes
+    expect VectorCanvas.vc_real_app_root("") to be ""
+    expect VectorCanvas.vc_real_app_root(nothing) to be ""
+    expect VectorCanvas.vc_real_app_root("/tmp/vector_canvas/evil") to be ""
+    expect VectorCanvas.vc_real_app_root("/tmp/apps/vector_canvas") to be ""
+    expect VectorCanvas.vc_real_app_root("src/main.rb") to be root
+    set pid to VectorCanvas.current_pid()
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc") to be yes
+    expect VectorCanvas.vc_proc_is_vector_canvas_writer(pid, "/proc/nonexistent") to be no
+end
