@@ -206,7 +206,7 @@ test "slice2 apply_command edge: file-backed commands and recovery guards"
     expect session_saved.ok to be yes
     set restored to MarkdownIde.apply_command(saved.state, ":restore " + session_path)
     expect restored.ok to be yes
-    expect MarkdownEditor.text_of(restored.state) to be "# Start"
+    expect MarkdownEditor.text_of(restored.state) to be "# Start\n"
     set untitled to MarkdownEditor.new_editor("x", nothing)
     expect MarkdownIde.apply_command(untitled, ":lock").ok to be no
     expect MarkdownIde.apply_command(untitled, ":clean").ok to be no

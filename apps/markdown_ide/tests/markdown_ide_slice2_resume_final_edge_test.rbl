@@ -112,7 +112,7 @@ test "slice2 resume final: editor tracks baseline hash and refuses concurrent ov
     set fresh_state to MarkdownEditor.set_current_line(fresh.state, "v2")
     set saved to MarkdownEditor.save_file(fresh_state, path)
     expect saved.ok to be yes
-    expect files.read(path) to be "v2"
+    expect files.read(path) to be "v2\n"
     files.write(path, "external-again\n")
     set blocked_again to MarkdownEditor.save_file(saved.state, path)
     expect blocked_again.ok to be no

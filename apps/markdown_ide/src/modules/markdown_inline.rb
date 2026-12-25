@@ -282,6 +282,73 @@ module MarkdownInline
         give back nothing
     end
 
+    to backtick_close_index(bti_source)
+        if is_text(bti_source) is no then
+            set bti_source to ""
+        end
+        set bti_closes to collections.defaultdict(nothing)
+        set bti_last to collections.defaultdict(nothing)
+        set bti_i to 0
+        set bti_total to length(bti_source)
+        while bti_i < bti_total
+            if MarkdownInline.safe_slice(bti_source, bti_i, 1) is "`" then
+                set bti_run to MarkdownInline.backtick_run(bti_source, bti_i)
+                if bti_run > 0 then
+                    set bti_key to to_text(bti_run)
+                    set bti_previous to collections.get(bti_last, bti_key).value
+                    if is_number(bti_previous) is yes and bti_previous is bti_previous then
+                        set bti_closes to collections.put(bti_closes, to_text(floor(bti_previous)), bti_i)
+                    end
+                    set bti_last to collections.put(bti_last, bti_key, bti_i)
+                    set bti_i to bti_i + bti_run
+                else
+                    set bti_i to bti_i + 1
+                end
+            else
+                set bti_i to bti_i + 1
+            end
+        end
+        give back {closes: bti_closes}
+    end
+
+    to find_code_close_indexed(btci_source, btci_start, btci_run, btci_index)
+        if is_text(btci_source) is no or is_record(btci_index) is no then
+            give back MarkdownInline.find_code_close(btci_source, btci_start, btci_run)
+        end
+        if is_number(btci_start) is no or is_number(btci_run) is no then
+            give back nothing
+        end
+        if btci_start is not btci_start or btci_run is not btci_run then
+            give back nothing
+        end
+        if btci_start > 9007199254740991 or btci_start < -9007199254740991 then
+            give back nothing
+        end
+        if btci_run > 9007199254740991 or btci_run < -9007199254740991 then
+            give back nothing
+        end
+        set btci_start to floor(btci_start)
+        set btci_run to floor(btci_run)
+        if btci_start < 0 or btci_run <= 0 then
+            give back nothing
+        end
+        set btci_open to btci_start - btci_run
+        if btci_open < 0 then
+            give back nothing
+        end
+        if is_record(btci_index.closes) is no then
+            give back MarkdownInline.find_code_close(btci_source, btci_start, btci_run)
+        end
+        set btci_at to collections.get(btci_index.closes, to_text(btci_open)).value
+        if is_number(btci_at) is yes and btci_at is btci_at then
+            set btci_at to floor(btci_at)
+            if btci_at >= btci_start then
+                give back btci_at
+            end
+        end
+        give back nothing
+    end
+
     to code_span_text(bt_value)
         if is_text(bt_value) is no then
             give back ""
@@ -293,43 +360,56 @@ module MarkdownInline
         give back bt_text
     end
 
-    to find_link_paren(f3_source, f3_start)
-        if is_text(f3_source) is no then
-            give back nothing
+    to find_link_paren_limited(fl_source, fl_start, fl_limit)
+        if is_text(fl_source) is no then
+            give back {at: nothing, scanned: 0, exhausted: no}
         end
-        if is_number(f3_start) is no then
-            give back nothing
+        if is_number(fl_start) is no then
+            give back {at: nothing, scanned: 0, exhausted: no}
         end
-        if f3_start is not f3_start then
-            give back nothing
+        if fl_start is not fl_start then
+            give back {at: nothing, scanned: 0, exhausted: no}
         end
-        if f3_start > 9007199254740991 or f3_start < -9007199254740991 then
-            give back nothing
+        if fl_start > 9007199254740991 or fl_start < -9007199254740991 then
+            give back {at: nothing, scanned: 0, exhausted: no}
         end
-        set f3_start to floor(f3_start)
-        if f3_start < 0 then
-            give back nothing
+        set fl_start to floor(fl_start)
+        if fl_start < 0 then
+            give back {at: nothing, scanned: 0, exhausted: no}
         end
-        set f3_depth to 1
-        set f3_i to f3_start
-        while f3_i < length(f3_source)
-            set f3_ch to MarkdownInline.safe_slice(f3_source, f3_i, 1)
-            if f3_ch is "\\" then
-                set f3_i to f3_i + 2
-            else if f3_ch is "(" then
-                set f3_depth to f3_depth + 1
-                set f3_i to f3_i + 1
-            else if f3_ch is ")" then
-                set f3_depth to f3_depth - 1
-                if f3_depth is 0 then
-                    give back f3_i
+        if is_number(fl_limit) is no or fl_limit is not fl_limit or fl_limit <= 0 then
+            give back {at: nothing, scanned: 0, exhausted: yes}
+        end
+        set fl_depth to 1
+        set fl_i to fl_start
+        set fl_scanned to 0
+        while fl_i < length(fl_source)
+            if fl_scanned >= fl_limit then
+                give back {at: nothing, scanned: fl_scanned, exhausted: yes}
+            end
+            set fl_ch to MarkdownInline.safe_slice(fl_source, fl_i, 1)
+            set fl_scanned to fl_scanned + 1
+            if fl_ch is "\\" then
+                set fl_i to fl_i + 2
+            else if fl_ch is "(" then
+                set fl_depth to fl_depth + 1
+                set fl_i to fl_i + 1
+            else if fl_ch is ")" then
+                set fl_depth to fl_depth - 1
+                if fl_depth is 0 then
+                    give back {at: fl_i, scanned: fl_scanned, exhausted: no}
                 end
-                set f3_i to f3_i + 1
+                set fl_i to fl_i + 1
             else
-                set f3_i to f3_i + 1
+                set fl_i to fl_i + 1
             end
         end
-        give back nothing
+        give back {at: nothing, scanned: fl_scanned, exhausted: no}
+    end
+
+    to find_link_paren(f3_source, f3_start)
+        set f3_limited to MarkdownInline.find_link_paren_limited(f3_source, f3_start, 9007199254740991)
+        give back f3_limited.at
     end
 
     to parse_link_cached(f3_source, f3_open_index, f3_image, f3_cache)
@@ -337,7 +417,7 @@ module MarkdownInline
             give back {ok: no, node: nothing, next: 0, reason: "invalid"}
         end
         if is_record(f3_cache) is no then
-            set f3_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+            set f3_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
         end
         if type_of(f3_cache.no_label) is not "yes/no" then
             set f3_cache.no_label to no
@@ -390,6 +470,21 @@ module MarkdownInline
         end
         if type_of(f3_cache.no_close_paren) is not "yes/no" then
             set f3_cache.no_close_paren to no
+        end
+        if is_number(f3_cache.work_budget) is no then
+            set f3_cache.work_budget to length(f3_source) + 4096
+        else if f3_cache.work_budget is not f3_cache.work_budget then
+            set f3_cache.work_budget to length(f3_source) + 4096
+        else if f3_cache.work_budget <= 0 then
+            set f3_cache.work_budget to length(f3_source) + 4096
+        end
+        if is_number(f3_cache.work_spent) is no then
+            set f3_cache.work_spent to 0
+        else if f3_cache.work_spent is not f3_cache.work_spent or f3_cache.work_spent < 0 then
+            set f3_cache.work_spent to 0
+        end
+        if type_of(f3_cache.work_exhausted) is not "yes/no" then
+            set f3_cache.work_exhausted to no
         end
         if is_number(f3_open_index) is no then
             give back {ok: no, node: nothing, next: 0, reason: "invalid"}
@@ -445,10 +540,23 @@ module MarkdownInline
         if f3_cache.no_close_paren is yes then
             give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
         end
+        if f3_cache.work_exhausted is yes then
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+        end
         if f3_cache.paren_from is f3_paren_start then
             set f3_url_end to f3_cache.paren_at
         else
-            set f3_url_end to MarkdownInline.find_link_paren(f3_source, f3_paren_start)
+            set f3_remaining to f3_cache.work_budget - f3_cache.work_spent
+            if f3_remaining <= 0 then
+                set f3_cache.work_exhausted to yes
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+            end
+            set f3_limited to MarkdownInline.find_link_paren_limited(f3_source, f3_paren_start, f3_remaining)
+            set f3_cache.work_spent to f3_cache.work_spent + f3_limited.scanned
+            if f3_limited.exhausted is yes then
+                set f3_cache.work_exhausted to yes
+            end
+            set f3_url_end to f3_limited.at
             set f3_cache.paren_from to f3_paren_start
             set f3_cache.paren_at to f3_url_end
         end
@@ -497,7 +605,7 @@ module MarkdownInline
     end
 
     to parse_link(f3_source, f3_open_index, f3_image)
-        set f3_fresh_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set f3_fresh_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
         give back MarkdownInline.parse_link_cached(f3_source, f3_open_index, f3_image, f3_fresh_cache)
     end
 
@@ -628,8 +736,9 @@ module MarkdownInline
         set ip_parents to []
         set ip_i to 0
         set ip_total to length(ip_source)
-        set ip_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set ip_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
         set ip_emphasis_cache to collections.defaultdict(nothing)
+        set ip_code_index to MarkdownInline.backtick_close_index(ip_source)
         set ip_link_budget to 64
         set ip_no_links to no
         set ip_skip_until to -1
@@ -693,7 +802,7 @@ module MarkdownInline
                     end
                 else if ip_ch is "`" then
                     set ip_run to MarkdownInline.backtick_run(ip_source, ip_i)
-                    set ip_close_at to MarkdownInline.find_code_close(ip_source, ip_i + ip_run, ip_run)
+                    set ip_close_at to MarkdownInline.find_code_close_indexed(ip_source, ip_i + ip_run, ip_run, ip_code_index)
                     if ip_close_at is nothing then
                         set ip_buffer to push(ip_buffer, MarkdownInline.safe_slice(ip_source, ip_i, ip_run))
                         set ip_i to ip_i + ip_run
@@ -864,8 +973,9 @@ module MarkdownInline
         set is_parents to []
         set is_i to 0
         set is_total to length(is_source)
-        set is_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no}
+        set is_link_cache to {no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
         set is_emphasis_cache to collections.defaultdict(nothing)
+        set is_code_index to MarkdownInline.backtick_close_index(is_source)
         set is_link_budget to 64
         set is_no_links to no
         set is_skip_until to -1
@@ -929,7 +1039,7 @@ module MarkdownInline
                     end
                 else if is_ch is "`" then
                     set is_run to MarkdownInline.backtick_run(is_source, is_i)
-                    set is_close_at to MarkdownInline.find_code_close(is_source, is_i + is_run, is_run)
+                    set is_close_at to MarkdownInline.find_code_close_indexed(is_source, is_i + is_run, is_run, is_code_index)
                     if is_close_at is nothing then
                         set is_buffer to push(is_buffer, MarkdownInline.safe_slice(is_source, is_i, is_run))
                         set is_i to is_i + is_run

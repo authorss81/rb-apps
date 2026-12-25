@@ -507,6 +507,9 @@ module MarkdownParser
             give back {ok: no, block: nothing, next: t20_index}
         end
         set t20_columns to length(t20_header.cells)
+        if t20_columns > 256 then
+            give back {ok: no, block: nothing, next: t20_index}
+        end
         set t20_aligns to MarkdownParser.table_pad_cells(t20_delimiter.aligns, t20_columns)
         set t20_header_inlines to []
         for each t20_cell in MarkdownParser.table_pad_cells(t20_header.cells, t20_columns)
@@ -532,6 +535,9 @@ module MarkdownParser
             end
             set t20_rows to push(t20_rows, t20_row_inlines)
             set t20_j to t20_j + 1
+            if length(t20_rows) >= 4096 then
+                break
+            end
         end
         set t20_block to {type: "table", line: t20_index + 1, header: t20_header_inlines, aligns: t20_aligns, rows: t20_rows}
         give back {ok: yes, block: t20_block, next: t20_j}
@@ -726,7 +732,14 @@ module MarkdownParser
             if is_record(f19_block) is yes and f19_block.type is "heading" then
                 set f19_heading_text to f19_block.text
                 if is_text(f19_heading_text) is no then
-                    set f19_heading_text to to_text(f19_heading_text)
+                    try
+                        set f19_heading_text to to_text(f19_heading_text)
+                    catch error
+                        set f19_heading_text to ""
+                    end
+                end
+                if is_text(f19_heading_text) is no then
+                    set f19_heading_text to ""
                 end
                 set f19_slug_result to MarkdownParser.unique_slug_counted(f19_heading_text, f19_used, f19_next)
                 set f19_slug to f19_slug_result.slug

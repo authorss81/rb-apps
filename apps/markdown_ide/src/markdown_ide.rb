@@ -468,6 +468,17 @@ module MarkdownIde
         give back ir_result
     end
 
+    to editor_mutation_result(em_state, em_message, em_changed)
+        if is_record(em_state) is yes and is_text(em_state.message) is yes and (contains(em_state.message, "too large") or contains(em_state.message, "Too large") or contains(em_state.message, "not valid") or contains(em_state.message, "not text")) then
+            set em_error to MarkdownIde.error_result(em_state.message)
+            set em_error.state to em_state
+            give back em_error
+        end
+        set em_result to MarkdownIde.ok_result(em_message, em_changed)
+        set em_result.state to em_state
+        give back em_result
+    end
+
     to error_result(f9_message)
         import MarkdownInline
         import MarkdownParser
@@ -654,27 +665,19 @@ module MarkdownIde
                 if f15_state.message is "No matches found" or f15_replace_parts.first is "" then
                     set f15_replace_changed to no
                 end
-                set f15_result to MarkdownIde.ok_result(f15_state.message, f15_replace_changed)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, f15_replace_changed)
             end
             if f15_name is "duplicate" then
                 set f15_state to MarkdownEditor.duplicate_line(f15_state)
-                set f15_result to MarkdownIde.ok_result("Duplicated line.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Duplicated line.", yes)
             end
             if f15_name is "move-up" then
                 set f15_state to MarkdownEditor.move_line_up(f15_state)
-                set f15_result to MarkdownIde.ok_result("Moved line up.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line up.", yes)
             end
             if f15_name is "move-down" then
                 set f15_state to MarkdownEditor.move_line_down(f15_state)
-                set f15_result to MarkdownIde.ok_result("Moved line down.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line down.", yes)
             end
             if f15_name is "indent" then
                 set f15_indent_prefix to f15_argument
@@ -682,9 +685,7 @@ module MarkdownIde
                     set f15_indent_prefix to "  "
                 end
                 set f15_state to MarkdownEditor.indent_line(f15_state, f15_indent_prefix)
-                set f15_result to MarkdownIde.ok_result("Indented line.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Indented line.", yes)
             end
             if f15_name is "dedent" then
                 set f15_dedent_count to 1
@@ -699,15 +700,11 @@ module MarkdownIde
                     set f15_dedent_count to f15_parsed_dedent
                 end
                 set f15_state to MarkdownEditor.dedent_line(f15_state, f15_dedent_count)
-                set f15_result to MarkdownIde.ok_result("Dedented line.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Dedented line.", yes)
             end
             if f15_name is "trim" then
                 set f15_state to MarkdownEditor.trim_trailing_whitespace(f15_state)
-                set f15_result to MarkdownIde.ok_result(f15_state.message, yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, yes)
             end
             if f15_name is "lock" then
                 if f15_state.path is nothing then
@@ -783,40 +780,28 @@ module MarkdownIde
             end
             if f15_name is "delete" then
                 set f15_state to MarkdownEditor.delete_line(f15_state)
-                set f15_result to MarkdownIde.ok_result("Deleted line " + to_text(f15_state.cursor_line + 1) + ".", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Deleted line " + to_text(f15_state.cursor_line + 1) + ".", yes)
             end
             if f15_name is "set" then
                 set f15_state to MarkdownEditor.set_current_line(f15_state, f15_argument)
-                set f15_result to MarkdownIde.ok_result("", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
             end
             if f15_name is "insert" then
                 set f15_state to MarkdownEditor.insert_text(f15_state, f15_argument)
-                set f15_result to MarkdownIde.ok_result("", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
             end
             if f15_name is "append" then
                 set f15_state to MarkdownEditor.move_line_end(f15_state)
                 set f15_state to MarkdownEditor.insert_text(f15_state, f15_argument)
-                set f15_result to MarkdownIde.ok_result("", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
             end
             if f15_name is "open" then
                 set f15_state to MarkdownEditor.open_line_below(f15_state, f15_argument)
-                set f15_result to MarkdownIde.ok_result("", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
             end
             if f15_name is "clear" then
                 set f15_state to MarkdownEditor.replace_text(f15_state, "")
-                set f15_result to MarkdownIde.ok_result("Cleared document.", yes)
-                set f15_result.state to f15_state
-                give back f15_result
+                give back MarkdownIde.editor_mutation_result(f15_state, "Cleared document.", yes)
             end
             if f15_name is "verify" then
                 if f15_state.path is nothing then
@@ -858,6 +843,9 @@ module MarkdownIde
             if f15_name is "restore" then
                 if f15_argument is "" then
                     give back MarkdownIde.error_result(":restore needs a session path.")
+                end
+                if f15_state.dirty is yes then
+                    give back MarkdownIde.error_result("Save or discard changes before :restore.")
                 end
                 set f15_loaded_session to MarkdownStore.load_session_with_recovery(f15_argument)
                 if f15_loaded_session.ok is no then
@@ -910,6 +898,9 @@ module MarkdownIde
                 if f15_argument is "" then
                     give back MarkdownIde.error_result(":o needs a file path.")
                 end
+                if f15_state.dirty is yes then
+                    give back MarkdownIde.error_result("Save or discard changes before :o.")
+                end
                 set f15_loaded to MarkdownEditor.open_file(f15_argument)
                 if f15_loaded.ok is no then
                     give back MarkdownIde.error_result(f15_loaded.message)
@@ -935,9 +926,7 @@ module MarkdownIde
             set f15_state to MarkdownEditor.insert_text(f15_state, f15_command)
             set f15_state to MarkdownEditor.insert_newline(f15_state)
         end
-        set f15_result to MarkdownIde.ok_result("", yes)
-        set f15_result.state to f15_state
-        give back f15_result
+        give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
     end
 
     to load_for_display(f16_path)
@@ -964,13 +953,15 @@ module MarkdownIde
         set f17_blocks to 0
         set f17_headings to 0
         if is_record(f17_document) is yes then
-            if f17_document.line_count is not nothing then
-                set f17_lines to f17_document.line_count
+            if is_number(f17_document.line_count) is yes and f17_document.line_count is f17_document.line_count then
+                if f17_document.line_count >= 0 and f17_document.line_count <= 9007199254740991 then
+                    set f17_lines to floor(f17_document.line_count)
+                end
             end
-            if f17_document.blocks is not nothing then
+            if type_of(f17_document.blocks) is "list" then
                 set f17_blocks to length(f17_document.blocks)
             end
-            if f17_document.outline is not nothing then
+            if type_of(f17_document.outline) is "list" then
                 set f17_headings to length(f17_document.outline)
             end
         end
@@ -1083,7 +1074,10 @@ module MarkdownIde
     end
 
     to split_first(sf_value)
-        set sf_trimmed to trim(to_text(sf_value))
+        if is_text(sf_value) is no then
+            give back {first: "", rest: ""}
+        end
+        set sf_trimmed to trim(sf_value)
         set sf_space_at to text.index_of(sf_trimmed, " ")
         if sf_space_at is nothing then
             give back {first: sf_trimmed, rest: ""}
@@ -1110,12 +1104,40 @@ module MarkdownIde
     end
 
     to search_text_output(se_path, se_matches, se_query)
-        if length(se_matches) is 0 then
-            give back se_path + ": no matches for " + se_query
+        if type_of(se_matches) is not "list" then
+            set se_matches to []
         end
-        set se_lines to [se_path + ": " + to_text(length(se_matches)) + " match(es) for " + se_query]
+        if length(se_matches) is 0 then
+            give back to_text(se_path) + ": no matches for " + to_text(se_query)
+        end
+        set se_lines to [to_text(se_path) + ": " + to_text(length(se_matches)) + " match(es) for " + to_text(se_query)]
         for each se_match in se_matches
-            set se_lines to push(se_lines, to_text(se_match.line + 1) + ":" + to_text(se_match.column + 1) + ": " + se_match.text)
+            if is_record(se_match) is no then
+                set se_match to {line: 0, column: 0, text: ""}
+            end
+            set se_line to 0
+            if is_number(se_match.line) is yes and se_match.line is se_match.line then
+                if se_match.line >= -9007199254740991 and se_match.line <= 9007199254740991 then
+                    set se_line to floor(se_match.line)
+                end
+            end
+            set se_column to 0
+            if is_number(se_match.column) is yes and se_match.column is se_match.column then
+                if se_match.column >= -9007199254740991 and se_match.column <= 9007199254740991 then
+                    set se_column to floor(se_match.column)
+                end
+            end
+            set se_match_text to ""
+            if is_text(se_match.text) is yes then
+                set se_match_text to se_match.text
+            else if se_match.text is not nothing then
+                try
+                    set se_match_text to to_text(se_match.text)
+                catch error
+                    set se_match_text to ""
+                end
+            end
+            set se_lines to push(se_lines, to_text(se_line + 1) + ":" + to_text(se_column + 1) + ": " + se_match_text)
         end
         give back join(se_lines, "\n")
     end

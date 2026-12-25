@@ -133,7 +133,7 @@ test "slice2 editor: duplicate, reorder, indent, trim, find and replace"
     end
     set saved to MarkdownEditor.save_file(MarkdownEditor.new_editor("# Atomic\n", path), path)
     expect saved.ok to be yes
-    expect files.read(path) to be "# Atomic"
+    expect files.read(path) to be "# Atomic\n"
     import MarkdownStore
     expect MarkdownStore.cleanup_temporary_files(path).removed to be 0
     files.delete(path)

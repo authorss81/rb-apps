@@ -12,9 +12,9 @@ Live terminal markdown editor for Redblue with an AST outline and HTML preview.
 - Line-oriented live editor commands (`:goto`, `:set`, `:open`, `:append`, `:delete`, `:w`, `:o`, `:q`, etc.)
 - Editing helpers for duplicate/move/indent/dedent/trim/search/replace-all
 - Non-interactive CLI commands for outline/html/preview/check/init/edit/stats/search/replace operations
-- Atomic saves, SHA-256 content hashes, `.bak` backups, and recovery or quarantine of unreadable files; atomic replacement cannot copy an existing file's POSIX mode/ownership because the runtime exposes no chmod/stat-mode API (see `docs/ledger/markdown_ide.md` MDI-012)
+- Atomic saves, SHA-256 content hashes, `.bak` backups, and recovery or quarantine of unreadable files; existing regular files keep their permission bits best-effort via a temp copy (fails closed if preservation fails), while ownership/ACLs and new-file modes cannot be controlled because the runtime exposes no chmod/stat-mode API (see `docs/ledger/markdown_ide.md` MDI-012)
 - Advisory lock files with stale-owner detection, lock acquire/refresh/release/status CLI commands, and locked saves that reject stale expected hashes
-- Session save/load/clear/restore with an unkeyed SHA-256 corruption checksum (accidental-edit detection and optimistic concurrency only, not tamper authentication), backup recovery, and `:session`/`:restore` live commands
+- Session save/load/clear/restore with a domain-separated SHA-256 corruption checksum, upgraded to HMAC-SHA256 when `MARKDOWN_IDE_SESSION_KEY` is set in the process environment (unkeyed default is accidental-edit/optimistic-concurrency protection only, not tamper authentication), backup recovery, and `:session`/`:restore` live commands
 - Temporary-file and stale-lock cleanup through `--clean` and `:clean`
 - Terminal rendering strips C0 control/escape characters from document lines, headings, previews, status messages, and CLI output; corrupt UTF-8/NUL documents are quarantined and recovered from backup while oversized or transiently unreadable files are left untouched
 

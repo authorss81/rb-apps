@@ -22,6 +22,15 @@ module MarkdownHtml
         give back ""
     end
 
+    to safe_render(sr_nodes)
+        import MarkdownInline
+        try
+            give back MarkdownInline.render(sr_nodes)
+        catch error
+            give back ""
+        end
+    end
+
     to render_block(f0_block)
         import MarkdownInline
         import MarkdownParser
@@ -39,10 +48,10 @@ module MarkdownHtml
             end
             set f0_tag to "h" + to_text(f0_level)
             set f0_slug to MarkdownHtml.field_text(f0_block.slug)
-            give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_slug) + "\">" + MarkdownInline.render(f0_block.inlines) + "</" + f0_tag + ">"
+            give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_slug) + "\">" + MarkdownHtml.safe_render(f0_block.inlines) + "</" + f0_tag + ">"
         end
         if f0_block.type is "paragraph" then
-            give back "<p>" + MarkdownInline.render(f0_block.inlines) + "</p>"
+            give back "<p>" + MarkdownHtml.safe_render(f0_block.inlines) + "</p>"
         end
         if f0_block.type is "code" then
             set f0_class_attr to ""
@@ -53,7 +62,7 @@ module MarkdownHtml
             give back "<pre><code" + f0_class_attr + ">" + MarkdownInline.escape_html(MarkdownHtml.field_text(f0_block.text)) + "</code></pre>"
         end
         if f0_block.type is "blockquote" then
-            give back "<blockquote><p>" + MarkdownInline.render(f0_block.inlines) + "</p></blockquote>"
+            give back "<blockquote><p>" + MarkdownHtml.safe_render(f0_block.inlines) + "</p></blockquote>"
         end
         if f0_block.type is "list" then
             set f0_tag to "ul"
@@ -73,7 +82,7 @@ module MarkdownHtml
             if type_of(f0_block.items) is "list" then
                 for each f0_item in f0_block.items
                     if is_record(f0_item) is yes then
-                        set f0_item_parts to push(f0_item_parts, "<li>" + MarkdownInline.render(f0_item.inlines) + "</li>")
+                        set f0_item_parts to push(f0_item_parts, "<li>" + MarkdownHtml.safe_render(f0_item.inlines) + "</li>")
                     end
                 end
             end
@@ -92,7 +101,7 @@ module MarkdownHtml
                     if f0_col < length(f0_aligns) then
                         set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
                     end
-                    set f0_header_parts to push(f0_header_parts, "<th" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</th>")
+                    set f0_header_parts to push(f0_header_parts, "<th" + f0_align_html + ">" + MarkdownHtml.safe_render(f0_cell) + "</th>")
                     set f0_col to f0_col + 1
                 end
             end
@@ -107,7 +116,7 @@ module MarkdownHtml
                             if f0_col < length(f0_aligns) then
                                 set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
                             end
-                            set f0_row_parts to push(f0_row_parts, "<td" + f0_align_html + ">" + MarkdownInline.render(f0_cell) + "</td>")
+                            set f0_row_parts to push(f0_row_parts, "<td" + f0_align_html + ">" + MarkdownHtml.safe_render(f0_cell) + "</td>")
                             set f0_col to f0_col + 1
                         end
                     end

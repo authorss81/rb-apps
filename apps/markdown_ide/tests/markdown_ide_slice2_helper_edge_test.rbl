@@ -1,0 +1,192 @@
+test "helper edge: store path proc identity and token helpers reject malformed input"
+    import MarkdownStore
+    import MarkdownIde
+    expect MarkdownStore.path_text_invalid("") to be no
+    expect MarkdownStore.path_text_invalid("doc.md") to be no
+    expect MarkdownStore.path_text_invalid(nothing) to be yes
+    expect MarkdownStore.path_text_invalid(42) to be yes
+    expect MarkdownStore.path_text_invalid("a\nb.md") to be yes
+    expect MarkdownStore.path_text_invalid(MarkdownIde.repeat_text("a", 4096)) to be no
+    expect MarkdownStore.path_text_invalid(MarkdownIde.repeat_text("a", 4097)) to be yes
+    expect MarkdownStore.path_exists_safe(nothing) to be no
+    expect MarkdownStore.path_exists_safe(42) to be no
+    expect MarkdownStore.path_exists_safe("") to be no
+    expect MarkdownStore.path_exists_safe("tests/does-not-exist.md") to be no
+    expect MarkdownStore.path_exists_safe("README.md") to be yes
+    set temp_path to "tests/.md_helper_edge_exists.md"
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    files.write(temp_path, "x")
+    expect MarkdownStore.path_exists_safe(temp_path) to be yes
+    files.delete(temp_path)
+
+    expect MarkdownStore.runtime_error_code(nothing) to be "io"
+    expect MarkdownStore.runtime_error_code(42) to be "io"
+    expect MarkdownStore.runtime_error_code("bad") to be "io"
+    expect MarkdownStore.runtime_error_code({}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "disk full"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "invalid UTF-8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "bad utf-8 sequence"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "bad utf8 bytes"}) to be "invalid_utf8"
+
+    expect MarkdownStore.read_proc_text(nothing).code to be "invalid_path"
+    expect MarkdownStore.read_proc_text(42).code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("").code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("   ").code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("bad\npath").code to be "invalid_path"
+    set stat_read to MarkdownStore.read_proc_text("/proc/self/stat")
+    expect stat_read.ok to be yes
+    expect contains(stat_read.text, "(") to be yes
+    expect MarkdownStore.read_proc_text("/proc/markdown-ide-missing-file").ok to be no
+
+    set mounts_restricted to MarkdownStore.proc_mounts_restricted()
+    set mounts_boolean to no
+    if mounts_restricted is yes or mounts_restricted is no then
+        set mounts_boolean to yes
+    end
+    expect mounts_boolean to be yes
+    expect MarkdownStore.pid_above_max(nothing) to be no
+    expect MarkdownStore.pid_above_max("abc") to be no
+    expect MarkdownStore.pid_above_max(-5) to be no
+    expect MarkdownStore.pid_above_max(0) to be no
+    expect MarkdownStore.pid_above_max(1) to be no
+    expect MarkdownStore.pid_above_max(9007199254740991) to be yes
+
+    set token_one to MarkdownStore.fresh_token("prefix")
+    set token_two to MarkdownStore.fresh_token("prefix")
+    expect is_text(token_one) to be yes
+    expect starts_with(token_one, "prefix-") to be yes
+    expect is_text(token_two) to be yes
+    expect token_one is not token_two to be yes
+    expect starts_with(MarkdownStore.fresh_token(nothing), "nothing-") to be yes
+    expect MarkdownStore.lock_token(12, "abc") to be "12:abc"
+    expect contains(MarkdownStore.lock_token(nothing, nothing), ":") to be yes
+end
+
+test "helper edge: finite numbers split helpers and malformed documents stay safe"
+    import MarkdownIde
+    import MarkdownParser
+    import MarkdownHtml
+    import MarkdownEditor
+    expect MarkdownIde.finite_or_nothing(nothing) to be nothing
+    expect MarkdownIde.finite_or_nothing("42") to be nothing
+    expect MarkdownIde.finite_or_nothing({}) to be nothing
+    expect MarkdownIde.finite_or_nothing(42) to be 42
+    expect MarkdownIde.finite_or_nothing(3.5) to be 3.5
+    expect MarkdownIde.finite_or_nothing(9007199254740991) to be 9007199254740991
+    expect MarkdownIde.finite_or_nothing(-9007199254740991) to be -9007199254740991
+    expect MarkdownIde.finite_or_nothing(9007199254740992) to be nothing
+    expect MarkdownIde.finite_or_nothing(-9007199254740992) to be nothing
+
+    set nil_split to MarkdownIde.split_first(nothing)
+    expect nil_split.first to be ""
+    expect nil_split.rest to be ""
+    set number_split to MarkdownIde.split_first(42)
+    expect number_split.first to be ""
+    expect number_split.rest to be ""
+    set empty_split to MarkdownIde.split_first("")
+    expect empty_split.first to be ""
+    expect empty_split.rest to be ""
+
+    expect MarkdownIde.check_text("p.md", {line_count: "x", blocks: "y", outline: 7}) to be "p.md: 0 lines, 0 blocks, 0 headings"
+    expect MarkdownIde.check_text("p.md", {line_count: -3, blocks: [], outline: []}) to be "p.md: 0 lines, 0 blocks, 0 headings"
+    expect MarkdownIde.check_text("p.md", {line_count: 2.9, blocks: [{type: "hr"}], outline: [{level: 1}]}) to be "p.md: 2 lines, 1 blocks, 1 headings"
+    expect MarkdownIde.check_text(nothing, nothing) to be "nothing: 0 lines, 0 blocks, 0 headings"
+
+    expect MarkdownIde.search_text_output("f.md", nothing, "q") to be "f.md: no matches for q"
+    expect MarkdownIde.search_text_output("f.md", 42, "q") to be "f.md: no matches for q"
+    set malformed_output to MarkdownIde.search_text_output("f.md", [42, {line: "x", column: nothing, text: 7}], 42)
+    expect contains(malformed_output, "f.md: 2 match(es) for 42") to be yes
+    expect contains(malformed_output, "1:1: ") to be yes
+    expect contains(malformed_output, "1:1: 7") to be yes
+
+    expect length(MarkdownParser.parse(nothing).blocks) to be 0
+    expect length(MarkdownParser.parse(42).blocks) to be 0
+    expect MarkdownParser.heading_count(nothing) to be 0
+    expect MarkdownParser.slugify("日本語 --- Café!") to be "caf"
+    expect MarkdownParser.slugify(nothing) to be "section"
+    set crlf_doc to MarkdownParser.parse("# Title\r\n\r\nBody\r\n")
+    expect length(crlf_doc.outline) to be 1
+    expect crlf_doc.outline[0].text to be "Title"
+
+    expect MarkdownHtml.document_title(nothing) to be "Markdown"
+    expect MarkdownHtml.render_fragment(nothing) to be ""
+    expect MarkdownHtml.render_fragment(42) to be ""
+    set bad_block to MarkdownHtml.render_block({type: "heading", level: "x", slug: 7, inlines: "nope"})
+    expect bad_block to be "<h1 id=\"7\"></h1>"
+    expect MarkdownHtml.render_block({type: "list", ordered: yes, start: "x", items: [42]}) to be "<ol></ol>"
+    expect MarkdownHtml.render_block({type: "table", header: "x", rows: [42, [42]], aligns: "x"}) to be "<table><thead><tr></tr></thead><tbody><tr></tr><tr><td></td></tr></tbody></table>"
+
+    expect MarkdownEditor.open_file(nothing).ok to be no
+    expect MarkdownEditor.save_file(nothing, nothing).ok to be no
+    expect MarkdownEditor.save_file({lines: "bad"}, "tests/.md_helper_edge_bad.md").ok to be no
+    expect length(MarkdownEditor.find_matches(nothing, "x")) to be 0
+    expect length(MarkdownEditor.replace_all_text(nothing, "a", "b").lines) >= 1 to be yes
+    expect MarkdownEditor.line_count(MarkdownEditor.new_editor(nothing, nothing)) to be 1
+    expect MarkdownEditor.text_of(nothing) to be ""
+    expect MarkdownIde.load_for_display(nothing).ok to be no
+    expect MarkdownIde.load_for_display(42).ok to be no
+end
+
+test "helper edge: link safety and malformed store lock/session entrypoints"
+    import MarkdownInline
+    import MarkdownStore
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownInline.safe_url(nothing) to be ""
+    expect MarkdownInline.safe_url("") to be ""
+    expect MarkdownInline.safe_url("data:text/html,<script>alert(1)</script>") to be "#"
+    expect MarkdownInline.safe_url("jav&#97;script:alert(1)") to be "jav&#97;script:alert(1)"
+    set entity_link to MarkdownInline.render([{type: "link", href: "jav&#97;script:alert(1)", children: [{type: "text", text: "x"}]}])
+    expect contains(entity_link, "href=\"jav&amp;#97;script:alert(1)\"") to be yes
+    expect MarkdownInline.safe_url("JaVaScRiPt:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("   javascript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("vbscript:msgbox(1)") to be "#"
+    expect MarkdownInline.safe_url(":orphan") to be "#"
+    expect MarkdownInline.safe_url("http://example.test/a?b=c#d") to be "http://example.test/a?b=c#d"
+    expect MarkdownInline.safe_url("HTTPS://example.test/") to be "HTTPS://example.test/"
+    expect MarkdownInline.safe_url("mailto:user@example.test") to be "mailto:user@example.test"
+    expect MarkdownInline.safe_url("a/b?c=d") to be "a/b?c=d"
+    expect MarkdownInline.safe_url("#section") to be "#section"
+    expect MarkdownInline.safe_url("?query=1") to be "?query=1"
+    expect MarkdownInline.safe_url("http://example.test/a" + bytes.text([0]) + "b") to be "#"
+    expect MarkdownInline.escape_attr("a\"b<c>&d") to be "a&quot;b&lt;c&gt;&amp;d"
+
+    expect MarkdownStore.read_lock(nothing).ok to be no
+    expect MarkdownStore.read_lock(42).ok to be no
+    expect MarkdownStore.lock_stale(nothing) to be yes
+    expect MarkdownStore.lock_owner_stale(nothing, time.now().seconds) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: 0, session: "x"}, time.now().seconds) to be yes
+    expect MarkdownStore.lock_owner_stale({pid: "bad", session: "x"}, time.now().seconds) to be yes
+    expect MarkdownStore.lock_clock_skewed(nothing, time.now().seconds) to be no
+    expect MarkdownStore.lock_owner_valid(nothing) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: 42}) to be no
+    expect MarkdownStore.default_lock_path(nothing) to be ""
+    expect MarkdownStore.default_lock_path("  ") to be ""
+    expect MarkdownStore.default_lock_path("doc.md") to be "doc.md.lock"
+    expect MarkdownStore.default_session_path(nothing) to be ""
+    expect MarkdownStore.default_session_path("doc.md") to be "doc.md.session.json"
+
+    expect MarkdownStore.session_path_safe(nothing) to be yes
+    expect MarkdownStore.session_path_safe(42) to be no
+    expect MarkdownStore.session_path_safe("") to be yes
+    expect MarkdownStore.session_path_safe("../x.session.json") to be no
+    expect MarkdownStore.session_path_safe("a\\b.session.json") to be no
+    expect MarkdownStore.session_path_unsafe(nothing) to be no
+    expect MarkdownStore.session_path_unsafe("/abs.session.json") to be yes
+    expect MarkdownStore.session_target_unsafe(nothing) to be yes
+    expect MarkdownStore.session_target_unsafe("tests/.allowed.session.json") to be no
+    expect MarkdownStore.session_integrity(nothing) is MarkdownStore.session_integrity(nothing) to be yes
+    expect MarkdownStore.session_core(nothing).text to be ""
+    expect MarkdownStore.session_payload(nothing).version to be 1
+
+    expect MarkdownIde.run(nothing).ok to be no
+    expect MarkdownIde.run(["--unknown"]).ok to be no
+    expect MarkdownIde.run(["--stats"]).ok to be no
+    expect MarkdownIde.run(["--insert", "x", "a", "b", "c"]).ok to be no
+    expect MarkdownIde.run(["--get-line", "x"]).ok to be no
+    expect MarkdownIde.run(["--"]).ok to be no
+    expect MarkdownIde.apply_command(nothing, ":help").ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("x", nothing), ":help").ok to be yes
+end

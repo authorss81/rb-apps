@@ -1,0 +1,102 @@
+test "round2 closeout: oversized mutations fail honestly and preserve editor state"
+    import MarkdownEditor
+    import MarkdownIde
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set chunk to text.pad("", 1000000, "x")
+    set huge to ""
+    set i to 0
+    while i < 17
+        set huge to huge + chunk
+        set i to i + 1
+    end
+    for each command in [":set " + huge, ":insert " + huge, ":append " + huge, ":open " + huge]
+        set result to MarkdownIde.apply_command(state, command)
+        expect result.ok to be no
+        expect result.changed to be no
+        expect contains(result.message, "too large") to be yes
+        expect MarkdownEditor.text_of(result.state) to be "keep"
+    end
+    set insert_state to MarkdownEditor.goto_position(state, 1, 4)
+    set blocked to MarkdownIde.apply_command(insert_state, ":insert " + huge)
+    expect blocked.ok to be no
+    expect blocked.changed to be no
+    expect MarkdownEditor.text_of(blocked.state) to be "keep"
+end
+
+test "round2 closeout: dirty state blocks :o and :restore"
+    import MarkdownEditor
+    import MarkdownIde
+    set state to MarkdownEditor.new_editor("changed", "doc.md")
+    set state to MarkdownEditor.insert_text(state, "!")
+    expect state.dirty to be yes
+    set opened to MarkdownIde.apply_command(state, ":o README.md")
+    expect opened.ok to be no
+    expect opened.changed to be no
+    expect contains(opened.message, "Save or discard") to be yes
+    set restored to MarkdownIde.apply_command(state, ":restore tests/.absent.session.json")
+    expect restored.ok to be no
+    expect restored.changed to be no
+    expect contains(restored.message, "Save or discard") to be yes
+end
+
+test "round2 closeout: unclosed parens and pipe-heavy tables stay bounded"
+    import MarkdownInline
+    import MarkdownParser
+    set unclosed to ""
+    set i to 0
+    while i < 2000
+        set unclosed to unclosed + "[a]("
+        set i to i + 1
+    end
+    set parsed to MarkdownInline.parse(unclosed)
+    expect length(parsed) > 0 to be yes
+    set full to MarkdownInline.parse_full(unclosed)
+    set simple to MarkdownInline.parse_simple_impl(unclosed)
+    expect length(full) > 0 to be yes
+    expect length(simple) > 0 to be yes
+    set header to ""
+    set delimiter to ""
+    set j to 0
+    while j < 320
+        set header to header + "| x "
+        set delimiter to delimiter + "| - "
+        set j to j + 1
+    end
+    set header to header + "|"
+    set delimiter to delimiter + "|"
+    set table_doc to MarkdownParser.parse(header + "\n" + delimiter + "\n")
+    expect length(table_doc.blocks) > 0 to be yes
+    expect table_doc.blocks[0].type to be "paragraph"
+end
+
+test "round2 closeout: malformed heading and HTML records never crash"
+    import MarkdownParser
+    import MarkdownHtml
+    set assigned to MarkdownParser.assign_outline([{type: "heading", line: 1, level: 1, text: {odd: yes}, inlines: {bad: yes}}])
+    expect length(assigned.outline) to be 1
+    expect is_text(assigned.outline[0].text) to be yes
+    set heading_html to MarkdownHtml.render_block({type: "heading", level: 1, slug: 42, inlines: 42})
+    expect contains(heading_html, "<h1") to be yes
+    set table_html to MarkdownHtml.render_block({type: "table", aligns: [42], header: [{bad: yes}], rows: [[42, nothing]]})
+    expect contains(table_html, "<table>") to be yes
+end
+
+test "round2 closeout: verified reads preserve newlines with extra descriptors open"
+    import MarkdownStore
+    set path to "tests/.mdi_r2_lines.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set existing to files.open_lines("tests/fixtures/real-dir/placeholder.md")
+    files.write(path, "a\r\nb\r\nc")
+    set three to MarkdownStore.read_status(path)
+    expect three.ok to be yes
+    expect three.text is "a\r\nb\r\nc" to be yes
+    files.write(path, "a\r\nb")
+    set two to MarkdownStore.read_status(path)
+    expect two.ok to be yes
+    expect two.text is "a\r\nb" to be yes
+    expect MarkdownStore.text_is_utf8("a" + bytes.text([239, 191, 189]) + "b") to be no
+    files.close(existing)
+    files.delete(path)
+end

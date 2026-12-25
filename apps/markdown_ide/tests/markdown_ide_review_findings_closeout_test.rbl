@@ -1,0 +1,295 @@
+test "review closeout: trailing newlines survive open, save, text_of and session round trips"
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.mdi_r9_newline.md"
+    set session_path to "tests/.mdi_r9_newline.session.json"
+    set backup_path to path + ".bak"
+    for each candidate in [path, backup_path, path + ".lock", session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set original to "alpha\n\n"
+    files.write(path, original)
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be yes
+    expect opened.state.ends_with_newline to be yes
+    expect MarkdownEditor.text_of(opened.state) is original to be yes
+    expect length(opened.state.lines) to be 2
+    expect opened.state.lines[1] to be ""
+    set saved to MarkdownEditor.save_file(opened.state, path)
+    expect saved.ok to be yes
+    expect files.read(path) is original to be yes
+    set session_saved to MarkdownStore.save_session(opened.state, session_path)
+    expect session_saved.ok to be yes
+    set restored to MarkdownStore.load_session(session_path)
+    expect restored.ok to be yes
+    expect restored.state.ends_with_newline to be yes
+    expect MarkdownEditor.text_of(restored.state) is original to be yes
+    set single_nl to MarkdownEditor.new_editor("beta\n", "x.md")
+    expect single_nl.ends_with_newline to be yes
+    expect MarkdownEditor.text_of(single_nl) to be "beta\n"
+    set no_nl to MarkdownEditor.new_editor("beta", "x.md")
+    expect no_nl.ends_with_newline to be no
+    expect MarkdownEditor.text_of(no_nl) to be "beta"
+    expect MarkdownEditor.text_of({lines: [42, nothing], ends_with_newline: yes}) to be "42\n\n"
+    for each candidate in [path, backup_path, path + ".lock", session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review closeout: reads reject symlink special binary and NUL inputs with typed errors"
+    import MarkdownStore
+    set symlink_doc to "tests/fixtures/symlink-doc.md"
+    set symlink_parent to "tests/fixtures/symlink-dir/placeholder.md"
+    set binary_path to "tests/fixtures/invalid-utf8.bin"
+    expect files.exists(binary_path) to be yes
+    set sym_link_read to MarkdownStore.read_status(symlink_doc)
+    expect sym_link_read.ok to be no
+    expect sym_link_read.code to be "not_regular"
+    set parent_link_read to MarkdownStore.read_status(symlink_parent)
+    expect parent_link_read.ok to be no
+    expect parent_link_read.code to be "not_regular"
+    set special_read to MarkdownStore.read_status("/dev/null")
+    expect special_read.ok to be no
+    expect special_read.code to be "not_regular"
+    set proc_read to MarkdownStore.read_status("/proc/self/stat")
+    expect proc_read.ok to be no
+    expect proc_read.code to be "not_regular"
+    set missing_read to MarkdownStore.read_status("tests/.mdi_r9_absent.md")
+    expect missing_read.ok to be no
+    expect missing_read.code to be "missing"
+    set dir_read to MarkdownStore.read_status("tests")
+    expect dir_read.ok to be no
+    set binary_read to MarkdownStore.read_status(binary_path)
+    expect binary_read.ok to be no
+    expect binary_read.code to be "invalid_utf8"
+    expect binary_read.error is "file is not valid UTF-8 text" to be yes
+    set binary_doc to MarkdownStore.load_document(binary_path)
+    expect binary_doc.ok to be no
+    expect binary_doc.kind to be "corrupt"
+    expect binary_doc.code to be "invalid_utf8"
+    set nul_path to "tests/.mdi_r9_nul.md"
+    files.write(nul_path, "a" + bytes.text([0]) + "b")
+    set nul_read to MarkdownStore.read_status(nul_path)
+    expect nul_read.ok to be no
+    expect nul_read.code to be "nul"
+    expect MarkdownStore.load_document(nul_path).kind to be "corrupt"
+    set bounded_path to "tests/.mdi_r9_bounded.md"
+    files.write(bounded_path, "1234567890")
+    set limited to MarkdownStore.read_status_limit(bounded_path, 5)
+    expect limited.ok to be no
+    expect limited.code to be "too_large"
+    set capped_read to MarkdownStore.read_bounded(bounded_path, 5)
+    expect capped_read.ok to be no
+    expect capped_read.code to be "too_large"
+    for each candidate in [nul_path, bounded_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review closeout: anchored writes, unique paths, quarantine and lock renames reject symlink parents"
+    import MarkdownStore
+    set symlink_parent_file to "tests/fixtures/symlink-dir/escape.md"
+    set real_parent_file to "tests/fixtures/real-dir/escape.md"
+    for each candidate in [real_parent_file, symlink_parent_file]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set blocked_write to MarkdownStore.write_atomic(symlink_parent_file, "escape")
+    expect blocked_write.ok to be no
+    expect blocked_write.code to be "not_regular"
+    expect files.exists(real_parent_file) to be no
+    expect MarkdownStore.unique_path(symlink_parent_file, ".tmp") to be nothing
+    set create_blocked to MarkdownStore.anchored_create_exclusive(symlink_parent_file, "x")
+    expect create_blocked.ok to be no
+    expect create_blocked.code to be "unsafe_parent"
+    expect files.exists(real_parent_file) to be no
+    set rename_blocked to MarkdownStore.anchored_rename_ex(real_parent_file, symlink_parent_file)
+    expect rename_blocked.ok to be no
+    expect files.exists(real_parent_file) to be no
+    set source_path to "tests/.mdi_r9_anchor_source.md"
+    set target_path to "tests/.mdi_r9_anchor_target.md"
+    for each candidate in [source_path, target_path, target_path + ".bak", target_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(source_path, "payload")
+    set blocked_rename to MarkdownStore.anchored_rename_ex(source_path, symlink_parent_file)
+    expect blocked_rename.ok to be no
+    expect blocked_rename.code to be "unsafe_parent"
+    expect files.exists(source_path) to be yes
+    expect files.exists(real_parent_file) to be no
+    set moved to MarkdownStore.anchored_rename_ex(source_path, target_path)
+    expect moved.ok to be yes
+    expect files.exists(source_path) to be no
+    expect files.read(target_path) to be "payload"
+    set reserved to MarkdownStore.unique_path(target_path, ".reserve")
+    expect reserved is not nothing to be yes
+    expect files.exists(reserved) to be yes
+    files.delete(reserved)
+    set corrupt_source to "tests/.mdi_r9_quarantine_source.md"
+    if files.exists(corrupt_source) then
+        files.delete(corrupt_source)
+    end
+    files.write(corrupt_source, "corrupt" + bytes.text([0]) + "bytes")
+    set moved_corrupt to MarkdownStore.quarantine_file(corrupt_source, ".corrupt")
+    expect moved_corrupt is not "" to be yes
+    expect files.exists(corrupt_source) to be no
+    expect files.exists(moved_corrupt) to be yes
+    files.delete(moved_corrupt)
+    set lease_doc to "tests/.mdi_r9_lease.md"
+    set lease_lock to lease_doc + ".lock"
+    for each candidate in [lease_doc, lease_lock, lease_doc + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    expect MarkdownStore.acquire_lock(lease_lock, pid, "lease-owner").ok to be yes
+    expect MarkdownStore.refresh_lock(lease_lock, pid, "lease-owner").ok to be yes
+    expect MarkdownStore.release_lock_token(lease_lock, pid, "lease-owner").ok to be yes
+    expect files.exists(lease_lock) to be no
+    expect MarkdownStore.save_document(target_path, "next\n").ok to be yes
+    expect files.read(target_path) to be "next\n"
+    for each candidate in [target_path, target_path + ".bak", target_path + ".lock", lease_doc, lease_lock, lease_doc + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set leftover_count to 0
+    for each entry in path.list("tests/fixtures/real-dir")
+        set entry_text to to_text(entry)
+        if starts_with(entry_text, "escape.md") then
+            set leftover_count to leftover_count + 1
+        end
+    end
+    expect leftover_count to be 0
+end
+
+test "review closeout: session path confinement rejects Windows, home and colon paths"
+    import MarkdownStore
+    expect MarkdownStore.session_path_safe("C:/outside.session.json") to be no
+    expect MarkdownStore.session_path_safe("C:\\outside.session.json") to be no
+    expect MarkdownStore.session_path_safe("C:relative.session.json") to be no
+    expect MarkdownStore.session_path_safe("c:stream") to be no
+    expect MarkdownStore.session_path_safe("~/outside.session.json") to be no
+    expect MarkdownStore.session_path_safe("//server/share/x.json") to be no
+    expect MarkdownStore.session_path_safe("\\\\server\\share\\x.json") to be no
+    expect MarkdownStore.session_path_safe("tests/ok.session.json") to be yes
+    expect MarkdownStore.session_path_safe("tests/../outside.session.json") to be no
+    expect MarkdownStore.session_path_safe("tests/a" + bytes.text([0]) + ".json") to be no
+    expect MarkdownStore.session_path_unsafe("C:/outside.session.json") to be yes
+    expect MarkdownStore.session_path_unsafe("C:relative.session.json") to be yes
+    expect MarkdownStore.session_path_unsafe("~/x.json") to be yes
+    expect MarkdownStore.session_target_unsafe("C:/outside.session.json") to be yes
+    expect MarkdownStore.session_target_unsafe("tests/ok.session.json") to be no
+    set blocked to MarkdownStore.save_session(nothing, "C:/outside.session.json")
+    expect blocked.ok to be no
+end
+
+test "review closeout: keyed session MAC helper matches HMAC-SHA256 vectors and distinguishes keys"
+    import MarkdownStore
+    set message to "The quick brown fox jumps over the lazy dog"
+    expect MarkdownStore.session_hmac_sha256("key", message) to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    expect MarkdownStore.session_hmac_sha256("other", message) is not "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8" to be yes
+    expect MarkdownStore.session_hmac_sha256("key", "changed") is not "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8" to be yes
+    expect MarkdownStore.session_hmac_sha256("", message) to be ""
+    expect MarkdownStore.session_hmac_sha256(nothing, message) to be ""
+    expect MarkdownStore.session_hmac_sha256("key", nothing) to be ""
+    set long_key to text.pad("", 130, "k")
+    set long_mac to MarkdownStore.session_hmac_sha256(long_key, message)
+    expect length(long_mac) to be 64
+    expect MarkdownStore.session_hmac_sha256(long_key, message) is long_mac to be yes
+    set core_one to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "one"}
+    set core_two to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "two"}
+    set integrity_one to MarkdownStore.session_integrity(core_one)
+    expect starts_with(integrity_one, "sha256:") to be yes
+    expect length(integrity_one) to be 71
+    expect MarkdownStore.session_integrity(core_one) is integrity_one to be yes
+    expect MarkdownStore.session_integrity(core_two) is not integrity_one to be yes
+    expect MarkdownStore.process_env("PATH") is not "" to be yes
+    expect MarkdownStore.process_env("") to be ""
+    expect MarkdownStore.process_env("A=B") to be ""
+    expect MarkdownStore.process_env(42) to be ""
+    expect MarkdownStore.process_env("MARKDOWN_IDE_MISSING_VAR_R9") to be ""
+end
+
+test "review closeout: process fallback identity fails closed and current lock pid is positive"
+    import MarkdownStore
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    expect MarkdownStore.pid_alive(pid) to be yes
+    expect MarkdownStore.pid_alive(2147483647) to be yes
+    expect MarkdownStore.pid_alive(0) to be no
+    expect MarkdownStore.pid_alive("bad") to be no
+    set now to time.now().seconds
+    expect MarkdownStore.lock_owner_stale({pid: 2147483647, session: "fallback", start_time: 0, epoch: now}, now) to be no
+    set restricted to MarkdownStore.proc_mounts_restricted()
+    expect restricted is yes or restricted is no to be yes
+    expect MarkdownStore.acquire_lock("tests/.mdi_r9_pid_lock", 2147483647, "fallback").ok to be yes
+    expect files.exists("tests/.mdi_r9_pid_lock") to be yes
+    expect MarkdownStore.release_lock_token("tests/.mdi_r9_pid_lock", 2147483647, "fallback").ok to be yes
+    expect files.exists("tests/.mdi_r9_pid_lock") to be no
+end
+
+test "review closeout: malformed editor inputs return errors without crashing"
+    import MarkdownStore
+    import MarkdownEditor
+    import MarkdownIde
+    expect MarkdownEditor.disk_baseline_db(nothing).kind to be "none"
+    expect MarkdownEditor.disk_baseline_db(42).kind to be "none"
+    expect MarkdownEditor.disk_baseline_db("").kind to be "none"
+    expect MarkdownEditor.disk_baseline_db("tests/fixtures/real-dir").kind is not "file" to be yes
+    set state to {lines: ["abc", 42, nothing], cursor_line: 0, cursor_col: 0, path: 42, dirty: no, message: ""}
+    expect MarkdownEditor.character_count(state) to be 5
+    set matches to MarkdownEditor.find_matches(state, "b")
+    expect length(matches) to be 1
+    expect matches[0].line to be 0
+    expect matches[0].column to be 1
+    expect MarkdownEditor.save_file(state, 42).ok to be no
+    expect MarkdownEditor.save_file(state, "   ").ok to be no
+    expect MarkdownEditor.open_file(42).ok to be no
+    expect MarkdownEditor.save_file({lines: "bad"}, "tests/.mdi_r9_bad_state.md").ok to be no
+    expect MarkdownIde.search_text_output("f.md", 42, "q") is "f.md: no matches for q" to be yes
+    expect MarkdownIde.finite_or_nothing(nothing) to be nothing
+    expect MarkdownIde.split_first(42).first to be ""
+end
+
+test "review closeout: indexed backtick matching is linear and preserves code span results"
+    import MarkdownInline
+    set source to "xx`code`yy"
+    set index to MarkdownInline.backtick_close_index(source)
+    expect MarkdownInline.find_code_close_indexed(source, 3, 1, index) to be 7
+    expect MarkdownInline.find_code_close(source, 3, 1) to be 7
+    set double_source to "``a``"
+    set double_index to MarkdownInline.backtick_close_index(double_source)
+    expect MarkdownInline.find_code_close_indexed(double_source, 2, 2, double_index) to be 3
+    expect MarkdownInline.find_code_close_indexed("unmatched`x", 10, 1, double_index) to be nothing
+    expect MarkdownInline.find_code_close_indexed(nothing, 0, 1, nothing) to be nothing
+    set parts to []
+    set run_len to 1
+    while run_len <= 300
+        set run to ""
+        set j to 0
+        while j < run_len
+            set run to run + "`"
+            set j to j + 1
+        end
+        set parts to push(parts, run + "a")
+        set run_len to run_len + 1
+    end
+    set adversarial to join(parts, "")
+    set full_blocks to MarkdownInline.parse_full(adversarial)
+    set simple_blocks to MarkdownInline.parse_simple_impl(adversarial)
+    expect length(full_blocks) > 0 to be yes
+    expect length(simple_blocks) > 0 to be yes
+    expect length(MarkdownInline.render(full_blocks)) > 0 to be yes
+    expect length(MarkdownInline.render(simple_blocks)) > 0 to be yes
+end
