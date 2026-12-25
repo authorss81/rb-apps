@@ -12,7 +12,7 @@ module Vegeta
     constant DEFAULT_DURATION_SECONDS to 1
     constant DEFAULT_TIMEOUT_MS to 30000
     constant DEFAULT_WORKERS to 1
-    constant MAX_RESULTS to 1000000
+    constant MAX_RESULTS to 250000
     constant MAX_WORKERS to 1024
     constant MAX_URL_LENGTH to 8192
     constant MAX_HEADER_COUNT to 100
@@ -26,6 +26,9 @@ module Vegeta
     constant EXIT_STOPPED to 130
     constant BINARY_MAGIC to "VEGETA1"
     constant REPLAY_FORMAT_VERSION to 1
+    // Public compile-time checksum material. This is NOT a secret and NOT
+    // authentication: anyone with the source can recompute the tag after
+    // modifying a replay file. It detects accidental corruption/blind edits.
     constant REPLAY_MAC_KEY to "app-vegeta:replay-integrity:v1:9f3c2e7a4b1d8065"
     constant MAX_SAFE_INTEGER to 9007199254740991
     constant MAX_FINITE_NUMBER to 1e308
@@ -41,11 +44,14 @@ module Vegeta
     constant MAX_PATH_LENGTH to 4096
     constant MAX_BYTE_COUNTER to 1099511627776
     constant MAX_SCHEDULE_SLOTS to 10000
-    constant MAX_REPLAY_PAYLOAD_BYTES to 33554432
+    constant MAX_REPLAY_PAYLOAD_BYTES to 62914560
     constant REPLAY_MIN_RESULT_BYTES to 128
     constant MAX_REPLAY_INTEGRITY_LENGTH to 128
     constant MAX_HMAC_KEY_BYTES to 64
     constant MAX_PACING_SLEEP_MS to 1000
+    constant MAX_PACING_ATTEMPTS to 1000000
+    constant MAX_PACING_STALLS to 3
+    constant MAX_HISTOGRAM_BUCKETS to 256
 
     to text_or(vo_value, vo_fallback)
         if is_text(vo_value) then
@@ -523,7 +529,7 @@ module Vegeta
         if is_text(rq_path) is no or rq_path is "" then
             give back nothing
         end
-        if path_appears_symlink(rq_path) then
+        if path_appears_symlink(rq_path) or path_has_symlink_component(rq_path) then
             give back nothing
         end
         try
@@ -566,6 +572,27 @@ module Vegeta
         give back no
     end
 
+    to normalize_policy_path(npp_path)
+        // Lexical canonicalization for policy comparisons only: rejects `..`
+        // traversal rather than resolving it, collapses duplicate slash and `.`
+        // segments, and never dereferences symlinks.
+        set npp_abs to starts_with(npp_path, "/")
+        set npp_parts to []
+        for each npp_part in text.split(npp_path, "/")
+            if npp_part is ".." then
+                give back ""
+            end
+            if npp_part is not "" and npp_part is not "." then
+                append("npp_parts", npp_part)
+            end
+        end
+        set npp_result to text.join(npp_parts, "/")
+        if npp_abs then
+            set npp_result to "/" + npp_result
+        end
+        give back npp_result
+    end
+
     to valid_results_path(vrp_path)
         if is_text(vrp_path) is no then
             give back no
@@ -580,6 +607,16 @@ module Vegeta
             give back no
         end
         if has_control_chars(vrp_path) then
+            give back no
+        end
+        if text.contains(vrp_path, "\\") then
+            give back no
+        end
+        set vrp_policy to normalize_policy_path(vrp_path)
+        if vrp_policy is "" then
+            give back no
+        end
+        if vrp_policy is "/dev" or starts_with(vrp_policy, "/dev/") or vrp_policy is "/proc" or starts_with(vrp_policy, "/proc/") or vrp_policy is "/sys" or starts_with(vrp_policy, "/sys/") then
             give back no
         end
         give back yes
@@ -982,11 +1019,14 @@ module Vegeta
         if is_text(pb_text) then
             set pb_trimmed to text.trim(pb_text)
         end
-        if is_text(pb_text) is no or regex.is_match(pb_trimmed, "^[+-]?[0-9]+$") is no then
+        if is_text(pb_text) is no then
             give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " needs an integer")}
         end
         if length(pb_trimmed) > 20 then
             give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " is out of range")}
+        end
+        if regex.is_match(pb_trimmed, "^[+-]?[0-9]+$") is no then
+            give back {ok: no, value: pb_fallback, errors: push(pb_errors, pb_label + " needs an integer")}
         end
         set pb_value to integer_or(pb_text, nothing)
         if pb_value is nothing then
@@ -1448,6 +1488,13 @@ module Vegeta
         give back {kind: "scripted", responses: ds_responses, index: 0}
     end
 
+    to driver_injected(di_records)
+        // Test seam: emits caller-supplied raw result records unchanged.
+        // run_attack_with_driver normalizes every sample through make_result,
+        // so hostile fields cannot reach reports or persisted replay files.
+        give back {kind: "injected", results: di_records, index: 0}
+    end
+
     to driver_timeout(dt_latency_ms)
         give back {kind: "echo", latency_ms: dt_latency_ms, body: "", code: 0, error: "timeout"}
     end
@@ -1483,6 +1530,22 @@ module Vegeta
                 driver: do_driver,
                 result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
             }
+        end
+        if do_kind is "injected" then
+            set do_records to field_or(do_driver, "results", [])
+            if is_list(do_records) is no then
+                set do_records to []
+            end
+            set do_index to nonnegative_int_or(field_or(do_driver, "index", 0), 0)
+            set do_next to {kind: "injected", results: do_records, index: do_index + 1}
+            if do_index < 0 or do_index >= length(do_records) then
+                give back {driver: do_next, result: {}}
+            end
+            set do_record to do_records[do_index]
+            if is_record(do_record) is no then
+                give back {driver: do_next, result: {}}
+            end
+            give back {driver: do_next, result: do_record}
         end
         if do_kind is "scripted" then
             set do_responses to field_or(do_driver, "responses", [])
@@ -1528,16 +1591,28 @@ module Vegeta
     // ---- metrics / histogram -------------------------------------------------
     to build_latency_histogram(bl_results, bl_buckets_ms)
         // buckets_ms is a sorted list of upper bounds; last bucket is +Inf.
+        // Bound the bucket list and tally via a mutable map + append builder so
+        // hostile input cannot trigger repeated immutable-list copies.
         set bl_buckets to []
         if is_list(bl_buckets_ms) then
-            set bl_buckets to bl_buckets_ms
+            set bl_limit to length(bl_buckets_ms)
+            if bl_limit > MAX_HISTOGRAM_BUCKETS then
+                set bl_limit to MAX_HISTOGRAM_BUCKETS
+            end
+            set bl_bi to 0
+            while bl_bi < bl_limit
+                set bl_bucket_value to finite_or(bl_buckets_ms[bl_bi], MAX_LATENCY_MS)
+                if bl_bucket_value < 0 then
+                    set bl_bucket_value to 0
+                end
+                if bl_bucket_value > MAX_LATENCY_MS then
+                    set bl_bucket_value to MAX_LATENCY_MS
+                end
+                append("bl_buckets", bl_bucket_value)
+                set bl_bi to bl_bi + 1
+            end
         end
-        set bl_counts to []
-        set bl_bi to 0
-        while bl_bi < length(bl_buckets)
-            set bl_counts to push(bl_counts, 0)
-            set bl_bi to bl_bi + 1
-        end
+        set bl_count_map to collections.defaultdict(0)
         set bl_over to 0
         if is_list(bl_results) then
             for each bl_r in bl_results
@@ -1551,9 +1626,11 @@ module Vegeta
                 set bl_placed to no
                 set bl_j to 0
                 while bl_j < length(bl_buckets) and bl_placed is no
-                    set bl_bucket to finite_or(bl_buckets[bl_j], MAX_LATENCY_MS)
+                    set bl_bucket to bl_buckets[bl_j]
                     if bl_latency <= bl_bucket then
-                        set bl_counts to list_set(bl_counts, bl_j, bl_counts[bl_j] + 1)
+                        set bl_key to to_text(bl_j)
+                        set bl_prior to collections.get(bl_count_map, bl_key).value
+                        set bl_count_map to collections.put(bl_count_map, bl_key, bl_prior + 1)
                         set bl_placed to yes
                     end
                     set bl_j to bl_j + 1
@@ -1563,6 +1640,12 @@ module Vegeta
                 end
             end
         end
+        set bl_counts to []
+        set bl_ci to 0
+        while bl_ci < length(bl_buckets)
+            append("bl_counts", collections.get(bl_count_map, to_text(bl_ci)).value)
+            set bl_ci to bl_ci + 1
+        end
         give back {buckets_ms: bl_buckets, counts: bl_counts, overflow: bl_over}
     end
 
@@ -1570,7 +1653,7 @@ module Vegeta
         give back [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
     end
 
-    to build_report(br_results, br_plan, br_stopped)
+    to build_report_with_timing(br_results, br_plan, br_stopped, br_measured_duration_ms)
         set br_safe_results to []
         if is_list(br_results) then
             set br_safe_results to br_results
@@ -1663,6 +1746,13 @@ module Vegeta
         end
         set br_actual_rate to 0
         set br_duration_ms to planned_duration_ms(br_count, br_plan_rate)
+        if br_measured_duration_ms is not nothing then
+            if is_finite_number(br_measured_duration_ms) then
+                if br_measured_duration_ms >= 0 then
+                    set br_duration_ms to br_measured_duration_ms
+                end
+            end
+        end
         if br_duration_ms > 0 then
             set br_actual_rate to (br_count * 1000) / br_duration_ms
             if is_finite_number(br_actual_rate) is no then
@@ -1670,7 +1760,7 @@ module Vegeta
             end
         else
             if br_count > 0 then
-                set br_actual_rate to br_plan_rate
+                set br_actual_rate to 0
             end
         end
         set br_hist to build_latency_histogram(br_safe_results, default_buckets())
@@ -1701,6 +1791,23 @@ module Vegeta
     end
 
 
+    to build_report(br_results, br_plan, br_stopped)
+        give back build_report_with_timing(br_results, br_plan, br_stopped, nothing)
+    end
+
+    to pacing_progress_made(ppm_prev, ppm_new, ppm_wait_ms)
+        if is_finite_number(ppm_wait_ms) is no or ppm_wait_ms <= 0 then
+            give back yes
+        end
+        if is_finite_number(ppm_new) is no or ppm_new < 0 then
+            give back no
+        end
+        if ppm_new <= finite_or(ppm_prev, 0) then
+            give back no
+        end
+        give back yes
+    end
+
     to run_attack_with_driver(ra_options, ra_driver)
         set ra_plan to plan_attack(ra_options)
         // Stream the schedule instead of materialising one slot per request.
@@ -1720,6 +1827,8 @@ module Vegeta
             set ra_stop_after to field_or(ra_options, "stop_after", nothing)
         end
         set ra_stopped to no
+        set ra_pacing_failed to no
+        set ra_pacing_message to ""
         set ra_start_clock to time.now()
         set ra_start_ms to (ra_start_clock.seconds * 1000) + (ra_start_clock.nanoseconds / 1000000)
         set ra_elapsed_ms to 0
@@ -1730,36 +1839,56 @@ module Vegeta
                 set ra_ts to MAX_FINITE_NUMBER
             end
             // Wall-clock pacing: wait until the scheduled slot before issuing
-            // the next request. Driver latency that overruns a slot is not
-            // compounded into extra drift; the loop catches up immediately.
-            set ra_wait_ms to ra_ts - ra_elapsed_ms
-            if ra_wait_ms > 0.5 then
+            // the next request. Sleep in bounded chunks so low rates with
+            // intervals above MAX_PACING_SLEEP_MS still wait the full slot,
+            // and abort with a bounded error if the clock stops progressing.
+            set ra_sleep_attempts to 0
+            set ra_stall_count to 0
+            while ra_ts - ra_elapsed_ms > 0.5 and ra_sleep_attempts < MAX_PACING_ATTEMPTS and ra_pacing_failed is no
+                set ra_wait_ms to ra_ts - ra_elapsed_ms
                 if ra_wait_ms > MAX_PACING_SLEEP_MS then
                     set ra_wait_ms to MAX_PACING_SLEEP_MS
                 end
                 try
                     time.sleep(ra_wait_ms / 1000)
                 catch error of Error ra_sleep_problem
-                    set ra_wait_ms to 0
+                    set ra_elapsed_ms to ra_ts
                 end
+                set ra_now_pace to time.now()
+                set ra_now_pace_ms to (ra_now_pace.seconds * 1000) + (ra_now_pace.nanoseconds / 1000000)
+                set ra_prev_elapsed to ra_elapsed_ms
+                set ra_elapsed_ms to ra_now_pace_ms - ra_start_ms
+                if is_record(ra_options) and field_or(ra_options, "simulate_pacing_stall", no) is yes then
+                    set ra_elapsed_ms to ra_prev_elapsed
+                end
+                if pacing_progress_made(ra_prev_elapsed, ra_elapsed_ms, ra_wait_ms) is no then
+                    if is_finite_number(ra_elapsed_ms) is no or ra_elapsed_ms < 0 then
+                        set ra_pacing_failed to yes
+                        set ra_pacing_message to "pacing clock invalid"
+                    else
+                        set ra_stall_count to ra_stall_count + 1
+                        if ra_stall_count >= MAX_PACING_STALLS then
+                            set ra_pacing_failed to yes
+                            set ra_pacing_message to "pacing stalled"
+                        end
+                    end
+                else
+                    set ra_stall_count to 0
+                end
+                set ra_sleep_attempts to ra_sleep_attempts + 1
+            end
+            if ra_pacing_failed then
+                set ra_result to make_result(ra_i, ra_ts, 0, 0, ra_pacing_message, 0, 0, field_or(ra_plan, "method", "GET"), "", "")
+                append("ra_results", ra_result)
+                break
             end
             set ra_step to drive_once(ra_driver_state, ra_i, ra_plan)
             set ra_driver_state to field_or(ra_step, "driver", ra_driver_state)
-            set ra_result to field_or(ra_step, "result", make_result(ra_i, ra_ts, 0, 0, "driver failure", 0, 0, field_or(ra_plan, "method", "GET"), "", ""))
-            set ra_result to {
-                seq: nonnegative_int_or(field_or(ra_result, "seq", ra_i), 0),
-                timestamp_ms: nonnegative_int_or(ra_ts, 0),
-                latency_ms: finite_or(field_or(ra_result, "latency_ms", 0), 0),
-                code: integer_or(field_or(ra_result, "code", 0), 0),
-                error: text_or(field_or(ra_result, "error", ""), ""),
-                bytes_out: nonnegative_int_or(field_or(ra_result, "bytes_out", 0), 0),
-                bytes_in: nonnegative_int_or(field_or(ra_result, "bytes_in", 0), 0),
-                method: normalize_method(field_or(ra_result, "method", "GET")),
-                url: "",
-                body: "",
-                ok: field_or(ra_result, "ok", no) is yes
-            }
-            set ra_results to push(ra_results, ra_result)
+            set ra_raw_result to field_or(ra_step, "result", {})
+            // Normalize every injected-driver sample through make_result so
+            // hostile records cannot poison latencies/codes/error text/method.
+            set ra_result to make_result(field_or(ra_raw_result, "seq", ra_i), ra_ts, field_or(ra_raw_result, "latency_ms", 0), field_or(ra_raw_result, "code", 0), field_or(ra_raw_result, "error", ""), field_or(ra_raw_result, "bytes_out", 0), field_or(ra_raw_result, "bytes_in", 0), field_or(ra_raw_result, "method", "GET"), "", "")
+            append("ra_results", ra_result)
             set ra_now_clock to time.now()
             set ra_now_ms to (ra_now_clock.seconds * 1000) + (ra_now_clock.nanoseconds / 1000000)
             set ra_elapsed_ms to ra_now_ms - ra_start_ms
@@ -1776,15 +1905,22 @@ module Vegeta
             end
             set ra_i to ra_i + 1
         end
-        set ra_report to build_report(ra_results, ra_plan, ra_stopped)
-        give back {ok: yes, plan: ra_plan, results: ra_results, report: ra_report, stopped: ra_stopped}
+        set ra_end_clock to time.now()
+        set ra_end_ms to (ra_end_clock.seconds * 1000) + (ra_end_clock.nanoseconds / 1000000)
+        set ra_total_elapsed_ms to ra_end_ms - ra_start_ms
+        if is_finite_number(ra_total_elapsed_ms) is no or ra_total_elapsed_ms < 0 then
+            set ra_total_elapsed_ms to 0
+        end
+        set ra_report to build_report_with_timing(ra_results, ra_plan, ra_stopped, ra_total_elapsed_ms)
+        give back {ok: ra_pacing_failed is no, message: ra_pacing_message, plan: ra_plan, results: ra_results, report: ra_report, stopped: ra_stopped, duration_ms: ra_total_elapsed_ms}
     end
 
     // ---- binary results persistence ------------------------------------------
     // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.create_exclusive.
-    // Payloads carry a bounded HMAC-SHA256 tag over version/plan/results/report.
-    // (Compile-time key provides tamper-evidence against blind edits; it is not
-    // a substitute for host-level secret storage or filesystem trust.)
+    // Payloads carry a bounded HMAC-SHA256-shape integrity tag over
+    // version/plan/results/report. The key is public compile-time source
+    // material: this is a non-security corruption checksum only, not
+    // tamper-proof authentication against an attacker who can read the source.
     to sha256_digest_bytes(sdb_data)
         set sdb_hex to hash.sha256(sdb_data)
         give back hex.decode(sdb_hex)
@@ -1841,8 +1977,87 @@ module Vegeta
         give back sha256_digest_bytes(chain(hm_outer_pad, hm_inner_hash))
     end
 
+    to text_less(tl_left, tl_right)
+        if is_text(tl_left) is no or is_text(tl_right) is no then
+            give back no
+        end
+        set tl_n to length(tl_left)
+        if length(tl_right) < tl_n then
+            set tl_n to length(tl_right)
+        end
+        set tl_i to 0
+        while tl_i < tl_n
+            set tl_lc to char_codepoint(text.slice(tl_left, tl_i, 1))
+            set tl_rc to char_codepoint(text.slice(tl_right, tl_i, 1))
+            if tl_lc < tl_rc then
+                give back yes
+            end
+            if tl_lc > tl_rc then
+                give back no
+            end
+            set tl_i to tl_i + 1
+        end
+        give back length(tl_left) < length(tl_right)
+    end
+
+    to sorted_text_list(stl_values)
+        set stl_out to []
+        if is_list(stl_values) is no then
+            give back stl_out
+        end
+        for each stl_item in stl_values
+            if is_text(stl_item) then
+                set stl_out to push(stl_out, stl_item)
+            end
+        end
+        // Insertion sort avoids relying on builtin comparison semantics.
+        set stl_i to 1
+        while stl_i < length(stl_out)
+            set stl_key to stl_out[stl_i]
+            set stl_j to stl_i - 1
+            set stl_go to yes
+            while stl_j >= 0 and stl_go is yes
+                if text_less(stl_key, stl_out[stl_j]) then
+                    set stl_out to list_set(stl_out, stl_j + 1, stl_out[stl_j])
+                    set stl_j to stl_j - 1
+                else
+                    set stl_go to no
+                end
+            end
+            set stl_out to list_set(stl_out, stl_j + 1, stl_key)
+            set stl_i to stl_i + 1
+        end
+        give back stl_out
+    end
+
+    to canonical_json_value(cjv_value, cjv_depth)
+        if cjv_depth > 64 then
+            give back "null"
+        end
+        if is_record(cjv_value) then
+            set cjv_keys to sorted_text_list(keys(cjv_value))
+            set cjv_parts to []
+            for each cjv_key in cjv_keys
+                set cjv_parts to push(cjv_parts, json.stringify(cjv_key) + ":" + canonical_json_value(record_field(cjv_value, cjv_key), cjv_depth + 1))
+            end
+            give back "{" + text.join(cjv_parts, ",") + "}"
+        end
+        if is_list(cjv_value) then
+            set cjv_parts to []
+            for each cjv_item in cjv_value
+                set cjv_parts to push(cjv_parts, canonical_json_value(cjv_item, cjv_depth + 1))
+            end
+            give back "[" + text.join(cjv_parts, ",") + "]"
+        end
+        try
+            give back json.stringify(cjv_value)
+        catch error of Error cjv_problem
+            give back "null"
+        end
+    end
+
     to replay_integrity_for(ri_core)
-        set ri_message to bytes.from_text(json.stringify(ri_core))
+        set ri_message to bytes.from_text(canonical_json_value(ri_core, 0))
         set ri_key to bytes.from_text(REPLAY_MAC_KEY)
         set ri_tag to hmac_sha256_bytes(ri_key, ri_message)
         set ri_hex to lowercase(hex.encode(ri_tag))
@@ -1850,6 +2065,9 @@ module Vegeta
     end
 
     to constant_time_text_equal(cte_left, cte_right)
+        // Legacy helper name: performs a bounded full scan without early exit
+        // on mismatched characters for the non-security integrity checksum.
+        // It does not rely on or claim a cryptographic constant-time guarantee.
         if is_text(cte_left) is no or is_text(cte_right) is no then
             give back no
         end
@@ -1891,6 +2109,24 @@ module Vegeta
         give back yes
     end
 
+    to has_only_fields(hof_value, hof_keys)
+        if is_record(hof_value) is no then
+            give back no
+        end
+        for each hof_key in keys(hof_value)
+            set hof_found to no
+            for each hof_allowed in hof_keys
+                if hof_key is hof_allowed then
+                    set hof_found to yes
+                end
+            end
+            if hof_found is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to is_local_echo_url(ilu_url)
         // Deterministic simulated local echo endpoint (no network).
         if ilu_url is "http://127.0.0.1:8080/echo" then
@@ -1908,6 +2144,218 @@ module Vegeta
         give back no
     end
 
+    to has_disallowed_url_chars(hdu_value)
+        if is_text(hdu_value) is no then
+            give back yes
+        end
+        set hdu_i to 0
+        while hdu_i < length(hdu_value)
+            set hdu_code to char_codepoint(text.slice(hdu_value, hdu_i, 1))
+            if hdu_code is 92 or hdu_code is 34 or hdu_code is 60 or hdu_code is 62 or hdu_code is 94 or hdu_code is 96 or hdu_code is 123 or hdu_code is 125 or hdu_code is 124 then
+                give back yes
+            end
+            set hdu_i to hdu_i + 1
+        end
+        give back no
+    end
+
+    to is_url_hex_char(uhc_code)
+        if uhc_code >= 48 and uhc_code <= 57 then
+            give back yes
+        end
+        if uhc_code >= 65 and uhc_code <= 70 then
+            give back yes
+        end
+        if uhc_code >= 97 and uhc_code <= 102 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_url_unreserved(uur_code)
+        if uur_code >= 48 and uur_code <= 57 then
+            give back yes
+        end
+        if uur_code >= 65 and uur_code <= 90 then
+            give back yes
+        end
+        if uur_code >= 97 and uur_code <= 122 then
+            give back yes
+        end
+        if uur_code is 45 or uur_code is 46 or uur_code is 95 or uur_code is 126 then
+            give back yes
+        end
+        give back no
+    end
+
+    to valid_url_userinfo(vuu_value)
+        if is_text(vuu_value) is no or vuu_value is "" then
+            give back no
+        end
+        if length(vuu_value) > 1024 then
+            give back no
+        end
+        set vuu_i to 0
+        while vuu_i < length(vuu_value)
+            set vuu_code to char_codepoint(text.slice(vuu_value, vuu_i, 1))
+            if vuu_code is 37 then
+                if vuu_i + 2 >= length(vuu_value) then
+                    give back no
+                end
+                set vuu_hi to char_codepoint(text.slice(vuu_value, vuu_i + 1, 1))
+                set vuu_lo to char_codepoint(text.slice(vuu_value, vuu_i + 2, 1))
+                if is_url_hex_char(vuu_hi) is no or is_url_hex_char(vuu_lo) is no then
+                    give back no
+                end
+                set vuu_i to vuu_i + 3
+            else if is_url_unreserved(vuu_code) then
+                set vuu_i to vuu_i + 1
+            else if vuu_code is 33 or vuu_code is 36 or vuu_code is 38 or vuu_code is 39 or vuu_code is 40 or vuu_code is 41 or vuu_code is 42 or vuu_code is 43 or vuu_code is 44 or vuu_code is 59 or vuu_code is 61 or vuu_code is 58 then
+                set vuu_i to vuu_i + 1
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to valid_url_host(vuh_host)
+        if is_text(vuh_host) is no or vuh_host is "" or length(vuh_host) > 255 then
+            give back no
+        end
+        set vuh_i to 0
+        while vuh_i < length(vuh_host)
+            set vuh_code to char_codepoint(text.slice(vuh_host, vuh_i, 1))
+            set vuh_ok to is_url_unreserved(vuh_code)
+            if vuh_code is 45 or vuh_code is 46 then
+                set vuh_ok to yes
+            end
+            if vuh_ok is no then
+                give back no
+            end
+            set vuh_i to vuh_i + 1
+        end
+        give back yes
+    end
+
+    to valid_url_ipv4(vu4_value)
+        if is_text(vu4_value) is no or vu4_value is "" then
+            give back no
+        end
+        set vu4_parts to text.split(vu4_value, ".")
+        if length(vu4_parts) is not 4 then
+            give back no
+        end
+        for each vu4_part in vu4_parts
+            if length(vu4_part) is 0 or length(vu4_part) > 3 then
+                give back no
+            end
+            if regex.is_match(vu4_part, "^[0-9]+$") is no then
+                give back no
+            end
+            if length(vu4_part) > 1 and starts_with(vu4_part, "0") then
+                give back no
+            end
+            set vu4_num to integer_or(vu4_part, -1)
+            if vu4_num < 0 or vu4_num > 255 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to valid_url_ipv6_group(v6g_value)
+        if is_text(v6g_value) is no then
+            give back no
+        end
+        if length(v6g_value) < 1 or length(v6g_value) > 4 then
+            give back no
+        end
+        set v6g_i to 0
+        while v6g_i < length(v6g_value)
+            set v6g_code to char_codepoint(text.slice(v6g_value, v6g_i, 1))
+            if is_url_hex_char(v6g_code) is no then
+                give back no
+            end
+            set v6g_i to v6g_i + 1
+        end
+        give back yes
+    end
+
+    to ipv6_side_units(v6s_side, v6s_allow_ipv4)
+        if v6s_side is "" then
+            give back 0
+        end
+        set v6s_parts to text.split(v6s_side, ":")
+        set v6s_units to 0
+        set v6s_i to 0
+        while v6s_i < length(v6s_parts)
+            set v6s_part to v6s_parts[v6s_i]
+            if v6s_part is "" then
+                give back -1
+            end
+            if v6s_i is length(v6s_parts) - 1 and v6s_allow_ipv4 is yes and text.contains(v6s_part, ".") then
+                if valid_url_ipv4(v6s_part) is no then
+                    give back -1
+                end
+                set v6s_units to v6s_units + 2
+            else if valid_url_ipv6_group(v6s_part) then
+                set v6s_units to v6s_units + 1
+            else
+                give back -1
+            end
+            set v6s_i to v6s_i + 1
+        end
+        give back v6s_units
+    end
+
+    to valid_url_ipv6(v6_value)
+        if is_text(v6_value) is no or v6_value is "" or length(v6_value) > 45 then
+            give back no
+        end
+        if text.contains(v6_value, "%") or text.contains(v6_value, ":::") then
+            give back no
+        end
+        set v6_i to 0
+        while v6_i < length(v6_value)
+            set v6_code to char_codepoint(text.slice(v6_value, v6_i, 1))
+            set v6_ok to is_url_hex_char(v6_code)
+            if v6_code is 58 or v6_code is 46 then
+                set v6_ok to yes
+            end
+            if v6_ok is no then
+                give back no
+            end
+            set v6_i to v6_i + 1
+        end
+        if text.contains(v6_value, "::") then
+            set v6_parts to text.split(v6_value, "::")
+            if length(v6_parts) is not 2 then
+                give back no
+            end
+            if text.contains(v6_parts[0], ".") then
+                give back no
+            end
+            set v6_left to ipv6_side_units(v6_parts[0], no)
+            set v6_right to ipv6_side_units(v6_parts[1], yes)
+            if v6_left < 0 or v6_right < 0 then
+                give back no
+            end
+            if v6_left + v6_right > 7 then
+                give back no
+            end
+            give back yes
+        end
+        if starts_with(v6_value, ":") or ends_with(v6_value, ":") then
+            give back no
+        end
+        set v6_units to ipv6_side_units(v6_value, yes)
+        if v6_units is not 8 then
+            give back no
+        end
+        give back yes
+    end
+
     to is_supported_url(isu_url)
         if is_text(isu_url) is no then
             give back no
@@ -1921,16 +2369,107 @@ module Vegeta
         if has_unsafe_url_chars(isu_url) then
             give back no
         end
+        if has_disallowed_url_chars(isu_url) then
+            give back no
+        end
         if is_local_echo_url(isu_url) then
             give back yes
         end
-        if starts_with(isu_url, "http://") and length(isu_url) > 7 then
-            give back yes
+        set isu_scheme to ""
+        set isu_rest to ""
+        if starts_with(isu_url, "http://") then
+            set isu_scheme to "http"
+            set isu_rest to text.slice(isu_url, 7, length(isu_url) - 7)
+        else if starts_with(isu_url, "https://") then
+            set isu_scheme to "https"
+            set isu_rest to text.slice(isu_url, 8, length(isu_url) - 8)
+        else
+            give back no
         end
-        if starts_with(isu_url, "https://") and length(isu_url) > 8 then
-            give back yes
+        if isu_rest is "" or starts_with(isu_rest, "/") or starts_with(isu_rest, "?") or starts_with(isu_rest, "#") then
+            give back no
         end
-        give back no
+        set isu_auth_end to length(isu_rest)
+        set isu_delims to ["/", "?", "#"]
+        for each isu_delim in isu_delims
+            set isu_pos to text.index_of(isu_rest, isu_delim)
+            if isu_pos is not nothing then
+                if isu_pos < isu_auth_end then
+                    set isu_auth_end to isu_pos
+                end
+            end
+        end
+        set isu_authority to text.slice(isu_rest, 0, isu_auth_end)
+        if isu_authority is "" or text.contains(isu_authority, "\\") then
+            give back no
+        end
+        set isu_hostport to isu_authority
+        set isu_at to text.last_index_of(isu_authority, "@")
+        if isu_at is not nothing then
+            set isu_userinfo to text.slice(isu_authority, 0, isu_at)
+            set isu_hostport to text.slice(isu_authority, isu_at + 1, length(isu_authority) - (isu_at + 1))
+            if valid_url_userinfo(isu_userinfo) is no then
+                give back no
+            end
+            if text.contains(isu_hostport, "@") then
+                give back no
+            end
+        end
+        if isu_hostport is "" then
+            give back no
+        end
+        set isu_host to isu_hostport
+        set isu_port to ""
+        set isu_has_port to no
+        if starts_with(isu_hostport, "[") then
+            set isu_close to text.index_of(isu_hostport, "]")
+            if isu_close is nothing then
+                give back no
+            end
+            if isu_close <= 1 then
+                give back no
+            end
+            set isu_ipv6 to text.slice(isu_hostport, 1, isu_close - 1)
+            if valid_url_ipv6(isu_ipv6) is no then
+                give back no
+            end
+            if isu_close + 1 < length(isu_hostport) then
+                if text.slice(isu_hostport, isu_close + 1, 1) is not ":" then
+                    give back no
+                end
+                set isu_has_port to yes
+                set isu_port to text.slice(isu_hostport, isu_close + 2, length(isu_hostport) - (isu_close + 2))
+            end
+        else
+            if text.contains(isu_hostport, "[") or text.contains(isu_hostport, "]") then
+                give back no
+            end
+            set isu_colon to text.index_of(isu_hostport, ":")
+            if isu_colon is not nothing then
+                set isu_has_port to yes
+                set isu_port to text.slice(isu_hostport, isu_colon + 1, length(isu_hostport) - (isu_colon + 1))
+                set isu_host to text.slice(isu_hostport, 0, isu_colon)
+                if text.contains(isu_host, ":") then
+                    give back no
+                end
+            end
+            if valid_url_host(isu_host) is no then
+                give back no
+            end
+        end
+        if isu_has_port then
+            if isu_port is "" then
+                give back no
+            end
+            if regex.is_match(isu_port, "^[0-9]{1,5}$") is no then
+                give back no
+            end
+            set isu_port_num to integer_or(isu_port, 0)
+            if isu_port_num < 1 or isu_port_num > 65535 then
+                give back no
+            end
+        end
+        give back yes
     end
 
     // ---- main ----------------------------------------------------------------
@@ -1939,22 +2478,26 @@ module Vegeta
         if has_required_fields(vr_value, vr_required) is no then
             give back no
         end
+        if has_only_fields(vr_value, vr_required) is no then
+            give back no
+        end
         if is_finite_whole_in_range(record_field(vr_value, "seq"), 0, MAX_RESULTS) is no then
             give back no
         end
         if is_finite_whole_in_range(record_field(vr_value, "timestamp_ms"), 0, MAX_SAFE_INTEGER) is no then
             give back no
         end
-        if is_finite_whole_in_range(record_field(vr_value, "latency_ms"), 0, MAX_LATENCY_MS) is no then
+        set vr_latency to record_field(vr_value, "latency_ms")
+        if is_finite_number(vr_latency) is no or vr_latency < 0 or vr_latency > MAX_LATENCY_MS then
             give back no
         end
         if is_finite_whole_in_range(record_field(vr_value, "code"), 0, MAX_CODE) is no then
             give back no
         end
-        if is_finite_whole_in_range(record_field(vr_value, "bytes_out"), 0, MAX_BYTE_COUNTER) is no then
+        if is_finite_whole_in_range(record_field(vr_value, "bytes_out"), 0, MAX_SAFE_INTEGER) is no then
             give back no
         end
-        if is_finite_whole_in_range(record_field(vr_value, "bytes_in"), 0, MAX_BYTE_COUNTER) is no then
+        if is_finite_whole_in_range(record_field(vr_value, "bytes_in"), 0, MAX_SAFE_INTEGER) is no then
             give back no
         end
         set vr_ok to record_field(vr_value, "ok")
@@ -1962,25 +2505,40 @@ module Vegeta
             give back no
         end
         set vr_error to record_field(vr_value, "error")
-        if is_text(vr_error) is no or safe_text_bytes(vr_error, MAX_ERROR_LENGTH) is no or has_control_chars(vr_error) then
+        if is_text(vr_error) is no then
+            give back no
+        end
+        if safe_text_bytes(vr_error, MAX_ERROR_LENGTH) is no then
+            give back no
+        end
+        if has_control_chars(vr_error) then
             give back no
         end
         set vr_method to record_field(vr_value, "method")
-        if is_text(vr_method) is no or safe_text_bytes(vr_method, 16) is no then
+        if is_text(vr_method) is no then
+            give back no
+        end
+        if safe_text_bytes(vr_method, 16) is no then
             give back no
         end
         if vr_method is not normalize_method(vr_method) or valid_method(vr_method) is no then
             give back no
         end
         set vr_url to record_field(vr_value, "url")
-        if is_text(vr_url) is no or safe_text_bytes(vr_url, MAX_URL_LENGTH) is no then
+        if is_text(vr_url) is no then
+            give back no
+        end
+        if safe_text_bytes(vr_url, MAX_URL_LENGTH) is no then
             give back no
         end
         if vr_url is not "" and is_supported_url(vr_url) is no then
             give back no
         end
         set vr_body to record_field(vr_value, "body")
-        if is_text(vr_body) is no or safe_text_bytes(vr_body, MAX_BODY_BYTES) is no then
+        if is_text(vr_body) is no then
+            give back no
+        end
+        if safe_text_bytes(vr_body, MAX_BODY_BYTES) is no then
             give back no
         end
         give back yes
@@ -2018,6 +2576,9 @@ module Vegeta
         if has_required_fields(vrp_plan, vrp_required) is no then
             give back no
         end
+        if has_only_fields(vrp_plan, vrp_required) is no then
+            give back no
+        end
         set vrp_rate to record_field(vrp_plan, "rate")
         if is_finite_number(vrp_rate) is no or vrp_rate < MIN_RATE or vrp_rate > MAX_RATE then
             give back no
@@ -2040,24 +2601,47 @@ module Vegeta
             give back no
         end
         set vrp_method to record_field(vrp_plan, "method")
-        if is_text(vrp_method) is no or safe_text_bytes(vrp_method, 16) is no then
+        if is_text(vrp_method) is no then
+            give back no
+        end
+        if safe_text_bytes(vrp_method, 16) is no then
             give back no
         end
         if vrp_method is not normalize_method(vrp_method) or valid_method(vrp_method) is no then
             give back no
         end
         set vrp_url to record_field(vrp_plan, "url")
-        if is_text(vrp_url) is no or safe_text_bytes(vrp_url, MAX_URL_LENGTH) is no then
+        if is_text(vrp_url) is no then
+            give back no
+        end
+        if safe_text_bytes(vrp_url, MAX_URL_LENGTH) is no then
             give back no
         end
         if vrp_url is not "" and is_supported_url(vrp_url) is no then
             give back no
         end
         set vrp_body to record_field(vrp_plan, "body")
-        if is_text(vrp_body) is no or safe_text_bytes(vrp_body, MAX_BODY_BYTES) is no then
+        if is_text(vrp_body) is no then
+            give back no
+        end
+        if safe_text_bytes(vrp_body, MAX_BODY_BYTES) is no then
             give back no
         end
         if valid_headers(record_field(vrp_plan, "headers")) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to is_bounded_nonneg_int(vbni_value, vbni_max)
+        give back is_finite_whole_in_range(vbni_value, 0, vbni_max)
+    end
+
+    to is_bounded_number(vbn_value, vbn_min, vbn_max)
+        if is_finite_number(vbn_value) is no then
+            give back no
+        end
+        if vbn_value < vbn_min or vbn_value > vbn_max then
             give back no
         end
         give back yes
@@ -2067,25 +2651,146 @@ module Vegeta
         if is_record(vrr_report) is no then
             give back no
         end
+        set vrr_allowed to [
+            "target", "method", "rate", "requested_total", "count", "success",
+            "errors", "success_ratio", "bytes_in_total", "bytes_out_total",
+            "latency_min_ms", "latency_mean_ms", "latency_max_ms",
+            "latency_p50_ms", "latency_p90_ms", "latency_p95_ms", "latency_p99_ms",
+            "actual_rate", "duration_ms", "stopped", "status_counts", "histogram"
+        ]
+        if has_only_fields(vrr_report, vrr_allowed) is no then
+            give back no
+        end
+        for each vrr_key in keys(vrr_report)
+            set vrr_val to record_field(vrr_report, vrr_key)
+            if vrr_key is "target" then
+                if is_text(vrr_val) is no then
+                    give back no
+                end
+                if safe_text_bytes(vrr_val, MAX_URL_LENGTH) is no then
+                    give back no
+                end
+                if has_control_chars(vrr_val) then
+                    give back no
+                end
+            else if vrr_key is "method" then
+                if is_text(vrr_val) is no then
+                    give back no
+                end
+                if valid_method(vrr_val) is no then
+                    give back no
+                end
+                if vrr_val is not normalize_method(vrr_val) then
+                    give back no
+                end
+            else if vrr_key is "stopped" then
+                if vrr_val is not yes and vrr_val is not no then
+                    give back no
+                end
+            else if vrr_key is "rate" or vrr_key is "duration_ms" or vrr_key is "actual_rate" then
+                if is_bounded_number(vrr_val, 0, MAX_SAFE_INTEGER) is no then
+                    give back no
+                end
+            else if vrr_key is "success_ratio" then
+                if is_bounded_number(vrr_val, 0, 1) is no then
+                    give back no
+                end
+            else if vrr_key is "latency_min_ms" or vrr_key is "latency_mean_ms" or vrr_key is "latency_max_ms" or vrr_key is "latency_p50_ms" or vrr_key is "latency_p90_ms" or vrr_key is "latency_p95_ms" or vrr_key is "latency_p99_ms" then
+                if is_bounded_number(vrr_val, 0, MAX_LATENCY_MS) is no then
+                    give back no
+                end
+            else if vrr_key is "requested_total" or vrr_key is "count" or vrr_key is "success" or vrr_key is "errors" or vrr_key is "bytes_in_total" or vrr_key is "bytes_out_total" then
+                if is_bounded_nonneg_int(vrr_val, MAX_SAFE_INTEGER) is no then
+                    give back no
+                end
+            else if vrr_key is "status_counts" then
+                if is_list(vrr_val) is no then
+                    give back no
+                end
+                if length(vrr_val) > MAX_SCHEDULE_SLOTS then
+                    give back no
+                end
+                for each vrr_sc in vrr_val
+                    set vrr_sc_keys to ["key", "count"]
+                    if has_required_fields(vrr_sc, vrr_sc_keys) is no or has_only_fields(vrr_sc, vrr_sc_keys) is no then
+                        give back no
+                    end
+                    set vrr_sc_key to record_field(vrr_sc, "key")
+                    if is_text(vrr_sc_key) is no then
+                        give back no
+                    end
+                    if length(vrr_sc_key) > 16 then
+                        give back no
+                    end
+                    if regex.is_match(vrr_sc_key, "^[0-9]+$") is no then
+                        give back no
+                    end
+                    if is_bounded_nonneg_int(record_field(vrr_sc, "count"), MAX_SAFE_INTEGER) is no then
+                        give back no
+                    end
+                end
+            else if vrr_key is "histogram" then
+                if is_record(vrr_val) is no then
+                    give back no
+                end
+                set vrr_hist_keys to ["buckets_ms", "counts", "overflow"]
+                if has_only_fields(vrr_val, vrr_hist_keys) is no then
+                    give back no
+                end
+                set vrr_buckets_raw to field_or(vrr_val, "buckets_ms", [])
+                set vrr_counts_raw to field_or(vrr_val, "counts", [])
+                if is_list(vrr_buckets_raw) is no then
+                    give back no
+                end
+                if is_list(vrr_counts_raw) is no then
+                    give back no
+                end
+                if length(vrr_buckets_raw) > MAX_HISTOGRAM_BUCKETS then
+                    give back no
+                end
+                if length(vrr_counts_raw) > MAX_HISTOGRAM_BUCKETS then
+                    give back no
+                end
+                for each vrr_bucket in vrr_buckets_raw
+                    if is_bounded_number(vrr_bucket, 0, MAX_LATENCY_MS) is no then
+                        give back no
+                    end
+                end
+                for each vrr_count in vrr_counts_raw
+                    if is_bounded_nonneg_int(vrr_count, MAX_SAFE_INTEGER) is no then
+                        give back no
+                    end
+                end
+                if record_has(vrr_val, "overflow") then
+                    if is_bounded_nonneg_int(record_field(vrr_val, "overflow"), MAX_SAFE_INTEGER) is no then
+                        give back no
+                    end
+                end
+            end
+        end
         give back yes
     end
 
     to encode_binary_unchecked(enc_plan, enc_results, enc_report)
-        set enc_core to {
-            version: REPLAY_FORMAT_VERSION,
-            plan: enc_plan,
-            results: enc_results,
-            report: enc_report
-        }
-        set enc_payload to {
-            magic: BINARY_MAGIC,
-            version: REPLAY_FORMAT_VERSION,
-            plan: enc_plan,
-            results: enc_results,
-            report: enc_report,
-            integrity: replay_integrity_for(enc_core)
-        }
-        give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
+        try
+            set enc_core to {
+                version: REPLAY_FORMAT_VERSION,
+                plan: enc_plan,
+                results: enc_results,
+                report: enc_report
+            }
+            set enc_payload to {
+                magic: BINARY_MAGIC,
+                version: REPLAY_FORMAT_VERSION,
+                plan: enc_plan,
+                results: enc_results,
+                report: enc_report,
+                integrity: replay_integrity_for(enc_core)
+            }
+            give back BINARY_MAGIC + "\n" + json.stringify(enc_payload)
+        catch error of Error enc_problem
+            give back ""
+        end
     end
 
     to encode_binary(enc_plan, enc_results, enc_report)
@@ -2133,6 +2838,9 @@ module Vegeta
             if has_required_fields(dec_payload, dec_required) is no then
                 give back {ok: no, message: "missing required binary fields"}
             end
+            if has_only_fields(dec_payload, dec_required) is no then
+                give back {ok: no, message: "unexpected binary fields"}
+            end
             set dec_magic to field_or(dec_payload, "magic", "")
             if dec_magic is not BINARY_MAGIC then
                 give back {ok: no, message: "invalid binary payload magic"}
@@ -2154,6 +2862,15 @@ module Vegeta
             set dec_plan to field_or(dec_payload, "plan", nothing)
             set dec_results to field_or(dec_payload, "results", nothing)
             set dec_report to field_or(dec_payload, "report", nothing)
+            if validate_replay_results(dec_results) is no then
+                give back {ok: no, message: "invalid binary results"}
+            end
+            if validate_replay_plan(dec_plan) is no then
+                give back {ok: no, message: "invalid binary plan"}
+            end
+            if validate_replay_report(dec_report) is no then
+                give back {ok: no, message: "invalid binary report"}
+            end
             set dec_core to {
                 version: dec_version,
                 plan: dec_plan,
@@ -2164,15 +2881,6 @@ module Vegeta
             if constant_time_text_equal(dec_integrity, dec_expected) is no then
                 give back {ok: no, message: "binary integrity check failed"}
             end
-            if validate_replay_results(dec_results) is no then
-                give back {ok: no, message: "invalid binary results"}
-            end
-            if validate_replay_plan(dec_plan) is no then
-                give back {ok: no, message: "invalid binary plan"}
-            end
-            if validate_replay_report(dec_report) is no then
-                give back {ok: no, message: "invalid binary report"}
-            end
             give back {ok: yes, payload: dec_payload, plan: dec_plan, results: dec_results, report: dec_report}
         catch error of Error dec_problem
             give back {ok: no, message: "invalid binary json: " + safe_message_text(dec_problem.message)}
@@ -2181,6 +2889,240 @@ module Vegeta
 
     to seam_flag(sf_seams, sf_key)
         give back field_or(sf_seams, sf_key, no) is yes
+    end
+
+    to read_pinned_regular_text(rpt_path, rpt_max_bytes)
+        give back read_pinned_regular_text_with_seams(rpt_path, rpt_max_bytes, {})
+    end
+
+    to read_pinned_regular_text_with_seams(rpt_path, rpt_max_bytes, rpt_seams)
+        // Read through an opened file descriptor (via /proc/self/fd/N) rather
+        // than re-resolving the pathname after validation, then verify the
+        // descriptor identity and exact size before and after reading.
+        if is_text(rpt_path) is no or rpt_path is "" then
+            give back {ok: no, message: "cannot read results: invalid path"}
+        end
+        if is_finite_number(rpt_max_bytes) is no then
+            give back {ok: no, message: "cannot read results: invalid size limit"}
+        end
+        if rpt_max_bytes < 0 then
+            give back {ok: no, message: "cannot read results: invalid size limit"}
+        end
+        if path_has_symlink_component(rpt_path) is yes or path_appears_symlink(rpt_path) is yes then
+            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        end
+        set rpt_pre to nothing
+        try
+            set rpt_pre to path.lstat(rpt_path)
+        catch error of Error rpt_stat_problem
+            give back {ok: no, message: "cannot read results: " + safe_message_text(rpt_stat_problem.message)}
+        end
+        if is_record(rpt_pre) is no then
+            give back {ok: no, message: "cannot read results: invalid file metadata"}
+        end
+        if field_or(rpt_pre, "is_symlink", no) is yes or field_or(rpt_pre, "kind", "file") is not "file" then
+            give back {ok: no, message: "unsafe results path: not a regular file"}
+        end
+        if record_has(rpt_pre, "size") is no then
+            give back {ok: no, message: "cannot read results: file size unavailable"}
+        end
+        set rpt_pre_size to record_field(rpt_pre, "size")
+        if is_finite_number(rpt_pre_size) is no then
+            give back {ok: no, message: "cannot read results: invalid file size"}
+        end
+        if rpt_pre_size < 0 then
+            give back {ok: no, message: "cannot read results: invalid file size"}
+        end
+        if rpt_pre_size > rpt_max_bytes then
+            give back {ok: no, message: "results file is too large"}
+        end
+        set rpt_real to ""
+        try
+            set rpt_real to to_text(path.realpath(rpt_path))
+        catch error of Error rpt_real_problem
+            give back {ok: no, message: "cannot read results: cannot resolve path"}
+        end
+        if rpt_real is "" then
+            give back {ok: no, message: "cannot read results: cannot resolve path"}
+        end
+        set rpt_handle to nothing
+        try
+            set rpt_handle to files.open_lines(rpt_path)
+        catch error of Error rpt_open_problem
+            give back {ok: no, message: "cannot read results: " + safe_message_text(rpt_open_problem.message)}
+        end
+        if rpt_handle is nothing then
+            give back {ok: no, message: "cannot read results: open failed"}
+        end
+        set rpt_fds to []
+        try
+            set rpt_fds to path.list("/proc/self/fd")
+        catch error of Error rpt_fds_problem
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "cannot read results: cannot inspect descriptors"}
+        end
+        set rpt_fd_path to ""
+        for each rpt_entry in rpt_fds
+            set rpt_candidate to "/proc/self/fd/" + to_text(rpt_entry)
+            set rpt_match to no
+            try
+                set rpt_cand_real to to_text(path.realpath(rpt_candidate))
+                if rpt_cand_real is rpt_real then
+                    if path.same_file(rpt_candidate, rpt_real) is yes then
+                        set rpt_match to yes
+                    end
+                end
+            catch error of Error rpt_candidate_problem
+                set rpt_match to no
+            end
+            if rpt_match is yes then
+                set rpt_fd_path to rpt_candidate
+            end
+        end
+        if rpt_fd_path is "" then
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "cannot read results: cannot pin descriptor"}
+        end
+        set rpt_fd_real to ""
+        try
+            set rpt_fd_real to to_text(path.realpath(rpt_fd_path))
+        catch error of Error rpt_fd_real_problem
+            set rpt_fd_real to ""
+        end
+        if rpt_fd_real is not rpt_real then
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "results file changed while opening"}
+        end
+        set rpt_fd_meta to nothing
+        try
+            set rpt_fd_meta to path.lstat(rpt_real)
+        catch error of Error rpt_fd_meta_problem
+            set rpt_fd_meta to nothing
+        end
+        if is_record(rpt_fd_meta) is no then
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "cannot read results: invalid file metadata"}
+        end
+        if field_or(rpt_fd_meta, "is_symlink", no) is yes or field_or(rpt_fd_meta, "kind", "file") is not "file" then
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "unsafe results path: not a regular file"}
+        end
+        set rpt_fd_size to record_has(rpt_fd_meta, "size")
+        if rpt_fd_size is yes then
+            set rpt_fd_size to record_field(rpt_fd_meta, "size")
+            if is_finite_number(rpt_fd_size) is no then
+                try
+                    files.close(rpt_handle)
+                catch close_error
+                end
+                give back {ok: no, message: "cannot read results: invalid file size"}
+            end
+            if rpt_fd_size is not rpt_pre_size then
+                try
+                    files.close(rpt_handle)
+                catch close_error
+                end
+                give back {ok: no, message: "results file changed while opening"}
+            end
+        else
+            set rpt_fd_size to rpt_pre_size
+        end
+        if rpt_fd_size > rpt_max_bytes then
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "results file is too large"}
+        end
+        if seam_flag(rpt_seams, "mutate_before_read") then
+            try
+                if files.exists(rpt_path) then
+                    files.append(rpt_path, "x")
+                end
+            catch error
+            end
+        end
+        set rpt_text to ""
+        try
+            set rpt_text to files.read(rpt_fd_path)
+        catch error of Error rpt_read_problem
+            try
+                files.close(rpt_handle)
+            catch close_error
+            end
+            give back {ok: no, message: "cannot read results: " + safe_message_text(rpt_read_problem.message)}
+        end
+        set rpt_post_real to ""
+        try
+            set rpt_post_real to to_text(path.realpath(rpt_fd_path))
+        catch error of Error rpt_post_real_problem
+            set rpt_post_real to ""
+        end
+        set rpt_post_size to nothing
+        try
+            set rpt_post_meta to path.lstat(rpt_real)
+            if is_record(rpt_post_meta) and record_has(rpt_post_meta, "size") then
+                set rpt_post_size to record_field(rpt_post_meta, "size")
+            end
+        catch error of Error rpt_post_size_problem
+            set rpt_post_size to nothing
+        end
+        try
+            files.close(rpt_handle)
+        catch close_error
+        end
+        if rpt_post_real is not rpt_real then
+            give back {ok: no, message: "results file changed while reading"}
+        end
+        if is_finite_number(rpt_post_size) is no then
+            give back {ok: no, message: "results file changed while reading"}
+        end
+        if rpt_post_size is not rpt_pre_size then
+            give back {ok: no, message: "results file changed while reading"}
+        end
+        if length(rpt_text) > rpt_max_bytes or length(bytes_from_text(rpt_text)) > rpt_max_bytes then
+            give back {ok: no, message: "results file is too large"}
+        end
+        if length(bytes_from_text(rpt_text)) is not rpt_pre_size then
+            give back {ok: no, message: "results file changed while reading"}
+        end
+        set rpt_post to nothing
+        try
+            set rpt_post to path.lstat(rpt_path)
+        catch error of Error rpt_post_stat_problem
+            give back {ok: no, message: "cannot verify results after read"}
+        end
+        if is_record(rpt_post) is no then
+            give back {ok: no, message: "cannot verify results after read"}
+        end
+        if field_or(rpt_post, "is_symlink", no) is yes or field_or(rpt_post, "kind", "file") is not "file" then
+            give back {ok: no, message: "unsafe results path: not a regular file"}
+        end
+        if record_has(rpt_post, "size") is yes then
+            set rpt_post_meta_size to record_field(rpt_post, "size")
+            if is_finite_number(rpt_post_meta_size) is no then
+                give back {ok: no, message: "results file changed while reading"}
+            end
+            if rpt_post_meta_size is not rpt_pre_size then
+                give back {ok: no, message: "results file changed while reading"}
+            end
+        end
+        give back {ok: yes, text: rpt_text}
     end
 
     to write_binary_results_with_seams(wb_path, wb_plan, wb_results, wb_report, wb_seams)
@@ -2263,12 +3205,9 @@ module Vegeta
         end
         // Read-back verifies the staged bytes before exposing them.
         set wb_stage_ok to no
-        try
-            if files.read(wb_temp) is wb_text then
-                set wb_stage_ok to yes
-            end
-        catch error of Error wb_stage_problem
-            set wb_stage_ok to no
+        set wb_stage_read to read_pinned_regular_text(wb_temp, MAX_REPLAY_BYTES)
+        if wb_stage_read.ok is yes and wb_stage_read.text is wb_text then
+            set wb_stage_ok to yes
         end
         if seam_flag(wb_seams, "fail_stage_verify") then
             set wb_stage_ok to no
@@ -2281,30 +3220,91 @@ module Vegeta
             remove_quiet(wb_temp)
             give back {ok: no, message: "unsafe results path: refuses symlink"}
         end
+        // Preserve any existing destination before the rename so a failed
+        // post-write verification can restore it instead of losing both.
+        set wb_had_previous to no
+        set wb_previous_text to ""
+        set wb_backup_path to ""
+        if is_record(wb_target_meta) then
+            set wb_prev_read to read_pinned_regular_text(wb_path, MAX_REPLAY_BYTES)
+            if wb_prev_read.ok is no then
+                remove_quiet(wb_temp)
+                give back {ok: no, message: "cannot read existing results for backup"}
+            end
+            set wb_previous_text to wb_prev_read.text
+            set wb_had_previous to yes
+            set wb_backup_candidate to unique_temp_path(wb_path + ".bak")
+            set wb_backup_ok to no
+            if wb_backup_candidate is not "" and path_appears_symlink(wb_backup_candidate) is no then
+                try
+                    if files.create_exclusive(wb_backup_candidate, wb_previous_text) is yes then
+                        set wb_backup_read to read_pinned_regular_text(wb_backup_candidate, MAX_REPLAY_BYTES)
+                        if wb_backup_read.ok is yes and wb_backup_read.text is wb_previous_text then
+                            set wb_backup_path to wb_backup_candidate
+                            set wb_backup_ok to yes
+                        end
+                    end
+                catch error of Error wb_backup_problem
+                    set wb_backup_ok to no
+                end
+            end
+            if wb_backup_ok is no then
+                remove_quiet(wb_temp)
+                remove_quiet(wb_backup_candidate)
+                give back {ok: no, message: "cannot stage backup of existing results"}
+            end
+        end
         if seam_flag(wb_seams, "fail_rename") then
             remove_quiet(wb_temp)
+            remove_quiet(wb_backup_path)
             give back {ok: no, message: "cannot write results: simulated rename failure"}
         end
         try
             files.rename(wb_temp, wb_path)
         catch error of Error wb_rename_problem
             remove_quiet(wb_temp)
+            remove_quiet(wb_backup_path)
             give back {ok: no, message: "cannot write results: " + safe_message_text(wb_rename_problem.message)}
         end
         set wb_post_ok to no
-        try
-            if files.read(wb_path) is wb_text then
-                set wb_post_ok to yes
-            end
-        catch error of Error wb_post_problem
-            set wb_post_ok to no
+        set wb_post_read to read_pinned_regular_text(wb_path, MAX_REPLAY_BYTES)
+        if wb_post_read.ok is yes and wb_post_read.text is wb_text then
+            set wb_post_ok to yes
         end
         if seam_flag(wb_seams, "fail_post_verify") then
             set wb_post_ok to no
         end
         if wb_post_ok is no then
-            remove_quiet(wb_path)
+            set wb_restored to no
+            if wb_had_previous is yes and wb_backup_path is not "" then
+                if seam_flag(wb_seams, "fail_restore") is no then
+                    try
+                        files.rename(wb_backup_path, wb_path)
+                        set wb_restored to yes
+                    catch error of Error wb_restore_problem
+                        set wb_restored to no
+                    end
+                end
+            end
+            if wb_restored is no then
+                if wb_had_previous is no then
+                    remove_quiet(wb_path)
+                    give back {ok: no, message: "post-write verification failed for results"}
+                end
+                // Restore failed: keep the exclusive backup so the previous
+                // contents are never silently deleted.
+                if wb_backup_path is not "" then
+                    give back {ok: no, message: "post-write verification failed for results; restore failed, backup retained at " + wb_backup_path, backup_path: wb_backup_path}
+                end
+                give back {ok: no, message: "post-write verification failed for results"}
+            end
+            if wb_backup_path is not "" then
+                remove_quiet(wb_backup_path)
+            end
             give back {ok: no, message: "post-write verification failed for results"}
+        end
+        if wb_backup_path is not "" then
+            remove_quiet(wb_backup_path)
         end
         give back {ok: yes, path: wb_path, bytes: length(bytes_from_text(wb_text)), collision_path: wb_collision_path}
     end
@@ -2317,66 +3317,11 @@ module Vegeta
         if valid_results_path(rb_path) is no then
             give back {ok: no, message: "results path is required and must be safe"}
         end
-        if path_has_symlink_component(rb_path) is yes or path_appears_symlink(rb_path) is yes then
-            give back {ok: no, message: "unsafe results path: refuses symlink"}
+        set rb_read to read_pinned_regular_text(rb_path, MAX_REPLAY_BYTES)
+        if rb_read.ok is no then
+            give back {ok: no, message: rb_read.message}
         end
-        set rb_meta to nothing
-        try
-            set rb_meta to path.lstat(rb_path)
-        catch error of Error rb_stat_problem
-            give back {ok: no, message: "cannot read results: " + safe_message_text(rb_stat_problem.message)}
-        end
-        if is_record(rb_meta) is no then
-            give back {ok: no, message: "cannot read results: invalid file metadata"}
-        end
-        if field_or(rb_meta, "is_symlink", no) is yes or field_or(rb_meta, "kind", "file") is not "file" then
-            give back {ok: no, message: "unsafe results path: not a regular file"}
-        end
-        if record_has(rb_meta, "size") is no then
-            give back {ok: no, message: "cannot read results: file size unavailable"}
-        end
-        set rb_size to record_field(rb_meta, "size")
-        if is_finite_number(rb_size) is no or rb_size < 0 then
-            give back {ok: no, message: "cannot read results: invalid file size"}
-        end
-        if rb_size > MAX_REPLAY_BYTES then
-            give back {ok: no, message: "results file is too large"}
-        end
-        set rb_text to ""
-        try
-            set rb_text to files.read(rb_path)
-        catch error of Error rb_problem
-            give back {ok: no, message: "cannot read results: " + safe_message_text(rb_problem.message)}
-        end
-        if length(rb_text) > MAX_REPLAY_BYTES or length(bytes_from_text(rb_text)) > MAX_REPLAY_BYTES then
-            give back {ok: no, message: "results file is too large"}
-        end
-        if path_appears_symlink(rb_path) is yes then
-            give back {ok: no, message: "unsafe results path: refuses symlink"}
-        end
-        // Re-stat after reading to reject a path replaced mid-read.
-        set rb_post_meta to nothing
-        try
-            set rb_post_meta to path.lstat(rb_path)
-        catch error of Error rb_post_problem
-            give back {ok: no, message: "cannot verify results after read"}
-        end
-        if is_record(rb_post_meta) is no then
-            give back {ok: no, message: "cannot verify results after read"}
-        end
-        if field_or(rb_post_meta, "is_symlink", no) is yes or field_or(rb_post_meta, "kind", "file") is not "file" then
-            give back {ok: no, message: "unsafe results path: not a regular file"}
-        end
-        if record_has(rb_post_meta, "size") is yes then
-            set rb_post_size to record_field(rb_post_meta, "size")
-            if is_finite_number(rb_post_size) is no or rb_post_size is not rb_size then
-                give back {ok: no, message: "results file changed while reading"}
-            end
-        end
-        if length(bytes_from_text(rb_text)) is not rb_size then
-            give back {ok: no, message: "results file changed while reading"}
-        end
-        give back decode_binary(rb_text)
+        give back decode_binary(rb_read.text)
     end
 
     // ---- reporters -----------------------------------------------------------
@@ -2505,9 +3450,47 @@ module Vegeta
 
     to csv_escape(ce_value)
         set ce_text to to_text(ce_value)
-        set ce_guard to no
-        if length(ce_text) > 0 then
-            set ce_first to text.slice(ce_text, 0, 1)
+        // Strip NUL and replace every remaining control/ESC/format byte with
+        // a space so terminal or spreadsheet consumers cannot be injected.
+        set ce_clean to ""
+        set ce_had_leading_control to no
+        set ce_i to 0
+        while ce_i < length(ce_text)
+            set ce_ch to text.slice(ce_text, ce_i, 1)
+            set ce_code to char_codepoint(ce_ch)
+            if ce_code is 0 then
+                set ce_clean to ce_clean
+            else if is_unsafe_text_codepoint(ce_code) then
+                if ce_i is 0 then
+                    set ce_had_leading_control to yes
+                end
+                set ce_clean to ce_clean + " "
+            else
+                set ce_clean to ce_clean + ce_ch
+            end
+            set ce_i to ce_i + 1
+        end
+        set ce_text to ce_clean
+        // Compute the formula guard on the final cleaned text. Spreadsheets
+        // may ignore leading spaces, so inspect the first non-space character.
+        set ce_guard to ce_had_leading_control
+        set ce_guard_text to ce_text
+        set ce_trim_i to 0
+        set ce_trimming to yes
+        while ce_trim_i < length(ce_text) and ce_trimming is yes
+            if text.slice(ce_text, ce_trim_i, 1) is " " then
+                set ce_trim_i to ce_trim_i + 1
+            else
+                set ce_trimming to no
+            end
+        end
+        if ce_trim_i < length(ce_text) then
+            set ce_guard_text to text.slice(ce_text, ce_trim_i, length(ce_text) - ce_trim_i)
+        else
+            set ce_guard_text to ""
+        end
+        if length(ce_guard_text) > 0 then
+            set ce_first to text.slice(ce_guard_text, 0, 1)
             if ce_first is "=" or ce_first is "@" then
                 set ce_guard to yes
             end
@@ -2516,27 +3499,10 @@ module Vegeta
             end
             // A leading +/- is safe only when the whole value is a number;
             // otherwise it is a spreadsheet formula prefix.
-            if (ce_first is "+" or ce_first is "-") and is_numeric_text(ce_text) is no then
+            if (ce_first is "+" or ce_first is "-") and is_numeric_text(ce_guard_text) is no then
                 set ce_guard to yes
             end
         end
-        // Strip NUL and replace every remaining control/ESC/format byte with
-        // a space so terminal or spreadsheet consumers cannot be injected.
-        set ce_clean to ""
-        set ce_i to 0
-        while ce_i < length(ce_text)
-            set ce_ch to text.slice(ce_text, ce_i, 1)
-            set ce_code to char_codepoint(ce_ch)
-            if ce_code is 0 then
-                set ce_clean to ce_clean
-            else if is_unsafe_text_codepoint(ce_code) then
-                set ce_clean to ce_clean + " "
-            else
-                set ce_clean to ce_clean + ce_ch
-            end
-            set ce_i to ce_i + 1
-        end
-        set ce_text to ce_clean
         if ce_guard then
             set ce_text to "'" + ce_text
         end
@@ -2722,7 +3688,24 @@ module Vegeta
             set rd_results to push(rd_results, rd_item)
         end
         set rd_stopped to field_or(rd_report_raw, "stopped", no) is yes
-        give back build_report(rd_results, rd_plan, rd_stopped)
+        set rd_built to build_report(rd_results, rd_plan, rd_stopped)
+        if record_has(rd_report_raw, "duration_ms") then
+            set rd_stored_duration to finite_or(record_field(rd_report_raw, "duration_ms"), nothing)
+            if rd_stored_duration is not nothing then
+                if rd_stored_duration >= 0 then
+                    set rd_built.duration_ms to rd_stored_duration
+                end
+            end
+        end
+        if record_has(rd_report_raw, "actual_rate") then
+            set rd_stored_rate to finite_or(record_field(rd_report_raw, "actual_rate"), nothing)
+            if rd_stored_rate is not nothing then
+                if rd_stored_rate >= 0 then
+                    set rd_built.actual_rate to rd_stored_rate
+                end
+            end
+        end
+        give back rd_built
     end
 
     to main(ma_args)
