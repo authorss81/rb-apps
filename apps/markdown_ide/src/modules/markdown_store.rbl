@@ -15,6 +15,7 @@ module MarkdownStore
     constant MAX_SAFE_INTEGER to 9007199254740991
     constant MAX_INT_DIGITS to 16
     constant MAX_CURSOR_POSITION to 100000000
+    constant MAX_LINE_COUNT to 100000
     constant MAX_PATH_CHARS to 4096
     constant MAX_PROCENV_BYTES to 1048576
     constant MAX_PROCENV_ENTRIES to 4096
@@ -166,23 +167,70 @@ module MarkdownStore
         give back regex.replace(sm_value, CONTROL_PATTERN, "")
     end
 
+    to known_error_code(ke_value)
+        if is_text(ke_value) is no then
+            give back ""
+        end
+        set ke_code to lowercase(trim(ke_value))
+        if ke_code is "invalid_utf8" or ke_code is "invalid_content" or ke_code is "invalid_path" or ke_code is "invalid_limit" or ke_code is "too_large" or ke_code is "too_many_lines" or ke_code is "nul" or ke_code is "not_regular" or ke_code is "is_directory" or ke_code is "missing" or ke_code is "io" or ke_code is "already_exists" or ke_code is "line_endings" or ke_code is "invalid_text" or ke_code is "parse" or ke_code is "unsafe_parent" or ke_code is "same_file" or ke_code is "changed" then
+            give back ke_code
+        end
+        give back ""
+    end
+
     to runtime_error_code(rc_error)
-        // Newer core builds should expose structured error codes; until then,
-        // isolate the unavoidable decode-message check in one place so all
-        // callers classify from validation results and returned codes.
+        // Prefer structured fields when the runtime exposes them, then fall
+        // back to the isolated, conservative message classification.
+        set rc_known to ""
+        if is_record(rc_error) is yes then
+            set rc_code_value to nothing
+            try
+                set rc_code_value to rc_error.code
+            catch error
+                set rc_code_value to nothing
+            end
+            set rc_known to MarkdownStore.known_error_code(rc_code_value)
+            if rc_known is not "" then
+                give back rc_known
+            end
+            set rc_kind_value to nothing
+            try
+                set rc_kind_value to rc_error.kind
+            catch error
+                set rc_kind_value to nothing
+            end
+            if is_text(rc_kind_value) is yes then
+                set rc_kind_lower to lowercase(rc_kind_value)
+                if text.contains(rc_kind_lower, "utf") or text.contains(rc_kind_lower, "encoding") or text.contains(rc_kind_lower, "unicode") then
+                    give back "invalid_utf8"
+                end
+                if text.contains(rc_kind_lower, "parse") then
+                    give back "parse"
+                end
+            end
+        end
         set rc_message to nothing
-        try
-            set rc_message to rc_error.message
-        catch error
-            give back "io"
+        if is_record(rc_error) is yes then
+            try
+                set rc_message to rc_error.message
+            catch error
+                set rc_message to nothing
+            end
+        else if is_text(rc_error) is yes then
+            set rc_message to rc_error
         end
         if is_text(rc_message) is yes then
-            if text.contains(rc_message, "UTF-8") or text.contains(rc_message, "utf-8") or text.contains(rc_message, "utf8") then
+            set rc_lower to lowercase(rc_message)
+            // Only decode-specific phrases, never generic words such as
+            // "encoding"/"unicode" that can occur in user-controlled paths.
+            if text.contains(rc_lower, "invalid utf") or text.contains(rc_lower, "bad utf") or text.contains(rc_lower, "malformed utf") or text.contains(rc_lower, "did not contain valid utf") or text.contains(rc_lower, "invalid byte sequence") or text.contains(rc_lower, "ill-formed utf") or text.contains(rc_lower, "decode error") or text.contains(rc_lower, "decoding error") or text.contains(rc_lower, "cannot decode") or text.contains(rc_lower, "failed to decode") then
                 give back "invalid_utf8"
             end
-            set rc_lower to lowercase(rc_message)
-            if text.contains(rc_lower, "unicode") or text.contains(rc_lower, "encoding") or text.contains(rc_lower, "ill-formed") or text.contains(rc_lower, "invalid byte sequence") then
-                give back "invalid_utf8"
+            if text.contains(rc_lower, "nul byte") or text.contains(rc_lower, "null byte") or text.contains(rc_lower, "contains nul") then
+                give back "nul"
+            end
+            if text.contains(rc_lower, "too large") or text.contains(rc_lower, "exceeds limit") then
+                give back "too_large"
             end
         end
         give back "io"
@@ -579,6 +627,9 @@ module MarkdownStore
                     if rhb_next_content > rhb_limit or rhb_lower > rhb_limit then
                         set rhb_failed to "too_large"
                         set rhb_keep_going to no
+                    else if rhb_next_count > MAX_LINE_COUNT then
+                        set rhb_failed to "too_many_lines"
+                        set rhb_keep_going to no
                     else
                         set rhb_content_bytes to rhb_next_content
                         set rhb_lines to push(rhb_lines, rhb_line)
@@ -589,37 +640,43 @@ module MarkdownStore
         if rhb_failed is "too_large" then
             give back {ok: no, text: "", code: "too_large", error_problem: nothing}
         end
+        if rhb_failed is "too_many_lines" then
+            give back {ok: no, text: "", code: "too_many_lines", error_problem: nothing}
+        end
         if rhb_failed is not "" then
             give back {ok: no, text: "", code: "read", error_problem: rhb_problem}
         end
         set rhb_count to length(rhb_lines)
         if rhb_count is 0 then
             if rhb_expected is 0 or rhb_expected is nothing then
-                give back {ok: yes, text: "", code: "", error_problem: nothing}
+                give back {ok: yes, text: "", code: "", error_problem: nothing, needs_exact_read: no}
             end
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing}
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
         end
         if rhb_expected is nothing or is_number(rhb_expected) is no then
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing}
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
         end
         set rhb_lower to rhb_content_bytes + rhb_count - 1
         set rhb_extra to rhb_expected - rhb_lower
         set rhb_page_text to ""
+        set rhb_needs_exact to no
         if rhb_extra is 0 then
             set rhb_page_text to join(rhb_lines, "\n")
         else if rhb_extra is 1 and rhb_count is not 2 then
             set rhb_page_text to join(rhb_lines, "\n") + "\n"
+            set rhb_needs_exact to yes
         else if rhb_extra is rhb_count + 1 then
             set rhb_page_text to join(rhb_lines, "\r\n") + "\r\n"
         else if rhb_count >= 3 and rhb_extra is rhb_count - 1 then
             set rhb_page_text to join(rhb_lines, "\r\n")
+            set rhb_needs_exact to yes
         else
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, lines: rhb_lines, expected: rhb_expected}
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, lines: rhb_lines, expected: rhb_expected, needs_exact_read: yes}
         end
         if length(bytes.from_text(rhb_page_text)) > rhb_limit then
-            give back {ok: no, text: "", code: "too_large", error_problem: nothing}
+            give back {ok: no, text: "", code: "too_large", error_problem: nothing, needs_exact_read: no}
         end
-        give back {ok: yes, text: rhb_page_text, code: "", error_problem: nothing}
+        give back {ok: yes, text: rhb_page_text, code: "", error_problem: nothing, needs_exact_read: rhb_needs_exact}
     end
 
     to reconstruct_ambiguous_line_endings(ral_lines, ral_expected)
@@ -629,7 +686,10 @@ module MarkdownStore
         if length(ral_lines) is not 2 then
             give back {ok: no, text: ""}
         end
-        if MarkdownStore.finite_number_or_nothing(ral_expected) is nothing then
+        if MarkdownStore.whole_number_or_nothing(ral_expected) is nothing then
+            give back {ok: no, text: ""}
+        end
+        if ral_expected < 0 then
             give back {ok: no, text: ""}
         end
         set ral_content_bytes to 0
@@ -640,19 +700,74 @@ module MarkdownStore
             set ral_content_bytes to ral_content_bytes + length(bytes.from_text(ral_line))
         end
         set ral_extra to floor(ral_expected) - ral_content_bytes - 1
-        // A two-line document with one extra byte can be either LF with a final
-        // newline or CRLF without one. Preserve the common LF form and stay
-        // bounded by reconstructing from the already-read lines, never by
-        // falling back to an unbounded raw read.
-        if ral_extra is 1 then
-            give back {ok: yes, text: join(ral_lines, "\n") + "\n"}
-        end
-        // Two extra bytes can be mixed endings; choose CRLF between lines with
-        // an LF final newline without consulting the filesystem again.
-        if ral_extra is 2 then
-            give back {ok: yes, text: join(ral_lines, "\r\n") + "\n"}
-        end
+        // Line readers discard separators, so a two-line record can collide
+        // between LF/CRLF and final-newline layouts. Fail closed for every
+        // two-line ambiguity instead of fabricating bytes that alter hashes.
         give back {ok: no, text: ""}
+    end
+
+    to read_exact_bounded_text(rex_file_path, rex_limit, rex_expected)
+        if is_text(rex_file_path) is no or MarkdownStore.blank(rex_file_path) then
+            give back {ok: no, text: "", code: "invalid_path"}
+        end
+        if MarkdownStore.path_text_invalid(rex_file_path) is yes then
+            give back {ok: no, text: "", code: "invalid_path"}
+        end
+        set rex_limit_value to MarkdownStore.finite_number_or_nothing(rex_limit)
+        if rex_limit_value is nothing then
+            give back {ok: no, text: "", code: "invalid_limit"}
+        end
+        if rex_limit_value < 0 then
+            give back {ok: no, text: "", code: "invalid_limit"}
+        end
+        set rex_limit to floor(rex_limit_value)
+        // Check the resolved target before reading so an oversized or special
+        // file cannot force an unbounded allocation on the exact-read path.
+        set rex_real to MarkdownStore.realpath_text(rex_file_path)
+        if rex_real is "" then
+            if MarkdownStore.path_exists_safe(rex_file_path) is no then
+                give back {ok: no, text: "", code: "io"}
+            end
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        if MarkdownStore.path_is_special(rex_real) is yes then
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        set rex_meta to MarkdownStore.lstat_safe(rex_real)
+        if MarkdownStore.metadata_regular_file(rex_meta) is no then
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        if rex_meta.size > rex_limit then
+            give back {ok: no, text: "", code: "too_large"}
+        end
+        set rex_text to nothing
+        try
+            set rex_text to files.read(rex_file_path)
+        catch error
+            give back {ok: no, text: "", code: "io"}
+        end
+        if is_text(rex_text) is no then
+            give back {ok: no, text: "", code: "io"}
+        end
+        if MarkdownStore.text_is_utf8(rex_text) is no then
+            give back {ok: no, text: "", code: "invalid_utf8"}
+        end
+        set rex_bytes to length(bytes.from_text(rex_text))
+        if rex_bytes > rex_limit then
+            give back {ok: no, text: "", code: "too_large"}
+        end
+        if rex_expected is not nothing then
+            if is_number(rex_expected) is no then
+                give back {ok: no, text: "", code: "line_endings"}
+            end
+            if MarkdownStore.whole_number_or_nothing(rex_expected) is nothing then
+                give back {ok: no, text: "", code: "line_endings"}
+            end
+            if rex_bytes is not rex_expected then
+                give back {ok: no, text: "", code: "changed"}
+            end
+        end
+        give back {ok: yes, text: rex_text, code: ""}
     end
 
     to read_status_limit(m2_file_path, m2_limit)
@@ -772,6 +887,42 @@ module MarkdownStore
             MarkdownStore.close_handle_quiet(m2_handle)
             give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
         end
+        // Reject newline-amplified files with a native count before entering
+        // the per-line reader. Any file over MAX_LINE_COUNT is necessarily
+        // larger than this probe threshold, so hostile inputs fail fast and
+        // cannot force millions of interpreter-level line reads.
+        set m2_probe_size to m2_post_real_meta.size
+        if is_number(m2_probe_size) is no then
+            set m2_probe_size to m2_post_meta.size
+        end
+        if is_number(m2_probe_size) is yes and m2_probe_size > 1024 then
+            set m2_probe_path to m2_real
+            if m2_anchored is yes then
+                set m2_probe_path to m2_fd_path
+            end
+            set m2_probe_text to nothing
+            try
+                set m2_probe_text to files.read(m2_probe_path)
+            catch error
+                set m2_probe_text to nothing
+            end
+            if is_text(m2_probe_text) is yes then
+                if length(bytes.from_text(m2_probe_text)) > m2_limit then
+                    MarkdownStore.close_handle_quiet(m2_handle)
+                    give back {ok: no, text: "", error: "file is too large (limit " + to_text(m2_limit) + " bytes)", code: "too_large"}
+                end
+                set m2_probe_lines to 0
+                try
+                    set m2_probe_lines to text.count(m2_probe_text, "\n") + 1
+                catch error
+                    set m2_probe_lines to 0
+                end
+                if m2_probe_lines > MAX_LINE_COUNT then
+                    MarkdownStore.close_handle_quiet(m2_handle)
+                    give back {ok: no, text: "", error: "file has too many lines (limit " + to_text(MAX_LINE_COUNT) + ")", code: "too_many_lines"}
+                end
+            end
+        end
         set m2_stream to m2_handle
         if m2_anchored is yes then
             set m2_stream to nothing
@@ -790,10 +941,25 @@ module MarkdownStore
             set m2_expected_size to m2_post_meta.size
         end
         set m2_read_result to MarkdownStore.read_handle_bounded(m2_stream, m2_limit, m2_expected_size)
+        set m2_need_exact to no
         if m2_read_result.ok is no and m2_read_result.code is "line_endings" then
-            set m2_reconstructed to MarkdownStore.reconstruct_ambiguous_line_endings(m2_read_result.lines, m2_read_result.expected)
-            if m2_reconstructed.ok is yes then
-                set m2_read_result to {ok: yes, text: m2_reconstructed.text, code: "", error_problem: nothing}
+            set m2_need_exact to yes
+        end
+        if m2_read_result.ok is yes and m2_read_result.needs_exact_read is yes then
+            set m2_need_exact to yes
+        end
+        if m2_need_exact is yes then
+            set m2_exact_path to m2_file_path
+            if m2_anchored is yes then
+                set m2_exact_path to m2_fd_path
+            end
+            set m2_exact to MarkdownStore.read_exact_bounded_text(m2_exact_path, m2_limit, m2_expected_size)
+            if m2_exact.ok is yes then
+                set m2_read_result to {ok: yes, text: m2_exact.text, code: "", error_problem: nothing, needs_exact_read: no}
+            else if m2_exact.code is "too_large" or m2_exact.code is "too_many_lines" or m2_exact.code is "invalid_utf8" or m2_exact.code is "not_regular" then
+                set m2_read_result to {ok: no, text: "", code: m2_exact.code, error_problem: nothing, needs_exact_read: no}
+            else if m2_read_result.ok is yes then
+                set m2_read_result to {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
             end
         end
         set m2_still_same to no
@@ -810,6 +976,9 @@ module MarkdownStore
         if m2_read_result.ok is no then
             if m2_read_result.code is "too_large" then
                 give back {ok: no, text: "", error: "file is too large (limit " + to_text(m2_limit) + " bytes)", code: "too_large"}
+            end
+            if m2_read_result.code is "too_many_lines" then
+                give back {ok: no, text: "", error: "file has too many lines (limit " + to_text(MAX_LINE_COUNT) + ")", code: "too_many_lines"}
             end
             if m2_read_result.code is "line_endings" then
                 give back {ok: no, text: "", error: "cannot read file: line endings are ambiguous", code: "line_endings"}
@@ -1238,6 +1407,12 @@ module MarkdownStore
         if is_text(ace_content) is no then
             give back {ok: no, error: "content is not text", code: "invalid_content"}
         end
+        if MarkdownStore.text_is_utf8(ace_content) is no then
+            give back {ok: no, error: "content is not valid UTF-8 text", code: "invalid_utf8"}
+        end
+        if MarkdownStore.text_has_nul(ace_content) is yes then
+            give back {ok: no, error: "content contains NUL bytes", code: "nul"}
+        end
         if MarkdownStore.path_text_invalid(ace_file_path) is yes or MarkdownStore.parent_chain_unsafe(ace_file_path) is yes then
             give back {ok: no, error: "unsafe path", code: "unsafe_parent"}
         end
@@ -1437,6 +1612,21 @@ module MarkdownStore
             give back nothing
         end
         give back nothing
+    end
+
+    // Restore a lock file that was detached by a racing owner check. Atomic
+    // rename replaces whatever appeared at the original path in the gap, so
+    // the detached owner's lock is never silently discarded.
+    to restore_detached_lock(rdl_detached, rdl_original)
+        if is_text(rdl_detached) is no or is_text(rdl_original) is no then
+            give back no
+        end
+        set rdl_res to MarkdownStore.anchored_rename_ex(rdl_detached, rdl_original)
+        if rdl_res.ok is no then
+            MarkdownStore.remove_quiet(rdl_detached)
+            give back no
+        end
+        give back yes
     end
 
     to parent_chain_unsafe(pc_file_path)
@@ -1903,7 +2093,7 @@ module MarkdownStore
         set m15_result to MarkdownStore.read_bounded(m15_file_path, MAX_DOCUMENT_BYTES)
         if m15_result.ok is no then
             set m15_kind to "io"
-            if m15_result.code is "too_large" then
+            if m15_result.code is "too_large" or m15_result.code is "too_many_lines" then
                 set m15_kind to "too_large"
             else if m15_result.code is "invalid_utf8" or m15_result.code is "nul" then
                 set m15_kind to "corrupt"
@@ -2273,6 +2463,25 @@ module MarkdownStore
         give back to_text(m30_pid) + ":" + to_text(m30_session)
     end
 
+    to lock_owner_identity_matches(loim_left, loim_right)
+        if is_record(loim_left) is no or is_record(loim_right) is no then
+            give back no
+        end
+        if to_text(loim_left.pid) is not to_text(loim_right.pid) then
+            give back no
+        end
+        if to_text(loim_left.session) is not to_text(loim_right.session) then
+            give back no
+        end
+        if to_text(loim_left.epoch) is not to_text(loim_right.epoch) then
+            give back no
+        end
+        if to_text(loim_left.start_time) is not to_text(loim_right.start_time) then
+            give back no
+        end
+        give back yes
+    end
+
     to acquire_lock(m31_file_path, m31_pid, m31_session)
         if MarkdownStore.blank(m31_file_path) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
@@ -2381,6 +2590,7 @@ module MarkdownStore
             end
             set m31_retire_moved to MarkdownStore.anchored_rename_ex(m31_file_path, m31_retired)
             if m31_retire_moved.ok is no then
+                MarkdownStore.remove_quiet(m31_retired)
                 give back {ok: no, acquired: no, stale: m31_stale, owner: nothing, error: "cannot retire stale lock " + m31_path_safe + ": " + m31_retire_moved.error}
             end
             if m31_current.ok is yes then
@@ -2392,25 +2602,13 @@ module MarkdownStore
                     end
                 end
                 if m31_detached_ok is no then
-                    if MarkdownStore.path_exists_safe(m31_file_path) is no then
-                        set m31_restore_moved to MarkdownStore.anchored_rename_ex(m31_retired, m31_file_path)
-                        if m31_restore_moved.ok is no then
-                            give back {ok: no, acquired: no, stale: m31_stale, owner: nothing, error: "lock " + m31_path_safe + " changed while recovering it"}
-                        end
-                    end
+                    MarkdownStore.restore_detached_lock(m31_retired, m31_file_path)
                     give back {ok: no, acquired: no, stale: m31_stale, owner: m31_current.owner, error: "lock " + m31_path_safe + " changed while recovering it"}
                 end
             else
                 set m31_detached_empty to MarkdownStore.read_lock(m31_retired)
                 if m31_detached_empty.ok is yes or m31_detached_empty.error is not "lock is empty" then
-                    if MarkdownStore.path_exists_safe(m31_file_path) is no then
-                        set m31_restore_empty to MarkdownStore.anchored_rename_ex(m31_retired, m31_file_path)
-                        if m31_restore_empty.ok is no then
-                            MarkdownStore.remove_quiet(m31_retired)
-                        end
-                    else
-                        MarkdownStore.remove_quiet(m31_retired)
-                    end
+                    MarkdownStore.restore_detached_lock(m31_retired, m31_file_path)
                     set m31_empty_owner to nothing
                     if m31_detached_empty.ok is yes then
                         set m31_empty_owner to m31_detached_empty.owner
@@ -2520,19 +2718,23 @@ module MarkdownStore
         end
         set m32_recheck to MarkdownStore.read_lock(m32_file_path)
         if m32_recheck.ok is no then
+            MarkdownStore.remove_quiet(m32_detached)
             give back {ok: no, error: "lock changed while releasing"}
         end
         set m32_recheck_pid to MarkdownStore.number_or_nothing(m32_recheck.owner.pid)
         if m32_recheck_pid is nothing or m32_recheck_pid is not m32_pid_value then
+            MarkdownStore.remove_quiet(m32_detached)
             give back {ok: no, error: "lock changed while releasing"}
         end
         if is_text(m32_recheck.owner.session) is yes and is_text(m32_current.owner.session) is yes then
             if m32_recheck.owner.session is not m32_current.owner.session then
+                MarkdownStore.remove_quiet(m32_detached)
                 give back {ok: no, error: "lock changed while releasing"}
             end
         end
         set m32_release_moved to MarkdownStore.anchored_rename_ex(m32_file_path, m32_detached)
         if m32_release_moved.ok is no then
+            MarkdownStore.remove_quiet(m32_detached)
             give back {ok: no, error: "cannot remove lock " + m32_path_safe + ": " + m32_release_moved.error}
         end
         set m32_checked to MarkdownStore.read_lock(m32_detached)
@@ -2554,12 +2756,7 @@ module MarkdownStore
             end
         end
         if m32_identity_ok is no then
-            if MarkdownStore.path_exists_safe(m32_file_path) is no then
-                set m32_restore to MarkdownStore.anchored_rename_ex(m32_detached, m32_file_path)
-                if m32_restore.ok is no then
-                    MarkdownStore.remove_quiet(m32_detached)
-                end
-            end
+            MarkdownStore.restore_detached_lock(m32_detached, m32_file_path)
             give back {ok: no, error: "lock changed while releasing"}
         end
         MarkdownStore.remove_quiet(m32_detached)
@@ -2649,6 +2846,10 @@ module MarkdownStore
         end
         if type_of(m35_state.lines) is not "list" then
             give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "cannot save: invalid editor state", state: m35_state}
+        end
+        set m35_problem to MarkdownEditor.editor_state_problem(m35_state)
+        if m35_problem is not "" then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, released: no, conflict: no, error: "cannot save: " + m35_problem, state: m35_state}
         end
         set m35_target to m35_opts.path
         if m35_target is nothing then
@@ -2814,11 +3015,18 @@ module MarkdownStore
         set m38_key to MarkdownStore.session_integrity_key()
         if m38_key is not "" then
             set m38_tag to MarkdownStore.session_hmac_sha256(m38_key, "markdown_ide-session-keyed-v2\n" + m38_body)
-            if m38_tag is not "" then
-                give back "sha256:" + m38_tag
+            if m38_tag is "" then
+                // Fail closed: when a key is configured, never silently fall
+                // back to the forgeable unkeyed checksum.
+                give back ""
             end
+            give back "sha256:" + m38_tag
         end
-        give back "sha256:" + hash.sha256(bytes.from_text("markdown_ide-session-check-v1\n" + m38_body))
+        try
+            give back "sha256:" + hash.sha256(bytes.from_text("markdown_ide-session-check-v1\n" + m38_body))
+        catch error
+            give back ""
+        end
     end
 
     to session_payload(m39_state)
@@ -2880,6 +3088,9 @@ module MarkdownStore
         if MarkdownStore.text_size(m40_raw.text) > MAX_SESSION_BYTES then
             give back {ok: no, kind: "too_large", state: nothing, integrity: "", error: "session text is too large"}
         end
+        if text.count(MarkdownStore.safe_text(m40_raw.text), "\n") + 1 > MAX_LINE_COUNT then
+            give back {ok: no, kind: "too_large", state: nothing, integrity: "", error: "session text has too many lines"}
+        end
         if is_text(m40_raw.integrity) is no then
             give back {ok: no, kind: "integrity", state: nothing, integrity: "", error: "session has no integrity hash"}
         end
@@ -2901,6 +3112,9 @@ module MarkdownStore
         if MarkdownStore.blank(m41_file_path) then
             give back {ok: no, kind: "missing", state: nothing, integrity: "", error: "no session path given"}
         end
+        if is_text(m41_file_path) is yes and MarkdownStore.session_path_safe(m41_file_path) is no then
+            give back {ok: no, kind: "unsafe_path", code: "unsafe_path", state: nothing, integrity: "", error: "cannot read session: path must stay inside the working directory"}
+        end
         if MarkdownStore.path_exists_safe(m41_file_path) is no then
             give back {ok: no, kind: "missing", code: "missing", state: nothing, integrity: "", error: "session not found: " + MarkdownStore.sanitize_message(m41_file_path)}
         end
@@ -2909,6 +3123,9 @@ module MarkdownStore
         end
         if MarkdownStore.path_is_special(m41_file_path) is yes then
             give back {ok: no, kind: "io", state: nothing, integrity: "", error: "cannot read session: path is not a regular file"}
+        end
+        if MarkdownStore.session_target_unsafe(m41_file_path) is yes then
+            give back {ok: no, kind: "unsafe_path", code: "unsafe_path", state: nothing, integrity: "", error: "cannot read session: path must stay inside the working directory"}
         end
         set m41_read to MarkdownStore.read_bounded(m41_file_path, MAX_SESSION_BYTES)
         if m41_read.ok is no then
@@ -2956,6 +3173,15 @@ module MarkdownStore
             if is_text(m43_line) is no then
                 give back {ok: no, path: "", error: "cannot save session: state lines must be text"}
             end
+            if MarkdownStore.text_is_utf8(m43_line) is no then
+                give back {ok: no, path: "", error: "cannot save session: text is not valid UTF-8"}
+            end
+            if MarkdownStore.text_has_nul(m43_line) is yes then
+                give back {ok: no, path: "", error: "cannot save session: text contains NUL bytes"}
+            end
+        end
+        if m43_state.ok is no and is_text(m43_state.error_code) is yes and m43_state.error_code is not "" then
+            give back {ok: no, path: "", error: "cannot save session: editor state is not valid"}
         end
         if m43_state.path is not nothing and is_text(m43_state.path) is yes and MarkdownStore.text_has_nul(m43_state.path) is yes then
             give back {ok: no, path: "", error: "cannot save session: path contains NUL bytes"}
@@ -2972,6 +3198,13 @@ module MarkdownStore
         end
         if MarkdownStore.text_has_nul(m43_text) is yes then
             give back {ok: no, path: "", error: "cannot save session: text contains NUL bytes"}
+        end
+        if text.count(MarkdownStore.safe_text(m43_text), "\n") + 1 > MAX_LINE_COUNT then
+            give back {ok: no, path: "", error: "cannot save session: text has too many lines"}
+        end
+        set m43_core to MarkdownStore.session_core(m43_state)
+        if MarkdownStore.session_integrity(m43_core) is "" then
+            give back {ok: no, path: "", error: "cannot save session: session integrity is unavailable"}
         end
         set m43_body to json.stringify(MarkdownStore.session_payload(m43_state))
         if MarkdownStore.text_size(m43_body) > MAX_SESSION_BYTES then
@@ -3166,8 +3399,8 @@ module MarkdownStore
                 end
             end
             if m49_lock_removable is yes then
-                MarkdownStore.remove_quiet(m49_lock_path)
-                if MarkdownStore.path_exists_safe(m49_lock_path) is no then
+                set m49_lock_removed to MarkdownStore.remove_stale_lock(m49_file_path)
+                if m49_lock_removed.ok is yes and m49_lock_removed.removed is yes then
                     set m49_removed to m49_removed + 1
                 end
             end
@@ -3389,95 +3622,59 @@ module MarkdownStore
         end
         set rl_recheck to MarkdownStore.read_lock(rl_file_path)
         if rl_recheck.ok is no then
+            MarkdownStore.remove_quiet(rl_retired)
             give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock changed while refreshing"}
         end
         set rl_recheck_pid to MarkdownStore.number_or_nothing(rl_recheck.owner.pid)
         if rl_recheck_pid is nothing or rl_recheck_pid is not rl_pid_value then
+            MarkdownStore.remove_quiet(rl_retired)
             give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock is owned by another process"}
         end
         if is_text(rl_recheck.owner.session) is no then
+            MarkdownStore.remove_quiet(rl_retired)
             give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session is malformed"}
         end
         if rl_session is nothing then
             if MarkdownStore.blank(rl_recheck.owner.session) is no then
+                MarkdownStore.remove_quiet(rl_retired)
                 give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session does not match the current owner"}
             end
         else if rl_recheck.owner.session is not to_text(rl_session) then
+            MarkdownStore.remove_quiet(rl_retired)
             give back {ok: no, refreshed: no, owner: rl_recheck.owner, error: "lock session does not match the current owner"}
         end
         set rl_detach_moved to MarkdownStore.anchored_rename_ex(rl_file_path, rl_retired)
         if rl_detach_moved.ok is no then
+            MarkdownStore.remove_quiet(rl_retired)
             give back {ok: no, refreshed: no, owner: rl_current.owner, error: "cannot refresh lock " + rl_path_safe + ": " + rl_detach_moved.error}
         end
         set rl_detached to MarkdownStore.read_lock(rl_retired)
         if rl_detached.ok is no then
-            if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                set rl_restore_one to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                if rl_restore_one.ok is no then
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
-            else
-                MarkdownStore.remove_quiet(rl_retired)
-            end
+            MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
             give back {ok: no, refreshed: no, owner: rl_current.owner, error: "lock changed while refreshing"}
         end
         set rl_detached_pid to MarkdownStore.number_or_nothing(rl_detached.owner.pid)
         if rl_detached_pid is nothing or rl_detached_pid is not rl_pid_value then
-            if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                set rl_restore_one to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                if rl_restore_one.ok is no then
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
-            else
-                MarkdownStore.remove_quiet(rl_retired)
-            end
+            MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
             give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock is owned by another process"}
         end
         if is_text(rl_detached.owner.session) is no then
-            if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                set rl_restore_one to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                if rl_restore_one.ok is no then
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
-            else
-                MarkdownStore.remove_quiet(rl_retired)
-            end
+            MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
             give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session is malformed"}
         end
         if rl_session is nothing then
             if MarkdownStore.blank(rl_detached.owner.session) is no then
-                if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                    set rl_restore_nested to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                    if rl_restore_nested.ok is no then
-                        MarkdownStore.remove_quiet(rl_retired)
-                    end
-                else
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
+                MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
                 give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session does not match the current owner"}
             end
         else if rl_detached.owner.session is not to_text(rl_session) then
-            if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                set rl_restore_one to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                if rl_restore_one.ok is no then
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
-            else
-                MarkdownStore.remove_quiet(rl_retired)
-            end
+            MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
             give back {ok: no, refreshed: no, owner: rl_detached.owner, error: "lock session does not match the current owner"}
         end
         set rl_create_res to MarkdownStore.anchored_create_exclusive(rl_file_path, json.stringify(rl_payload) + "\n")
         set rl_created to rl_create_res.ok
         if rl_created is no then
-            if MarkdownStore.path_exists_safe(rl_file_path) is no then
-                set rl_restore_one to MarkdownStore.anchored_rename_ex(rl_retired, rl_file_path)
-                if rl_restore_one.ok is no then
-                    MarkdownStore.remove_quiet(rl_retired)
-                end
-            else
-                MarkdownStore.remove_quiet(rl_retired)
-            end
+            MarkdownStore.restore_detached_lock(rl_retired, rl_file_path)
             give back {ok: no, refreshed: no, owner: rl_payload, error: "another markdown_ide command acquired lock " + rl_path_safe}
         end
         MarkdownStore.remove_quiet(rl_retired)
@@ -3488,43 +3685,54 @@ module MarkdownStore
         if MarkdownStore.blank(ct_file_path) then
             give back {ok: no, removed: 0, error: "no path given"}
         end
-        set ct_parent to "."
-        try
-            set ct_parent_value to path.parent(ct_file_path)
-            if ct_parent_value is not nothing then
-                set ct_parent to to_text(ct_parent_value)
+        if MarkdownStore.path_text_invalid(ct_file_path) is yes or MarkdownStore.parent_chain_unsafe(ct_file_path) is yes then
+            give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
+        end
+        if text.index_of(ct_file_path, "\\") is not nothing then
+            give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
+        end
+        for each ct_segment in text.split(ct_file_path, "/")
+            if ct_segment is ".." then
+                give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
             end
-        catch error
-            set ct_parent to "."
         end
-        if ct_parent is "" then
-            set ct_parent to "."
+        set ct_split to MarkdownStore.path_split_parent_leaf(ct_file_path)
+        if ct_split.ok is no then
+            give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
         end
-        set ct_prefix to ct_file_path + ".tmp."
-        set ct_lock_prefix to ct_file_path + LOCK_SUFFIX + ".tmp."
-        set ct_backup_prefix to ct_file_path + BACKUP_SUFFIX + ".tmp."
+        set ct_anchor to MarkdownStore.anchor_directory_open(ct_split.parent)
+        if ct_anchor.ok is no then
+            give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
+        end
+        set ct_leaf to ct_split.leaf
+        set ct_prefix to ct_leaf + ".tmp."
+        set ct_lock_prefix to ct_leaf + LOCK_SUFFIX + ".tmp."
+        set ct_backup_prefix to ct_leaf + BACKUP_SUFFIX + ".tmp."
         set ct_removed to 0
         set ct_names to []
         try
-            set ct_names to path.list(ct_parent)
+            set ct_names to path.list(ct_anchor.fd_path)
         catch error
-            give back {ok: no, removed: 0, error: "cannot list " + MarkdownStore.display_path(ct_parent)}
+            MarkdownStore.anchor_directory_close(ct_anchor)
+            give back {ok: no, removed: 0, error: "cannot list " + MarkdownStore.display_path(ct_split.parent)}
         end
         for each ct_name in ct_names
-            set ct_full to to_text(path.join(ct_parent, to_text(ct_name)))
-            set ct_trimmed_full to ct_full
-            if starts_with(ct_trimmed_full, "./") then
-                set ct_trimmed_full to text.slice(ct_trimmed_full, 2, length(ct_trimmed_full) - 2)
-            end
-            if starts_with(ct_full, ct_prefix) or starts_with(ct_trimmed_full, ct_prefix) or starts_with(ct_full, ct_lock_prefix) or starts_with(ct_trimmed_full, ct_lock_prefix) or starts_with(ct_full, ct_backup_prefix) or starts_with(ct_trimmed_full, ct_backup_prefix) then
-                if MarkdownStore.path_is_directory(ct_full) is no and MarkdownStore.path_is_special(ct_full) is no then
-                    MarkdownStore.remove_quiet(ct_full)
-                    if MarkdownStore.path_exists_safe(ct_full) is no then
-                        set ct_removed to ct_removed + 1
+            set ct_name_text to MarkdownStore.safe_text(ct_name)
+            if starts_with(ct_name_text, ct_prefix) or starts_with(ct_name_text, ct_lock_prefix) or starts_with(ct_name_text, ct_backup_prefix) then
+                set ct_child to MarkdownStore.anchor_child_path(ct_anchor, ct_name_text)
+                if ct_child is not "" then
+                    set ct_meta to MarkdownStore.lstat_safe(ct_child)
+                    if MarkdownStore.metadata_regular_file(ct_meta) is yes then
+                        try
+                            files.delete(ct_child)
+                            set ct_removed to ct_removed + 1
+                        catch error
+                        end
                     end
                 end
             end
         end
+        MarkdownStore.anchor_directory_close(ct_anchor)
         give back {ok: yes, removed: ct_removed, error: ""}
     end
 
@@ -3553,8 +3761,35 @@ module MarkdownStore
         if MarkdownStore.lock_owner_stale(rs_current.owner, time.now().seconds) is no then
             give back {ok: yes, removed: no, error: "lock is held by a live owner"}
         end
-        MarkdownStore.remove_quiet(rs_lock_path)
-        if MarkdownStore.path_exists_safe(rs_lock_path) is yes then
+        set rs_detached to MarkdownStore.unique_path(rs_lock_path, ".stale")
+        if rs_detached is nothing then
+            give back {ok: no, removed: no, error: "cannot remove stale lock " + rs_path_safe}
+        end
+        set rs_recheck to MarkdownStore.read_lock(rs_lock_path)
+        if rs_recheck.ok is no then
+            MarkdownStore.remove_quiet(rs_detached)
+            give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
+        end
+        if MarkdownStore.lock_owner_identity_matches(rs_recheck.owner, rs_current.owner) is no then
+            MarkdownStore.remove_quiet(rs_detached)
+            give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
+        end
+        set rs_moved to MarkdownStore.anchored_rename_ex(rs_lock_path, rs_detached)
+        if rs_moved.ok is no then
+            MarkdownStore.remove_quiet(rs_detached)
+            give back {ok: no, removed: no, error: "cannot remove stale lock " + rs_path_safe + ": " + rs_moved.error}
+        end
+        set rs_detached_check to MarkdownStore.read_lock(rs_detached)
+        if rs_detached_check.ok is no then
+            MarkdownStore.restore_detached_lock(rs_detached, rs_lock_path)
+            give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
+        end
+        if MarkdownStore.lock_owner_identity_matches(rs_detached_check.owner, rs_current.owner) is no then
+            MarkdownStore.restore_detached_lock(rs_detached, rs_lock_path)
+            give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
+        end
+        MarkdownStore.remove_quiet(rs_detached)
+        if MarkdownStore.path_exists_safe(rs_detached) is yes then
             give back {ok: no, removed: no, error: "cannot remove stale lock " + rs_path_safe}
         end
         give back {ok: yes, removed: yes, error: ""}

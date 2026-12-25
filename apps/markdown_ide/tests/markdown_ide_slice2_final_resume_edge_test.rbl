@@ -1,0 +1,171 @@
+test "slice2 final resume: reconstruct_ambiguous_line_endings validates every input"
+    import MarkdownStore
+    // Non-list, wrong row count, non-text rows and malformed sizes all fail closed.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(nothing, 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings("ab", 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a"], 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b", "c"], 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", 42], 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", nothing], 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], nothing).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], "4").ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], "NaN").ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], -5).ok to be no
+    // Fractional sizes must be rejected rather than silently floored.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 4.5).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 5.1).ok to be no
+    // Sizes outside the safe integer range must fail closed.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 9007199254740992).ok to be no
+
+    // One extra byte collides between LF+final newline and CRLF without a
+    // final newline, so it must fail closed rather than fabricate bytes.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 4).ok to be no
+    // Two extra bytes collide between CRLF+LF and LF+CRLF layouts.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 5).ok to be no
+    // UTF-8 byte sizes are counted as bytes; ambiguous sizes still fail closed.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["é", "日"], 7).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["é", "日"], 8).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["é", "日"], 6).ok to be no
+    // Any two-line reconstruction from stripped line content remains
+    // ambiguous, including apparently common layouts.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 3).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 6).ok to be no
+end
+
+test "slice2 final resume: editor state transition helpers reset flags consistently"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("content", "doc.md")
+    set state.message to "stale"
+    set state.error_code to "stale_code"
+    set failed to MarkdownEditor.editor_error_state(state, "boom", "bad_input")
+    expect failed.ok to be no
+    expect failed.error_code to be "bad_input"
+    expect failed.message to be "boom"
+
+    set recovered to MarkdownEditor.editor_notice_state(failed, "notice", "advisory")
+    expect recovered.ok to be yes
+    expect recovered.error_code to be "advisory"
+    expect recovered.message to be "notice"
+
+    set succeeded to MarkdownEditor.editor_success_state(recovered, "saved")
+    expect succeeded.ok to be yes
+    // The original input record is not mutated by the state helper.
+    expect state.ok to be yes
+    expect succeeded.error_code to be ""
+    expect succeeded.message to be "saved"
+
+    // Empty messages and codes remain representable without crashing.
+    set empty to MarkdownEditor.editor_error_state(MarkdownEditor.new_editor("x", nothing), "", "")
+    expect empty.ok to be no
+    expect empty.message to be ""
+    expect empty.error_code to be ""
+end
+
+test "slice2 final resume: parse_int and split_words reject hostile numeric and text inputs"
+    import MarkdownIde
+    expect MarkdownIde.parse_int(nothing) to be nothing
+    expect MarkdownIde.parse_int("") to be nothing
+    expect MarkdownIde.parse_int("   ") to be nothing
+    expect MarkdownIde.parse_int("+") to be nothing
+    expect MarkdownIde.parse_int("-") to be nothing
+    expect MarkdownIde.parse_int("1 2") to be nothing
+    expect MarkdownIde.parse_int("1.5") to be nothing
+    expect MarkdownIde.parse_int("NaN") to be nothing
+    expect MarkdownIde.parse_int("١٢٣") to be nothing
+    expect MarkdownIde.parse_int("12345678901234567") to be nothing
+    expect MarkdownIde.parse_int("9007199254740992") to be nothing
+    expect MarkdownIde.parse_int(9007199254740992) to be nothing
+    expect MarkdownIde.parse_int("-0") to be 0
+    expect MarkdownIde.parse_int("+42") to be 42
+    expect MarkdownIde.parse_int("  -7  ") to be -7
+    expect MarkdownIde.parse_int(" 42 ") to be 42
+    expect MarkdownIde.parse_int(42) to be 42
+    expect MarkdownIde.parse_int(yes) to be nothing
+
+    expect length(MarkdownIde.split_words(nothing)) to be 0
+    expect length(MarkdownIde.split_words(42)) to be 0
+    expect length(MarkdownIde.split_words("   ")) to be 0
+    expect length(MarkdownIde.split_words("\t\t")) to be 0
+    set spaced to MarkdownIde.split_words("\ttwo   words\t")
+    expect length(spaced) to be 2
+    expect spaced[0] to be "two"
+    expect spaced[1] to be "words"
+end
+
+test "slice2 final resume: restore_backup and anchored creation failure paths"
+    import MarkdownStore
+    set path to "tests/.md_final_resume_restore.md"
+    set backup to path + ".bak"
+    set created to "tests/.md_final_resume_create.md"
+    for each candidate in [path, backup, created]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+
+    expect MarkdownStore.backup_path(nothing) to be ""
+    expect MarkdownStore.backup_path("   ") to be ""
+    expect MarkdownStore.backup_path(42) to be ""
+    expect MarkdownStore.backup_path(path) to be backup
+    expect MarkdownStore.restore_backup(nothing).ok to be no
+    expect MarkdownStore.restore_backup("   ").ok to be no
+    expect MarkdownStore.restore_backup(42).ok to be no
+    expect MarkdownStore.restore_backup("tests/fixtures/symlink-dir/escape.md").ok to be no
+    set missing_backup to MarkdownStore.restore_backup(path)
+    expect missing_backup.ok to be no
+    expect contains(missing_backup.error, "backup not found") to be yes
+
+    expect MarkdownStore.anchored_create_exclusive(nothing, "x").ok to be no
+    expect MarkdownStore.anchored_create_exclusive("   ", "x").ok to be no
+    expect MarkdownStore.anchored_create_exclusive(42, "x").ok to be no
+    expect MarkdownStore.anchored_create_exclusive(created, 42).ok to be no
+    expect MarkdownStore.anchored_create_exclusive(created, "bad" + bytes.text([0])).ok to be no
+    expect files.exists(created) to be no
+    set created_ok to MarkdownStore.anchored_create_exclusive(created, "first\n")
+    expect created_ok.ok to be yes
+    expect files.read(created) to be "first\n"
+    set duplicate to MarkdownStore.anchored_create_exclusive(created, "second\n")
+    expect duplicate.ok to be no
+    expect files.read(created) to be "first\n"
+
+    for each candidate in [path, backup, created]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 final resume: read_bounded reconstructs two-line ambiguous newline files"
+    import MarkdownStore
+    set path to "tests/.md_final_resume_newlines.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\nb\n")
+    set lf to MarkdownStore.read_bounded(path, 16)
+    expect lf.ok to be yes
+    expect lf.text to be "a\nb\n"
+    files.write(path, "a\r\nb\n")
+    set crlf to MarkdownStore.read_bounded(path, 16)
+    expect crlf.ok to be yes
+    expect crlf.text to be "a\r\nb\n"
+    // Exact bytes are preserved instead of colliding two-line endings.
+    files.write(path, "a\r\nb")
+    set crlf_no_final to MarkdownStore.read_bounded(path, 16)
+    expect crlf_no_final.ok to be yes
+    expect crlf_no_final.text to be "a\r\nb"
+    files.write(path, "a\nb\r\n")
+    set mixed_reverse to MarkdownStore.read_bounded(path, 16)
+    expect mixed_reverse.ok to be yes
+    expect mixed_reverse.text to be "a\nb\r\n"
+    files.write(path, "a\r\nb\nc\n")
+    set mixed_three to MarkdownStore.read_bounded(path, 16)
+    expect mixed_three.ok to be yes
+    expect mixed_three.text to be "a\r\nb\nc\n"
+    // A single trailing newline is unambiguous for one-line files.
+    files.write(path, "only\n")
+    expect MarkdownStore.read_bounded(path, 16).text to be "only\n"
+    if files.exists(path) then
+        files.delete(path)
+    end
+end

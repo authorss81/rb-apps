@@ -1,0 +1,127 @@
+test "review final: exact line endings preserved on ambiguous reads"
+    import MarkdownStore
+    set path to "tests/.md_review_final_endings.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    // Two-line CRLF without final newline previously collided with LF+newline.
+    files.write(path, "a\r\nb")
+    set crlf_no_final to MarkdownStore.read_bounded(path, 64)
+    expect crlf_no_final.ok to be yes
+    expect crlf_no_final.text to be "a\r\nb"
+    expect MarkdownStore.document_hash(crlf_no_final.text) is not MarkdownStore.document_hash("a\nb\n") to be yes
+    // Mixed endings in both orders and multi-line mixed documents stay exact.
+    files.write(path, "a\nb\r\n")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\nb\r\n"
+    files.write(path, "a\r\nb\nc\n")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\nc\n"
+    files.write(path, "a\r\nb\r\nc")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\r\nc"
+    files.write(path, "a\nb\n")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\nb\n"
+    // Reconstruction from stripped lines is refused rather than fabricated.
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 4).ok to be no
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 5).ok to be no
+    files.delete(path)
+end
+
+test "review final: parser and inline budgets cap hostile row and plain-text amplification"
+    import MarkdownParser
+    import MarkdownInline
+    set huge_row to text.pad("", 200000, "|")
+    set split_result to MarkdownParser.table_split_row(huge_row)
+    expect split_result.ok to be no
+    expect length(split_result.cells) to be 0
+    set table_result to MarkdownParser.table_info(["| a | b |", "| --- | --- |", "| 1 | 2 |"], 0)
+    expect table_result.ok to be yes
+    expect length(table_result.block.header) to be 2
+    expect length(table_result.block.rows) to be 1
+    set over_table to MarkdownParser.table_info([huge_row, "| --- |"], 0)
+    expect over_table.ok to be no
+    // Plain runs are buffered as slices, preserving exactly one text node.
+    set plain to text.pad("", 120000, "a")
+    set full_nodes to MarkdownInline.parse_full(plain)
+    expect length(full_nodes) to be 1
+    expect full_nodes[0].type to be "text"
+    expect length(full_nodes[0].text) to be 120000
+    set simple_nodes to MarkdownInline.parse_simple(plain)
+    expect length(simple_nodes) to be 1
+    expect length(simple_nodes[0].text) to be 120000
+    // Escaped structure still parses identically around plain runs.
+    set mixed to MarkdownInline.parse_full("plain **bold** tail")
+    expect MarkdownInline.render(mixed) to be "plain <strong>bold</strong> tail"
+end
+
+test "review final: indent normalizes line breaks and clamps cursor"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("alpha", nothing)
+    set injected to MarkdownEditor.indent_line(state, "  \nEVIL\r\n")
+    expect length(injected.lines) to be 1
+    expect length(injected.lines[0]) to be 13
+    expect contains(injected.lines[0], "\n") to be no
+    expect contains(injected.lines[0], "\r") to be no
+    expect injected.cursor_col <= length(injected.lines[0]) to be yes
+    expect injected.ok to be yes
+    set newline_only to MarkdownEditor.indent_line(state, "\r\n")
+    expect length(newline_only.lines) to be 1
+    expect contains(newline_only.lines[0], "\n") to be no
+    expect contains(newline_only.lines[0], "\r") to be no
+end
+
+test "review final: new_editor enforces document invariants before save"
+    import MarkdownEditor
+    import MarkdownStore
+    set path to "tests/.md_review_final_invariants.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set nul_state to MarkdownEditor.new_editor("a" + bytes.text([0]) + "b", path)
+    expect nul_state.ok to be no
+    expect nul_state.error_code to be "nul"
+    expect MarkdownEditor.save_file(nul_state, path).ok to be no
+    expect files.exists(path) to be no
+
+    set chunk to text.pad("", 1000000, "x")
+    set huge to ""
+    set huge_i to 0
+    while huge_i < 17
+        set huge to huge + chunk
+        set huge_i to huge_i + 1
+    end
+    set huge_state to MarkdownEditor.new_editor(huge, path)
+    expect huge_state.ok to be no
+    expect huge_state.error_code to be "too_large"
+    expect MarkdownEditor.save_file(huge_state, path).ok to be no
+    expect files.exists(path) to be no
+
+    // Manually malformed state cannot bypass line/size validation on save.
+    set forged to {lines: ["safe", "bad\nline"], cursor_line: 0, cursor_col: 0, path: path, dirty: yes, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.save_file(forged, path).ok to be no
+    expect files.exists(path) to be no
+    set forged_ok to {lines: [""], cursor_line: 0, cursor_col: 0, path: path, dirty: no, message: "Document is too large", ok: no, error_code: "too_large", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.save_file(forged_ok, path).ok to be no
+    expect MarkdownStore.save_editor_locked(forged_ok, {path: path}).ok to be no
+    expect files.exists(path) to be no
+end
+
+test "review final: URL schemes reject embedded whitespace lookalikes and error codes are structured"
+    import MarkdownInline
+    import MarkdownStore
+    expect MarkdownInline.safe_url("http ://example.test/a") to be "#"
+    expect MarkdownInline.safe_url("HTTPS ://example.test/a") to be "#"
+    expect MarkdownInline.safe_url("java script:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("https://example.test/a") to be "https://example.test/a"
+    expect MarkdownInline.safe_url("mailto:a@example.test") to be "mailto:a@example.test"
+    expect MarkdownInline.safe_url("relative path.md") to be "relative path.md"
+
+    expect MarkdownStore.runtime_error_code({code: "invalid_utf8", message: "x"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({code: "too_large", message: "x"}) to be "too_large"
+    expect MarkdownStore.runtime_error_code({kind: "EncodingError", message: "x"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "NUL byte detected"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "stream did not contain valid UTF-8"}) to be "invalid_utf8"
+    // Paths containing decode-sounding words must remain ordinary I/O errors.
+    expect MarkdownStore.runtime_error_code({message: "No such file: /tmp/encoding/unicode/utf8.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "Permission denied: /tmp/UTF-8/notes.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "disk full"}) to be "io"
+    expect MarkdownStore.runtime_error_code(nothing) to be "io"
+end

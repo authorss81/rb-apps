@@ -9,6 +9,59 @@ module MarkdownIde
     constant MI_MAX_REPEAT_BYTES to 16777216
     constant MI_TERMINAL_LINE_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
     constant MI_TERMINAL_TEXT_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    constant MI_MAX_RENDER_LINES to 100000
+
+    to render_push(rp_lines, rp_line)
+        if type_of(rp_lines) is not "list" then
+            set rp_lines to []
+        end
+        if length(rp_lines) < MI_MAX_RENDER_LINES then
+            give back push(rp_lines, rp_line)
+        end
+        give back rp_lines
+    end
+
+    to render_items(ri_value, ri_limit)
+        set ri_output to []
+        if type_of(ri_value) is not "list" then
+            give back ri_output
+        end
+        set ri_limit_value to MarkdownIde.finite_or_nothing(ri_limit)
+        if ri_limit_value is nothing then
+            give back ri_output
+        end
+        if ri_limit_value < 0 then
+            give back ri_output
+        end
+        set ri_limit_value to floor(ri_limit_value)
+        set ri_index to 0
+        while ri_index < length(ri_value) and ri_index < ri_limit_value
+            set ri_output to push(ri_output, ri_value[ri_index])
+            set ri_index to ri_index + 1
+        end
+        give back ri_output
+    end
+
+    to render_block_lines(rbl_text, rbl_limit)
+        set rbl_output to []
+        if is_text(rbl_text) is no then
+            give back rbl_output
+        end
+        set rbl_limit_value to MarkdownIde.finite_or_nothing(rbl_limit)
+        if rbl_limit_value is nothing or rbl_limit_value < 0 then
+            give back rbl_output
+        end
+        set rbl_line_count to 0
+        try
+            set rbl_line_count to text.count(rbl_text, "\n") + 1
+        catch error
+            set rbl_line_count to 0
+        end
+        if rbl_line_count > rbl_limit_value then
+            give back ["... (content truncated)"]
+        end
+        give back text.split(rbl_text, "\n")
+    end
 
     to finite_or_nothing(fv_value)
         if is_number(fv_value) is no then
@@ -144,13 +197,13 @@ module MarkdownIde
         set f2_outline to []
         if is_record(f2_document) is yes then
             if type_of(f2_document.outline) is "list" then
-                set f2_outline to f2_document.outline
+                set f2_outline to MarkdownIde.render_items(f2_document.outline, MI_MAX_RENDER_LINES)
             end
         end
         set f2_heading_total to length(f2_outline)
-        set f2_lines to push(f2_lines, "OUTLINE (" + to_text(f2_heading_total) + " headings)")
+        set f2_lines to MarkdownIde.render_push(f2_lines, "OUTLINE (" + to_text(f2_heading_total) + " headings)")
         if f2_heading_total is 0 then
-            set f2_lines to push(f2_lines, "  (no headings)")
+            set f2_lines to MarkdownIde.render_push(f2_lines, "  (no headings)")
         else
             for each f2_heading in f2_outline
                 if is_record(f2_heading) is yes then
@@ -165,7 +218,7 @@ module MarkdownIde
                     if f2_line_text is "" then
                         set f2_line_text to "0"
                     end
-                    set f2_lines to push(f2_lines, f2_indent + "#" + to_text(f2_level) + " " + MarkdownIde.terminal_line(f2_heading.text) + "  (line " + f2_line_text + ")")
+                    set f2_lines to MarkdownIde.render_push(f2_lines, f2_indent + "#" + to_text(f2_level) + " " + MarkdownIde.terminal_line(f2_heading.text) + "  (line " + f2_line_text + ")")
                 end
             end
         end
@@ -179,18 +232,18 @@ module MarkdownIde
         import MarkdownEditor
         set f3_lines to ["PREVIEW"]
         if is_record(f3_document) is no then
-            set f3_lines to push(f3_lines, "(empty document)")
+            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
             give back join(f3_lines, "\n")
         end
         if type_of(f3_document.blocks) is not "list" then
-            set f3_lines to push(f3_lines, "(empty document)")
+            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
             give back join(f3_lines, "\n")
         end
         if length(f3_document.blocks) is 0 then
-            set f3_lines to push(f3_lines, "(empty document)")
+            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
             give back join(f3_lines, "\n")
         end
-        for each f3_block in f3_document.blocks
+        for each f3_block in MarkdownIde.render_items(f3_document.blocks, MI_MAX_RENDER_LINES)
             if is_record(f3_block) is no then
                 set f3_block to {type: "unknown"}
             end
@@ -201,26 +254,26 @@ module MarkdownIde
                         set f3_level to floor(f3_block.level)
                     end
                 end
-                set f3_lines to push(f3_lines, MarkdownIde.repeat_text("#", f3_level) + " " + MarkdownIde.terminal_line(f3_block.text))
+                set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.repeat_text("#", f3_level) + " " + MarkdownIde.terminal_line(f3_block.text))
             else if f3_block.type is "paragraph" then
-                set f3_lines to push(f3_lines, MarkdownIde.terminal_line(f3_block.text))
+                set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.terminal_line(f3_block.text))
             else if f3_block.type is "code" then
                 set f3_language to MarkdownIde.terminal_line(f3_block.language)
                 if f3_language is not "" then
-                    set f3_lines to push(f3_lines, "```" + f3_language)
+                    set f3_lines to MarkdownIde.render_push(f3_lines, "```" + f3_language)
                 else
-                    set f3_lines to push(f3_lines, "```")
+                    set f3_lines to MarkdownIde.render_push(f3_lines, "```")
                 end
                 if is_text(f3_block.text) is yes then
-                    for each f3_code_line in text.split(f3_block.text, "\n")
-                        set f3_lines to push(f3_lines, MarkdownIde.terminal_line(f3_code_line))
+                    for each f3_code_line in MarkdownIde.render_block_lines(f3_block.text, MI_MAX_RENDER_LINES)
+                        set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.terminal_line(f3_code_line))
                     end
                 end
-                set f3_lines to push(f3_lines, "```")
+                set f3_lines to MarkdownIde.render_push(f3_lines, "```")
             else if f3_block.type is "blockquote" then
                 if is_text(f3_block.text) is yes then
-                    for each f3_quote_line in text.split(f3_block.text, "\n")
-                        set f3_lines to push(f3_lines, "> " + MarkdownIde.terminal_line(f3_quote_line))
+                    for each f3_quote_line in MarkdownIde.render_block_lines(f3_block.text, MI_MAX_RENDER_LINES)
+                        set f3_lines to MarkdownIde.render_push(f3_lines, "> " + MarkdownIde.terminal_line(f3_quote_line))
                     end
                 end
             else if f3_block.type is "list" then
@@ -231,13 +284,13 @@ module MarkdownIde
                     end
                 end
                 if type_of(f3_block.items) is "list" then
-                    for each f3_item in f3_block.items
+                    for each f3_item in MarkdownIde.render_items(f3_block.items, MI_MAX_RENDER_LINES)
                         if is_record(f3_item) is yes then
                             if f3_block.ordered is yes then
-                                set f3_lines to push(f3_lines, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
+                                set f3_lines to MarkdownIde.render_push(f3_lines, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
                                 set f3_number to f3_number + 1
                             else
-                                set f3_lines to push(f3_lines, "- " + MarkdownIde.terminal_line(f3_item.text))
+                                set f3_lines to MarkdownIde.render_push(f3_lines, "- " + MarkdownIde.terminal_line(f3_item.text))
                             end
                         end
                     end
@@ -245,33 +298,33 @@ module MarkdownIde
             else if f3_block.type is "table" then
                 set f3_header_cells to []
                 if type_of(f3_block.header) is "list" then
-                    for each f3_cell in f3_block.header
+                    for each f3_cell in MarkdownIde.render_items(f3_block.header, MI_MAX_RENDER_LINES)
                         set f3_header_cells to push(f3_header_cells, MarkdownIde.terminal_line(MarkdownInline.plain(f3_cell)))
                     end
                 end
-                set f3_lines to push(f3_lines, "| " + join(f3_header_cells, " | ") + " |")
+                set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_header_cells, " | ") + " |")
                 set f3_aligns to []
                 if type_of(f3_block.aligns) is "list" then
-                    for each f3_align in f3_block.aligns
+                    for each f3_align in MarkdownIde.render_items(f3_block.aligns, MI_MAX_RENDER_LINES)
                         set f3_aligns to push(f3_aligns, MarkdownIde.terminal_line(f3_align))
                     end
                 end
-                set f3_lines to push(f3_lines, "| " + join(f3_aligns, " | ") + " |")
+                set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_aligns, " | ") + " |")
                 if type_of(f3_block.rows) is "list" then
-                    for each f3_row in f3_block.rows
+                    for each f3_row in MarkdownIde.render_items(f3_block.rows, MI_MAX_RENDER_LINES)
                         set f3_row_cells to []
                         if type_of(f3_row) is "list" then
-                            for each f3_cell in f3_row
+                            for each f3_cell in MarkdownIde.render_items(f3_row, MI_MAX_RENDER_LINES)
                                 set f3_row_cells to push(f3_row_cells, MarkdownIde.terminal_line(MarkdownInline.plain(f3_cell)))
                             end
                         end
-                        set f3_lines to push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
+                        set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
                     end
                 end
             else if f3_block.type is "hr" then
-                set f3_lines to push(f3_lines, "---")
+                set f3_lines to MarkdownIde.render_push(f3_lines, "---")
             end
-            set f3_lines to push(f3_lines, "")
+            set f3_lines to MarkdownIde.render_push(f3_lines, "")
         end
         give back join(f3_lines, "\n")
     end
@@ -324,7 +377,7 @@ module MarkdownIde
         // must never rewrite the caller's editor state during a read-only render.
         set f5_view to {lines: f5_state.lines, cursor_line: f5_state.cursor_line, cursor_col: f5_state.cursor_col, path: f5_state.path, dirty: f5_state.dirty, message: f5_state.message, baseline_kind: f5_state.baseline_kind, baseline_hash: f5_state.baseline_hash}
         set f5_clean_lines to []
-        for each f5_line in f5_view.lines
+        for each f5_line in MarkdownIde.render_items(f5_view.lines, MI_MAX_RENDER_LINES)
             set f5_clean_lines to push(f5_clean_lines, MarkdownEditor.safe_text(f5_line))
         end
         set f5_view.lines to f5_clean_lines
@@ -338,7 +391,7 @@ module MarkdownIde
                 set f5_marker to ">"
             end
             set f5_number to text.pad(to_text(f5_index + 1), 4, " ")
-            set f5_lines to push(f5_lines, f5_marker + " " + f5_number + " | " + MarkdownIde.terminal_line(f5_view.lines[f5_index]))
+            set f5_lines to MarkdownIde.render_push(f5_lines, f5_marker + " " + f5_number + " | " + MarkdownIde.terminal_line(f5_view.lines[f5_index]))
             set f5_index to f5_index + 1
         end
         set f5_message_text to ""
@@ -346,12 +399,12 @@ module MarkdownIde
             set f5_message_text to MarkdownIde.terminal_line(f5_view.message)
         end
         if f5_message_text is not "" then
-            set f5_lines to push(f5_lines, "STATUS: " + f5_message_text)
+            set f5_lines to MarkdownIde.render_push(f5_lines, "STATUS: " + f5_message_text)
         end
-        set f5_lines to push(f5_lines, "")
+        set f5_lines to MarkdownIde.render_push(f5_lines, "")
         set f5_outline_text to MarkdownIde.render_outline(f5_document)
-        for each f5_outline_line in text.split(f5_outline_text, "\n")
-            set f5_lines to push(f5_lines, f5_outline_line)
+        for each f5_outline_line in MarkdownIde.render_block_lines(f5_outline_text, MI_MAX_RENDER_LINES)
+            set f5_lines to MarkdownIde.render_push(f5_lines, f5_outline_line)
         end
         give back join(f5_lines, "\n")
     end
@@ -367,8 +420,11 @@ module MarkdownIde
         if type_of(f6_state.lines) is not "list" then
             set f6_state to MarkdownEditor.new_editor("", nothing)
         end
-        set f6_document to MarkdownEditor.editor_document(f6_state)
-        set f6_lines to [MarkdownIde.render_editor(f6_state), "", "HTML PREVIEW", MarkdownIde.terminal_text(MarkdownHtml.render_fragment(f6_document))]
+        set f6_view to f6_state
+        set f6_state_lines to MarkdownIde.render_items(f6_state.lines, MI_MAX_RENDER_LINES)
+        set f6_document to MarkdownEditor.editor_document({lines: f6_state_lines, cursor_line: f6_state.cursor_line, cursor_col: f6_state.cursor_col, ends_with_newline: f6_state.ends_with_newline})
+        set f6_html to MarkdownIde.terminal_text(MarkdownHtml.render_fragment(f6_document))
+        set f6_lines to [MarkdownIde.render_editor(f6_state), "", "HTML PREVIEW", f6_html]
         give back join(f6_lines, "\n")
     end
 

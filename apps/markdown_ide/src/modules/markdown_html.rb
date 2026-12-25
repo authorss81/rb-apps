@@ -1,5 +1,33 @@
 module MarkdownHtml
 
+    constant MAX_HTML_BLOCKS to 50000
+    constant MAX_HTML_ITEMS to 50000
+    constant MAX_HTML_TABLE_ROWS to 50000
+    constant MAX_HTML_TABLE_CELLS to 256
+
+    to cap_items(ci_value, ci_limit)
+        set ci_output to []
+        if type_of(ci_value) is not "list" then
+            give back ci_output
+        end
+        if is_number(ci_limit) is no then
+            give back ci_output
+        end
+        if ci_limit is not ci_limit or ci_limit <= 0 then
+            give back ci_output
+        end
+        set ci_limit to floor(ci_limit)
+        if ci_limit > 100000 then
+            set ci_limit to 100000
+        end
+        set ci_index to 0
+        while ci_index < length(ci_value) and ci_index < ci_limit
+            set ci_output to push(ci_output, ci_value[ci_index])
+            set ci_index to ci_index + 1
+        end
+        give back ci_output
+    end
+
     to field_text(ft_value)
         if is_text(ft_value) is yes then
             give back ft_value
@@ -80,7 +108,7 @@ module MarkdownHtml
             end
             set f0_item_parts to []
             if type_of(f0_block.items) is "list" then
-                for each f0_item in f0_block.items
+                for each f0_item in MarkdownHtml.cap_items(f0_block.items, MAX_HTML_ITEMS)
                     if is_record(f0_item) is yes then
                         set f0_item_parts to push(f0_item_parts, "<li>" + MarkdownHtml.safe_render(f0_item.inlines) + "</li>")
                     end
@@ -91,12 +119,12 @@ module MarkdownHtml
         if f0_block.type is "table" then
             set f0_aligns to []
             if type_of(f0_block.aligns) is "list" then
-                set f0_aligns to f0_block.aligns
+                set f0_aligns to MarkdownHtml.cap_items(f0_block.aligns, MAX_HTML_TABLE_CELLS)
             end
             set f0_header_parts to []
             set f0_col to 0
             if type_of(f0_block.header) is "list" then
-                for each f0_cell in f0_block.header
+                for each f0_cell in MarkdownHtml.cap_items(f0_block.header, MAX_HTML_TABLE_CELLS)
                     set f0_align_html to ""
                     if f0_col < length(f0_aligns) then
                         set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
@@ -107,11 +135,11 @@ module MarkdownHtml
             end
             set f0_body_parts to []
             if type_of(f0_block.rows) is "list" then
-                for each f0_row in f0_block.rows
+                for each f0_row in MarkdownHtml.cap_items(f0_block.rows, MAX_HTML_TABLE_ROWS)
                     set f0_row_parts to []
                     set f0_col to 0
                     if type_of(f0_row) is "list" then
-                        for each f0_cell in f0_row
+                        for each f0_cell in MarkdownHtml.cap_items(f0_row, MAX_HTML_TABLE_CELLS)
                             set f0_align_html to ""
                             if f0_col < length(f0_aligns) then
                                 set f0_align_html to MarkdownHtml.alignment_attr(f0_aligns[f0_col])
@@ -145,7 +173,7 @@ module MarkdownHtml
             give back ""
         end
         set f1_parts to []
-        for each f1_block in f1_document.blocks
+        for each f1_block in MarkdownHtml.cap_items(f1_document.blocks, MAX_HTML_BLOCKS)
             set f1_rendered to MarkdownHtml.render_block(f1_block)
             if f1_rendered is not "" then
                 set f1_parts to push(f1_parts, f1_rendered)
@@ -163,7 +191,7 @@ module MarkdownHtml
         if type_of(f2_document.outline) is not "list" then
             give back "Markdown"
         end
-        for each f2_heading in f2_document.outline
+        for each f2_heading in MarkdownHtml.cap_items(f2_document.outline, MAX_HTML_BLOCKS)
             if is_record(f2_heading) is yes then
                 set f2_text to MarkdownHtml.field_text(f2_heading.text)
                 if trim(f2_text) is not "" and f2_heading.level is 1 then
@@ -171,7 +199,7 @@ module MarkdownHtml
                 end
             end
         end
-        for each f2_heading in f2_document.outline
+        for each f2_heading in MarkdownHtml.cap_items(f2_document.outline, MAX_HTML_BLOCKS)
             if is_record(f2_heading) is yes then
                 set f2_text to MarkdownHtml.field_text(f2_heading.text)
                 if trim(f2_text) is not "" then

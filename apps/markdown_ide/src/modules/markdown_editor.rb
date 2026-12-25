@@ -2,6 +2,7 @@
 module MarkdownEditor
 
     constant MAX_EDITOR_BYTES to 16777216
+    constant MAX_EDITOR_LINES to 100000
 
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownParser
@@ -50,6 +51,9 @@ module MarkdownEditor
         import MarkdownHtml
         set f2a_normalized to MarkdownParser.normalize(f2a_value)
         if f2a_normalized is "" then
+            give back [""]
+        end
+        if text.count(f2a_normalized, "\n") + 1 > MAX_EDITOR_LINES then
             give back [""]
         end
         set f2a_lines to text.split(f2a_normalized, "\n")
@@ -173,12 +177,86 @@ module MarkdownEditor
         give back es_state
     end
 
+    to editor_state_problem(ep_state)
+        import MarkdownParser
+        import MarkdownHtml
+        import MarkdownStore
+        if is_record(ep_state) is no then
+            give back "invalid editor state"
+        end
+        if type_of(ep_state.lines) is not "list" then
+            give back "invalid editor state"
+        end
+        if ep_state.ok is not yes then
+            if is_text(ep_state.message) is yes and trim(ep_state.message) is not "" then
+                give back ep_state.message
+            end
+            give back "editor state is not valid"
+        end
+        set ep_total to 0
+        for each ep_line in ep_state.lines
+            if is_text(ep_line) is no then
+                give back "editor state contains a non-text line"
+            end
+            if MarkdownStore.text_is_utf8(ep_line) is no then
+                give back "content is not valid UTF-8 text"
+            end
+            if MarkdownStore.text_has_nul(ep_line) is yes then
+                give back "content contains NUL bytes"
+            end
+            if text.index_of(ep_line, "\n") is not nothing or text.index_of(ep_line, "\r") is not nothing then
+                give back "editor line contains a line break"
+            end
+            set ep_total to ep_total + length(bytes.from_text(ep_line))
+        end
+        if length(ep_state.lines) > 1 then
+            set ep_total to ep_total + length(ep_state.lines) - 1
+        end
+        if ep_state.ends_with_newline is yes then
+            set ep_total to ep_total + 1
+        end
+        if ep_total > MAX_EDITOR_BYTES then
+            give back "document is too large"
+        end
+        if length(ep_state.lines) > MAX_EDITOR_LINES then
+            give back "document has too many lines"
+        end
+        give back ""
+    end
+
     to new_editor(f2_value, f2_path)
         import MarkdownParser
         import MarkdownHtml
-        set f2_lines to MarkdownEditor.lines_from_text(f2_value)
+        import MarkdownStore
+        set f2_code to ""
+        set f2_message to ""
+        set f2_input to f2_value
+        if is_text(f2_value) is yes then
+            if MarkdownStore.text_is_utf8(f2_value) is no then
+                set f2_code to "invalid_utf8"
+                set f2_message to "content is not valid UTF-8 text"
+            else if MarkdownStore.text_has_nul(f2_value) is yes then
+                set f2_code to "nul"
+                set f2_message to "content contains NUL bytes"
+            else if length(bytes.from_text(f2_value)) > MAX_EDITOR_BYTES then
+                set f2_code to "too_large"
+                set f2_message to "Document is too large"
+            end
+        else
+            set f2_input to ""
+        end
+        if f2_code is "" then
+            if text.count(MarkdownParser.normalize(f2_input), "\n") + 1 > MAX_EDITOR_LINES then
+                set f2_code to "too_many_lines"
+                set f2_message to "Document has too many lines"
+            end
+        end
         set f2_baseline to MarkdownEditor.disk_baseline_db(f2_path)
-        give back {lines: f2_lines, cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: f2_baseline.kind, baseline_hash: f2_baseline.hash, ends_with_newline: MarkdownEditor.text_ends_with_newline(f2_value)}
+        if f2_code is not "" then
+            give back {lines: [""], cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: f2_message, ok: no, error_code: f2_code, baseline_kind: f2_baseline.kind, baseline_hash: f2_baseline.hash, ends_with_newline: no}
+        end
+        set f2_lines to MarkdownEditor.lines_from_text(f2_input)
+        give back {lines: f2_lines, cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: f2_baseline.kind, baseline_hash: f2_baseline.hash, ends_with_newline: MarkdownEditor.text_ends_with_newline(f2_input)}
     end
 
     to safe_text(st_value)
@@ -568,6 +646,14 @@ module MarkdownEditor
         if f21_value is "" then
             give back f21_state
         end
+        set f21_existing_lines to 0
+        if type_of(f21_state.lines) is "list" then
+            set f21_existing_lines to length(f21_state.lines)
+        end
+        if f21_existing_lines + text.count(f21_value, "\n") > MAX_EDITOR_LINES then
+            set f21_state to MarkdownEditor.editor_error_state(f21_state, "Document has too many lines", "too_many_lines")
+            give back f21_state
+        end
         set f21_current to f21_state.lines[f21_state.cursor_line]
         set f21_before to MarkdownEditor.safe_slice(f21_current, 0, f21_state.cursor_col)
         set f21_after to MarkdownEditor.safe_slice(f21_current, f21_state.cursor_col, length(f21_current) - f21_state.cursor_col)
@@ -758,6 +844,10 @@ module MarkdownEditor
         if is_text(il_prefix) is no or il_prefix is "" then
             give back il_state
         end
+        set il_prefix to MarkdownEditor.single_line(il_prefix)
+        if il_prefix is "" then
+            give back il_state
+        end
         set il_state to MarkdownEditor.clamp_column(il_state)
         if MarkdownEditor.editor_bytes(il_state) + length(bytes.from_text(il_prefix)) > MAX_EDITOR_BYTES then
             set il_state to MarkdownEditor.editor_error_state(il_state, "Document is too large", "too_large")
@@ -766,6 +856,7 @@ module MarkdownEditor
         set il_current to il_state.lines[il_state.cursor_line]
         set il_state.lines to MarkdownEditor.replace_line(il_state.lines, il_state.cursor_line, il_prefix + il_current)
         set il_state.cursor_col to il_state.cursor_col + length(il_prefix)
+        set il_state to MarkdownEditor.clamp_column(il_state)
         set il_state.dirty to yes
         set il_state to MarkdownEditor.editor_success_state(il_state, "Indented line")
         give back il_state
@@ -1077,22 +1168,36 @@ module MarkdownEditor
     to replace_text(f29_state, f29_value)
         import MarkdownParser
         import MarkdownHtml
+        import MarkdownStore
         if is_record(f29_state) is no then
             set f29_state to MarkdownEditor.new_editor("", nothing)
         end
-        set f29_state to MarkdownEditor.clamp_column(f29_state)
         if is_text(f29_value) is no then
             set f29_value to MarkdownEditor.safe_text(f29_value)
         end
+        if MarkdownStore.text_is_utf8(f29_value) is no then
+            set f29_state to MarkdownEditor.editor_error_state(f29_state, "content is not valid UTF-8 text", "invalid_utf8")
+            give back f29_state
+        end
+        if MarkdownStore.text_has_nul(f29_value) is yes then
+            set f29_state to MarkdownEditor.editor_error_state(f29_state, "content contains NUL bytes", "nul")
+            give back f29_state
+        end
+        set f29_normalized to MarkdownParser.normalize(f29_value)
+        if text.count(f29_normalized, "\n") + 1 > MAX_EDITOR_LINES then
+            set f29_state to MarkdownEditor.editor_error_state(f29_state, "Document has too many lines", "too_many_lines")
+            give back f29_state
+        end
         set f29_lines to MarkdownEditor.lines_from_text(f29_value)
-        if MarkdownEditor.candidate_bytes(f29_lines, no) > MAX_EDITOR_BYTES then
+        set f29_ends_with_newline to MarkdownEditor.text_ends_with_newline(f29_value)
+        if MarkdownEditor.candidate_bytes(f29_lines, f29_ends_with_newline) > MAX_EDITOR_BYTES then
             set f29_state to MarkdownEditor.editor_error_state(f29_state, "Document is too large", "too_large")
             give back f29_state
         end
         set f29_state.lines to f29_lines
         set f29_state.cursor_line to 0
         set f29_state.cursor_col to 0
-        set f29_state.ends_with_newline to no
+        set f29_state.ends_with_newline to f29_ends_with_newline
         set f29_state.dirty to yes
         set f29_state to MarkdownEditor.editor_success_state(f29_state, "Replaced document")
         give back f29_state
@@ -1110,7 +1215,15 @@ module MarkdownEditor
         end
         set f30_loaded to MarkdownStore.load_document(f30_path)
         if f30_loaded.ok is yes then
-            give back {ok: yes, state: MarkdownEditor.new_editor(f30_loaded.text, f30_path), message: ""}
+            set f30_state to MarkdownEditor.new_editor(f30_loaded.text, f30_path)
+            if f30_state.ok is no then
+                set f30_problem to MarkdownEditor.editor_state_problem(f30_state)
+                if f30_problem is "" then
+                    set f30_problem to "cannot open document"
+                end
+                give back {ok: no, state: f30_state, message: f30_problem}
+            end
+            give back {ok: yes, state: f30_state, message: ""}
         end
         if f30_loaded.kind is "missing" then
             give back {ok: yes, state: MarkdownEditor.new_editor("", f30_path), message: ""}
@@ -1144,6 +1257,10 @@ module MarkdownEditor
         end
         if trim(f31_target) is "" then
             give back {ok: no, state: f31_state, message: "No file path to save."}
+        end
+        set f31_problem to MarkdownEditor.editor_state_problem(f31_state)
+        if f31_problem is not "" then
+            give back {ok: no, state: f31_state, message: "cannot save: " + f31_problem}
         end
         set f31_content to MarkdownEditor.text_of(f31_state)
         set f31_options to {}

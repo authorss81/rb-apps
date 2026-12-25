@@ -2,6 +2,41 @@ module MarkdownInline
 
     constant MAX_EMPHASIS_DEPTH to 64
     constant MI_INLINE_CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    constant MI_INLINE_SPECIAL_PATTERN to "[\\\\<!`~*_\\[]"
+    constant INLINE_RUN_CHUNK to 4096
+
+    to inline_run_end(ir_source, ir_start, ir_total)
+        if is_text(ir_source) is no then
+            give back ir_start
+        end
+        set ir_cursor to ir_start + 1
+        if ir_cursor >= ir_total then
+            give back ir_total
+        end
+        set ir_probe to 0
+        while ir_cursor < ir_total and ir_probe < 8
+            set ir_next_ch to MarkdownInline.safe_slice(ir_source, ir_cursor, 1)
+            if regex.is_match(ir_next_ch, MI_INLINE_SPECIAL_PATTERN) then
+                give back ir_cursor
+            end
+            set ir_cursor to ir_cursor + 1
+            set ir_probe to ir_probe + 1
+        end
+        while ir_cursor < ir_total
+            set ir_take to ir_total - ir_cursor
+            if ir_take > INLINE_RUN_CHUNK then
+                set ir_take to INLINE_RUN_CHUNK
+            end
+            set ir_chunk to MarkdownInline.safe_slice(ir_source, ir_cursor, ir_take)
+            set ir_match to regex.match(ir_chunk, MI_INLINE_SPECIAL_PATTERN)
+            if ir_match is nothing then
+                set ir_cursor to ir_cursor + ir_take
+            else
+                give back ir_cursor + ir_match.start
+            end
+        end
+        give back ir_total
+    end
 
     to text_or_empty(te_value)
         if is_text(te_value) is yes then
@@ -130,14 +165,14 @@ module MarkdownInline
             set fu_i to 0
         end
         while fu_i < length(f1_haystack)
-            if MarkdownInline.safe_slice(f1_haystack, fu_i, length(f1_needle)) is f1_needle then
-                if MarkdownInline.is_escaped_at(f1_haystack, fu_i) is no then
-                    give back fu_i
-                end
-                set fu_i to fu_i + 1
-            else
-                set fu_i to fu_i + 1
+            set fu_at to MarkdownInline.find_from(f1_haystack, f1_needle, fu_i)
+            if fu_at is nothing then
+                give back nothing
             end
+            if MarkdownInline.is_escaped_at(f1_haystack, fu_at) is no then
+                give back fu_at
+            end
+            set fu_i to fu_at + 1
         end
         give back nothing
     end
@@ -287,6 +322,9 @@ module MarkdownInline
             set bti_source to ""
         end
         set bti_closes to collections.defaultdict(nothing)
+        if text.index_of(bti_source, "`") is nothing then
+            give back {closes: bti_closes}
+        end
         set bti_last to collections.defaultdict(nothing)
         set bti_i to 0
         set bti_total to length(bti_source)
@@ -732,6 +770,12 @@ module MarkdownInline
         if is_text(ip_source) is no then
             give back []
         end
+        if regex.is_match(ip_source, MI_INLINE_SPECIAL_PATTERN) is no then
+            if ip_source is "" then
+                give back []
+            end
+            give back [{type: "text", text: ip_source}]
+        end
         set ip_kind to "root"
         set ip_close to ""
         set ip_nodes to []
@@ -957,8 +1001,10 @@ module MarkdownInline
                         set ip_i to ip_i + 1
                     end
                 else
-                    set ip_buffer to push(ip_buffer, ip_ch)
-                    set ip_i to ip_i + 1
+                    set ip_run_start to ip_i
+                    set ip_run_end to MarkdownInline.inline_run_end(ip_source, ip_run_start, ip_total)
+                    set ip_buffer to push(ip_buffer, MarkdownInline.safe_slice(ip_source, ip_run_start, ip_run_end - ip_run_start))
+                    set ip_i to ip_run_end
                 end
             end
         end
@@ -968,6 +1014,12 @@ module MarkdownInline
     to parse_simple_impl(is_source)
         if is_text(is_source) is no then
             give back []
+        end
+        if regex.is_match(is_source, MI_INLINE_SPECIAL_PATTERN) is no then
+            if is_source is "" then
+                give back []
+            end
+            give back [{type: "text", text: is_source}]
         end
         set is_kind to "root"
         set is_close to ""
@@ -1194,8 +1246,10 @@ module MarkdownInline
                         set is_i to is_i + 1
                     end
                 else
-                    set is_buffer to push(is_buffer, is_ch)
-                    set is_i to is_i + 1
+                    set is_run_start to is_i
+                    set is_run_end to MarkdownInline.inline_run_end(is_source, is_run_start, is_total)
+                    set is_buffer to push(is_buffer, MarkdownInline.safe_slice(is_source, is_run_start, is_run_end - is_run_start))
+                    set is_i to is_run_end
                 end
             end
         end
@@ -1356,7 +1410,11 @@ module MarkdownInline
         if su_colon <= 0 then
             give back "#"
         end
+        set su_prefix to MarkdownInline.safe_slice(su_trimmed, 0, su_colon)
         set su_scheme to MarkdownInline.url_scheme(su_trimmed)
+        if lowercase(su_prefix) is not su_scheme then
+            give back "#"
+        end
         if su_scheme is "http" or su_scheme is "https" or su_scheme is "mailto" or su_scheme is "ftp" or su_scheme is "tel" then
             give back su_trimmed
         end

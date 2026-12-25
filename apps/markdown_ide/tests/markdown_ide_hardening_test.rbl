@@ -546,5 +546,6 @@ test "editor: cursor clamping, multiline insert and single-line delete edges"
     expect MarkdownEditor.character_count(state) to be 7
     expect MarkdownEditor.word_count(state) to be 3
     set state to MarkdownEditor.replace_text(state, "x\r\ny\r\n")
-    expect MarkdownEditor.text_of(state) to be "x\ny"
+    expect state.ends_with_newline to be yes
+    expect MarkdownEditor.text_of(state) to be "x\ny\n"
 end

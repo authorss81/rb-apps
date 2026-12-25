@@ -1,0 +1,167 @@
+test "slice2 review final: uncovered helper functions handle edge inputs"
+    import MarkdownEditor
+    import MarkdownInline
+    import MarkdownStore
+    set state to MarkdownEditor.new_editor("valid\n", "doc.md")
+    expect MarkdownEditor.editor_state_problem(state) to be ""
+    expect MarkdownEditor.editor_state_problem(nothing) to be "invalid editor state"
+    expect MarkdownEditor.editor_state_problem({lines: "bad"}) to be "invalid editor state"
+    expect MarkdownEditor.editor_state_problem({lines: [""], ok: no, message: "broken"}) to be "broken"
+    expect MarkdownEditor.editor_state_problem({lines: ["a", 42], ok: yes}) to be "editor state contains a non-text line"
+    expect MarkdownEditor.editor_state_problem({lines: ["a" + bytes.text([0])], ok: yes}) to be "content contains NUL bytes"
+    expect MarkdownEditor.editor_state_problem({lines: ["a\nb"], ok: yes}) to be "editor line contains a line break"
+
+    expect MarkdownInline.inline_run_end("abc", 0, 3) to be 3
+    expect MarkdownInline.inline_run_end("abc*def", 0, 7) to be 3
+    expect MarkdownInline.inline_run_end("abc", 3, 3) to be 3
+    expect MarkdownInline.inline_run_end("abc", 9, 3) to be 3
+    expect MarkdownInline.inline_run_end(nothing, 0, 3) to be 0
+    set long_plain to text.pad("", 9000, "q") + "*"
+    expect MarkdownInline.inline_run_end(long_plain, 0, length(long_plain)) to be 9000
+
+    expect MarkdownStore.known_error_code(" too_large ") to be "too_large"
+    expect MarkdownStore.known_error_code("invalid_utf8") to be "invalid_utf8"
+    expect MarkdownStore.known_error_code("UnknownError") to be ""
+    expect MarkdownStore.known_error_code(nothing) to be ""
+    expect MarkdownStore.known_error_code(42) to be ""
+
+    set path to "tests/.md_s2_review_exact.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownStore.read_exact_bounded_text(nothing, 10, 0).ok to be no
+    expect MarkdownStore.read_exact_bounded_text(path, "NaN", 0).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_bounded_text(path, -1, 0).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, 0).code to be "io"
+    files.write(path, "abc\n")
+    expect MarkdownStore.read_exact_bounded_text(path, 2, 4).code to be "too_large"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, 3).code to be "changed"
+    set exact to MarkdownStore.read_exact_bounded_text(path, 4, 4)
+    expect exact.ok to be yes
+    expect exact.text to be "abc\n"
+    files.delete(path)
+end
+
+test "slice2 review final: line-count budgets reject hostile newline amplification before splitting"
+    import MarkdownEditor
+    import MarkdownParser
+    import MarkdownStore
+    set many_newlines to text.pad("", 100005, "\n")
+    set parsed to MarkdownParser.parse(many_newlines)
+    expect parsed.ok to be no
+    expect parsed.code to be "too_many_lines"
+    expect length(parsed.blocks) to be 0
+    set made to MarkdownEditor.new_editor(many_newlines, "doc.md")
+    expect made.ok to be no
+    expect made.error_code to be "too_many_lines"
+    set path to "tests/.md_s2_review_lines.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, many_newlines)
+    set loaded to MarkdownStore.read_bounded(path, 2000000)
+    expect loaded.ok to be no
+    expect loaded.code to be "too_many_lines"
+    expect contains(loaded.error, "too many lines") to be yes
+    files.delete(path)
+
+    set session_path to "tests/.md_s2_review_lines.json"
+    if files.exists(session_path) then
+        files.delete(session_path)
+    end
+    set core to {path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: many_newlines}
+    files.write(session_path, json.stringify({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: nothing, cursor_line: 0, cursor_col: 0, dirty: no, text: many_newlines, integrity: MarkdownStore.session_integrity(core)}))
+    set session_load to MarkdownStore.load_session(session_path)
+    expect session_load.ok to be no
+    expect session_load.kind to be "too_large"
+    files.delete(session_path)
+end
+
+test "slice2 review final: replace_text validates invariants and preserves newline state"
+    import MarkdownEditor
+    import MarkdownStore
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set nul_result to MarkdownEditor.replace_text(state, "a" + bytes.text([0]) + "b")
+    expect nul_result.ok to be no
+    expect nul_result.error_code to be "nul"
+    expect MarkdownEditor.text_of(nul_result) to be "keep"
+    set many_newlines to text.pad("", 100005, "\n")
+    set line_result to MarkdownEditor.replace_text(state, many_newlines)
+    expect line_result.ok to be no
+    expect line_result.error_code to be "too_many_lines"
+    expect MarkdownEditor.text_of(line_result) to be "keep"
+    set with_nl to MarkdownEditor.replace_text(state, "alpha\nbeta\n")
+    expect with_nl.ok to be yes
+    expect with_nl.ends_with_newline to be yes
+    expect MarkdownEditor.text_of(with_nl) to be "alpha\nbeta\n"
+    set no_nl to MarkdownEditor.replace_text(state, "alpha\nbeta")
+    expect no_nl.ends_with_newline to be no
+    expect MarkdownEditor.text_of(no_nl) to be "alpha\nbeta"
+    set inserted_lines to MarkdownEditor.insert_text(MarkdownEditor.new_editor("tail", "doc.md"), many_newlines)
+    expect inserted_lines.ok to be no
+    expect inserted_lines.error_code to be "too_many_lines"
+end
+
+test "slice2 review final: cleanup and session loading reject unsafe paths without deleting files"
+    import MarkdownStore
+    import MarkdownEditor
+    set safe_path to "tests/.md_s2_review_clean.md"
+    set safe_temp to safe_path + ".tmp.1"
+    if files.exists(safe_temp) then
+        files.delete(safe_temp)
+    end
+    files.write(safe_temp, "junk")
+    expect MarkdownStore.cleanup_temporary_files(safe_path).removed to be 1
+    expect files.exists(safe_temp) to be no
+
+    set symlink_target_dir to "tests/fixtures/real-dir"
+    set symlink_temp to symlink_target_dir + "/.md_s2_review_sym.md.tmp.7"
+    if files.exists(symlink_temp) then
+        files.delete(symlink_temp)
+    end
+    files.write(symlink_temp, "keep")
+    set symlink_clean to MarkdownStore.cleanup_temporary_files("tests/fixtures/symlink-dir/.md_s2_review_sym.md")
+    expect symlink_clean.ok to be no
+    expect contains(symlink_clean.error, "unsafe path") to be yes
+    expect files.exists(symlink_temp) to be yes
+    files.delete(symlink_temp)
+
+    expect MarkdownStore.cleanup_temporary_files("tests/../tests/.md_s2_review_x.md").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("tests\\bad.md").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("tests/bad" + bytes.text([0]) + ".md").ok to be no
+
+    expect MarkdownStore.load_session("/etc/passwd").kind to be "unsafe_path"
+    expect MarkdownStore.load_session("../outside.session.json").kind to be "unsafe_path"
+    expect MarkdownStore.load_session("tests\\outside.session.json").kind to be "unsafe_path"
+    expect MarkdownStore.load_session("C:/outside.session.json").kind to be "unsafe_path"
+    expect MarkdownStore.load_session("tests/fixtures/symlink-doc.md").kind to be "io"
+    expect MarkdownStore.load_session_with_recovery("/etc/passwd").ok to be no
+    set state to MarkdownEditor.new_editor("safe", "doc.md")
+    expect MarkdownStore.save_session(state, "tests/fixtures/symlink-dir/.md_s2_review_session.json").ok to be no
+    expect MarkdownStore.save_session(state, "../outside.session.json").ok to be no
+end
+
+test "slice2 review final: lock operations leave no placeholder artifacts on refused paths"
+    import MarkdownStore
+    set path to "tests/.md_s2_review_lock.md"
+    set lock_path to path + ".lock"
+    for each candidate in [path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    expect MarkdownStore.acquire_lock(lock_path, pid, "owner-a").ok to be yes
+    expect MarkdownStore.refresh_lock(lock_path, pid, "wrong-session").ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, pid, "wrong-session").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect MarkdownStore.lock_status(path).session to be "owner-a"
+    expect MarkdownStore.refresh_lock(lock_path, pid, "owner-a").ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "owner-a").ok to be yes
+    expect files.exists(lock_path) to be no
+    set names to path.list("tests")
+    for each name in names
+        set text_name to to_text(name)
+        expect contains(text_name, ".md_s2_review_lock.md.lock.") to be no
+    end
+end

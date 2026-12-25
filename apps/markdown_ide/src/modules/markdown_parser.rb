@@ -1,5 +1,8 @@
 
 module MarkdownParser
+    constant MAX_TABLE_COLUMNS to 256
+    constant MAX_PARSE_LINES to 100000
+    constant MAX_PARSE_BLOCKS to 50000
 
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownInline
@@ -355,24 +358,33 @@ module MarkdownParser
         if t15_clean is "" then
             give back {ok: no, cells: []}
         end
+        set t15_len to length(t15_clean)
         set t15_cells to []
-        set t15_buffer to []
+        set t15_seg_start to 0
         set t15_i to 0
-        while t15_i < length(t15_clean)
+        while t15_i < t15_len
             set t15_ch to MarkdownParser.safe_slice(t15_clean, t15_i, 1)
-            if t15_ch is "\\" and t15_i + 1 < length(t15_clean) and MarkdownParser.safe_slice(t15_clean, t15_i + 1, 1) is "|" then
-                set t15_buffer to push(t15_buffer, "|")
+            if t15_ch is "\\" and t15_i + 1 < t15_len and MarkdownParser.safe_slice(t15_clean, t15_i + 1, 1) is "|" then
                 set t15_i to t15_i + 2
             else if t15_ch is "|" then
-                set t15_cells to push(t15_cells, trim(join(t15_buffer, "")))
-                set t15_buffer to []
+                set t15_raw to MarkdownParser.safe_slice(t15_clean, t15_seg_start, t15_i - t15_seg_start)
+                set t15_raw to text.replace(t15_raw, "\\|", "|")
+                set t15_cells to push(t15_cells, trim(t15_raw))
+                if length(t15_cells) > MAX_TABLE_COLUMNS + 2 then
+                    give back {ok: no, cells: []}
+                end
+                set t15_seg_start to t15_i + 1
                 set t15_i to t15_i + 1
             else
-                set t15_buffer to push(t15_buffer, t15_ch)
                 set t15_i to t15_i + 1
             end
         end
-        set t15_cells to push(t15_cells, trim(join(t15_buffer, "")))
+        set t15_raw to MarkdownParser.safe_slice(t15_clean, t15_seg_start, t15_len - t15_seg_start)
+        set t15_raw to text.replace(t15_raw, "\\|", "|")
+        set t15_cells to push(t15_cells, trim(t15_raw))
+        if length(t15_cells) > MAX_TABLE_COLUMNS + 2 then
+            give back {ok: no, cells: []}
+        end
         if starts_with(t15_clean, "|") and length(t15_cells) > 0 and t15_cells[0] is "" then
             set t15_cells to MarkdownParser.list_without_first(t15_cells)
         end
@@ -380,6 +392,9 @@ module MarkdownParser
             set t15_cells to MarkdownParser.list_without_last(t15_cells)
         end
         if length(t15_cells) is 0 then
+            give back {ok: no, cells: []}
+        end
+        if length(t15_cells) > MAX_TABLE_COLUMNS then
             give back {ok: no, cells: []}
         end
         give back {ok: yes, cells: t15_cells}
@@ -507,7 +522,7 @@ module MarkdownParser
             give back {ok: no, block: nothing, next: t20_index}
         end
         set t20_columns to length(t20_header.cells)
-        if t20_columns > 256 then
+        if t20_columns > MAX_TABLE_COLUMNS then
             give back {ok: no, block: nothing, next: t20_index}
         end
         set t20_aligns to MarkdownParser.table_pad_cells(t20_delimiter.aligns, t20_columns)
@@ -758,11 +773,30 @@ module MarkdownParser
     to parse(f20_value)
         import MarkdownInline
         set f20_normalized to MarkdownParser.normalize(f20_value)
+        if text.count(f20_normalized, "\n") + 1 > MAX_PARSE_LINES then
+            give back {blocks: [], outline: [], ok: no, code: "too_many_lines", error: "document has too many lines"}
+        end
         set f20_lines to text.split(f20_normalized, "\n")
         set f20_blocks to []
         set f20_i to 0
         while f20_i < length(f20_lines)
+            if length(f20_blocks) >= MAX_PARSE_BLOCKS then
+                give back {blocks: [], outline: [], ok: no, code: "too_large", error: "document has too many blocks"}
+            end
             set f20_line to f20_lines[f20_i]
+            set f20_table_candidate to no
+            set f20_table to {ok: no, block: nothing, next: f20_i}
+            if MarkdownParser.table_line_candidate(f20_line) then
+                set f20_table_candidate to yes
+                set f20_table to MarkdownParser.table_info(f20_lines, f20_i)
+            else
+                if f20_i + 1 < length(f20_lines) then
+                    if MarkdownParser.table_line_candidate(f20_lines[f20_i + 1]) then
+                        set f20_table_candidate to yes
+                        set f20_table to MarkdownParser.table_info(f20_lines, f20_i)
+                    end
+                end
+            end
             if MarkdownParser.is_blank(f20_line) then
                 set f20_i to f20_i + 1
             else
@@ -791,8 +825,7 @@ module MarkdownParser
                     else if MarkdownParser.thematic_break(f20_line) then
                         set f20_blocks to push(f20_blocks, {type: "hr", line: f20_i + 1})
                         set f20_i to f20_i + 1
-                    else if MarkdownParser.table_info(f20_lines, f20_i).ok is yes then
-                        set f20_table to MarkdownParser.table_info(f20_lines, f20_i)
+                    else if f20_table_candidate is yes and f20_table.ok is yes then
                         set f20_blocks to push(f20_blocks, f20_table.block)
                         set f20_i to f20_table.next
                     else

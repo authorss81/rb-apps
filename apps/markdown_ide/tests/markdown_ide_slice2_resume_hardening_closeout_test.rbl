@@ -1,0 +1,148 @@
+test "resume closeout: cleanup is anchored and preserves non-regular artifacts"
+    import MarkdownStore
+    set path to "tests/.md_closeout_clean.md"
+    set unrelated to "tests/.md_closeout_clean.md.other"
+    set dir_temp to "tests/.md_closeout_clean.md.tmp.dir"
+    for each candidate in [path, path + ".tmp.1", path + ".lock.tmp.2", path + ".bak.tmp.3", unrelated]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    if files.exists(dir_temp) then
+        // Directory fixture is removed only if empty.
+        try
+            files.delete(dir_temp)
+        catch error
+        end
+    end
+    files.write(path + ".tmp.1", "a")
+    files.write(path + ".lock.tmp.2", "b")
+    files.write(path + ".bak.tmp.3", "c")
+    files.write(unrelated, "keep")
+    set cleaned to MarkdownStore.cleanup_temporary_files(path)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 3
+    expect files.exists(path + ".tmp.1") to be no
+    expect files.exists(path + ".lock.tmp.2") to be no
+    expect files.exists(path + ".bak.tmp.3") to be no
+    expect files.exists(unrelated) to be yes
+    files.delete(unrelated)
+    // A trailing slash, traversal, control bytes and empty parent components
+    // fail closed before any listing or deletion.
+    expect MarkdownStore.cleanup_temporary_files("tests/").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("tests/./../tests/.md_closeout_clean.md").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("tests/.md_closeout_clean.md/").ok to be no
+    expect MarkdownStore.cleanup_temporary_files("tests/bad" + bytes.text([0]) + ".md").ok to be no
+    // Bare current-directory paths remain supported by the anchored path.
+    set bare to ".md_closeout_bare.md"
+    set bare_temp to bare + ".tmp.9"
+    if files.exists(bare_temp) then
+        files.delete(bare_temp)
+    end
+    files.write(bare_temp, "x")
+    expect MarkdownStore.cleanup_temporary_files(bare).removed to be 1
+    expect files.exists(bare_temp) to be no
+end
+
+test "resume closeout: exact reads reject special paths, directories and oversized files"
+    import MarkdownStore
+    set path to "tests/.md_closeout_exact.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownStore.read_exact_bounded_text("tests/fixtures/real-dir", 64, nothing).code to be "not_regular"
+    expect MarkdownStore.read_exact_bounded_text("tests/fixtures/symlink-dir", 64, nothing).code to be "not_regular"
+    expect MarkdownStore.read_exact_bounded_text("", 64, nothing).code to be "invalid_path"
+    expect MarkdownStore.read_exact_bounded_text(path, 64, nothing).code to be "io"
+    files.write(path, "0123456789")
+    // The metadata precheck rejects before reading the file body.
+    expect MarkdownStore.read_exact_bounded_text(path, 5, 10).code to be "too_large"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, 10.5).code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, "10").code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, "NaN").code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 10, 10).ok to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 10, nothing).ok to be yes
+    // A symlinked target resolves to a regular file and remains readable.
+    set fixture_target to "tests/fixtures/symlink-target.md"
+    set fixture_text to files.read(fixture_target)
+    set linked to MarkdownStore.read_exact_bounded_text("tests/fixtures/symlink-doc.md", 64, length(bytes.from_text(fixture_text)))
+    expect linked.ok to be yes
+    expect linked.text to be fixture_text
+    files.delete(path)
+end
+
+test "resume closeout: line-count limits return typed document errors through loaders"
+    import MarkdownStore
+    set path to "tests/.md_closeout_many_lines.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, text.pad("", 100005, "\n"))
+    set loaded to MarkdownStore.load_document(path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "too_large"
+    expect loaded.code to be "too_many_lines"
+    files.delete(path)
+end
+
+test "resume closeout: forged editor states require an explicit successful status"
+    import MarkdownEditor
+    set path to "tests/.md_closeout_forged.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set missing_status to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: path, dirty: yes, message: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(missing_status) to be "editor state is not valid"
+    expect MarkdownEditor.save_file(missing_status, path).ok to be no
+    expect files.exists(path) to be no
+    set bad_status to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: path, dirty: yes, message: "", ok: "yes", error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(bad_status) to be "editor state is not valid"
+    expect MarkdownEditor.save_file(bad_status, path).ok to be no
+    expect files.exists(path) to be no
+    set empty_ok to {lines: ["safe", ""], cursor_line: 0, cursor_col: 0, path: path, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: yes}
+    expect MarkdownEditor.editor_state_problem(empty_ok) to be ""
+    expect MarkdownEditor.text_of(empty_ok) to be "safe\n\n"
+end
+
+test "resume closeout: detached lock restoration never discards the contender lock"
+    import MarkdownStore
+    set original to "tests/.md_closeout_lock_restore.lock"
+    set detached to original + ".release.1"
+    for each candidate in [original, detached]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    // Missing original: the detached lock is atomically put back.
+    files.write(detached, "owner-a")
+    expect MarkdownStore.restore_detached_lock(detached, original) to be yes
+    expect files.exists(detached) to be no
+    expect files.read(original) to be "owner-a"
+    // Existing original: the detached lock replaces the racing newcomer so
+    // ownership is restored to the defeated contender.
+    files.write(detached, "owner-b")
+    files.write(original, "owner-c")
+    expect MarkdownStore.restore_detached_lock(detached, original) to be yes
+    expect files.exists(detached) to be no
+    expect files.read(original) to be "owner-b"
+    expect MarkdownStore.restore_detached_lock(nothing, original) to be no
+    expect MarkdownStore.restore_detached_lock(detached, nothing) to be no
+    // A directory destination refuses atomic replacement and cleans the
+    // placeholder instead of leaking it.
+    files.write(detached, "owner-d")
+    set dir to "tests/fixtures/real-dir"
+    expect MarkdownStore.restore_detached_lock(detached, dir) to be no
+    expect files.exists(detached) to be no
+    files.delete(original)
+end
+
+test "resume closeout: known error codes include all hardening failure classes"
+    import MarkdownStore
+    for each code in ["invalid_utf8", "invalid_content", "invalid_path", "invalid_limit", "too_large", "too_many_lines", "nul", "not_regular", "is_directory", "missing", "io", "already_exists", "line_endings", "invalid_text", "parse", "unsafe_parent", "same_file", "changed"]
+        expect MarkdownStore.known_error_code(code) to be code
+        expect MarkdownStore.runtime_error_code({code: code, message: "x"}) to be code
+    end
+    expect MarkdownStore.known_error_code("changed ") to be "changed"
+    expect MarkdownStore.known_error_code("TOO_MANY_LINES") to be "too_many_lines"
+    expect MarkdownStore.runtime_error_code({kind: "TooManyLinesError", message: "x"}) to be "io"
+end
