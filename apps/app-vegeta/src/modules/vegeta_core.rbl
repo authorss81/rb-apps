@@ -842,6 +842,7 @@ module Vegeta
             results_file: "",
             replay_file: "",
             dry_run: no,
+            simulate_pacing_stall: no,
             help: no,
             version: no,
             stop_after: nothing
@@ -1079,6 +1080,8 @@ module Vegeta
                 set pa_options.version to yes
             else if pa_arg is "--dry-run" then
                 set pa_options.dry_run to yes
+            else if pa_arg is "--simulate-pacing-stall" then
+                set pa_options.simulate_pacing_stall to yes
             else if pa_arg is "--rate" or pa_arg is "-r" then
                 if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--rate needs a value")
@@ -1185,14 +1188,22 @@ module Vegeta
                     set pa_errors to push(pa_errors, "--results needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.results_file to pa_safe_args[pa_i]
+                    if text.trim(pa_safe_args[pa_i]) is "" then
+                        set pa_errors to push(pa_errors, "--results needs a non-empty path")
+                    else
+                        set pa_options.results_file to pa_safe_args[pa_i]
+                    end
                 end
             else if pa_arg is "--replay" then
                 if pa_i + 1 >= length(pa_safe_args) then
                     set pa_errors to push(pa_errors, "--replay needs a value")
                 else
                     set pa_i to pa_i + 1
-                    set pa_options.replay_file to pa_safe_args[pa_i]
+                    if text.trim(pa_safe_args[pa_i]) is "" then
+                        set pa_errors to push(pa_errors, "--replay needs a non-empty path")
+                    else
+                        set pa_options.replay_file to pa_safe_args[pa_i]
+                    end
                 end
             else if pa_arg is "--total" then
                 if pa_i + 1 >= length(pa_safe_args) then
@@ -1256,6 +1267,420 @@ module Vegeta
         set ut_lines to push(ut_lines, "Live HTTP is [BLOCKED_BY_CORE] in Redblue (no HTTP/TCP client API).")
         set ut_lines to push(ut_lines, "Use an injected driver in tests or --replay for persisted results.")
         give back text.join(ut_lines, "\n") + "\n"
+    end
+
+    to is_local_echo_url(ilu_url)
+        // Deterministic simulated local echo endpoint (no network).
+        if ilu_url is "http://127.0.0.1:8080/echo" then
+            give back yes
+        end
+        if ilu_url is "http://localhost:8080/echo" then
+            give back yes
+        end
+        if ilu_url is "http://127.0.0.1/echo" then
+            give back yes
+        end
+        if ilu_url is "echo://local" then
+            give back yes
+        end
+        give back no
+    end
+
+    to has_disallowed_url_chars(hdu_value)
+        if is_text(hdu_value) is no then
+            give back yes
+        end
+        set hdu_i to 0
+        while hdu_i < length(hdu_value)
+            set hdu_code to char_codepoint(text.slice(hdu_value, hdu_i, 1))
+            if hdu_code is 92 or hdu_code is 34 or hdu_code is 60 or hdu_code is 62 or hdu_code is 94 or hdu_code is 96 or hdu_code is 123 or hdu_code is 125 or hdu_code is 124 then
+                give back yes
+            end
+            set hdu_i to hdu_i + 1
+        end
+        give back no
+    end
+
+    to is_url_hex_char(uhc_code)
+        if uhc_code >= 48 and uhc_code <= 57 then
+            give back yes
+        end
+        if uhc_code >= 65 and uhc_code <= 70 then
+            give back yes
+        end
+        if uhc_code >= 97 and uhc_code <= 102 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_url_unreserved(uur_code)
+        if uur_code >= 48 and uur_code <= 57 then
+            give back yes
+        end
+        if uur_code >= 65 and uur_code <= 90 then
+            give back yes
+        end
+        if uur_code >= 97 and uur_code <= 122 then
+            give back yes
+        end
+        if uur_code is 45 or uur_code is 46 or uur_code is 95 or uur_code is 126 then
+            give back yes
+        end
+        give back no
+    end
+
+    to valid_url_userinfo(vuu_value)
+        if is_text(vuu_value) is no or vuu_value is "" then
+            give back no
+        end
+        if length(vuu_value) > 1024 then
+            give back no
+        end
+        set vuu_i to 0
+        while vuu_i < length(vuu_value)
+            set vuu_code to char_codepoint(text.slice(vuu_value, vuu_i, 1))
+            if vuu_code is 37 then
+                if vuu_i + 2 >= length(vuu_value) then
+                    give back no
+                end
+                set vuu_hi to char_codepoint(text.slice(vuu_value, vuu_i + 1, 1))
+                set vuu_lo to char_codepoint(text.slice(vuu_value, vuu_i + 2, 1))
+                if is_url_hex_char(vuu_hi) is no or is_url_hex_char(vuu_lo) is no then
+                    give back no
+                end
+                set vuu_i to vuu_i + 3
+            else if is_url_unreserved(vuu_code) then
+                set vuu_i to vuu_i + 1
+            else if vuu_code is 33 or vuu_code is 36 or vuu_code is 38 or vuu_code is 39 or vuu_code is 40 or vuu_code is 41 or vuu_code is 42 or vuu_code is 43 or vuu_code is 44 or vuu_code is 59 or vuu_code is 61 or vuu_code is 58 then
+                set vuu_i to vuu_i + 1
+            else
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to valid_url_ipv4(vu4_value)
+        if is_text(vu4_value) is no or vu4_value is "" then
+            give back no
+        end
+        set vu4_parts to text.split(vu4_value, ".")
+        if length(vu4_parts) is not 4 then
+            give back no
+        end
+        for each vu4_part in vu4_parts
+            if length(vu4_part) is 0 or length(vu4_part) > 3 then
+                give back no
+            end
+            if regex.is_match(vu4_part, "^[0-9]+$") is no then
+                give back no
+            end
+            if length(vu4_part) > 1 and starts_with(vu4_part, "0") then
+                give back no
+            end
+            set vu4_num to integer_or(vu4_part, -1)
+            if vu4_num < 0 or vu4_num > 255 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to valid_url_host(vuh_host)
+        if is_text(vuh_host) is no or vuh_host is "" or length(vuh_host) > 255 then
+            give back no
+        end
+        if starts_with(vuh_host, ".") or ends_with(vuh_host, ".") or text.contains(vuh_host, "..") then
+            give back no
+        end
+        set vuh_labels to text.split(vuh_host, ".")
+        set vuh_all_numeric to yes
+        set vuh_all_numhex to yes
+        for each vuh_label in vuh_labels
+            if length(vuh_label) < 1 or length(vuh_label) > 63 then
+                give back no
+            end
+            if starts_with(vuh_label, "-") or ends_with(vuh_label, "-") then
+                give back no
+            end
+            set vuh_label_numeric to yes
+            set vuh_label_hexish to no
+            if regex.is_match(vuh_label, "^0[xX][0-9a-fA-F]+$") then
+                set vuh_label_hexish to yes
+            end
+            set vuh_li to 0
+            while vuh_li < length(vuh_label)
+                set vuh_char to text.slice(vuh_label, vuh_li, 1)
+                set vuh_code to char_codepoint(vuh_char)
+                set vuh_is_digit to no
+                if vuh_code >= 48 and vuh_code <= 57 then
+                    set vuh_is_digit to yes
+                end
+                if vuh_is_digit is no then
+                    set vuh_label_numeric to no
+                end
+                set vuh_alpha_ok to no
+                if (vuh_code >= 48 and vuh_code <= 57) or (vuh_code >= 65 and vuh_code <= 90) or (vuh_code >= 97 and vuh_code <= 122) or vuh_code is 45 then
+                    set vuh_alpha_ok to yes
+                end
+                if vuh_alpha_ok is no then
+                    give back no
+                end
+                set vuh_li to vuh_li + 1
+            end
+            if vuh_label_numeric is no then
+                set vuh_all_numeric to no
+            end
+            if vuh_label_numeric is no and vuh_label_hexish is no then
+                set vuh_all_numhex to no
+            end
+        end
+        if vuh_all_numeric then
+            if valid_url_ipv4(vuh_host) is no then
+                give back no
+            end
+            give back yes
+        end
+        if vuh_all_numhex then
+            give back no
+        end
+        give back yes
+    end
+
+    to has_invalid_percent_escape(hpe_value)
+        if is_text(hpe_value) is no then
+            give back yes
+        end
+        set hpe_i to 0
+        while hpe_i < length(hpe_value)
+            if char_codepoint(text.slice(hpe_value, hpe_i, 1)) is 37 then
+                if hpe_i + 2 >= length(hpe_value) then
+                    give back yes
+                end
+                if is_url_hex_char(char_codepoint(text.slice(hpe_value, hpe_i + 1, 1))) is no then
+                    give back yes
+                end
+                if is_url_hex_char(char_codepoint(text.slice(hpe_value, hpe_i + 2, 1))) is no then
+                    give back yes
+                end
+                set hpe_i to hpe_i + 3
+            else
+                set hpe_i to hpe_i + 1
+            end
+        end
+        give back no
+    end
+
+    to valid_url_ipv6_group(v6g_value)
+        if is_text(v6g_value) is no then
+            give back no
+        end
+        if length(v6g_value) < 1 or length(v6g_value) > 4 then
+            give back no
+        end
+        set v6g_i to 0
+        while v6g_i < length(v6g_value)
+            set v6g_code to char_codepoint(text.slice(v6g_value, v6g_i, 1))
+            if is_url_hex_char(v6g_code) is no then
+                give back no
+            end
+            set v6g_i to v6g_i + 1
+        end
+        give back yes
+    end
+
+    to ipv6_side_units(v6s_side, v6s_allow_ipv4)
+        if v6s_side is "" then
+            give back 0
+        end
+        set v6s_parts to text.split(v6s_side, ":")
+        set v6s_units to 0
+        set v6s_i to 0
+        while v6s_i < length(v6s_parts)
+            set v6s_part to v6s_parts[v6s_i]
+            if v6s_part is "" then
+                give back -1
+            end
+            if v6s_i is length(v6s_parts) - 1 and v6s_allow_ipv4 is yes and text.contains(v6s_part, ".") then
+                if valid_url_ipv4(v6s_part) is no then
+                    give back -1
+                end
+                set v6s_units to v6s_units + 2
+            else if valid_url_ipv6_group(v6s_part) then
+                set v6s_units to v6s_units + 1
+            else
+                give back -1
+            end
+            set v6s_i to v6s_i + 1
+        end
+        give back v6s_units
+    end
+
+    to valid_url_ipv6(v6_value)
+        if is_text(v6_value) is no or v6_value is "" or length(v6_value) > 45 then
+            give back no
+        end
+        if text.contains(v6_value, "%") or text.contains(v6_value, ":::") then
+            give back no
+        end
+        set v6_i to 0
+        while v6_i < length(v6_value)
+            set v6_code to char_codepoint(text.slice(v6_value, v6_i, 1))
+            set v6_ok to is_url_hex_char(v6_code)
+            if v6_code is 58 or v6_code is 46 then
+                set v6_ok to yes
+            end
+            if v6_ok is no then
+                give back no
+            end
+            set v6_i to v6_i + 1
+        end
+        if text.contains(v6_value, "::") then
+            set v6_parts to text.split(v6_value, "::")
+            if length(v6_parts) is not 2 then
+                give back no
+            end
+            if text.contains(v6_parts[0], ".") then
+                give back no
+            end
+            set v6_left to ipv6_side_units(v6_parts[0], no)
+            set v6_right to ipv6_side_units(v6_parts[1], yes)
+            if v6_left < 0 or v6_right < 0 then
+                give back no
+            end
+            if v6_left + v6_right > 7 then
+                give back no
+            end
+            give back yes
+        end
+        if starts_with(v6_value, ":") or ends_with(v6_value, ":") then
+            give back no
+        end
+        set v6_units to ipv6_side_units(v6_value, yes)
+        if v6_units is not 8 then
+            give back no
+        end
+        give back yes
+    end
+
+    to is_supported_url(isu_url)
+        if is_text(isu_url) is no then
+            give back no
+        end
+        if length(isu_url) is 0 or length(isu_url) > MAX_URL_LENGTH then
+            give back no
+        end
+        if safe_text_bytes(isu_url, MAX_URL_LENGTH) is no then
+            give back no
+        end
+        if has_unsafe_url_chars(isu_url) then
+            give back no
+        end
+        if has_disallowed_url_chars(isu_url) then
+            give back no
+        end
+        if has_invalid_percent_escape(isu_url) then
+            give back no
+        end
+        if is_local_echo_url(isu_url) then
+            give back yes
+        end
+        set isu_scheme to ""
+        set isu_rest to ""
+        if starts_with(isu_url, "http://") then
+            set isu_scheme to "http"
+            set isu_rest to text.slice(isu_url, 7, length(isu_url) - 7)
+        else if starts_with(isu_url, "https://") then
+            set isu_scheme to "https"
+            set isu_rest to text.slice(isu_url, 8, length(isu_url) - 8)
+        else
+            give back no
+        end
+        if isu_rest is "" or starts_with(isu_rest, "/") or starts_with(isu_rest, "?") or starts_with(isu_rest, "#") then
+            give back no
+        end
+        set isu_auth_end to length(isu_rest)
+        set isu_delims to ["/", "?", "#"]
+        for each isu_delim in isu_delims
+            set isu_pos to text.index_of(isu_rest, isu_delim)
+            if isu_pos is not nothing then
+                if isu_pos < isu_auth_end then
+                    set isu_auth_end to isu_pos
+                end
+            end
+        end
+        set isu_authority to text.slice(isu_rest, 0, isu_auth_end)
+        if isu_authority is "" or text.contains(isu_authority, "\\") then
+            give back no
+        end
+        set isu_hostport to isu_authority
+        set isu_at to text.last_index_of(isu_authority, "@")
+        if isu_at is not nothing then
+            set isu_userinfo to text.slice(isu_authority, 0, isu_at)
+            set isu_hostport to text.slice(isu_authority, isu_at + 1, length(isu_authority) - (isu_at + 1))
+            if valid_url_userinfo(isu_userinfo) is no then
+                give back no
+            end
+            if text.contains(isu_hostport, "@") then
+                give back no
+            end
+        end
+        if isu_hostport is "" then
+            give back no
+        end
+        set isu_host to isu_hostport
+        set isu_port to ""
+        set isu_has_port to no
+        if starts_with(isu_hostport, "[") then
+            set isu_close to text.index_of(isu_hostport, "]")
+            if isu_close is nothing then
+                give back no
+            end
+            if isu_close <= 1 then
+                give back no
+            end
+            set isu_ipv6 to text.slice(isu_hostport, 1, isu_close - 1)
+            if valid_url_ipv6(isu_ipv6) is no then
+                give back no
+            end
+            if isu_close + 1 < length(isu_hostport) then
+                if text.slice(isu_hostport, isu_close + 1, 1) is not ":" then
+                    give back no
+                end
+                set isu_has_port to yes
+                set isu_port to text.slice(isu_hostport, isu_close + 2, length(isu_hostport) - (isu_close + 2))
+            end
+        else
+            if text.contains(isu_hostport, "[") or text.contains(isu_hostport, "]") then
+                give back no
+            end
+            set isu_colon to text.index_of(isu_hostport, ":")
+            if isu_colon is not nothing then
+                set isu_has_port to yes
+                set isu_port to text.slice(isu_hostport, isu_colon + 1, length(isu_hostport) - (isu_colon + 1))
+                set isu_host to text.slice(isu_hostport, 0, isu_colon)
+                if text.contains(isu_host, ":") then
+                    give back no
+                end
+            end
+            if valid_url_host(isu_host) is no then
+                give back no
+            end
+        end
+        if isu_has_port then
+            if isu_port is "" then
+                give back no
+            end
+            if regex.is_match(isu_port, "^[0-9]{1,5}$") is no then
+                give back no
+            end
+            set isu_port_num to integer_or(isu_port, 0)
+            if isu_port_num < 1 or isu_port_num > 65535 then
+                give back no
+            end
+        end
+        give back yes
     end
 
     // ---- scheduler -----------------------------------------------------------
@@ -1333,6 +1758,18 @@ module Vegeta
                 end
             end
         end
+        set pa_plan_url_raw to field_or(pa_options, "url", "")
+        set pa_plan_url to ""
+        if is_text(pa_plan_url_raw) and pa_plan_url_raw is not "" then
+            if is_supported_url(pa_plan_url_raw) then
+                set pa_plan_url to pa_plan_url_raw
+            end
+        end
+        set pa_plan_body_raw to field_or(pa_options, "body", "")
+        set pa_plan_body to ""
+        if is_text(pa_plan_body_raw) and safe_text_bytes(pa_plan_body_raw, MAX_BODY_BYTES) then
+            set pa_plan_body to pa_plan_body_raw
+        end
         set pa_interval_ms to 1000 / pa_rate
         if is_finite_number(pa_interval_ms) is no then
             set pa_interval_ms to 1000 / DEFAULT_RATE
@@ -1345,8 +1782,8 @@ module Vegeta
             timeout_ms: pa_timeout,
             workers: pa_workers,
             method: pa_method,
-            url: text_or(field_or(pa_options, "url", ""), ""),
-            body: text_or(field_or(pa_options, "body", ""), ""),
+            url: pa_plan_url,
+            body: pa_plan_body,
             headers: pa_headers
         }
     end
@@ -1507,6 +1944,16 @@ module Vegeta
         set do_plan_method to normalize_method(field_or(do_plan, "method", "GET"))
         set do_plan_url to text_or(field_or(do_plan, "url", ""), "")
         set do_plan_body to text_or(field_or(do_plan, "body", ""), "")
+        set do_plan_body_bytes to nothing
+        if record_has(do_plan, "body_bytes") then
+            set do_plan_body_bytes to finite_or(field_or(do_plan, "body_bytes", nothing), nothing)
+        end
+        if do_plan_body_bytes is nothing then
+            set do_plan_body_bytes to length(bytes_from_text(do_plan_body))
+        end
+        if do_plan_body_bytes < 0 then
+            set do_plan_body_bytes to 0
+        end
         if is_record(do_driver) is no then
             give back {
                 driver: do_driver,
@@ -1525,7 +1972,7 @@ module Vegeta
                 set do_latency to MAX_LATENCY_MS
             end
             set do_code to integer_or(field_or(do_driver, "code", 200), 200)
-            set do_bytes_out to length(bytes_from_text(do_plan_body))
+            set do_bytes_out to do_plan_body_bytes
             give back {
                 driver: do_driver,
                 result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
@@ -1575,8 +2022,19 @@ module Vegeta
             set do_code to integer_or(field_or(do_resp, "code", 200), 200)
             set do_error to text_or(field_or(do_resp, "error", ""), "")
             set do_body to text_or(field_or(do_resp, "body", ""), "")
-            set do_bytes_in to nonnegative_int_or(field_or(do_resp, "bytes_in", length(bytes_from_text(do_body))), 0)
-            set do_bytes_out to nonnegative_int_or(field_or(do_resp, "bytes_out", length(bytes_from_text(do_plan_body))), 0)
+            set do_bytes_in_default to length(bytes_from_text(do_body))
+            set do_bytes_in to 0
+            if record_has(do_resp, "bytes_in") then
+                set do_bytes_in to nonnegative_int_or(field_or(do_resp, "bytes_in", do_bytes_in_default), 0)
+            else
+                set do_bytes_in to do_bytes_in_default
+            end
+            set do_bytes_out to 0
+            if record_has(do_resp, "bytes_out") then
+                set do_bytes_out to nonnegative_int_or(field_or(do_resp, "bytes_out", do_plan_body_bytes), 0)
+            else
+                set do_bytes_out to do_plan_body_bytes
+            end
             give back {
                 driver: do_next,
                 result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
@@ -1808,8 +2266,74 @@ module Vegeta
         give back yes
     end
 
+    to attack_options_error(aoe_options)
+        if is_record(aoe_options) is no then
+            give back "options must be a record"
+        end
+        set aoe_url to field_or(aoe_options, "url", "")
+        if is_text(aoe_url) is no or aoe_url is "" then
+            give back "url is required and must be supported"
+        end
+        if is_supported_url(aoe_url) is no then
+            give back "unsupported url: " + safe_message_text(aoe_url)
+        end
+        set aoe_body to field_or(aoe_options, "body", "")
+        if is_text(aoe_body) is no then
+            give back "request body must be text"
+        end
+        if safe_text_bytes(aoe_body, MAX_BODY_BYTES) is no then
+            give back "request body exceeds " + to_text(MAX_BODY_BYTES) + " bytes"
+        end
+        set aoe_headers to field_or(aoe_options, "headers", [])
+        if is_list(aoe_headers) is no then
+            give back "headers must be a list"
+        end
+        if length(aoe_headers) > MAX_HEADER_COUNT then
+            give back "too many headers (maximum " + to_text(MAX_HEADER_COUNT) + ")"
+        end
+        for each aoe_header in aoe_headers
+            if valid_header(aoe_header) is no then
+                give back "invalid header (expected safe 'Name: Value' pairs)"
+            end
+        end
+        give back ""
+    end
+
+    to attach_plan_body_bytes(apb_plan, apb_body_bytes)
+        set apb_bytes to nonnegative_int_or(apb_body_bytes, 0)
+        give back {
+            rate: finite_or(field_or(apb_plan, "rate", DEFAULT_RATE), DEFAULT_RATE),
+            duration_seconds: finite_or(field_or(apb_plan, "duration_seconds", DEFAULT_DURATION_SECONDS), DEFAULT_DURATION_SECONDS),
+            total: nonnegative_int_or(field_or(apb_plan, "total", 0), 0),
+            interval_ms: finite_or(field_or(apb_plan, "interval_ms", 0), 0),
+            timeout_ms: finite_or(field_or(apb_plan, "timeout_ms", DEFAULT_TIMEOUT_MS), DEFAULT_TIMEOUT_MS),
+            workers: nonnegative_int_or(field_or(apb_plan, "workers", DEFAULT_WORKERS), DEFAULT_WORKERS),
+            method: normalize_method(field_or(apb_plan, "method", "GET")),
+            url: text_or(field_or(apb_plan, "url", ""), ""),
+            body: text_or(field_or(apb_plan, "body", ""), ""),
+            headers: field_or(apb_plan, "headers", []),
+            body_bytes: apb_bytes
+        }
+    end
+
     to run_attack_with_driver(ra_options, ra_driver)
+        set ra_option_error to attack_options_error(ra_options)
+        if ra_option_error is not "" then
+            set ra_bad_plan to plan_attack({rate: DEFAULT_RATE, duration_seconds: DEFAULT_DURATION_SECONDS, total: 0, timeout_ms: DEFAULT_TIMEOUT_MS, workers: DEFAULT_WORKERS, method: "GET", url: "", body: "", headers: []})
+            give back {
+                ok: no,
+                message: ra_option_error,
+                plan: ra_bad_plan,
+                results: [],
+                report: build_report_with_timing([], ra_bad_plan, no, 0),
+                stopped: no,
+                duration_ms: 0
+            }
+        end
         set ra_plan to plan_attack(ra_options)
+        set ra_plan_body to text_or(field_or(ra_plan, "body", ""), "")
+        set ra_plan_body_bytes to length(bytes_from_text(ra_plan_body))
+        set ra_exec_plan to attach_plan_body_bytes(ra_plan, ra_plan_body_bytes)
         // Stream the schedule instead of materialising one slot per request.
         // Static URL/body are stored once in the plan, never per sample.
         set ra_total to nonnegative_int_or(field_or(ra_plan, "total", 0), 0)
@@ -1882,12 +2406,26 @@ module Vegeta
                 append("ra_results", ra_result)
                 break
             end
-            set ra_step to drive_once(ra_driver_state, ra_i, ra_plan)
+            set ra_driver_kind to ""
+            if is_record(ra_driver_state) then
+                set ra_driver_kind to field_or(ra_driver_state, "kind", "")
+            end
+            set ra_step to drive_once(ra_driver_state, ra_i, ra_exec_plan)
             set ra_driver_state to field_or(ra_step, "driver", ra_driver_state)
             set ra_raw_result to field_or(ra_step, "result", {})
-            // Normalize every injected-driver sample through make_result so
-            // hostile records cannot poison latencies/codes/error text/method.
-            set ra_result to make_result(field_or(ra_raw_result, "seq", ra_i), ra_ts, field_or(ra_raw_result, "latency_ms", 0), field_or(ra_raw_result, "code", 0), field_or(ra_raw_result, "error", ""), field_or(ra_raw_result, "bytes_out", 0), field_or(ra_raw_result, "bytes_in", 0), field_or(ra_raw_result, "method", "GET"), "", "")
+            // Built-in drivers already normalize through make_result inside
+            // drive_once. Only injected driver records need the second pass;
+            // skipping it for built-ins keeps high-rate overhead bounded.
+            if ra_driver_kind is "injected" then
+                set ra_result to make_result(field_or(ra_raw_result, "seq", ra_i), ra_ts, field_or(ra_raw_result, "latency_ms", 0), field_or(ra_raw_result, "code", 0), field_or(ra_raw_result, "error", ""), field_or(ra_raw_result, "bytes_out", 0), field_or(ra_raw_result, "bytes_in", 0), field_or(ra_raw_result, "method", "GET"), "", "")
+            else
+                if is_record(ra_raw_result) and record_has(ra_raw_result, "seq") then
+                    set ra_result to ra_raw_result
+                    set ra_result.timestamp_ms to nonnegative_int_or(ra_ts, 0)
+                else
+                    set ra_result to make_result(ra_i, ra_ts, 0, 0, "invalid driver result", 0, 0, field_or(ra_plan, "method", "GET"), "", "")
+                end
+            end
             append("ra_results", ra_result)
             set ra_now_clock to time.now()
             set ra_now_ms to (ra_now_clock.seconds * 1000) + (ra_now_clock.nanoseconds / 1000000)
@@ -2121,351 +2659,6 @@ module Vegeta
                 end
             end
             if hof_found is no then
-                give back no
-            end
-        end
-        give back yes
-    end
-
-    to is_local_echo_url(ilu_url)
-        // Deterministic simulated local echo endpoint (no network).
-        if ilu_url is "http://127.0.0.1:8080/echo" then
-            give back yes
-        end
-        if ilu_url is "http://localhost:8080/echo" then
-            give back yes
-        end
-        if ilu_url is "http://127.0.0.1/echo" then
-            give back yes
-        end
-        if ilu_url is "echo://local" then
-            give back yes
-        end
-        give back no
-    end
-
-    to has_disallowed_url_chars(hdu_value)
-        if is_text(hdu_value) is no then
-            give back yes
-        end
-        set hdu_i to 0
-        while hdu_i < length(hdu_value)
-            set hdu_code to char_codepoint(text.slice(hdu_value, hdu_i, 1))
-            if hdu_code is 92 or hdu_code is 34 or hdu_code is 60 or hdu_code is 62 or hdu_code is 94 or hdu_code is 96 or hdu_code is 123 or hdu_code is 125 or hdu_code is 124 then
-                give back yes
-            end
-            set hdu_i to hdu_i + 1
-        end
-        give back no
-    end
-
-    to is_url_hex_char(uhc_code)
-        if uhc_code >= 48 and uhc_code <= 57 then
-            give back yes
-        end
-        if uhc_code >= 65 and uhc_code <= 70 then
-            give back yes
-        end
-        if uhc_code >= 97 and uhc_code <= 102 then
-            give back yes
-        end
-        give back no
-    end
-
-    to is_url_unreserved(uur_code)
-        if uur_code >= 48 and uur_code <= 57 then
-            give back yes
-        end
-        if uur_code >= 65 and uur_code <= 90 then
-            give back yes
-        end
-        if uur_code >= 97 and uur_code <= 122 then
-            give back yes
-        end
-        if uur_code is 45 or uur_code is 46 or uur_code is 95 or uur_code is 126 then
-            give back yes
-        end
-        give back no
-    end
-
-    to valid_url_userinfo(vuu_value)
-        if is_text(vuu_value) is no or vuu_value is "" then
-            give back no
-        end
-        if length(vuu_value) > 1024 then
-            give back no
-        end
-        set vuu_i to 0
-        while vuu_i < length(vuu_value)
-            set vuu_code to char_codepoint(text.slice(vuu_value, vuu_i, 1))
-            if vuu_code is 37 then
-                if vuu_i + 2 >= length(vuu_value) then
-                    give back no
-                end
-                set vuu_hi to char_codepoint(text.slice(vuu_value, vuu_i + 1, 1))
-                set vuu_lo to char_codepoint(text.slice(vuu_value, vuu_i + 2, 1))
-                if is_url_hex_char(vuu_hi) is no or is_url_hex_char(vuu_lo) is no then
-                    give back no
-                end
-                set vuu_i to vuu_i + 3
-            else if is_url_unreserved(vuu_code) then
-                set vuu_i to vuu_i + 1
-            else if vuu_code is 33 or vuu_code is 36 or vuu_code is 38 or vuu_code is 39 or vuu_code is 40 or vuu_code is 41 or vuu_code is 42 or vuu_code is 43 or vuu_code is 44 or vuu_code is 59 or vuu_code is 61 or vuu_code is 58 then
-                set vuu_i to vuu_i + 1
-            else
-                give back no
-            end
-        end
-        give back yes
-    end
-
-    to valid_url_host(vuh_host)
-        if is_text(vuh_host) is no or vuh_host is "" or length(vuh_host) > 255 then
-            give back no
-        end
-        set vuh_i to 0
-        while vuh_i < length(vuh_host)
-            set vuh_code to char_codepoint(text.slice(vuh_host, vuh_i, 1))
-            set vuh_ok to is_url_unreserved(vuh_code)
-            if vuh_code is 45 or vuh_code is 46 then
-                set vuh_ok to yes
-            end
-            if vuh_ok is no then
-                give back no
-            end
-            set vuh_i to vuh_i + 1
-        end
-        give back yes
-    end
-
-    to valid_url_ipv4(vu4_value)
-        if is_text(vu4_value) is no or vu4_value is "" then
-            give back no
-        end
-        set vu4_parts to text.split(vu4_value, ".")
-        if length(vu4_parts) is not 4 then
-            give back no
-        end
-        for each vu4_part in vu4_parts
-            if length(vu4_part) is 0 or length(vu4_part) > 3 then
-                give back no
-            end
-            if regex.is_match(vu4_part, "^[0-9]+$") is no then
-                give back no
-            end
-            if length(vu4_part) > 1 and starts_with(vu4_part, "0") then
-                give back no
-            end
-            set vu4_num to integer_or(vu4_part, -1)
-            if vu4_num < 0 or vu4_num > 255 then
-                give back no
-            end
-        end
-        give back yes
-    end
-
-    to valid_url_ipv6_group(v6g_value)
-        if is_text(v6g_value) is no then
-            give back no
-        end
-        if length(v6g_value) < 1 or length(v6g_value) > 4 then
-            give back no
-        end
-        set v6g_i to 0
-        while v6g_i < length(v6g_value)
-            set v6g_code to char_codepoint(text.slice(v6g_value, v6g_i, 1))
-            if is_url_hex_char(v6g_code) is no then
-                give back no
-            end
-            set v6g_i to v6g_i + 1
-        end
-        give back yes
-    end
-
-    to ipv6_side_units(v6s_side, v6s_allow_ipv4)
-        if v6s_side is "" then
-            give back 0
-        end
-        set v6s_parts to text.split(v6s_side, ":")
-        set v6s_units to 0
-        set v6s_i to 0
-        while v6s_i < length(v6s_parts)
-            set v6s_part to v6s_parts[v6s_i]
-            if v6s_part is "" then
-                give back -1
-            end
-            if v6s_i is length(v6s_parts) - 1 and v6s_allow_ipv4 is yes and text.contains(v6s_part, ".") then
-                if valid_url_ipv4(v6s_part) is no then
-                    give back -1
-                end
-                set v6s_units to v6s_units + 2
-            else if valid_url_ipv6_group(v6s_part) then
-                set v6s_units to v6s_units + 1
-            else
-                give back -1
-            end
-            set v6s_i to v6s_i + 1
-        end
-        give back v6s_units
-    end
-
-    to valid_url_ipv6(v6_value)
-        if is_text(v6_value) is no or v6_value is "" or length(v6_value) > 45 then
-            give back no
-        end
-        if text.contains(v6_value, "%") or text.contains(v6_value, ":::") then
-            give back no
-        end
-        set v6_i to 0
-        while v6_i < length(v6_value)
-            set v6_code to char_codepoint(text.slice(v6_value, v6_i, 1))
-            set v6_ok to is_url_hex_char(v6_code)
-            if v6_code is 58 or v6_code is 46 then
-                set v6_ok to yes
-            end
-            if v6_ok is no then
-                give back no
-            end
-            set v6_i to v6_i + 1
-        end
-        if text.contains(v6_value, "::") then
-            set v6_parts to text.split(v6_value, "::")
-            if length(v6_parts) is not 2 then
-                give back no
-            end
-            if text.contains(v6_parts[0], ".") then
-                give back no
-            end
-            set v6_left to ipv6_side_units(v6_parts[0], no)
-            set v6_right to ipv6_side_units(v6_parts[1], yes)
-            if v6_left < 0 or v6_right < 0 then
-                give back no
-            end
-            if v6_left + v6_right > 7 then
-                give back no
-            end
-            give back yes
-        end
-        if starts_with(v6_value, ":") or ends_with(v6_value, ":") then
-            give back no
-        end
-        set v6_units to ipv6_side_units(v6_value, yes)
-        if v6_units is not 8 then
-            give back no
-        end
-        give back yes
-    end
-
-    to is_supported_url(isu_url)
-        if is_text(isu_url) is no then
-            give back no
-        end
-        if length(isu_url) is 0 or length(isu_url) > MAX_URL_LENGTH then
-            give back no
-        end
-        if safe_text_bytes(isu_url, MAX_URL_LENGTH) is no then
-            give back no
-        end
-        if has_unsafe_url_chars(isu_url) then
-            give back no
-        end
-        if has_disallowed_url_chars(isu_url) then
-            give back no
-        end
-        if is_local_echo_url(isu_url) then
-            give back yes
-        end
-        set isu_scheme to ""
-        set isu_rest to ""
-        if starts_with(isu_url, "http://") then
-            set isu_scheme to "http"
-            set isu_rest to text.slice(isu_url, 7, length(isu_url) - 7)
-        else if starts_with(isu_url, "https://") then
-            set isu_scheme to "https"
-            set isu_rest to text.slice(isu_url, 8, length(isu_url) - 8)
-        else
-            give back no
-        end
-        if isu_rest is "" or starts_with(isu_rest, "/") or starts_with(isu_rest, "?") or starts_with(isu_rest, "#") then
-            give back no
-        end
-        set isu_auth_end to length(isu_rest)
-        set isu_delims to ["/", "?", "#"]
-        for each isu_delim in isu_delims
-            set isu_pos to text.index_of(isu_rest, isu_delim)
-            if isu_pos is not nothing then
-                if isu_pos < isu_auth_end then
-                    set isu_auth_end to isu_pos
-                end
-            end
-        end
-        set isu_authority to text.slice(isu_rest, 0, isu_auth_end)
-        if isu_authority is "" or text.contains(isu_authority, "\\") then
-            give back no
-        end
-        set isu_hostport to isu_authority
-        set isu_at to text.last_index_of(isu_authority, "@")
-        if isu_at is not nothing then
-            set isu_userinfo to text.slice(isu_authority, 0, isu_at)
-            set isu_hostport to text.slice(isu_authority, isu_at + 1, length(isu_authority) - (isu_at + 1))
-            if valid_url_userinfo(isu_userinfo) is no then
-                give back no
-            end
-            if text.contains(isu_hostport, "@") then
-                give back no
-            end
-        end
-        if isu_hostport is "" then
-            give back no
-        end
-        set isu_host to isu_hostport
-        set isu_port to ""
-        set isu_has_port to no
-        if starts_with(isu_hostport, "[") then
-            set isu_close to text.index_of(isu_hostport, "]")
-            if isu_close is nothing then
-                give back no
-            end
-            if isu_close <= 1 then
-                give back no
-            end
-            set isu_ipv6 to text.slice(isu_hostport, 1, isu_close - 1)
-            if valid_url_ipv6(isu_ipv6) is no then
-                give back no
-            end
-            if isu_close + 1 < length(isu_hostport) then
-                if text.slice(isu_hostport, isu_close + 1, 1) is not ":" then
-                    give back no
-                end
-                set isu_has_port to yes
-                set isu_port to text.slice(isu_hostport, isu_close + 2, length(isu_hostport) - (isu_close + 2))
-            end
-        else
-            if text.contains(isu_hostport, "[") or text.contains(isu_hostport, "]") then
-                give back no
-            end
-            set isu_colon to text.index_of(isu_hostport, ":")
-            if isu_colon is not nothing then
-                set isu_has_port to yes
-                set isu_port to text.slice(isu_hostport, isu_colon + 1, length(isu_hostport) - (isu_colon + 1))
-                set isu_host to text.slice(isu_hostport, 0, isu_colon)
-                if text.contains(isu_host, ":") then
-                    give back no
-                end
-            end
-            if valid_url_host(isu_host) is no then
-                give back no
-            end
-        end
-        if isu_has_port then
-            if isu_port is "" then
-                give back no
-            end
-            if regex.is_match(isu_port, "^[0-9]{1,5}$") is no then
-                give back no
-            end
-            set isu_port_num to integer_or(isu_port, 0)
-            if isu_port_num < 1 or isu_port_num > 65535 then
                 give back no
             end
         end
@@ -3235,9 +3428,20 @@ module Vegeta
             set wb_had_previous to yes
             set wb_backup_candidate to unique_temp_path(wb_path + ".bak")
             set wb_backup_ok to no
+            set wb_backup_created to no
             if wb_backup_candidate is not "" and path_appears_symlink(wb_backup_candidate) is no then
+                if seam_flag(wb_seams, "force_backup_collision_once") and wb_collision_path is "" then
+                    try
+                        if files.create_exclusive(wb_backup_candidate, "backup-collision") is yes then
+                            set wb_collision_path to wb_backup_candidate
+                        end
+                    catch error of Error wb_backup_collision_problem
+                        set wb_collision_path to ""
+                    end
+                end
                 try
                     if files.create_exclusive(wb_backup_candidate, wb_previous_text) is yes then
+                        set wb_backup_created to yes
                         set wb_backup_read to read_pinned_regular_text(wb_backup_candidate, MAX_REPLAY_BYTES)
                         if wb_backup_read.ok is yes and wb_backup_read.text is wb_previous_text then
                             set wb_backup_path to wb_backup_candidate
@@ -3250,8 +3454,10 @@ module Vegeta
             end
             if wb_backup_ok is no then
                 remove_quiet(wb_temp)
-                remove_quiet(wb_backup_candidate)
-                give back {ok: no, message: "cannot stage backup of existing results"}
+                if wb_backup_created is yes then
+                    remove_quiet(wb_backup_candidate)
+                end
+                give back {ok: no, message: "cannot stage backup of existing results", collision_path: wb_collision_path}
             end
         end
         if seam_flag(wb_seams, "fail_rename") then
@@ -3780,6 +3986,10 @@ module Vegeta
 
         set ma_driver to driver_echo(1, "ok")
         set ma_run to run_attack_with_driver(ma_options, ma_driver)
+        if ma_run.ok is no then
+            print("error: " + safe_message_text(field_or(ma_run, "message", "attack failed")) + "\n")
+            give back {exit_code: EXIT_ATTACK, ok: no, stopped: ma_run.stopped, report: ma_run.report, message: field_or(ma_run, "message", "attack failed")}
+        end
         set ma_output2 to render_report(ma_run.report, ma_options.report)
 
         if ma_options.results_file is not "" then

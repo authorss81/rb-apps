@@ -43,8 +43,10 @@ scripted drivers exercise the full attack/report pipeline.
   API, so a concurrent growth after the last size check can allocate before the
   post-read rejection; that residual is documented as `[BLOCKED_BY_CORE]`.
 - URL parsing strictly validates authority, optional userinfo, bracketed IPv6
-  literals, host syntax, and non-empty 1..65535 ports, and rejects disallowed
-  URL punctuation/backslashes consistently across authority/path/query/fragment.
+  literals, hostname labels (no leading/trailing dot or hyphen, 63-char labels,
+  no ambiguous numeric/hex IPv4 hosts), percent-escape syntax across the URL,
+  and non-empty 1..65535 ports, and rejects disallowed URL
+  punctuation/backslashes consistently across authority/path/query/fragment.
   Result paths reject `..` segments and are lexically normalized for special
   tree checks (`/dev`, `/proc`, `/sys`) without dereferencing symlinks.
   URL/header/method inputs reject all C0/C1/DEL/ESC/control/Unicode-format
@@ -56,7 +58,9 @@ scripted drivers exercise the full attack/report pipeline.
   creation (`files.create_exclusive`), reject symlink components/targets and
   non-regular destinations, verify staged bytes before and after atomic rename,
   retain an exclusive backup if restore fails and report its `backup_path`, and
-  clean up temporary files on failure. Write failures propagate as exit code `1`.
+  only unlink temporary or backup files that this write exclusively created.
+  Empty/whitespace `--results`/`--replay` paths are rejected up front. Write
+  failures and runner failures propagate as exit code `1`.
 - Injected driver results are normalized through `make_result` before storage,
   clamping latencies/codes/counters, restricting methods to valid values, and
   sanitizing error text so hostile driver records cannot poison reports or
@@ -67,9 +71,12 @@ scripted drivers exercise the full attack/report pipeline.
   counting, latency sorting is `O(n log n)`, and helper loops, integer parsers,
   totals, and byte counters are bounded/saturating.
 - The scheduler paces slots against the wall clock in bounded sleep chunks (so
-  intervals above one second are honored), detects non-advancing clocks after a
-  bounded stall count and fails closed instead of spinning, and reports real
-  measured elapsed duration and actual rate while keeping planned timestamps
-  independent of driver latency. Worker counts are validated and bounded; true
-  parallel in-process workers require a core concurrency API and are
-  `[BLOCKED_BY_CORE]`.
+  intervals above one second are honored and high-rate low-interval runs stay
+  close to target RPS), detects non-advancing clocks after a bounded stall count
+  and fails closed instead of spinning, precomputes request body byte
+  accounting once per plan instead of per sample, and reports real measured
+  elapsed duration and actual rate while keeping planned timestamps independent
+  of driver latency. Runner inputs (URL, body byte cap, header list/safety) are
+  validated directly, not only in `main`. Worker counts are validated and
+  bounded; true parallel in-process workers require a core concurrency API and
+  are `[BLOCKED_BY_CORE]`.
