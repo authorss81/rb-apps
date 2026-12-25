@@ -377,7 +377,10 @@ module MarkdownInline
         if fl_start < 0 then
             give back {at: nothing, scanned: 0, exhausted: no}
         end
-        if is_number(fl_limit) is no or fl_limit is not fl_limit or fl_limit <= 0 then
+        if is_number(fl_limit) is no then
+            give back {at: nothing, scanned: 0, exhausted: yes}
+        end
+        if fl_limit is not fl_limit or fl_limit <= 0 then
             give back {at: nothing, scanned: 0, exhausted: yes}
         end
         set fl_depth to 1

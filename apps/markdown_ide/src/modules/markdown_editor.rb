@@ -79,11 +79,18 @@ module MarkdownEditor
     end
 
     to disk_baseline_db(fdb_path)
+        import MarkdownStore
         if is_text(fdb_path) is no then
             give back {kind: "none", hash: ""}
         end
         if trim(fdb_path) is "" then
             give back {kind: "none", hash: ""}
+        end
+        if MarkdownStore.path_text_invalid(fdb_path) is yes then
+            give back {kind: "unreadable", hash: ""}
+        end
+        if MarkdownStore.path_is_special(fdb_path) is yes then
+            give back {kind: "unreadable", hash: ""}
         end
         set fdb_exists to no
         try
@@ -94,25 +101,35 @@ module MarkdownEditor
         if fdb_exists is no then
             give back {kind: "missing", hash: ""}
         end
-        set fdb_meta to nothing
-        try
-            set fdb_meta to path.lstat(fdb_path)
-        catch error
+        set fdb_meta to MarkdownStore.lstat_safe(fdb_path)
+        if is_record(fdb_meta) is no then
             give back {kind: "unreadable", hash: ""}
         end
-        if is_record(fdb_meta) is yes then
-            if fdb_meta.is_symlink is yes then
+        if fdb_meta.is_symlink is yes then
+            give back {kind: "unreadable", hash: ""}
+        end
+        if is_text(fdb_meta.kind) is yes and fdb_meta.kind is not "file" then
+            give back {kind: "unreadable", hash: ""}
+        end
+        if is_number(fdb_meta.size) is yes then
+            if MarkdownStore.whole_number_or_nothing(fdb_meta.size) is nothing then
                 give back {kind: "unreadable", hash: ""}
             end
-            if is_text(fdb_meta.kind) is yes and fdb_meta.kind is not "file" then
-                give back {kind: "unreadable", hash: ""}
-            end
-            if is_number(fdb_meta.size) is yes and fdb_meta.size > MAX_EDITOR_BYTES then
+            if fdb_meta.size < 0 or fdb_meta.size > MAX_EDITOR_BYTES then
                 give back {kind: "unreadable", hash: ""}
             end
         end
+        // Read through the anchored bounded loader so a racing file grow or
+        // symlink swap cannot force an unbounded allocation after lstat.
+        set fdb_loaded to MarkdownStore.read_bounded(fdb_path, MAX_EDITOR_BYTES)
+        if fdb_loaded.ok is no then
+            if fdb_loaded.code is "missing" then
+                give back {kind: "missing", hash: ""}
+            end
+            give back {kind: "unreadable", hash: ""}
+        end
+        set fdb_text to fdb_loaded.text
         try
-            set fdb_text to files.read(fdb_path)
             set fdb_encoded to bytes.from_text(fdb_text)
             if bytes.text(fdb_encoded) is not fdb_text then
                 give back {kind: "unreadable", hash: ""}
@@ -129,12 +146,39 @@ module MarkdownEditor
         end
     end
 
+    to editor_error_state(es_state, es_message, es_code)
+        import MarkdownParser
+        import MarkdownHtml
+        set es_state.ok to no
+        set es_state.error_code to es_code
+        set es_state.message to es_message
+        give back es_state
+    end
+
+    to editor_notice_state(es_state, es_message, es_code)
+        import MarkdownParser
+        import MarkdownHtml
+        set es_state.ok to yes
+        set es_state.error_code to es_code
+        set es_state.message to es_message
+        give back es_state
+    end
+
+    to editor_success_state(es_state, es_message)
+        import MarkdownParser
+        import MarkdownHtml
+        set es_state.ok to yes
+        set es_state.error_code to ""
+        set es_state.message to es_message
+        give back es_state
+    end
+
     to new_editor(f2_value, f2_path)
         import MarkdownParser
         import MarkdownHtml
         set f2_lines to MarkdownEditor.lines_from_text(f2_value)
         set f2_baseline to MarkdownEditor.disk_baseline_db(f2_path)
-        give back {lines: f2_lines, cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: "", baseline_kind: f2_baseline.kind, baseline_hash: f2_baseline.hash, ends_with_newline: MarkdownEditor.text_ends_with_newline(f2_value)}
+        give back {lines: f2_lines, cursor_line: 0, cursor_col: 0, path: f2_path, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: f2_baseline.kind, baseline_hash: f2_baseline.hash, ends_with_newline: MarkdownEditor.text_ends_with_newline(f2_value)}
     end
 
     to safe_text(st_value)
@@ -552,7 +596,7 @@ module MarkdownEditor
             set f21_i to f21_i + 1
         end
         if MarkdownEditor.candidate_bytes(f21_output, f21_state.ends_with_newline) > MAX_EDITOR_BYTES then
-            set f21_state.message to "Document is too large"
+            set f21_state to MarkdownEditor.editor_error_state(f21_state, "Document is too large", "too_large")
             give back f21_state
         end
         set f21_state.lines to f21_output
@@ -564,7 +608,7 @@ module MarkdownEditor
             set f21_state.cursor_col to length(f21_last_part)
         end
         set f21_state.dirty to yes
-        set f21_state.message to "Inserted text"
+        set f21_state to MarkdownEditor.editor_success_state(f21_state, "Inserted text")
         give back f21_state
     end
 
@@ -585,7 +629,7 @@ module MarkdownEditor
             set f23_state.lines to MarkdownEditor.replace_line(f23_state.lines, f23_state.cursor_line, f23_before + f23_after)
             set f23_state.cursor_col to f23_state.cursor_col - 1
             set f23_state.dirty to yes
-            set f23_state.message to "Deleted character"
+            set f23_state to MarkdownEditor.editor_success_state(f23_state, "Deleted character")
         else if f23_state.cursor_line > 0 then
             set f23_previous_line to f23_state.lines[f23_state.cursor_line - 1]
             set f23_current to f23_state.lines[f23_state.cursor_line]
@@ -606,7 +650,7 @@ module MarkdownEditor
             set f23_state.cursor_line to f23_state.cursor_line - 1
             set f23_state.cursor_col to length(f23_previous_line)
             set f23_state.dirty to yes
-            set f23_state.message to "Joined lines"
+            set f23_state to MarkdownEditor.editor_success_state(f23_state, "Joined lines")
         end
         give back f23_state
     end
@@ -621,7 +665,7 @@ module MarkdownEditor
             set f24_after to MarkdownEditor.safe_slice(f24_current, f24_state.cursor_col + 1, length(f24_current) - f24_state.cursor_col - 1)
             set f24_state.lines to MarkdownEditor.replace_line(f24_state.lines, f24_state.cursor_line, f24_before + f24_after)
             set f24_state.dirty to yes
-            set f24_state.message to "Deleted character"
+            set f24_state to MarkdownEditor.editor_success_state(f24_state, "Deleted character")
         else if f24_state.cursor_line < length(f24_state.lines) - 1 then
             set f24_merged to f24_current + f24_state.lines[f24_state.cursor_line + 1]
             set f24_output to []
@@ -638,7 +682,7 @@ module MarkdownEditor
             end
             set f24_state.lines to f24_output
             set f24_state.dirty to yes
-            set f24_state.message to "Joined lines"
+            set f24_state to MarkdownEditor.editor_success_state(f24_state, "Joined lines")
         end
         give back f24_state
     end
@@ -660,7 +704,7 @@ module MarkdownEditor
             set f25_state to MarkdownEditor.clamp_column(f25_state)
         end
         set f25_state.dirty to yes
-        set f25_state.message to "Deleted line"
+        set f25_state to MarkdownEditor.editor_success_state(f25_state, "Deleted line")
         give back f25_state
     end
 
@@ -670,7 +714,7 @@ module MarkdownEditor
         set du_state to MarkdownEditor.clamp_column(du_state)
         set du_value to du_state.lines[du_state.cursor_line]
         set du_state to MarkdownEditor.open_line_below(du_state, du_value)
-        set du_state.message to "Duplicated line"
+        set du_state to MarkdownEditor.editor_success_state(du_state, "Duplicated line")
         give back du_state
     end
 
@@ -686,7 +730,7 @@ module MarkdownEditor
             set mu_state.lines to MarkdownEditor.replace_line(mu_state.lines, mu_index, mu_previous)
             set mu_state.cursor_line to mu_index - 1
             set mu_state.dirty to yes
-            set mu_state.message to "Moved line up"
+            set mu_state to MarkdownEditor.editor_success_state(mu_state, "Moved line up")
         end
         give back mu_state
     end
@@ -703,7 +747,7 @@ module MarkdownEditor
             set md_state.lines to MarkdownEditor.replace_line(md_state.lines, md_index, md_next)
             set md_state.cursor_line to md_index + 1
             set md_state.dirty to yes
-            set md_state.message to "Moved line down"
+            set md_state to MarkdownEditor.editor_success_state(md_state, "Moved line down")
         end
         give back md_state
     end
@@ -716,14 +760,14 @@ module MarkdownEditor
         end
         set il_state to MarkdownEditor.clamp_column(il_state)
         if MarkdownEditor.editor_bytes(il_state) + length(bytes.from_text(il_prefix)) > MAX_EDITOR_BYTES then
-            set il_state.message to "Document is too large"
+            set il_state to MarkdownEditor.editor_error_state(il_state, "Document is too large", "too_large")
             give back il_state
         end
         set il_current to il_state.lines[il_state.cursor_line]
         set il_state.lines to MarkdownEditor.replace_line(il_state.lines, il_state.cursor_line, il_prefix + il_current)
         set il_state.cursor_col to il_state.cursor_col + length(il_prefix)
         set il_state.dirty to yes
-        set il_state.message to "Indented line"
+        set il_state to MarkdownEditor.editor_success_state(il_state, "Indented line")
         give back il_state
     end
 
@@ -759,7 +803,7 @@ module MarkdownEditor
                 set dl_state.cursor_col to 0
             end
             set dl_state.dirty to yes
-            set dl_state.message to "Dedented line"
+            set dl_state to MarkdownEditor.editor_success_state(dl_state, "Dedented line")
         end
         give back dl_state
     end
@@ -799,7 +843,7 @@ module MarkdownEditor
             set tw_state.lines to tw_output
             set tw_state to MarkdownEditor.clamp_column(tw_state)
             set tw_state.dirty to yes
-            set tw_state.message to "Trimmed trailing whitespace"
+            set tw_state to MarkdownEditor.editor_success_state(tw_state, "Trimmed trailing whitespace")
         end
         give back tw_state
     end
@@ -849,18 +893,18 @@ module MarkdownEditor
             set ra_state.lines to MarkdownEditor.lines_from_text(MarkdownEditor.text_of(ra_state))
         end
         if is_text(ra_needle) is no or ra_needle is "" then
-            set ra_state.message to "Nothing to replace"
+            set ra_state to MarkdownEditor.editor_notice_state(ra_state, "Nothing to replace", "nothing_to_replace")
             give back ra_state
         end
         if is_text(ra_replacement) is no then
-            set ra_state.message to "Replacement must be text"
+            set ra_state to MarkdownEditor.editor_error_state(ra_state, "Replacement must be text", "invalid_replacement")
             give back ra_state
         end
         set ra_source to MarkdownEditor.text_of(ra_state)
         set ra_parts to text.split(ra_source, ra_needle)
         set ra_count to length(ra_parts) - 1
         if ra_count <= 0 then
-            set ra_state.message to "No matches found"
+            set ra_state to MarkdownEditor.editor_notice_state(ra_state, "No matches found", "no_matches")
             give back ra_state
         end
         set ra_source_bytes to length(bytes.from_text(ra_source))
@@ -868,12 +912,14 @@ module MarkdownEditor
         set ra_replacement_bytes to length(bytes.from_text(ra_replacement))
         set ra_output_bytes to ra_source_bytes - ra_count * ra_needle_bytes + ra_count * ra_replacement_bytes
         if ra_output_bytes > MAX_EDITOR_BYTES then
-            set ra_state.message to "Replacement result is too large"
+            set ra_state to MarkdownEditor.editor_error_state(ra_state, "Replacement result is too large", "too_large")
             give back ra_state
         end
         set ra_output to join(ra_parts, ra_replacement)
+        set ra_ends_with_newline to MarkdownEditor.text_ends_with_newline(ra_output)
         set ra_state to MarkdownEditor.replace_text(ra_state, ra_output)
-        set ra_state.message to "Replaced " + to_text(ra_count) + " occurrence(s)"
+        set ra_state.ends_with_newline to ra_ends_with_newline
+        set ra_state to MarkdownEditor.editor_success_state(ra_state, "Replaced " + to_text(ra_count) + " occurrence(s)")
         give back ra_state
     end
 
@@ -970,14 +1016,14 @@ module MarkdownEditor
             set f26_i to f26_i + 1
         end
         if MarkdownEditor.candidate_bytes(f26_output, f26_state.ends_with_newline) > MAX_EDITOR_BYTES then
-            set f26_state.message to "Document is too large"
+            set f26_state to MarkdownEditor.editor_error_state(f26_state, "Document is too large", "too_large")
             give back f26_state
         end
         set f26_state.lines to f26_output
         set f26_state.cursor_line to f26_state.cursor_line + 1
         set f26_state.cursor_col to length(f26_value)
         set f26_state.dirty to yes
-        set f26_state.message to "Opened line below"
+        set f26_state to MarkdownEditor.editor_success_state(f26_state, "Opened line below")
         give back f26_state
     end
 
@@ -999,13 +1045,13 @@ module MarkdownEditor
             set f27_i to f27_i + 1
         end
         if MarkdownEditor.candidate_bytes(f27_output, f27_state.ends_with_newline) > MAX_EDITOR_BYTES then
-            set f27_state.message to "Document is too large"
+            set f27_state to MarkdownEditor.editor_error_state(f27_state, "Document is too large", "too_large")
             give back f27_state
         end
         set f27_state.lines to f27_output
         set f27_state.cursor_col to length(f27_value)
         set f27_state.dirty to yes
-        set f27_state.message to "Opened line above"
+        set f27_state to MarkdownEditor.editor_success_state(f27_state, "Opened line above")
         give back f27_state
     end
 
@@ -1016,7 +1062,7 @@ module MarkdownEditor
         set f28_clean to MarkdownEditor.single_line(f28_value)
         set f28_candidate to MarkdownEditor.replace_line(f28_state.lines, f28_state.cursor_line, f28_clean)
         if MarkdownEditor.candidate_bytes(f28_candidate, f28_state.ends_with_newline) > MAX_EDITOR_BYTES then
-            set f28_state.message to "Document is too large"
+            set f28_state to MarkdownEditor.editor_error_state(f28_state, "Document is too large", "too_large")
             give back f28_state
         end
         set f28_state.lines to f28_candidate
@@ -1024,7 +1070,7 @@ module MarkdownEditor
             set f28_state.cursor_col to length(f28_clean)
         end
         set f28_state.dirty to yes
-        set f28_state.message to "Replaced line"
+        set f28_state to MarkdownEditor.editor_success_state(f28_state, "Replaced line")
         give back f28_state
     end
 
@@ -1040,7 +1086,7 @@ module MarkdownEditor
         end
         set f29_lines to MarkdownEditor.lines_from_text(f29_value)
         if MarkdownEditor.candidate_bytes(f29_lines, no) > MAX_EDITOR_BYTES then
-            set f29_state.message to "Document is too large"
+            set f29_state to MarkdownEditor.editor_error_state(f29_state, "Document is too large", "too_large")
             give back f29_state
         end
         set f29_state.lines to f29_lines
@@ -1048,7 +1094,7 @@ module MarkdownEditor
         set f29_state.cursor_col to 0
         set f29_state.ends_with_newline to no
         set f29_state.dirty to yes
-        set f29_state.message to "Replaced document"
+        set f29_state to MarkdownEditor.editor_success_state(f29_state, "Replaced document")
         give back f29_state
     end
 
@@ -1122,6 +1168,8 @@ module MarkdownEditor
         set f31_state.path to f31_target
         set f31_state.dirty to no
         set f31_state.message to "Saved " + f31_target
+        set f31_state.ok to yes
+        set f31_state.error_code to ""
         set f31_state.baseline_kind to "file"
         set f31_state.baseline_hash to MarkdownStore.document_hash(f31_content)
         give back {ok: yes, state: f31_state, message: "Saved " + f31_target}

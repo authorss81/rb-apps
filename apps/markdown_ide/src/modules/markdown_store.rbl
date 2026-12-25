@@ -24,6 +24,8 @@ module MarkdownStore
     constant TERMINAL_TEXT_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
     constant PATH_CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
 
+    set ft_counter to 0
+
     // safe_char/safe_slice use Redblue text character indices (Unicode scalar
     // positions), while text_size/max byte limits use bytes.from_text counts.
     to path_text_invalid(pv_value)
@@ -51,12 +53,40 @@ module MarkdownStore
     end
 
     to fresh_token(ft_value)
+        import MarkdownStore
         set ft_prefix to to_text(ft_value) + "-"
         try
             give back ft_prefix + uuid.generate()
         catch error
-            set ft_now to time.now()
-            give back ft_prefix + to_text(ft_now.seconds) + "-" + to_text(ft_now.nanoseconds)
+            set ft_counter to ft_counter + 1
+            set ft_seconds to 0
+            set ft_nanoseconds to 0
+            try
+                set ft_now to time.now()
+                set ft_seconds to ft_now.seconds
+                set ft_nanoseconds to ft_now.nanoseconds
+            catch error
+                set ft_seconds to 0
+                set ft_nanoseconds to 0
+            end
+            set ft_pid to to_text(MarkdownStore.current_pid())
+            set ft_material to ft_prefix + ft_pid + "-" + to_text(ft_seconds) + "-" + to_text(ft_nanoseconds) + "-" + to_text(ft_counter)
+            set ft_entropy to ""
+            try
+                set ft_entropy to to_text(random())
+            catch error
+                set ft_entropy to ""
+            end
+            set ft_hash to ""
+            try
+                set ft_hash to hash.sha256(bytes.from_text(ft_material + "-" + ft_entropy))
+            catch error
+                set ft_hash to ""
+            end
+            if ft_hash is "" then
+                give back ft_material + "-" + ft_entropy
+            end
+            give back ft_material + "-" + ft_entropy + "-" + ft_hash
         end
     end
 
@@ -82,12 +112,6 @@ module MarkdownStore
 
     to text_is_utf8(tu_value)
         if is_text(tu_value) is no then
-            give back no
-        end
-        // A decoder that substitutes U+FFFD for malformed byte sequences would
-        // otherwise round-trip invalid input as text. Reject replacement
-        // characters so corrupt files fail closed instead of being saved back.
-        if text.index_of(tu_value, "\ufffd") is not nothing then
             give back no
         end
         try
@@ -284,6 +308,12 @@ module MarkdownStore
         if is_number(mrf_meta.size) is no then
             give back no
         end
+        if MarkdownStore.whole_number_or_nothing(mrf_meta.size) is nothing then
+            give back no
+        end
+        if mrf_meta.size < 0 then
+            give back no
+        end
         give back yes
     end
 
@@ -354,8 +384,11 @@ module MarkdownStore
         if type_of(lh_list) is not "list" then
             give back no
         end
+        if is_text(lh_value) is no then
+            give back no
+        end
         for each lh_item in lh_list
-            if to_text(lh_item) is lh_value then
+            if MarkdownStore.safe_text(lh_item) is lh_value then
                 give back yes
             end
         end
@@ -371,8 +404,8 @@ module MarkdownStore
             set lf_text to MarkdownStore.safe_text(lf_entry)
             if lf_text is not "" then
                 try
-                    set lf_link to path.readlink("/proc/self/fd/" + lf_text)
-                    if is_text(to_text(lf_link)) is yes then
+                    set lf_link to MarkdownStore.safe_text(path.readlink("/proc/self/fd/" + lf_text))
+                    if lf_link is not "" then
                         set lf_output to push(lf_output, lf_text)
                     end
                 catch error of Error lf_problem
@@ -512,7 +545,10 @@ module MarkdownStore
         if is_record(rhb_handle) is no then
             give back {ok: no, text: "", code: "io", error_problem: nothing}
         end
-        if is_number(rhb_limit) is no or rhb_limit is not rhb_limit or rhb_limit < 0 then
+        if MarkdownStore.finite_number_or_nothing(rhb_limit) is nothing then
+            give back {ok: no, text: "", code: "invalid_limit", error_problem: nothing}
+        end
+        if rhb_limit < 0 then
             give back {ok: no, text: "", code: "invalid_limit", error_problem: nothing}
         end
         set rhb_lines to []
@@ -568,19 +604,55 @@ module MarkdownStore
         end
         set rhb_lower to rhb_content_bytes + rhb_count - 1
         set rhb_extra to rhb_expected - rhb_lower
+        set rhb_page_text to ""
         if rhb_extra is 0 then
-            give back {ok: yes, text: join(rhb_lines, "\n"), code: "", error_problem: nothing}
+            set rhb_page_text to join(rhb_lines, "\n")
+        else if rhb_extra is 1 and rhb_count is not 2 then
+            set rhb_page_text to join(rhb_lines, "\n") + "\n"
+        else if rhb_extra is rhb_count + 1 then
+            set rhb_page_text to join(rhb_lines, "\r\n") + "\r\n"
+        else if rhb_count >= 3 and rhb_extra is rhb_count - 1 then
+            set rhb_page_text to join(rhb_lines, "\r\n")
+        else
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, lines: rhb_lines, expected: rhb_expected}
         end
-        if rhb_extra is 1 and rhb_count is not 2 then
-            give back {ok: yes, text: join(rhb_lines, "\n") + "\n", code: "", error_problem: nothing}
+        if length(bytes.from_text(rhb_page_text)) > rhb_limit then
+            give back {ok: no, text: "", code: "too_large", error_problem: nothing}
         end
-        if rhb_extra is rhb_count + 1 then
-            give back {ok: yes, text: join(rhb_lines, "\r\n") + "\r\n", code: "", error_problem: nothing}
+        give back {ok: yes, text: rhb_page_text, code: "", error_problem: nothing}
+    end
+
+    to reconstruct_ambiguous_line_endings(ral_lines, ral_expected)
+        if type_of(ral_lines) is not "list" then
+            give back {ok: no, text: ""}
         end
-        if rhb_count >= 3 and rhb_extra is rhb_count - 1 then
-            give back {ok: yes, text: join(rhb_lines, "\r\n"), code: "", error_problem: nothing}
+        if length(ral_lines) is not 2 then
+            give back {ok: no, text: ""}
         end
-        give back {ok: no, text: "", code: "line_endings", error_problem: nothing}
+        if MarkdownStore.finite_number_or_nothing(ral_expected) is nothing then
+            give back {ok: no, text: ""}
+        end
+        set ral_content_bytes to 0
+        for each ral_line in ral_lines
+            if is_text(ral_line) is no then
+                give back {ok: no, text: ""}
+            end
+            set ral_content_bytes to ral_content_bytes + length(bytes.from_text(ral_line))
+        end
+        set ral_extra to floor(ral_expected) - ral_content_bytes - 1
+        // A two-line document with one extra byte can be either LF with a final
+        // newline or CRLF without one. Preserve the common LF form and stay
+        // bounded by reconstructing from the already-read lines, never by
+        // falling back to an unbounded raw read.
+        if ral_extra is 1 then
+            give back {ok: yes, text: join(ral_lines, "\n") + "\n"}
+        end
+        // Two extra bytes can be mixed endings; choose CRLF between lines with
+        // an LF final newline without consulting the filesystem again.
+        if ral_extra is 2 then
+            give back {ok: yes, text: join(ral_lines, "\r\n") + "\n"}
+        end
+        give back {ok: no, text: ""}
     end
 
     to read_status_limit(m2_file_path, m2_limit)
@@ -719,25 +791,9 @@ module MarkdownStore
         end
         set m2_read_result to MarkdownStore.read_handle_bounded(m2_stream, m2_limit, m2_expected_size)
         if m2_read_result.ok is no and m2_read_result.code is "line_endings" then
-            if m2_anchored is no or m2_fd_path is "" then
-                MarkdownStore.close_handles_quiet(m2_handle, m2_stream)
-                give back {ok: no, text: "", error: "cannot read file", code: "io"}
-            end
-            set m2_fallback_meta to MarkdownStore.lstat_safe(m2_file_path)
-            if MarkdownStore.metadata_regular_file(m2_fallback_meta) is no then
-                MarkdownStore.close_handles_quiet(m2_handle, m2_stream)
-                give back {ok: no, text: "", error: "path changed while reading", code: "not_regular"}
-            end
-            if m2_fallback_meta.size > m2_limit then
-                MarkdownStore.close_handles_quiet(m2_handle, m2_stream)
-                give back {ok: no, text: "", error: "file is too large (limit " + to_text(m2_limit) + " bytes)", code: "too_large"}
-            end
-            set m2_read_result to {ok: no, text: "", code: "read", error_problem: nothing}
-            try
-                set m2_raw_text to files.read(m2_fd_path)
-                set m2_read_result to {ok: yes, text: m2_raw_text, code: "", error_problem: nothing}
-            catch error of Error m2_raw_problem
-                set m2_read_result to {ok: no, text: "", code: "read", error_problem: m2_raw_problem}
+            set m2_reconstructed to MarkdownStore.reconstruct_ambiguous_line_endings(m2_read_result.lines, m2_read_result.expected)
+            if m2_reconstructed.ok is yes then
+                set m2_read_result to {ok: yes, text: m2_reconstructed.text, code: "", error_problem: nothing}
             end
         end
         set m2_still_same to no
@@ -754,6 +810,9 @@ module MarkdownStore
         if m2_read_result.ok is no then
             if m2_read_result.code is "too_large" then
                 give back {ok: no, text: "", error: "file is too large (limit " + to_text(m2_limit) + " bytes)", code: "too_large"}
+            end
+            if m2_read_result.code is "line_endings" then
+                give back {ok: no, text: "", error: "cannot read file: line endings are ambiguous", code: "line_endings"}
             end
             if m2_read_result.code is "read" then
                 set m2_read_error to m2_read_result.error_problem
@@ -1135,20 +1194,32 @@ module MarkdownStore
     end
 
     to anchor_child_path(acp_anchor, acp_leaf)
-        if is_record(acp_anchor) is no or acp_anchor.ok is not yes then
+        if is_record(acp_anchor) is no then
             give back ""
         end
-        if is_text(acp_leaf) is no or acp_leaf is "" or acp_leaf is "." or acp_leaf is ".." then
+        if acp_anchor.ok is not yes then
             give back ""
         end
-        if text.index_of(acp_leaf, "/") is not nothing or text.index_of(acp_leaf, "\\") is not nothing then
+        if is_text(acp_leaf) is no then
+            give back ""
+        end
+        if acp_leaf is "" or acp_leaf is "." or acp_leaf is ".." then
+            give back ""
+        end
+        if text.index_of(acp_leaf, "/") is not nothing then
+            give back ""
+        end
+        if text.index_of(acp_leaf, "\\") is not nothing then
             give back ""
         end
         if MarkdownStore.text_has_nul(acp_leaf) is yes then
             give back ""
         end
         set acp_base to acp_anchor.fd_path
-        if is_text(acp_base) is no or acp_base is "" then
+        if is_text(acp_base) is no then
+            give back ""
+        end
+        if acp_base is "" then
             give back ""
         end
         if ends_with(acp_base, "/") then
@@ -2669,8 +2740,22 @@ module MarkdownStore
     end
 
     to session_hmac_xor_byte(shx_left, shx_right)
-        set shx_a to floor(shx_left) % 256
-        set shx_b to floor(shx_right) % 256
+        set shx_left_number to MarkdownStore.finite_number_or_nothing(shx_left)
+        if shx_left_number is nothing then
+            set shx_left_number to 0
+        end
+        set shx_right_number to MarkdownStore.finite_number_or_nothing(shx_right)
+        if shx_right_number is nothing then
+            set shx_right_number to 0
+        end
+        set shx_a to floor(shx_left_number) % 256
+        if shx_a < 0 then
+            set shx_a to shx_a + 256
+        end
+        set shx_b to floor(shx_right_number) % 256
+        if shx_b < 0 then
+            set shx_b to shx_b + 256
+        end
         set shx_result to 0
         set shx_place to 1
         while shx_a > 0 or shx_b > 0

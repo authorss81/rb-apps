@@ -301,7 +301,7 @@ test "slice2 cli: stats, search, replace, restore, lock status and clean"
     expect contains(searched.output, "# Demo") to be yes
     set replaced to MarkdownIde.run(["--replace", path, "Demo", "Release"])
     expect replaced.ok to be yes
-    expect MarkdownStore.load_document(path).text to be "# Release"
+    expect MarkdownStore.load_document(path).text to be "# Release\n"
     expect MarkdownStore.load_document(backup).text to be "# Demo\n"
     set restored to MarkdownIde.run(["--restore", path])
     expect restored.ok to be yes

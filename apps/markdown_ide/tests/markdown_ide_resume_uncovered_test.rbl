@@ -1,0 +1,380 @@
+test "resume uncovered: editor, html and ide result helper edges"
+    import MarkdownEditor
+    import MarkdownHtml
+    import MarkdownInline
+    import MarkdownIde
+
+    expect MarkdownEditor.candidate_bytes(nothing, no) to be 0
+    expect MarkdownEditor.candidate_bytes("not-a-list", yes) to be 0
+    expect MarkdownEditor.candidate_bytes([], no) to be 0
+    expect MarkdownEditor.candidate_bytes([], yes) to be 1
+    expect MarkdownEditor.candidate_bytes([""], no) to be 0
+    expect MarkdownEditor.candidate_bytes([""], yes) to be 1
+    expect MarkdownEditor.candidate_bytes(["a", "b"], no) to be 3
+    expect MarkdownEditor.candidate_bytes(["a", "b"], yes) to be 4
+    expect MarkdownEditor.candidate_bytes(["é", "日"], no) to be 6
+    expect MarkdownEditor.candidate_bytes(["é", "日"], yes) to be 7
+    expect MarkdownEditor.candidate_bytes([42, nothing], no) to be 3
+
+    expect MarkdownEditor.text_ends_with_newline(nothing) to be no
+    expect MarkdownEditor.text_ends_with_newline(42) to be no
+    expect MarkdownEditor.text_ends_with_newline("") to be no
+    expect MarkdownEditor.text_ends_with_newline("abc") to be no
+    expect MarkdownEditor.text_ends_with_newline("abc\n") to be yes
+    expect MarkdownEditor.text_ends_with_newline("abc\r\n") to be yes
+    expect MarkdownEditor.text_ends_with_newline("abc\r") to be yes
+    expect MarkdownEditor.text_ends_with_newline("\n") to be yes
+    expect MarkdownEditor.text_ends_with_newline("a\nb") to be no
+    expect MarkdownEditor.text_ends_with_newline("a\nb\n") to be yes
+
+    expect MarkdownHtml.field_text("plain") to be "plain"
+    expect MarkdownHtml.field_text(nothing) to be ""
+    expect MarkdownHtml.field_text(42) to be "42"
+    expect is_text(MarkdownHtml.field_text({a: 1})) to be yes
+
+    expect MarkdownHtml.alignment_attr("left") to be " style=\"text-align:left\""
+    expect MarkdownHtml.alignment_attr("center") to be " style=\"text-align:center\""
+    expect MarkdownHtml.alignment_attr("right") to be " style=\"text-align:right\""
+    expect MarkdownHtml.alignment_attr("LEFT") to be ""
+    expect MarkdownHtml.alignment_attr("justify") to be ""
+    expect MarkdownHtml.alignment_attr(nothing) to be ""
+    expect MarkdownHtml.alignment_attr(42) to be ""
+
+    expect MarkdownHtml.safe_render([{type: "text", text: "<x>"}]) to be "&lt;x&gt;"
+    expect MarkdownHtml.safe_render(nothing) to be ""
+    expect MarkdownHtml.safe_render(42) to be ""
+    expect MarkdownHtml.safe_render([42, {bad: 1}]) to be ""
+
+    expect MarkdownInline.text_or_empty("ok") to be "ok"
+    expect MarkdownInline.text_or_empty(nothing) to be ""
+    expect MarkdownInline.text_or_empty(42) to be "42"
+    expect is_text(MarkdownInline.text_or_empty({x: 1})) to be yes
+
+    set state to MarkdownEditor.new_editor("hello", nothing)
+    set ok_result to MarkdownIde.editor_mutation_result(state, "Saved\nline", yes)
+    expect ok_result.ok to be yes
+    expect ok_result.message to be ""
+    expect ok_result.output to be "Saved\nline"
+    expect ok_result.changed to be yes
+    expect is_record(ok_result.state) to be yes
+    expect ok_result.state.cursor_line to be 0
+
+    set error_state to MarkdownEditor.new_editor("hello", nothing)
+    set error_state.ok to no
+    set error_state.error_code to "too_large"
+    set error_state.message to "document is too large"
+    set error_result to MarkdownIde.editor_mutation_result(error_state, "ignored", yes)
+    expect error_result.ok to be no
+    expect error_result.message to be "document is too large"
+    expect error_result.changed to be no
+    expect is_record(error_result.state) to be yes
+
+    set flagged_state to MarkdownEditor.new_editor("x", nothing)
+    set flagged_state.ok to no
+    set flagged_state.error_code to "invalid_text"
+    set flagged_state.message to "text is not valid"
+    set flagged to MarkdownIde.editor_mutation_result(flagged_state, "ignored", yes)
+    expect flagged.ok to be no
+    expect contains(flagged.message, "not valid") to be yes
+
+    set nil_state_result to MarkdownIde.editor_mutation_result(nothing, {bad: 1}, no)
+    expect nil_state_result.ok to be yes
+    expect nil_state_result.state to be nothing
+    expect nil_state_result.changed to be no
+end
+
+test "resume uncovered: inline link scanner and store primitive edges"
+    import MarkdownInline
+    import MarkdownStore
+
+    set bad_source to MarkdownInline.find_link_paren_limited(nothing, 0, 10)
+    expect bad_source.at to be nothing
+    expect bad_source.scanned to be 0
+    expect bad_source.exhausted to be no
+    expect MarkdownInline.find_link_paren_limited("x", 0, 10).at to be nothing
+    expect MarkdownInline.find_link_paren_limited("x", "NaN", 10).exhausted to be no
+    expect MarkdownInline.find_link_paren_limited("x", -1, 10).exhausted to be no
+    expect MarkdownInline.find_link_paren_limited("x", 9007199254740992, 10).exhausted to be no
+    set zero_limit to MarkdownInline.find_link_paren_limited("x)", 0, 0)
+    expect zero_limit.at to be nothing
+    expect zero_limit.exhausted to be yes
+    set negative_limit to MarkdownInline.find_link_paren_limited("x)", 0, -4)
+    expect negative_limit.exhausted to be yes
+    set nan_limit to MarkdownInline.find_link_paren_limited("x)", 0, "NaN")
+    expect nan_limit.exhausted to be yes
+
+    set nested to MarkdownInline.find_link_paren_limited("(a(b)c)d", 1, 100)
+    expect nested.at to be 6
+    expect nested.scanned to be 6
+    expect nested.exhausted to be no
+    set limited to MarkdownInline.find_link_paren_limited("(a(b)c)d", 1, 2)
+    expect limited.at to be nothing
+    expect limited.scanned to be 2
+    expect limited.exhausted to be yes
+    set escaped to MarkdownInline.find_link_paren_limited("a\\)b)", 0, 100)
+    expect escaped.at to be 4
+    expect escaped.scanned to be 4
+    expect escaped.exhausted to be no
+    set trailing_slash to MarkdownInline.find_link_paren_limited("\\", 0, 10)
+    expect trailing_slash.at to be nothing
+    expect trailing_slash.scanned to be 1
+    expect trailing_slash.exhausted to be no
+    set unmatched to MarkdownInline.find_link_paren_limited("(abc", 1, 100)
+    expect unmatched.at to be nothing
+    expect unmatched.scanned to be 3
+    expect unmatched.exhausted to be no
+    set past_end to MarkdownInline.find_link_paren_limited("abc", 10, 100)
+    expect past_end.at to be nothing
+    expect past_end.scanned to be 0
+    expect past_end.exhausted to be no
+
+    expect MarkdownStore.safe_text("abc") to be "abc"
+    expect MarkdownStore.safe_text(nothing) to be ""
+    expect MarkdownStore.safe_text(42) to be "42"
+    expect is_text(MarkdownStore.safe_text({a: 1})) to be yes
+    expect MarkdownStore.display_path("a\nb\tc") to be "abc"
+    expect MarkdownStore.display_path("x" + bytes.text([27]) + "[31my") to be "x[31my"
+    expect MarkdownStore.display_path(nothing) to be ""
+    expect MarkdownStore.display_path(42) to be "42"
+
+    set ls_none to MarkdownStore.lstat_safe("tests/.md_resume_uncovered_absent.md")
+    expect ls_none to be nothing
+    expect MarkdownStore.lstat_safe(nothing) to be nothing
+    expect MarkdownStore.lstat_safe("") to be nothing
+    expect MarkdownStore.lstat_safe(42) to be nothing
+    set readme_meta to MarkdownStore.lstat_safe("README.md")
+    expect is_record(readme_meta) to be yes
+    expect MarkdownStore.metadata_regular_file(readme_meta) to be yes
+    expect MarkdownStore.metadata_regular_file(nothing) to be no
+    expect MarkdownStore.metadata_regular_file(42) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: yes, size: 1}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "directory", is_symlink: no, size: 1}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: "NaN"}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: -1}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: 1.5}) to be no
+    expect MarkdownStore.metadata_directory({kind: "directory", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_directory({kind: "directory", is_symlink: yes}) to be no
+    expect MarkdownStore.metadata_directory({kind: "file", is_symlink: no}) to be no
+    expect MarkdownStore.metadata_directory(nothing) to be no
+    expect MarkdownStore.metadata_directory({kind: "directory"}) to be yes
+
+    expect MarkdownStore.realpath_text(nothing) to be ""
+    expect MarkdownStore.realpath_text("") to be ""
+    expect MarkdownStore.realpath_text("tests/.md_resume_uncovered_absent.md") to be ""
+    expect contains(MarkdownStore.realpath_text("README.md"), "README.md") to be yes
+    expect MarkdownStore.same_file_safe("README.md", "README.md") to be yes
+    expect MarkdownStore.same_file_safe("README.md", "rb.toml") to be no
+    expect MarkdownStore.same_file_safe("", "README.md") to be no
+    expect MarkdownStore.same_file_safe(nothing, "README.md") to be no
+    expect MarkdownStore.same_file_safe("tests/.md_resume_uncovered_absent.md", "README.md") to be no
+
+    MarkdownStore.close_handle_quiet(nothing)
+    MarkdownStore.close_handle_quiet(42)
+    MarkdownStore.close_handles_quiet(nothing, 42)
+    expect MarkdownStore.close_handle_quiet(nothing) to be nothing
+
+    expect MarkdownStore.list_has_text(["a", "b"], "b") to be yes
+    expect MarkdownStore.list_has_text(["a", "b"], "c") to be no
+    expect MarkdownStore.list_has_text("ab", "a") to be no
+    expect MarkdownStore.list_has_text([42, nothing], "42") to be yes
+    expect MarkdownStore.list_has_text(["42"], 42) to be no
+    expect MarkdownStore.list_has_text([], "") to be no
+
+    expect MarkdownStore.live_fd_names(nothing) to be []
+    expect MarkdownStore.live_fd_names("abc") to be []
+    expect MarkdownStore.live_fd_names(["999999999", "", nothing, 42]) to be []
+    set live_fds to MarkdownStore.live_fd_names(path.list("/proc/self/fd"))
+    expect type_of(live_fds) to be "list"
+    expect length(live_fds) > 0 to be yes
+
+    expect MarkdownStore.new_fd_for_target(nothing, ["1"], "x") to be ""
+    expect MarkdownStore.new_fd_for_target([], "not-list", "x") to be ""
+    expect MarkdownStore.new_fd_for_target([], ["1"], "") to be ""
+    expect MarkdownStore.new_fd_for_target([], ["1"], 42) to be ""
+    expect MarkdownStore.new_fd_for_target([], ["999999999"], "README.md") to be ""
+end
+
+test "resume uncovered: store anchoring, path splitting and bounded handle reads"
+    import MarkdownStore
+    set temp_path to "tests/.md_resume_uncovered_handle.md"
+    for each candidate in [temp_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+
+    set split_none to MarkdownStore.path_split_parent_leaf(nothing)
+    expect split_none.ok to be no
+    expect split_none.parent to be ""
+    expect split_none.leaf to be ""
+    expect MarkdownStore.path_split_parent_leaf(42).ok to be no
+    expect MarkdownStore.path_split_parent_leaf("").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("/").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("dir/").ok to be no
+    expect MarkdownStore.path_split_parent_leaf(".").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("..").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("dir/..").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("dir\\file.md").ok to be no
+    expect MarkdownStore.path_split_parent_leaf("a" + bytes.text([0]) + "/b").ok to be no
+    set simple_split to MarkdownStore.path_split_parent_leaf("b.md")
+    expect simple_split.ok to be yes
+    expect simple_split.parent to be "."
+    expect simple_split.leaf to be "b.md"
+    set nested_split to MarkdownStore.path_split_parent_leaf("a/b/c.md")
+    expect nested_split.ok to be yes
+    expect nested_split.parent to be "a/b"
+    expect nested_split.leaf to be "c.md"
+    set absolute_split to MarkdownStore.path_split_parent_leaf("/tmp/file.md")
+    expect absolute_split.ok to be yes
+    expect absolute_split.parent to be "/tmp"
+    expect absolute_split.leaf to be "file.md"
+
+    set fake_anchor to {ok: yes, fd_path: "/proc/self/fd/9"}
+    expect MarkdownStore.anchor_child_path(fake_anchor, "leaf.md") to be "/proc/self/fd/9/leaf.md"
+    set slash_anchor to {ok: yes, fd_path: "/proc/self/fd/9/"}
+    expect MarkdownStore.anchor_child_path(slash_anchor, "leaf.md") to be "/proc/self/fd/9/leaf.md"
+    expect MarkdownStore.anchor_child_path(nothing, "leaf.md") to be ""
+    expect MarkdownStore.anchor_child_path({ok: no, fd_path: "/proc/self/fd/9"}, "leaf.md") to be ""
+    expect MarkdownStore.anchor_child_path({ok: yes, fd_path: ""}, "leaf.md") to be ""
+    expect MarkdownStore.anchor_child_path({ok: yes, fd_path: 42}, "leaf.md") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, nothing) to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, 42) to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, "") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, ".") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, "..") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, "a/b") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, "a\\b") to be ""
+    expect MarkdownStore.anchor_child_path(fake_anchor, "a" + bytes.text([0]) + "b") to be ""
+
+    MarkdownStore.anchor_directory_close(nothing)
+    MarkdownStore.anchor_directory_close(42)
+    expect MarkdownStore.anchor_directory_close({handle: nothing}) to be nothing
+    expect MarkdownStore.anchor_directory_open(nothing).ok to be no
+    expect MarkdownStore.anchor_directory_open(42).ok to be no
+    expect MarkdownStore.anchor_directory_open("").ok to be no
+    expect MarkdownStore.anchor_directory_open("tests/.md_resume_uncovered_missing_dir").ok to be no
+    expect MarkdownStore.anchor_directory_open("README.md").ok to be no
+    expect MarkdownStore.anchor_directory_open("tests/fixtures/symlink-dir").ok to be no
+    set anchor to MarkdownStore.anchor_directory_open("tests/fixtures/real-dir")
+    expect anchor.ok to be yes
+    expect anchor.anchored to be yes
+    expect contains(anchor.fd_path, "/proc/self/fd/") to be yes
+    set anchor_child to MarkdownStore.anchor_child_path(anchor, "placeholder.md")
+    expect ends_with(anchor_child, "/placeholder.md") to be yes
+    expect MarkdownStore.same_file_safe(anchor_child, "tests/fixtures/real-dir/placeholder.md") to be yes
+    MarkdownStore.anchor_directory_close(anchor)
+    MarkdownStore.anchor_directory_close(anchor)
+
+    set placeholder_path to "tests/fixtures/real-dir/placeholder.md"
+    set placeholder_real to MarkdownStore.realpath_text(placeholder_path)
+    set h1 to files.open_lines("README.md")
+    set before_fds to MarkdownStore.live_fd_names(path.list("/proc/self/fd"))
+    set h2 to files.open_lines(placeholder_path)
+    set after_fds to path.list("/proc/self/fd")
+    set new_fd to MarkdownStore.new_fd_for_target(before_fds, after_fds, placeholder_real)
+    expect is_text(new_fd) to be yes
+    expect new_fd is not "" to be yes
+    expect MarkdownStore.new_fd_for_target(before_fds, after_fds, placeholder_real + "/nope") to be ""
+    expect MarkdownStore.new_fd_for_target(after_fds, after_fds, placeholder_real) to be ""
+    expect MarkdownStore.new_fd_for_target(before_fds, after_fds, nothing) to be ""
+    if new_fd is not "" then
+        expect MarkdownStore.new_fd_for_target(before_fds, [new_fd, new_fd], placeholder_real) to be ""
+        expect MarkdownStore.new_fd_for_target([new_fd], after_fds, placeholder_real) to be ""
+    end
+    files.close(h1)
+    files.close(h2)
+
+    expect MarkdownStore.read_handle_bounded(nothing, 10, 0).code to be "io"
+    expect MarkdownStore.read_handle_bounded(42, 10, 0).code to be "io"
+    set h to files.open_lines(placeholder_path)
+    expect MarkdownStore.read_handle_bounded(h, -1, 16).code to be "invalid_limit"
+    expect MarkdownStore.read_handle_bounded(h, "NaN", 16).code to be "invalid_limit"
+    expect MarkdownStore.read_handle_bounded(h, 9007199254740992, 16).code to be "invalid_limit"
+    files.close(h)
+
+    set h to files.open_lines(placeholder_path)
+    set exact_read to MarkdownStore.read_handle_bounded(h, 16, 16)
+    expect exact_read.ok to be yes
+    expect exact_read.text to be "inside real dir\n"
+    files.close(h)
+    set h to files.open_lines(placeholder_path)
+    set tight_read to MarkdownStore.read_handle_bounded(h, 15, 16)
+    expect tight_read.ok to be no
+    expect tight_read.code to be "too_large"
+    files.close(h)
+    set h to files.open_lines(placeholder_path)
+    expect MarkdownStore.read_handle_bounded(h, 16, nothing).code to be "line_endings"
+    expect MarkdownStore.read_handle_bounded(h, 16, "NaN").code to be "line_endings"
+    expect MarkdownStore.read_handle_bounded(h, 16, -1).code to be "line_endings"
+    files.close(h)
+
+    files.write(temp_path, "")
+    set h to files.open_lines(temp_path)
+    set empty_read to MarkdownStore.read_handle_bounded(h, 0, 0)
+    expect empty_read.ok to be yes
+    expect empty_read.text to be ""
+    files.close(h)
+    set h to files.open_lines(temp_path)
+    expect MarkdownStore.read_handle_bounded(h, 0, 2).code to be "line_endings"
+    files.close(h)
+
+    files.write(temp_path, "a\n")
+    set h to files.open_lines(temp_path)
+    set one_line to MarkdownStore.read_handle_bounded(h, 2, 2)
+    expect one_line.ok to be yes
+    expect one_line.text to be "a\n"
+    files.close(h)
+
+    files.write(temp_path, "a\nb\n")
+    set h to files.open_lines(temp_path)
+    set ambiguous_lf to MarkdownStore.read_handle_bounded(h, 10, 4)
+    expect ambiguous_lf.ok to be no
+    expect ambiguous_lf.code to be "line_endings"
+    files.close(h)
+
+    files.write(temp_path, "a\r\nb\r\nc")
+    set h to files.open_lines(temp_path)
+    set crlf_no_trail to MarkdownStore.read_handle_bounded(h, 7, 7)
+    expect crlf_no_trail.ok to be yes
+    expect crlf_no_trail.text to be "a\r\nb\r\nc"
+    files.close(h)
+
+    files.write(temp_path, "a\r\nb\r\nc\r\n")
+    set h to files.open_lines(temp_path)
+    set crlf_trail to MarkdownStore.read_handle_bounded(h, 9, 9)
+    expect crlf_trail.ok to be yes
+    expect crlf_trail.text to be "a\r\nb\r\nc\r\n"
+    files.close(h)
+
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+end
+
+test "resume uncovered: hmac helpers reject malformed input"
+    import MarkdownStore
+
+    expect is_text(MarkdownStore.session_integrity_key()) to be yes
+    expect MarkdownStore.session_hmac_xor_byte(0, 54) to be 54
+    expect MarkdownStore.session_hmac_xor_byte(255, 92) to be 163
+    expect MarkdownStore.session_hmac_xor_byte(0, 0) to be 0
+    expect MarkdownStore.session_hmac_xor_byte(255, 255) to be 0
+    expect MarkdownStore.session_hmac_xor_byte(-1, 0) to be 255
+    expect MarkdownStore.session_hmac_xor_byte(256, 0) to be 0
+    expect MarkdownStore.session_hmac_xor_byte(1.9, 0) to be 1
+    expect MarkdownStore.session_hmac_xor_byte(nothing, 54) to be 54
+    expect MarkdownStore.session_hmac_xor_byte("bad", 54) to be 54
+    expect MarkdownStore.session_hmac_xor_byte(9007199254740992, 54) to be 54
+    expect MarkdownStore.session_hmac_xor_byte(54, 255) to be 201
+
+    expect MarkdownStore.session_hmac_sha256("", "message") to be ""
+    expect MarkdownStore.session_hmac_sha256(nothing, "message") to be ""
+    expect MarkdownStore.session_hmac_sha256("key", nothing) to be ""
+    expect MarkdownStore.session_hmac_sha256("key", 42) to be ""
+    set first_tag to MarkdownStore.session_hmac_sha256("key-one", "message")
+    set second_tag to MarkdownStore.session_hmac_sha256("key-two", "message")
+    expect length(first_tag) to be 64
+    expect length(second_tag) to be 64
+    expect first_tag is not second_tag to be yes
+    expect MarkdownStore.session_hmac_sha256("key-one", "message") to be first_tag
+end

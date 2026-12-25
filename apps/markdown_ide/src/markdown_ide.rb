@@ -469,10 +469,25 @@ module MarkdownIde
     end
 
     to editor_mutation_result(em_state, em_message, em_changed)
-        if is_record(em_state) is yes and is_text(em_state.message) is yes and (contains(em_state.message, "too large") or contains(em_state.message, "Too large") or contains(em_state.message, "not valid") or contains(em_state.message, "not text")) then
-            set em_error to MarkdownIde.error_result(em_state.message)
-            set em_error.state to em_state
-            give back em_error
+        if is_record(em_state) is yes then
+            set em_error_flag to no
+            if em_state.ok is no then
+                set em_error_flag to yes
+            end
+            if is_text(em_state.error_code) is yes then
+                if em_state.error_code is not "" and em_state.error_code is not "no_matches" and em_state.error_code is not "nothing_to_replace" then
+                    set em_error_flag to yes
+                end
+            end
+            if em_error_flag is yes then
+                set em_error_message to em_message
+                if is_text(em_state.message) is yes and em_state.message is not "" then
+                    set em_error_message to em_state.message
+                end
+                set em_error to MarkdownIde.error_result(em_error_message)
+                set em_error.state to em_state
+                give back em_error
+            end
         end
         set em_result to MarkdownIde.ok_result(em_message, em_changed)
         set em_result.state to em_state
@@ -662,7 +677,7 @@ module MarkdownIde
                 set f15_replace_parts to MarkdownIde.split_first(f15_argument)
                 set f15_state to MarkdownEditor.replace_all_text(f15_state, f15_replace_parts.first, f15_replace_parts.rest)
                 set f15_replace_changed to yes
-                if f15_state.message is "No matches found" or f15_replace_parts.first is "" then
+                if f15_state.error_code is "no_matches" or f15_state.error_code is "nothing_to_replace" or f15_replace_parts.first is "" then
                     set f15_replace_changed to no
                 end
                 give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, f15_replace_changed)
@@ -1175,10 +1190,13 @@ module MarkdownIde
         end
         set rf2_state to MarkdownEditor.new_editor(rf2_loaded.text, rf2_path)
         set rf2_state to MarkdownEditor.replace_all_text(rf2_state, rf2_from, rf2_to)
-        set rf2_text to MarkdownEditor.text_of(rf2_state)
-        if rf2_state.message is "No matches found" then
+        if rf2_state.ok is no then
+            give back MarkdownIde.error_result(rf2_state.message)
+        end
+        if rf2_state.error_code is "no_matches" or rf2_state.error_code is "nothing_to_replace" then
             give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
         end
+        set rf2_text to MarkdownEditor.text_of(rf2_state)
         if rf2_text is rf2_loaded.text then
             give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
         end
@@ -1409,8 +1427,8 @@ module MarkdownIde
             if f20_path is nothing then
                 give back MarkdownIde.error_result("--init needs a file path.")
             end
-            if files.exists(f20_path) then
-                give back MarkdownIde.error_result("File already exists: " + f20_path)
+            if MarkdownStore.path_text_invalid(f20_path) is yes then
+                give back MarkdownIde.error_result("invalid file path: " + MarkdownStore.display_path(f20_path))
             end
             set f20_title to trim(join(skip(f20_arguments, 2), " "))
             if f20_title is "" then
@@ -1418,6 +1436,9 @@ module MarkdownIde
             end
             set f20_created to MarkdownStore.save_document_locked(f20_path, "# " + f20_title + "\n", {create_only: yes})
             if f20_created.ok is no then
+                if f20_created.code is "already_exists" then
+                    give back MarkdownIde.error_result("File already exists: " + MarkdownStore.display_path(f20_path))
+                end
                 give back MarkdownIde.error_result(f20_created.error)
             end
             give back MarkdownIde.ok_result("Created " + f20_path + ".", yes)
