@@ -26,15 +26,17 @@ scripted drivers exercise the full attack/report pipeline.
   aggregate serialized-byte budget checked before serialization. Results may
   carry fractional latencies and full non-negative byte counters; missing or
   unsupported versions and missing integrity are rejected.
-- Replay carries a bounded HMAC-SHA256-shaped tag over a canonicalized
-  version/plan/results/report payload. The key is public compile-time source
-  material: this is a non-security corruption checksum, NOT authentication or
-  tamper-proof sealing; anyone who can read the source can recompute the tag
-  after editing a file (tests demonstrate attacker re-signing). The comparison
-  helper scans the bounded full length without branching on character equality,
-  but makes no cryptographic constant-time claim. Schema validation runs before
-  checksum work, extra fields are rejected, and JSON key order does not change
-  the canonical input.
+- Replay carries an explicit public UNKEYED SHA-256 corruption checksum
+  (`sha256:<64 hex>`) over a canonicalized version/plan/results/report payload.
+  It is NOT a MAC, NOT authentication, and NOT tamper-proof sealing; anyone can
+  recompute the tag after editing a file (tests demonstrate re-signing). The
+  comparison helper scans the bounded full length without branching on character
+  equality, but makes no cryptographic constant-time claim. Schema validation
+  runs before checksum verification, extra fields are rejected, and JSON key
+  order does not change the canonical input. JSON decoding runs a structural
+  pre-scan enforcing byte, nesting-depth, node and token caps (and rejecting
+  unbalanced delimiters, unterminated strings and trailing commas) before
+  handing input to the core parser.
 - Reads validate path policy first (rejecting `..` traversal and special-tree
   aliases), reject non-regular/non-symlink targets, open a descriptor handle,
   pin its `/proc/self/fd/N` identity, verify resolved identity and byte size
@@ -62,21 +64,33 @@ scripted drivers exercise the full attack/report pipeline.
   Empty/whitespace `--results`/`--replay` paths are rejected up front. Write
   failures and runner failures propagate as exit code `1`.
 - Injected driver results are normalized through `make_result` before storage,
-  clamping latencies/codes/counters, restricting methods to valid values, and
+  bounding latencies/codes/counters, restricting methods to valid values, and
   sanitizing error text so hostile driver records cannot poison reports or
-  persisted replay files.
-- Runner results omit per-sample URL/body duplication, schedule slots are
-  streamed, status keys are restricted to validated numeric codes, status
-  counting is linear, histogram buckets are capped at 256 with linear map-based
-  counting, latency sorting is `O(n log n)`, and helper loops, integer parsers,
-  totals, and byte counters are bounded/saturating.
-- The scheduler paces slots against the wall clock in bounded sleep chunks (so
-  intervals above one second are honored and high-rate low-interval runs stay
-  close to target RPS), detects non-advancing clocks after a bounded stall count
-  and fails closed instead of spinning, precomputes request body byte
-  accounting once per plan instead of per sample, and reports real measured
-  elapsed duration and actual rate while keeping planned timestamps independent
-  of driver latency. Runner inputs (URL, body byte cap, header list/safety) are
-  validated directly, not only in `main`. Worker counts are validated and
-  bounded; true parallel in-process workers require a core concurrency API and
-  are `[BLOCKED_BY_CORE]`.
+  persisted replay files. Malformed driver `error`/`code` fields (including
+  `nil` or non-text values) fail closed: the sample gets an explicit non-empty
+  error and `ok: no`, so a 2xx/3xx status with bad driver data can never be
+  reported as a success. Replay schema validation requires `ok` to agree with
+  the derived success classification. `plan_attack()` preserves raw
+  method/URL/body/header inputs instead of silently coercing, truncating or
+  filtering them; validation and execution reject malformed plans.
+- Runner results omit per-sample URL/body duplication (the result schema is
+  exactly `seq,timestamp_ms,latency_ms,code,error,bytes_out,bytes_in,method,ok`)
+  and the runner enforces the same aggregate result-memory budget as replay
+  validation. Schedule slots are streamed, status keys are restricted to
+  validated numeric codes, status counting is linear, histogram buckets are
+  capped at 256 with linear map-based counting, latency sorting is `O(n log n)`,
+  and helper loops, integer parsers, totals, and byte counters are
+  bounded/saturating.
+- The scheduler paces slots against a never-decreasing elapsed clock in bounded
+  sleep chunks (so intervals above one second are honored and high-rate
+  low-interval runs stay close to target RPS), detects non-advancing clocks
+  after a bounded stall count, clamps backwards wall-clock jumps so pacing never
+  moves backwards, and fails closed on `time.sleep` errors instead of swallowing
+  them. It precomputes request body byte accounting once per plan instead of
+  per sample and reports measured elapsed duration and actual rate while keeping
+  planned timestamps independent of driver latency. Timing tests use the
+  deterministic `options.virtual_clock` seam (zero real sleeps) and assert exact
+  slot timestamps/durations. Runner inputs (URL, body byte cap, header
+  list/safety, method) are validated directly, not only in `main`. Worker
+  counts are validated and bounded; true parallel in-process workers require a
+  core concurrency API and are `[BLOCKED_BY_CORE]`.

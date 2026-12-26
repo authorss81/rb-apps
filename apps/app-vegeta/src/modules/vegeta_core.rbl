@@ -26,10 +26,10 @@ module Vegeta
     constant EXIT_STOPPED to 130
     constant BINARY_MAGIC to "VEGETA1"
     constant REPLAY_FORMAT_VERSION to 1
-    // Public compile-time checksum material. This is NOT a secret and NOT
-    // authentication: anyone with the source can recompute the tag after
-    // modifying a replay file. It detects accidental corruption/blind edits.
-    constant REPLAY_MAC_KEY to "app-vegeta:replay-integrity:v1:9f3c2e7a4b1d8065"
+    // Replay integrity is an explicit UNKEYED public SHA-256 corruption
+    // checksum, NOT a MAC/authenticity claim: anyone can recompute it.
+    constant REPLAY_INTEGRITY_PREFIX to "sha256:"
+    constant REPLAY_INTEGRITY_LENGTH to 71
     constant MAX_SAFE_INTEGER to 9007199254740991
     constant MAX_FINITE_NUMBER to 1e308
     constant MAX_RATE to 1000000000
@@ -47,11 +47,14 @@ module Vegeta
     constant MAX_REPLAY_PAYLOAD_BYTES to 62914560
     constant REPLAY_MIN_RESULT_BYTES to 128
     constant MAX_REPLAY_INTEGRITY_LENGTH to 128
-    constant MAX_HMAC_KEY_BYTES to 64
     constant MAX_PACING_SLEEP_MS to 1000
     constant MAX_PACING_ATTEMPTS to 1000000
     constant MAX_PACING_STALLS to 3
+    constant MAX_PACING_CHUNKS to 100000
     constant MAX_HISTOGRAM_BUCKETS to 256
+    constant MAX_JSON_DEPTH to 64
+    constant MAX_JSON_NODES to 1000000
+    constant MAX_JSON_TOKENS to 4000000
 
     to text_or(vo_value, vo_fallback)
         if is_text(vo_value) then
@@ -490,6 +493,13 @@ module Vegeta
         give back fo_value
     end
 
+    to field_present_or(fp_record, fp_name, fp_fallback)
+        if record_has(fp_record, fp_name) then
+            give back record_field(fp_record, fp_name)
+        end
+        give back fp_fallback
+    end
+
     to path_appears_symlink(pas_path)
         if is_text(pas_path) is no or pas_path is "" then
             give back no
@@ -843,6 +853,8 @@ module Vegeta
             replay_file: "",
             dry_run: no,
             simulate_pacing_stall: no,
+            simulate_sleep_error: no,
+            virtual_clock: no,
             help: no,
             version: no,
             stop_after: nothing
@@ -1745,31 +1757,17 @@ module Vegeta
         if pa_workers < 1 then
             set pa_workers to DEFAULT_WORKERS
         end
-        set pa_method to normalize_method(field_or(pa_options, "method", "GET"))
-        if valid_method(pa_method) is no then
-            set pa_method to "GET"
+        // Preserve raw method/url/body/header inputs so invalid values fail
+        // validate_replay_plan instead of being silently erased or truncated.
+        // Callers that execute attacks validate options before planning.
+        set pa_method_raw to field_or(pa_options, "method", "GET")
+        set pa_method to pa_method_raw
+        if is_text(pa_method_raw) then
+            set pa_method to ascii_upper(text.trim(pa_method_raw))
         end
-        set pa_headers to []
-        set pa_raw_headers to field_or(pa_options, "headers", [])
-        if is_list(pa_raw_headers) then
-            for each pa_header in pa_raw_headers
-                if length(pa_headers) < MAX_HEADER_COUNT and valid_header(pa_header) then
-                    set pa_headers to push(pa_headers, pa_header)
-                end
-            end
-        end
-        set pa_plan_url_raw to field_or(pa_options, "url", "")
-        set pa_plan_url to ""
-        if is_text(pa_plan_url_raw) and pa_plan_url_raw is not "" then
-            if is_supported_url(pa_plan_url_raw) then
-                set pa_plan_url to pa_plan_url_raw
-            end
-        end
-        set pa_plan_body_raw to field_or(pa_options, "body", "")
-        set pa_plan_body to ""
-        if is_text(pa_plan_body_raw) and safe_text_bytes(pa_plan_body_raw, MAX_BODY_BYTES) then
-            set pa_plan_body to pa_plan_body_raw
-        end
+        set pa_headers to field_or(pa_options, "headers", [])
+        set pa_plan_url to field_or(pa_options, "url", "")
+        set pa_plan_body to field_or(pa_options, "body", "")
         set pa_interval_ms to 1000 / pa_rate
         if is_finite_number(pa_interval_ms) is no then
             set pa_interval_ms to 1000 / DEFAULT_RATE
@@ -1855,16 +1853,34 @@ module Vegeta
     end
 
     // ---- results -------------------------------------------------------------
+    // Legacy mr_url/mr_body parameters are accepted for source compatibility
+    // but deliberately never stored: per-sample URL/body duplication is gone.
     to make_result(mr_seq, mr_timestamp_ms, mr_latency_ms, mr_code, mr_error, mr_bytes_out, mr_bytes_in, mr_method, mr_url, mr_body)
         set mr_ok to no
-        set mr_safe_code to integer_or(mr_code, 0)
-        if mr_safe_code < 0 then
-            set mr_safe_code to 0
+        set mr_safe_code to 0
+        set mr_error_malformed to no
+        if is_number(mr_code) then
+            set mr_safe_code to integer_or(mr_code, 0)
+            if mr_safe_code < 0 then
+                set mr_safe_code to 0
+            end
+            if mr_safe_code > MAX_CODE then
+                set mr_safe_code to MAX_CODE
+            end
+        else if mr_code is not nothing then
+            set mr_error_malformed to yes
         end
-        if mr_safe_code > MAX_CODE then
-            set mr_safe_code to MAX_CODE
+        set mr_safe_error to ""
+        if is_text(mr_error) is yes then
+            set mr_safe_error to truncate_bytes_text(safe_message_text(mr_error), MAX_ERROR_LENGTH)
+        else
+            set mr_error_malformed to yes
         end
-        set mr_safe_error to truncate_bytes_text(safe_message_text(mr_error), MAX_ERROR_LENGTH)
+        if mr_error_malformed then
+            // Malformed code/error driver data fails closed with an explicit
+            // non-empty error so 2xx/3xx codes can never become successes.
+            set mr_safe_error to "invalid driver error field"
+        end
         set mr_safe_latency to finite_or(mr_latency_ms, 0)
         if mr_safe_latency < 0 then
             set mr_safe_latency to 0
@@ -1888,8 +1904,6 @@ module Vegeta
             bytes_out: nonnegative_int_or(mr_bytes_out, 0),
             bytes_in: nonnegative_int_or(mr_bytes_in, 0),
             method: mr_safe_method,
-            url: truncate_bytes_text(text_or(mr_url, ""), MAX_URL_LENGTH),
-            body: truncate_bytes_text(text_or(mr_body, ""), MAX_BODY_BYTES),
             ok: mr_ok
         }
     end
@@ -1942,7 +1956,6 @@ module Vegeta
 
     to drive_once(do_driver, do_seq, do_plan)
         set do_plan_method to normalize_method(field_or(do_plan, "method", "GET"))
-        set do_plan_url to text_or(field_or(do_plan, "url", ""), "")
         set do_plan_body to text_or(field_or(do_plan, "body", ""), "")
         set do_plan_body_bytes to nothing
         if record_has(do_plan, "body_bytes") then
@@ -1957,7 +1970,7 @@ module Vegeta
         if is_record(do_driver) is no then
             give back {
                 driver: do_driver,
-                result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, do_plan_url, do_plan_body)
+                result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, "", "")
             }
         end
         set do_kind to field_or(do_driver, "kind", "")
@@ -1971,11 +1984,12 @@ module Vegeta
             if do_latency > MAX_LATENCY_MS then
                 set do_latency to MAX_LATENCY_MS
             end
-            set do_code to integer_or(field_or(do_driver, "code", 200), 200)
+            set do_code to field_present_or(do_driver, "code", 200)
+            set do_error to field_present_or(do_driver, "error", "")
             set do_bytes_out to do_plan_body_bytes
             give back {
                 driver: do_driver,
-                result: make_result(do_seq, 0, do_latency, do_code, text_or(field_or(do_driver, "error", ""), ""), do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
+                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan_method, "", "")
             }
         end
         if do_kind is "injected" then
@@ -2010,7 +2024,7 @@ module Vegeta
             end
             set do_next to {kind: "scripted", responses: do_responses, index: do_index + 1}
             if is_record(do_resp) is no then
-                give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan_method, do_plan_url, do_plan_body)}
+                give back {driver: do_next, result: make_result(do_seq, 0, 0, 0, "no scripted response", 0, 0, do_plan_method, "", "")}
             end
             set do_latency to finite_or(field_or(do_resp, "latency_ms", 0), 0)
             if do_latency < 0 then
@@ -2019,8 +2033,9 @@ module Vegeta
             if do_latency > MAX_LATENCY_MS then
                 set do_latency to MAX_LATENCY_MS
             end
-            set do_code to integer_or(field_or(do_resp, "code", 200), 200)
-            set do_error to text_or(field_or(do_resp, "error", ""), "")
+            // Do not coerce malformed code/error values: make_result fails closed.
+            set do_code to field_present_or(do_resp, "code", 200)
+            set do_error to field_present_or(do_resp, "error", "")
             set do_body to text_or(field_or(do_resp, "body", ""), "")
             set do_bytes_in_default to length(bytes_from_text(do_body))
             set do_bytes_in to 0
@@ -2037,12 +2052,12 @@ module Vegeta
             end
             give back {
                 driver: do_next,
-                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan_method, do_plan_url, do_plan_body)
+                result: make_result(do_seq, 0, do_latency, do_code, do_error, do_bytes_out, do_bytes_in, do_plan_method, "", "")
             }
         end
         give back {
             driver: do_driver,
-            result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, do_plan_url, do_plan_body)
+            result: make_result(do_seq, 0, 0, 0, "unknown driver", 0, 0, do_plan_method, "", "")
         }
     end
 
@@ -2296,7 +2311,49 @@ module Vegeta
                 give back "invalid header (expected safe 'Name: Value' pairs)"
             end
         end
+        set aoe_method to field_or(aoe_options, "method", "GET")
+        if is_text(aoe_method) is no then
+            give back "request method must be text"
+        end
+        if aoe_method is not normalize_method(aoe_method) or valid_method(aoe_method) is no then
+            give back "unsupported method: " + safe_message_text(aoe_method)
+        end
         give back ""
+    end
+
+    to result_memory_bytes(rmb_result)
+        if is_record(rmb_result) is no then
+            give back REPLAY_MIN_RESULT_BYTES
+        end
+        set rmb_cost to REPLAY_MIN_RESULT_BYTES
+        set rmb_error to record_field(rmb_result, "error")
+        if is_text(rmb_error) then
+            set rmb_cost to rmb_cost + length(bytes_from_text(rmb_error))
+        end
+        set rmb_method to record_field(rmb_result, "method")
+        if is_text(rmb_method) then
+            set rmb_cost to rmb_cost + length(bytes_from_text(rmb_method))
+        end
+        give back rmb_cost
+    end
+
+    to pacing_sleep_chunks(psc_wait_ms)
+        set psc_chunks to []
+        if is_finite_number(psc_wait_ms) is no or psc_wait_ms <= 0 then
+            give back psc_chunks
+        end
+        set psc_remaining to psc_wait_ms
+        set psc_count to 0
+        while psc_remaining > 0.5 and psc_count < MAX_PACING_CHUNKS
+            set psc_chunk to psc_remaining
+            if psc_chunk > MAX_PACING_SLEEP_MS then
+                set psc_chunk to MAX_PACING_SLEEP_MS
+            end
+            set psc_chunks to push(psc_chunks, psc_chunk)
+            set psc_remaining to psc_remaining - psc_chunk
+            set psc_count to psc_count + 1
+        end
+        give back psc_chunks
     end
 
     to attach_plan_body_bytes(apb_plan, apb_body_bytes)
@@ -2334,8 +2391,6 @@ module Vegeta
         set ra_plan_body to text_or(field_or(ra_plan, "body", ""), "")
         set ra_plan_body_bytes to length(bytes_from_text(ra_plan_body))
         set ra_exec_plan to attach_plan_body_bytes(ra_plan, ra_plan_body_bytes)
-        // Stream the schedule instead of materialising one slot per request.
-        // Static URL/body are stored once in the plan, never per sample.
         set ra_total to nonnegative_int_or(field_or(ra_plan, "total", 0), 0)
         if ra_total > MAX_RESULTS then
             set ra_total to MAX_RESULTS
@@ -2345,27 +2400,35 @@ module Vegeta
             set ra_interval to 0
         end
         set ra_results to []
+        set ra_budget_bytes to 0
         set ra_driver_state to ra_driver
         set ra_stop_after to nothing
+        set ra_virtual_clock to no
+        set ra_simulate_stall to no
+        set ra_simulate_sleep_error to no
         if is_record(ra_options) then
             set ra_stop_after to field_or(ra_options, "stop_after", nothing)
+            set ra_virtual_clock to field_or(ra_options, "virtual_clock", no) is yes
+            set ra_simulate_stall to field_or(ra_options, "simulate_pacing_stall", no) is yes
+            set ra_simulate_sleep_error to field_or(ra_options, "simulate_sleep_error", no) is yes
         end
         set ra_stopped to no
         set ra_pacing_failed to no
         set ra_pacing_message to ""
-        set ra_start_clock to time.now()
-        set ra_start_ms to (ra_start_clock.seconds * 1000) + (ra_start_clock.nanoseconds / 1000000)
         set ra_elapsed_ms to 0
+        set ra_start_ms to 0
+        if ra_virtual_clock is no then
+            set ra_start_clock to time.now()
+            set ra_start_ms to (ra_start_clock.seconds * 1000) + (ra_start_clock.nanoseconds / 1000000)
+        end
         set ra_i to 0
         while ra_i < ra_total
             set ra_ts to ra_i * ra_interval
             if is_finite_number(ra_ts) is no then
                 set ra_ts to MAX_FINITE_NUMBER
             end
-            // Wall-clock pacing: wait until the scheduled slot before issuing
-            // the next request. Sleep in bounded chunks so low rates with
-            // intervals above MAX_PACING_SLEEP_MS still wait the full slot,
-            // and abort with a bounded error if the clock stops progressing.
+            // Deterministic virtual-clock seam or wall-clock pacing. Sleeps are
+            // bounded chunks; sleep errors fail closed instead of being ignored.
             set ra_sleep_attempts to 0
             set ra_stall_count to 0
             while ra_ts - ra_elapsed_ms > 0.5 and ra_sleep_attempts < MAX_PACING_ATTEMPTS and ra_pacing_failed is no
@@ -2373,31 +2436,62 @@ module Vegeta
                 if ra_wait_ms > MAX_PACING_SLEEP_MS then
                     set ra_wait_ms to MAX_PACING_SLEEP_MS
                 end
-                try
-                    time.sleep(ra_wait_ms / 1000)
-                catch error of Error ra_sleep_problem
-                    set ra_elapsed_ms to ra_ts
-                end
-                set ra_now_pace to time.now()
-                set ra_now_pace_ms to (ra_now_pace.seconds * 1000) + (ra_now_pace.nanoseconds / 1000000)
                 set ra_prev_elapsed to ra_elapsed_ms
-                set ra_elapsed_ms to ra_now_pace_ms - ra_start_ms
-                if is_record(ra_options) and field_or(ra_options, "simulate_pacing_stall", no) is yes then
-                    set ra_elapsed_ms to ra_prev_elapsed
-                end
-                if pacing_progress_made(ra_prev_elapsed, ra_elapsed_ms, ra_wait_ms) is no then
-                    if is_finite_number(ra_elapsed_ms) is no or ra_elapsed_ms < 0 then
+                if ra_virtual_clock then
+                    if ra_simulate_sleep_error then
                         set ra_pacing_failed to yes
-                        set ra_pacing_message to "pacing clock invalid"
+                        set ra_pacing_message to "pacing sleep failed"
+                    else if ra_simulate_stall then
+                        set ra_elapsed_ms to ra_prev_elapsed
                     else
-                        set ra_stall_count to ra_stall_count + 1
-                        if ra_stall_count >= MAX_PACING_STALLS then
-                            set ra_pacing_failed to yes
-                            set ra_pacing_message to "pacing stalled"
-                        end
+                        set ra_elapsed_ms to ra_ts
                     end
                 else
-                    set ra_stall_count to 0
+                    if ra_simulate_sleep_error then
+                        set ra_pacing_failed to yes
+                        set ra_pacing_message to "pacing sleep failed"
+                    else
+                        try
+                            time.sleep(ra_wait_ms / 1000)
+                        catch error of Error ra_sleep_problem
+                            set ra_pacing_failed to yes
+                            set ra_pacing_message to "pacing sleep failed"
+                        end
+                    end
+                    if ra_pacing_failed is no then
+                        set ra_now_pace to time.now()
+                        set ra_now_pace_ms to (ra_now_pace.seconds * 1000) + (ra_now_pace.nanoseconds / 1000000)
+                        set ra_measured_elapsed to ra_now_pace_ms - ra_start_ms
+                        if is_finite_number(ra_measured_elapsed) is no or ra_measured_elapsed < 0 then
+                            set ra_measured_elapsed to ra_prev_elapsed
+                        end
+                        // Monotonic clamp: wall-clock rollback never moves the
+                        // pacing clock backwards; it registers as no progress.
+                        if ra_measured_elapsed < ra_prev_elapsed then
+                            set ra_elapsed_ms to ra_prev_elapsed
+                        else
+                            set ra_elapsed_ms to ra_measured_elapsed
+                        end
+                        if ra_simulate_stall then
+                            set ra_elapsed_ms to ra_prev_elapsed
+                        end
+                    end
+                end
+                if ra_pacing_failed is no then
+                    if pacing_progress_made(ra_prev_elapsed, ra_elapsed_ms, ra_wait_ms) is no then
+                        if is_finite_number(ra_elapsed_ms) is no or ra_elapsed_ms < 0 then
+                            set ra_pacing_failed to yes
+                            set ra_pacing_message to "pacing clock invalid"
+                        else
+                            set ra_stall_count to ra_stall_count + 1
+                            if ra_stall_count >= MAX_PACING_STALLS then
+                                set ra_pacing_failed to yes
+                                set ra_pacing_message to "pacing stalled"
+                            end
+                        end
+                    else
+                        set ra_stall_count to 0
+                    end
                 end
                 set ra_sleep_attempts to ra_sleep_attempts + 1
             end
@@ -2413,11 +2507,8 @@ module Vegeta
             set ra_step to drive_once(ra_driver_state, ra_i, ra_exec_plan)
             set ra_driver_state to field_or(ra_step, "driver", ra_driver_state)
             set ra_raw_result to field_or(ra_step, "result", {})
-            // Built-in drivers already normalize through make_result inside
-            // drive_once. Only injected driver records need the second pass;
-            // skipping it for built-ins keeps high-rate overhead bounded.
             if ra_driver_kind is "injected" then
-                set ra_result to make_result(field_or(ra_raw_result, "seq", ra_i), ra_ts, field_or(ra_raw_result, "latency_ms", 0), field_or(ra_raw_result, "code", 0), field_or(ra_raw_result, "error", ""), field_or(ra_raw_result, "bytes_out", 0), field_or(ra_raw_result, "bytes_in", 0), field_or(ra_raw_result, "method", "GET"), "", "")
+                set ra_result to make_result(field_present_or(ra_raw_result, "seq", ra_i), ra_ts, field_present_or(ra_raw_result, "latency_ms", 0), field_present_or(ra_raw_result, "code", 0), field_present_or(ra_raw_result, "error", ""), field_present_or(ra_raw_result, "bytes_out", 0), field_present_or(ra_raw_result, "bytes_in", 0), field_present_or(ra_raw_result, "method", "GET"), "", "")
             else
                 if is_record(ra_raw_result) and record_has(ra_raw_result, "seq") then
                     set ra_result to ra_raw_result
@@ -2426,12 +2517,27 @@ module Vegeta
                     set ra_result to make_result(ra_i, ra_ts, 0, 0, "invalid driver result", 0, 0, field_or(ra_plan, "method", "GET"), "", "")
                 end
             end
+            set ra_result_cost to result_memory_bytes(ra_result)
+            if ra_budget_bytes + ra_result_cost > MAX_REPLAY_PAYLOAD_BYTES then
+                set ra_pacing_failed to yes
+                set ra_pacing_message to "result memory budget exceeded"
+                break
+            end
+            set ra_budget_bytes to ra_budget_bytes + ra_result_cost
             append("ra_results", ra_result)
-            set ra_now_clock to time.now()
-            set ra_now_ms to (ra_now_clock.seconds * 1000) + (ra_now_clock.nanoseconds / 1000000)
-            set ra_elapsed_ms to ra_now_ms - ra_start_ms
-            if is_finite_number(ra_elapsed_ms) is no or ra_elapsed_ms < 0 then
+            if ra_virtual_clock then
                 set ra_elapsed_ms to ra_ts
+            else
+                set ra_now_clock to time.now()
+                set ra_now_ms to (ra_now_clock.seconds * 1000) + (ra_now_clock.nanoseconds / 1000000)
+                set ra_after_elapsed to ra_now_ms - ra_start_ms
+                if is_finite_number(ra_after_elapsed) is no or ra_after_elapsed < 0 then
+                    set ra_after_elapsed to ra_elapsed_ms
+                end
+                if ra_after_elapsed < ra_elapsed_ms then
+                    set ra_after_elapsed to ra_elapsed_ms
+                end
+                set ra_elapsed_ms to ra_after_elapsed
             end
             set ra_count to ra_i + 1
             if ra_stop_after is not nothing and is_finite_number(ra_stop_after) then
@@ -2443,9 +2549,15 @@ module Vegeta
             end
             set ra_i to ra_i + 1
         end
-        set ra_end_clock to time.now()
-        set ra_end_ms to (ra_end_clock.seconds * 1000) + (ra_end_clock.nanoseconds / 1000000)
-        set ra_total_elapsed_ms to ra_end_ms - ra_start_ms
+        set ra_total_elapsed_ms to ra_elapsed_ms
+        if ra_virtual_clock is no then
+            set ra_end_clock to time.now()
+            set ra_end_ms to (ra_end_clock.seconds * 1000) + (ra_end_clock.nanoseconds / 1000000)
+            set ra_end_elapsed to ra_end_ms - ra_start_ms
+            if is_finite_number(ra_end_elapsed) and ra_end_elapsed >= 0 and ra_end_elapsed > ra_total_elapsed_ms then
+                set ra_total_elapsed_ms to ra_end_elapsed
+            end
+        end
         if is_finite_number(ra_total_elapsed_ms) is no or ra_total_elapsed_ms < 0 then
             set ra_total_elapsed_ms to 0
         end
@@ -2454,67 +2566,10 @@ module Vegeta
     end
 
     // ---- binary results persistence ------------------------------------------
-    // Format: "VEGETA1\n" + JSON payload. Stored as bytes via files.create_exclusive.
-    // Payloads carry a bounded HMAC-SHA256-shape integrity tag over
-    // version/plan/results/report. The key is public compile-time source
-    // material: this is a non-security corruption checksum only, not
-    // tamper-proof authentication against an attacker who can read the source.
-    to sha256_digest_bytes(sdb_data)
-        set sdb_hex to hash.sha256(sdb_data)
-        give back hex.decode(sdb_hex)
-    end
-
-    to xor_byte(xb_left, xb_right)
-        set xb_a to math.floor(xb_left) % 256
-        set xb_b to math.floor(xb_right) % 256
-        if xb_a < 0 then
-            set xb_a to xb_a + 256
-        end
-        if xb_b < 0 then
-            set xb_b to xb_b + 256
-        end
-        set xb_result to 0
-        set xb_place to 1
-        while xb_a > 0 or xb_b > 0
-            set xb_a_bit to xb_a % 2
-            set xb_b_bit to xb_b % 2
-            if xb_a_bit is not xb_b_bit then
-                set xb_result to xb_result + xb_place
-            end
-            set xb_a to math.floor(xb_a / 2)
-            set xb_b to math.floor(xb_b / 2)
-            set xb_place to xb_place * 2
-        end
-        give back xb_result
-    end
-
-    to hmac_sha256_bytes(hm_key, hm_message)
-        set hm_key_bytes to hm_key
-        if is_list(hm_key_bytes) is no then
-            set hm_key_bytes to []
-        end
-        set hm_message_bytes to hm_message
-        if is_list(hm_message_bytes) is no then
-            set hm_message_bytes to []
-        end
-        if length(hm_key_bytes) > MAX_HMAC_KEY_BYTES then
-            set hm_key_bytes to sha256_digest_bytes(hm_key_bytes)
-        end
-        while length(hm_key_bytes) < MAX_HMAC_KEY_BYTES
-            set hm_key_bytes to push(hm_key_bytes, 0)
-        end
-        set hm_inner_pad to []
-        set hm_outer_pad to []
-        set hm_i to 0
-        while hm_i < MAX_HMAC_KEY_BYTES
-            set hm_inner_pad to push(hm_inner_pad, xor_byte(hm_key_bytes[hm_i], 54))
-            set hm_outer_pad to push(hm_outer_pad, xor_byte(hm_key_bytes[hm_i], 92))
-            set hm_i to hm_i + 1
-        end
-        set hm_inner_hash to sha256_digest_bytes(chain(hm_inner_pad, hm_message_bytes))
-        give back sha256_digest_bytes(chain(hm_outer_pad, hm_inner_hash))
-    end
-
+    // Format: "VEGETA1\n" + JSON payload. Stored via files.create_exclusive.
+    // Payloads carry an explicit public UNKEYED SHA-256 corruption checksum
+    // over canonical version/plan/results/report. It is NOT authentication:
+    // anyone can recompute it after editing a replay file.
     to text_less(tl_left, tl_right)
         if is_text(tl_left) is no or is_text(tl_right) is no then
             give back no
@@ -2595,11 +2650,111 @@ module Vegeta
     end
 
     to replay_integrity_for(ri_core)
-        set ri_message to bytes.from_text(canonical_json_value(ri_core, 0))
-        set ri_key to bytes.from_text(REPLAY_MAC_KEY)
-        set ri_tag to hmac_sha256_bytes(ri_key, ri_message)
-        set ri_hex to lowercase(hex.encode(ri_tag))
-        give back "hmac-sha256:" + ri_hex
+        set ri_message to canonical_json_value(ri_core, 0)
+        give back REPLAY_INTEGRITY_PREFIX + lowercase(hash.sha256(ri_message))
+    end
+
+    to json_parse_bounded(jp_text, jp_max_bytes, jp_max_depth, jp_max_nodes, jp_max_tokens)
+        if is_text(jp_text) is no then
+            give back {ok: no, value: nothing, message: "JSON input must be text"}
+        end
+        if is_finite_number(jp_max_bytes) is no or jp_max_bytes < 0 then
+            give back {ok: no, value: nothing, message: "invalid JSON byte limit"}
+        end
+        if length(jp_text) > jp_max_bytes or length(bytes_from_text(jp_text)) > jp_max_bytes then
+            give back {ok: no, value: nothing, message: "JSON input is too large"}
+        end
+        set jp_depth_limit to MAX_JSON_DEPTH
+        if is_finite_number(jp_max_depth) and jp_max_depth >= 0 then
+            set jp_depth_limit to jp_max_depth
+        end
+        set jp_node_limit to MAX_JSON_NODES
+        if is_finite_number(jp_max_nodes) and jp_max_nodes >= 0 then
+            set jp_node_limit to jp_max_nodes
+        end
+        set jp_token_limit to MAX_JSON_TOKENS
+        if is_finite_number(jp_max_tokens) and jp_max_tokens >= 0 then
+            set jp_token_limit to jp_max_tokens
+        end
+        set jp_depth to 0
+        set jp_nodes to 0
+        set jp_tokens to 0
+        set jp_in_string to no
+        set jp_escape to no
+        set jp_in_scalar to no
+        set jp_last_sig to ""
+        set jp_i to 0
+        set jp_len to length(jp_text)
+        while jp_i < jp_len
+            set jp_ch to text.slice(jp_text, jp_i, 1)
+            set jp_code to char_codepoint(jp_ch)
+            if jp_in_string then
+                if jp_escape then
+                    set jp_escape to no
+                else if jp_code is 92 then
+                    set jp_escape to yes
+                else if jp_code is 34 then
+                    set jp_in_string to no
+                else if jp_code < 32 then
+                    give back {ok: no, value: nothing, message: "JSON string has an invalid control character"}
+                end
+            else
+                set jp_tokens to jp_tokens + 1
+                if jp_tokens > jp_token_limit then
+                    give back {ok: no, value: nothing, message: "JSON input has too many tokens"}
+                end
+                if jp_code is 34 then
+                    set jp_in_string to yes
+                    set jp_in_scalar to no
+                    set jp_last_sig to jp_ch
+                    set jp_nodes to jp_nodes + 1
+                else if jp_code is 123 or jp_code is 91 then
+                    set jp_in_scalar to no
+                    set jp_last_sig to jp_ch
+                    set jp_depth to jp_depth + 1
+                    set jp_nodes to jp_nodes + 1
+                    if jp_depth > jp_depth_limit then
+                        give back {ok: no, value: nothing, message: "JSON nesting exceeds maximum depth"}
+                    end
+                else if jp_code is 125 or jp_code is 93 then
+                    set jp_in_scalar to no
+                    if jp_last_sig is "," then
+                        give back {ok: no, value: nothing, message: "JSON input has a trailing comma"}
+                    end
+                    set jp_last_sig to jp_ch
+                    set jp_depth to jp_depth - 1
+                    if jp_depth < 0 then
+                        give back {ok: no, value: nothing, message: "JSON input has unbalanced delimiters"}
+                    end
+                else if jp_code is 44 or jp_code is 58 or jp_code is 32 or jp_code is 9 or jp_code is 10 or jp_code is 13 then
+                    set jp_in_scalar to no
+                    if jp_code is 44 or jp_code is 58 then
+                        set jp_last_sig to jp_ch
+                    end
+                else
+                    if jp_in_scalar is no then
+                        set jp_in_scalar to yes
+                        set jp_nodes to jp_nodes + 1
+                    end
+                    set jp_last_sig to "x"
+                end
+                if jp_nodes > jp_node_limit then
+                    give back {ok: no, value: nothing, message: "JSON input has too many nodes"}
+                end
+            end
+            set jp_i to jp_i + 1
+        end
+        if jp_in_string or jp_escape then
+            give back {ok: no, value: nothing, message: "JSON input has an unterminated string"}
+        end
+        if jp_depth is not 0 then
+            give back {ok: no, value: nothing, message: "JSON input has unbalanced delimiters"}
+        end
+        try
+            give back {ok: yes, value: json.parse(jp_text), message: ""}
+        catch error of Error jp_problem
+            give back {ok: no, value: nothing, message: "invalid JSON: " + safe_message_text(jp_problem.message)}
+        end
     end
 
     to constant_time_text_equal(cte_left, cte_right)
@@ -2667,7 +2822,7 @@ module Vegeta
 
     // ---- main ----------------------------------------------------------------
     to validate_replay_result(vr_value)
-        set vr_required to ["seq", "timestamp_ms", "latency_ms", "code", "error", "bytes_out", "bytes_in", "method", "url", "body", "ok"]
+        set vr_required to ["seq", "timestamp_ms", "latency_ms", "code", "error", "bytes_out", "bytes_in", "method", "ok"]
         if has_required_fields(vr_value, vr_required) is no then
             give back no
         end
@@ -2717,21 +2872,9 @@ module Vegeta
         if vr_method is not normalize_method(vr_method) or valid_method(vr_method) is no then
             give back no
         end
-        set vr_url to record_field(vr_value, "url")
-        if is_text(vr_url) is no then
-            give back no
-        end
-        if safe_text_bytes(vr_url, MAX_URL_LENGTH) is no then
-            give back no
-        end
-        if vr_url is not "" and is_supported_url(vr_url) is no then
-            give back no
-        end
-        set vr_body to record_field(vr_value, "body")
-        if is_text(vr_body) is no then
-            give back no
-        end
-        if safe_text_bytes(vr_body, MAX_BODY_BYTES) is no then
+        // ok must agree with derived success classification so a forged
+        // malformed error field cannot masquerade as a successful sample.
+        if vr_ok is is_success_result(vr_value) is no then
             give back no
         end
         give back yes
@@ -2745,18 +2888,12 @@ module Vegeta
         if vrs_count > MAX_RESULTS then
             give back no
         end
-        set vrs_budget to vrs_count * REPLAY_MIN_RESULT_BYTES
-        if vrs_budget > MAX_REPLAY_PAYLOAD_BYTES then
-            give back no
-        end
+        set vrs_budget to 0
         for each vrs_result in vrs_results
             if validate_replay_result(vrs_result) is no then
                 give back no
             end
-            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "error")))
-            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "method")))
-            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "url")))
-            set vrs_budget to vrs_budget + length(bytes_from_text(record_field(vrs_result, "body")))
+            set vrs_budget to vrs_budget + result_memory_bytes(vrs_result)
             if vrs_budget > MAX_REPLAY_PAYLOAD_BYTES then
                 give back no
             end
@@ -2810,7 +2947,7 @@ module Vegeta
         if safe_text_bytes(vrp_url, MAX_URL_LENGTH) is no then
             give back no
         end
-        if vrp_url is not "" and is_supported_url(vrp_url) is no then
+        if vrp_url is "" or is_supported_url(vrp_url) is no then
             give back no
         end
         set vrp_body to record_field(vrp_plan, "body")
@@ -3022,8 +3159,12 @@ module Vegeta
             give back {ok: no, message: "invalid binary magic"}
         end
         set dec_json to text.slice(dec_text, length(BINARY_MAGIC) + 1, length(dec_text) - (length(BINARY_MAGIC) + 1))
+        set dec_parsed to json_parse_bounded(dec_json, MAX_REPLAY_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_JSON_TOKENS)
+        if dec_parsed.ok is no then
+            give back {ok: no, message: "invalid binary json: " + dec_parsed.message}
+        end
         try
-            set dec_payload to json.parse(dec_json)
+            set dec_payload to dec_parsed.value
             if is_record(dec_payload) is no then
                 give back {ok: no, message: "invalid binary payload"}
             end
@@ -3046,10 +3187,10 @@ module Vegeta
             if is_text(dec_integrity) is no then
                 give back {ok: no, message: "invalid binary integrity"}
             end
-            if length(dec_integrity) is not 76 or starts_with(dec_integrity, "hmac-sha256:") is no then
+            if length(dec_integrity) is not REPLAY_INTEGRITY_LENGTH or starts_with(dec_integrity, REPLAY_INTEGRITY_PREFIX) is no then
                 give back {ok: no, message: "invalid binary integrity"}
             end
-            if regex.is_match(text.slice(dec_integrity, 12, 64), "^[0-9a-f]+$") is no then
+            if regex.is_match(text.slice(dec_integrity, length(REPLAY_INTEGRITY_PREFIX), 64), "^[0-9a-f]+$") is no then
                 give back {ok: no, message: "invalid binary integrity"}
             end
             set dec_plan to field_or(dec_payload, "plan", nothing)
@@ -3887,8 +4028,6 @@ module Vegeta
                 bytes_out: nonnegative_int_or(field_or(rd_r, "bytes_out", 0), 0),
                 bytes_in: nonnegative_int_or(field_or(rd_r, "bytes_in", 0), 0),
                 method: rd_method_item,
-                url: "",
-                body: "",
                 ok: field_or(rd_r, "ok", no) is yes
             }
             set rd_results to push(rd_results, rd_item)
