@@ -38,7 +38,7 @@ test "round8 backup uses repository-keyed chunk ids and isolates repositories"
     expect AppRestic.cat_chunk(t_backup_b.repo, t_chunk_a.id).ok to be no
     // A legacy unkeyed-id chunk planted under the same key must fail validation.
     set t_legacy_id to hash.sha256(t_plain_bytes)
-    set t_legacy_sealed to AppRestic.seal_bytes_with_nonce(t_master_a, t_plain_bytes, AppRestic.chunk_nonce(t_legacy_id))
+    set t_legacy_sealed to AppRestic.seal_object_bytes_with_nonce(t_master_a, t_plain_bytes, AppRestic.chunk_nonce(t_legacy_id), "chunk:" + t_legacy_id)
     expect AppRestic.store_put(t_store_a, AppRestic.chunk_key(t_legacy_id), t_legacy_sealed).ok to be yes
     set t_legacy_check to AppRestic.cat_chunk(t_backup_a.repo, t_legacy_id)
     expect t_legacy_check.ok to be no
@@ -64,7 +64,7 @@ test "round8 exclude matching enforces step and work budgets fail closed"
     // Repeated non-boundary matches consume the work cap; direct helpers fail closed.
     expect AppRestic.path_pattern_anchored_match(t_huge_path, "aa") to be yes
     expect AppRestic.path_excluded(t_huge_path, t_huge_path, ["aa"]) to be yes
-    set t_bounded to AppRestic.path_excluded_bounded(t_huge_path, t_huge_path, ["aa"], {steps: 0, work: 0})
+    set t_bounded to AppRestic.path_excluded_bounded(t_huge_path, t_huge_path, ["zz"], {steps: 0, work: 2097150})
     expect t_bounded.ok to be no
     expect t_bounded.excluded to be yes
     expect contains(t_bounded.message, "budget") to be yes
@@ -92,15 +92,23 @@ test "round8 exclude matching enforces step and work budgets fail closed"
         append("t_many_files", t_name)
         set t_i to t_i + 1
     end
-    set t_collected to AppRestic.collect_source_files(t_sources, ["aa"])
+    // Use a never-matching pattern so each crafted path consumes the shared work budget.
+    // Shared collect budget: many nonmatching patterns per source consume work.
+    set t_work_patterns to []
+    set t_i to 0
+    while t_i < 128
+        append("t_work_patterns", "zz" + to_text(t_i))
+        set t_i to t_i + 1
+    end
+    set t_collected to AppRestic.collect_source_files(t_sources, t_work_patterns)
     expect t_collected.ok to be no
     expect contains(t_collected.message, "budget") to be yes
     for each t_name in t_many_files
         files.delete(t_name)
     end
-    // Normal component-anchored excludes still behave as before.
+    // Normal containment excludes match documented substring semantics.
     expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["dir/sub"]) to be yes
-    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be no
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be yes
 end
 
 test "round8 lock_guard validates force strictly as a boolean"

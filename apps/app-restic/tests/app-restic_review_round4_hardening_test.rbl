@@ -39,10 +39,11 @@ test "production CLI KDF minimum rejects weak iteration counts"
     files.write("tests/restic_cli_pw_21_1_0.txt", "pw")
     expect AppRestic.parse_init_options(["--iterations", "99999"]).ok to be no
     expect AppRestic.parse_init_options(["--iterations", "10000001"]).ok to be no
-    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "600000"]).ok to be yes
     set t_cli to AppRestic.run_command(["--repo", "tests/restic_r4_cli_weak", "--password-file", "tests/restic_cli_pw_21_1_0.txt", "init", "--iterations", "3"])
     expect t_cli.ok to be no
-    expect contains(t_cli.message, "production-supported range") to be yes
+    expect contains(t_cli.message, "production creation range") to be yes
     expect AppRestic.store_open("tests/restic_r4_cli_weak").ok to be yes
     set t_store to AppRestic.store_open("tests/restic_r4_cli_weak").store
     AppRestic.remove_repo(t_store)
@@ -97,10 +98,10 @@ test "multi-file restore validates every chunk and UTF-8 before writing any file
     set t_backup2 to AppRestic.backup(t_repo2, [t_src1, t_src2], {time: 120001, host: "r4", part_size: 0})
     expect t_backup2.ok to be yes
     set t_snap_token to AppRestic.store_get(t_store2, AppRestic.snapshot_key(t_backup2.snapshot.id)).text
-    set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
+    set t_doc to json.parse(AppRestic.open_object(t_master, t_snap_token, "snapshot:" + t_backup2.snapshot.id).value)
     set t_bad_data to [255, 254, 253, 252]
     set t_bad_id to AppRestic.derive_chunk_id(t_master, t_bad_data)
-    set t_bad_chunk_token to AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())
+    set t_bad_chunk_token to AppRestic.seal_object_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce(), "chunk:" + t_bad_id)
     expect AppRestic.store_put(t_store2, AppRestic.chunk_key(t_bad_id), t_bad_chunk_token).ok to be yes
     set t_old_bytes to t_doc.summary.bytes
     set t_changed_size to 0
@@ -133,7 +134,7 @@ test "multi-file restore validates every chunk and UTF-8 before writing any file
     set t_doc.id to ""
     set t_bad_snap_id to AppRestic.snapshot_digest(t_doc)
     set t_doc.id to t_bad_snap_id
-    set t_bad_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id))
+    set t_bad_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id), "snapshot:" + t_bad_snap_id)
     expect AppRestic.store_put(t_store2, AppRestic.snapshot_key(t_bad_snap_id), t_bad_sealed).ok to be yes
     if files.exists(t_dest1) then
         files.delete(t_dest1)

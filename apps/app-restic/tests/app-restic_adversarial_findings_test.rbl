@@ -81,10 +81,10 @@ test "review findings multi-file restore preflight refuses unsafe destinations w
         files.delete(t_dest2)
     end
     set t_snap_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
-    set t_doc to json.parse(AppRestic.open(t_master, t_snap_token).value)
+    set t_doc to json.parse(AppRestic.open_object(t_master, t_snap_token, "snapshot:" + t_backup.snapshot.id).value)
     set t_bad_data to [255, 254, 253]
     set t_bad_id to AppRestic.derive_chunk_id(t_master, t_bad_data)
-    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_bad_id), AppRestic.seal_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce())).ok to be yes
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_bad_id), AppRestic.seal_object_bytes_with_nonce(t_master, t_bad_data, AppRestic.fresh_nonce(), "chunk:" + t_bad_id)).ok to be yes
     set t_files to []
     set t_idx to 0
     set t_target_idx to 0
@@ -116,7 +116,7 @@ test "review findings multi-file restore preflight refuses unsafe destinations w
     set t_doc.id to ""
     set t_bad_snap_id to AppRestic.snapshot_digest(t_doc)
     set t_doc.id to t_bad_snap_id
-    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_snap_id), AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id))).ok to be yes
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_snap_id), AppRestic.seal_object_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_snap_id), "snapshot:" + t_bad_snap_id)).ok to be yes
     set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_bad_snap_id, "tests/fixtures/restore", {flat: yes})
     expect t_restored.ok to be no
     expect length(t_restored.restored) to be 0

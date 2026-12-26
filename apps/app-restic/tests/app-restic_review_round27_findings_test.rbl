@@ -1,0 +1,183 @@
+// Review round 27 adversarial hardening: fail-closed option lookup, canonical
+// Windows path-segment rejection, explicit non-production crypto/secret
+// boundary, and identity-bound token authentication with no legacy downgrade.
+
+test "round27 option_get fails closed on unknown getter names and malformed records"
+    import AppRestic
+    expect AppRestic.option_get({host: "h"}, "host", "default") to be "h"
+    expect AppRestic.option_get({host: "h"}, "missing", "default") to be "default"
+    expect AppRestic.option_get({allow_weak_kdf: yes}, "allow_weak_kdf", no) to be yes
+    expect AppRestic.option_get({allow_weak_kdf: "yes"}, "allow_weak_kdf", no) to be "yes"
+    expect AppRestic.option_get("bad", "host", "default") to be nothing
+    expect AppRestic.option_get(42, "dry_run", no) to be nothing
+    expect AppRestic.option_get([1, 2], "dry_run", no) to be nothing
+    expect AppRestic.option_get({host: "h", dryrun: yes}, "host", "default") to be nothing
+    expect AppRestic.option_get(nothing, "host", "default") to be "default"
+    set t_bad_default to AppRestic.option_bool({}, "dry_run", "no")
+    expect t_bad_default.ok to be no
+    expect AppRestic.option_bool({dry_run: no}, "dry_run", no).ok to be yes
+    expect AppRestic.option_bool({dry_run: yes}, "dry_run", no).value to be yes
+end
+
+test "round27 path segment helper rejects canonical backslash quote and reserved device names"
+    import AppRestic
+    expect AppRestic.platform_unsafe_path_segment("safe_name-1.txt") to be no
+    expect AppRestic.platform_unsafe_path_segment("a\\b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("\\") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a\"b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("\"") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a/b") to be no
+    expect AppRestic.platform_unsafe_path_segment("c:secret") to be yes
+    expect AppRestic.platform_unsafe_path_segment("con") to be yes
+    expect AppRestic.platform_unsafe_path_segment("CON.txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment("prn.log") to be yes
+    expect AppRestic.platform_unsafe_path_segment("aux.tar") to be yes
+    expect AppRestic.platform_unsafe_path_segment("nul") to be yes
+    expect AppRestic.platform_unsafe_path_segment("com1") to be yes
+    expect AppRestic.platform_unsafe_path_segment("COM9.dat") to be yes
+    expect AppRestic.platform_unsafe_path_segment("lpt1") to be yes
+    expect AppRestic.platform_unsafe_path_segment("LPT9.dat") to be yes
+    expect AppRestic.platform_unsafe_path_segment("conin$") to be yes
+    expect AppRestic.platform_unsafe_path_segment("CONOUT$.txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment("com0") to be no
+    expect AppRestic.platform_unsafe_path_segment("lpt0") to be no
+    expect AppRestic.platform_unsafe_path_segment("console.txt") to be no
+    expect AppRestic.platform_unsafe_path_segment("") to be yes
+    expect AppRestic.platform_unsafe_path_segment(".") to be yes
+    expect AppRestic.platform_unsafe_path_segment("..") to be yes
+    expect AppRestic.platform_unsafe_path_segment("trailing.") to be yes
+    expect AppRestic.platform_unsafe_path_segment("trailing ") to be yes
+    expect AppRestic.platform_unsafe_path_segment("base .txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment(123) to be yes
+    expect AppRestic.valid_snapshot_path_text("dir\\evil.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/ok.txt") to be yes
+end
+
+test "round27 production crypto and secret-erasure boundaries stay fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    expect AppRestic.crypto_production_use_allowed() to be no
+    set t_cb to AppRestic.crypto_boundary_status()
+    expect t_cb.audited to be no
+    expect t_cb.production_ready to be no
+    expect t_cb.production_use_blocked to be yes
+    expect t_cb.cli_opt_in_safe_for_production to be no
+    expect t_cb.future_audited_format to be "app-restic-crypto:v3"
+    set t_req to AppRestic.crypto_require_audited_primitive()
+    expect t_req.ok to be no
+    expect t_req.code to be "crypto_unaudited"
+    set t_sl to AppRestic.secret_lifecycle_status()
+    expect t_sl.core_zeroization_supported to be no
+    expect t_sl.mlock_supported to be no
+    expect t_sl.erasure_verified to be no
+    expect t_sl.residual_memory_exposure to be yes
+    expect t_sl.zeroization_helpers_are_reference_drop to be yes
+    expect AppRestic.zeroize_secret_text("super-secret-password") to be ""
+    expect AppRestic.zeroize_secret_bytes([1, 2, 3, 4]) to be []
+    expect AppRestic.zeroize_secret_text(123) to be ""
+    expect AppRestic.zeroize_secret_bytes("bad") to be []
+    expect AppRestic.constant_time_status().native_primitive to be no
+    expect AppRestic.constant_time_status().hardware_constant_time to be no
+    expect AppRestic.constant_time_status().timing_side_channel_residual to be yes
+
+    // Exercise the real gate rather than only status constants: production
+    // init/derive/KDF/config/open/CLI entry points must fail closed.
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store_path to "tests/restic_r27_gate"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.derive_key("master", t_salt, 2) to be ""
+    expect AppRestic.derive_key("master", t_salt, 99999) to be ""
+    set t_weak_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000, unsafe_unaudited_crypto: yes})
+    expect t_weak_init.ok to be no
+    expect t_weak_init.code to be "invalid_argument"
+    expect AppRestic.store_has(t_store, "config") to be no
+    set t_weak to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000})
+    expect t_weak.ok to be yes
+    set t_weak_check to AppRestic.check_config(t_weak.repo)
+    expect t_weak_check.ok to be no
+    expect contains(join(t_weak_check.errors, " "), "production minimum") to be yes
+    set t_weak_open to AppRestic.open_repo_with_options(t_store, "master", {unsafe_unaudited_crypto: yes})
+    expect t_weak_open.ok to be no
+    expect t_weak_open.code to be "config_corrupt"
+    expect contains(t_weak_open.message, "production minimum") to be yes
+    set t_original_config to AppRestic.store_get(t_store, "config").text
+    set t_gate_cfg to json.parse(t_original_config)
+    set t_gate_cfg.iterations to 500000
+    set t_gate_cfg.mac to AppRestic.config_mac(t_gate_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_gate_cfg)).ok to be yes
+    set t_gate_open to AppRestic.open_repo(t_store, "master")
+    expect t_gate_open.ok to be no
+    expect t_gate_open.code to be "crypto_unaudited"
+    set t_gate_str to AppRestic.open_repo_with_options(t_store, "master", {unsafe_unaudited_crypto: "yes"})
+    expect t_gate_str.ok to be no
+    expect t_gate_str.code to be "crypto_unaudited"
+    files.write("tests/restic_r27_pw.txt", "round27-pass")
+    set t_gate_cli to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r27_pw.txt", "backup", "tests/fixtures/backup_tree/a.txt"])
+    expect t_gate_cli.ok to be no
+    expect contains(t_gate_cli.message, "Production use is blocked") to be yes
+    set t_gate_cli_init to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", t_store_path + "_init", "--password-file", "tests/restic_r27_pw.txt", "init", "--iterations", "2", "--salt", t_salt])
+    expect t_gate_cli_init.ok to be no
+    files.delete("tests/restic_r27_pw.txt")
+    expect AppRestic.store_put(t_store, "config", t_original_config).ok to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "round27 legacy unbound tokens stay rejected while bound tokens round-trip"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r27_auth").store
+    AppRestic.remove_repo(t_store)
+    // Fixture-only low-cost repository for authentication-path coverage; not
+    // a production repository (production APIs reject its weak KDF config).
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r27_auth_src.txt"
+    set t_text to "round27 authentication boundary payload\n"
+    files.write(t_src, t_text)
+    set t_backup to AppRestic.backup(t_repo, [t_src], {time: 52000, host: "r27", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_snap_id to t_backup.snapshot.id
+    set t_chunk_id to t_backup.snapshot.files[0].chunks[0].id
+
+    set t_bound to AppRestic.seal(t_master, "round27 bound text")
+    set t_bound_open to AppRestic.open(t_master, t_bound)
+    expect t_bound_open.ok to be yes
+    expect t_bound_open.value to be "round27 bound text"
+    set t_unbound to AppRestic.seal_with_nonce(t_master, "round27 legacy text", t_nonce)
+    expect AppRestic.open(t_master, t_unbound).ok to be no
+    expect AppRestic.open(t_master, t_unbound).value to be nothing
+    expect AppRestic.open_object(t_master, t_bound, "public:sealed-text:v1").ok to be yes
+    expect AppRestic.open_object(t_master, t_bound, "wrong:identity").ok to be no
+
+    set t_bytes to bytes.from_text(t_text)
+    set t_legacy_chunk to AppRestic.seal_bytes_with_nonce(t_master, t_bytes, AppRestic.chunk_nonce(t_chunk_id))
+    expect AppRestic.open_object_bytes(t_master, t_legacy_chunk, "chunk:" + t_chunk_id).ok to be no
+    expect AppRestic.chunk_object_valid(t_store, t_master, {id: t_chunk_id, size: length(t_bytes)}) to be yes
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_legacy_chunk).ok to be yes
+    expect AppRestic.chunk_object_valid(t_store, t_master, {id: t_chunk_id, size: length(t_bytes)}) to be no
+    expect AppRestic.cat_chunk(t_repo, t_chunk_id).ok to be no
+    set t_restore_dest to "tests/fixtures/restore/restic_r27_auth_src.txt"
+    if files.exists(t_restore_dest) then
+        files.delete(t_restore_dest)
+    end
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restore.ok to be no
+    expect files.exists(t_restore_dest) to be no
+    expect contains(join(t_restore.errors, " "), "Cannot decrypt chunk") to be yes
+
+    // Unknown option keys and non-boolean safety flags fail closed before writes.
+    set t_bad_dry to AppRestic.backup(t_repo, [t_src], {dry_run: "yes", time: 52001, host: "r27", part_size: 0})
+    expect t_bad_dry.ok to be no
+    expect t_bad_dry.code to be "invalid_argument"
+    set t_unknown_opt to AppRestic.backup(t_repo, [t_src], {dryrun: yes, time: 52002, host: "r27", part_size: 0})
+    expect t_unknown_opt.ok to be no
+    expect t_unknown_opt.code to be "invalid_argument"
+    expect length(AppRestic.load_snapshots(t_repo).snapshots.ids) to be 1
+
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end

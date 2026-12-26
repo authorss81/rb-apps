@@ -1,0 +1,172 @@
+// Review round 18 hardening coverage: restricted bespoke crypto boundary with
+// independent cross-implementation vectors, constant-time/secret-lifecycle
+// status and behavior, finite numeric slicing, duplicate restore-option
+// rejection, and aggregate restore error/memory limits.
+
+test "round18 crypto boundary is formally restricted with independent vectors"
+    import AppRestic
+    import AppResticTestFixture
+    set t_status to AppRestic.crypto_boundary_status()
+    expect t_status.format to be "app-restic-crypto:v2"
+    // The bespoke construction remains unaudited but is fail-closed for
+    // production entry points unless callers explicitly opt into the unsafe
+    // test-only boundary; see round19 production gate tests.
+    expect t_status.production_ready to be no
+    expect t_status.production_use_blocked to be yes
+    expect t_status.unsafe_test_only_boundary to be yes
+    expect t_status.explicit_opt_in_required to be yes
+    expect t_status.restricted_domain to be yes
+    expect t_status.native_aead to be no
+    expect t_status.blocked_by_core to be "RESTIC-011"
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    // Independent Python hashlib/hmac vectors for RFC 4231 and PBKDF2.
+    expect AppRestic.hmac_hex("key", bytes.from_text("The quick brown fox jumps over the lazy dog")) to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    expect AppResticTestFixture.derive_key_test("password", t_nonce, 2) to be "e8127e60afb449aec7afef58b660368783d928a3a987a85ab41416681b45435c"
+    // Independent subkey, effective nonce, keystream, and tag vectors.
+    expect AppRestic.subkey_text(t_master, "enc") to be "f684a7705cf075c310451990bf8dd59728523442a1254c0588031c0c1342a539"
+    expect AppRestic.subkey_text(t_master, "mac") to be "9d518082fb1a77c552d2e3d7007e9aea012b2cd17a1f44023d1c828d48ff42c3"
+    expect AppRestic.subkey_text(t_master, "nonce") to be "685c8f5a2f86dfe581bb66971a7cc62495f69de28ab56f37a7069d63c9d59c63"
+    set t_data to bytes.from_text("restic crypto vector")
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, t_data) to be "97627a967928841b84b180248f96729f"
+    set t_enc_key to hex.decode(AppRestic.subkey_text(t_master, "enc"))
+    set t_mac_key to hex.decode(AppRestic.subkey_text(t_master, "mac"))
+    set t_eff_nonce to hex.decode("97627a967928841b84b180248f96729f")
+    set t_cipher to AppRestic.xor_keystream(t_enc_key, t_eff_nonce, t_data)
+    expect hex.encode(t_cipher) to be "a6b51bbbbd432f1b86c1eef7fb64c1efd7dba447"
+    set t_tag to AppRestic.auth_tag_bound(t_mac_key, t_eff_nonce, t_cipher, "bytes:v1")
+    expect hex.encode(t_tag) to be "dd4b6429a93d61e9c9e5507c088554bec87cfc8e26f94591d618d3e5627e0573"
+    expect AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce) to be "l2J6lnkohBuEsYAkj5Zyn6a1G7u9Qy8bhsHu9/tkwe/X26RH3UtkKak9YenJ5VB8CIVUvsh8/I4m+UWR1hjT5WJ+BXM="
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a") to be "l2J6lnkohBuEsYAkj5Zyn6a1G7u9Qy8bhsHu9/tkwe/X26RH1AYIbCuRKD1vrKb13mbs8Shw5gZWGzvwt5GXq97aZr8="
+    set t_data2 to bytes.from_text("round18 cross-vector")
+    expect AppRestic.seal_bytes_with_nonce(t_master, t_data2, t_nonce) to be "1yiGxnj/Ki9W6NMrgly90wEz4VZLxYSx8Ytivq6kcGnz7MlyYPaUfaz7MP7uaAIHUbf2OEby4f6KqbJ15hiaSN9/MJg="
+    expect AppRestic.open_bytes(t_master, "1yiGxnj/Ki9W6NMrgly90wEz4VZLxYSx8Ytivq6kcGnz7MlyYPaUfaz7MP7uaAIHUbf2OEby4f6KqbJ15hiaSN9/MJg=").ok to be yes
+end
+
+test "round18 constant-time API fails closed on malformed inputs without early content branches"
+    import AppRestic
+    set t_cts to AppRestic.constant_time_status()
+    expect t_cts.native_primitive to be no
+    expect t_cts.early_exit_on_valid_fixed_inputs to be no
+    expect t_cts.blocked_by_core to be "RESTIC-012"
+    set t_a to [1, 2, 3, 4]
+    set t_first to [2, 2, 3, 4]
+    set t_last to [1, 2, 3, 5]
+    expect AppRestic.equal_bytes_fixed(t_a, t_a, 4) to be yes
+    expect AppRestic.constant_time_equal_bytes(t_a, t_a, 4) to be yes
+    expect AppRestic.equal_bytes_fixed(t_a, t_first, 4) to be no
+    expect AppRestic.equal_bytes_fixed(t_a, t_last, 4) to be no
+    expect AppRestic.constant_time_equal_bytes(t_a, t_first, 4) to be no
+    expect AppRestic.constant_time_equal_bytes(t_a, t_last, 4) to be no
+    // Fixed expected-length plus malformed byte-domain inputs fail closed.
+    expect AppRestic.equal_bytes_fixed(t_a, t_a, 3) to be no
+    expect AppRestic.equal_bytes_fixed(t_a, [1, 2, 3, 256], 4) to be no
+    expect AppRestic.equal_bytes_fixed([1, 2, 3, "4"], t_a, 4) to be no
+    expect AppRestic.constant_time_equal_bytes(t_a, t_a, 0) to be no
+    expect AppRestic.secure_text_equal_fixed("abcd", "abcd", 4) to be yes
+    expect AppRestic.secure_text_equal_fixed("abcd", "abce", 4) to be no
+    expect AppRestic.secure_text_equal_fixed("abcd", "abcd", 5) to be no
+end
+
+test "round18 secret lifecycle exposes residual and never echoes credentials"
+    import AppRestic
+    import AppResticTestFixture
+    set t_status to AppRestic.secret_lifecycle_status()
+    expect t_status.core_zeroization_supported to be no
+    expect t_status.immutable_secret_values to be yes
+    expect t_status.errors_include_secrets to be no
+    expect t_status.blocked_by_core to be "RESTIC-013"
+    expect AppRestic.zeroize_secret_text("secret-value") to be ""
+    expect AppRestic.zeroize_secret_bytes([1, 2, 3]) to be []
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r18_secret").store
+    AppRestic.remove_repo(t_store)
+    set t_init to AppResticTestFixture.init_repo(t_store, "correct-secret-password", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_init.ok to be yes
+    set t_wrong_password to "wrong-secret-password"
+    set t_open to AppResticTestFixture.open_repo_test(t_store, t_wrong_password)
+    expect t_open.ok to be no
+    expect contains(t_open.message, t_wrong_password) to be no
+    expect contains(t_open.message, "password") to be yes
+    set t_sealed to AppRestic.seal_bytes_with_nonce(t_master, bytes.from_text("secret lifecycle payload"), "000102030405060708090a0b0c0d0e0f")
+    set t_opened to AppRestic.open_bytes(t_master, t_sealed)
+    expect t_opened.ok to be yes
+    expect t_opened.error to be nothing
+    AppRestic.remove_repo(t_store)
+end
+
+test "round18 slice_hex rejects non-finite and unsafe numeric bounds"
+    import AppRestic
+    set t_big to 9007199254740992 * 9007199254740992
+    set t_huge to 1e308
+    expect AppRestic.slice_hex("abcdef", 1, 2) to be "bc"
+    expect AppRestic.slice_hex("abcdef", 0, 4) to be "abcd"
+    expect AppRestic.slice_hex("abcdef", t_big, 2) to be ""
+    expect AppRestic.slice_hex("abcdef", 1, t_big) to be ""
+    expect AppRestic.slice_hex("abcdef", t_huge, 2) to be ""
+    expect AppRestic.slice_hex("abcdef", 1, t_huge) to be ""
+    expect AppRestic.slice_hex("abcdef", 1e308, 1) to be ""
+    expect AppRestic.slice_hex("abcdef", 1.5, 2) to be "bc"
+    expect AppRestic.slice_hex("abcdef", 0, 0) to be ""
+    expect AppRestic.slice_hex("abcdef", 0, 9007199254740991) to be "abcdef"
+    expect AppRestic.slice_hex("abcdef", -t_big, 2) to be "ab"
+    expect AppRestic.slice_hex("abcdef", 0, nothing) to be ""
+    expect AppRestic.slice_hex("abcdef", "1", 2) to be ""
+end
+
+test "round18 parse_restore_options rejects duplicate target and flat flags"
+    import AppRestic
+    set t_ok to AppRestic.parse_restore_options(["id", "--target", "dir", "--flat"])
+    expect t_ok.ok to be yes
+    expect t_ok.target to be "dir"
+    expect t_ok.options.flat to be yes
+    set t_short to AppRestic.parse_restore_options(["id", "-d", "dir"])
+    expect t_short.ok to be yes
+    set t_dup_target to AppRestic.parse_restore_options(["id", "--target", "a", "--target", "b"])
+    expect t_dup_target.ok to be no
+    expect contains(t_dup_target.message, "Duplicate --target") to be yes
+    set t_dup_short to AppRestic.parse_restore_options(["id", "-d", "a", "--target", "b"])
+    expect t_dup_short.ok to be no
+    expect contains(t_dup_short.message, "Duplicate --target") to be yes
+    set t_dup_flat to AppRestic.parse_restore_options(["id", "--target", "a", "--flat", "--flat"])
+    expect t_dup_flat.ok to be no
+    expect contains(t_dup_flat.message, "Duplicate --flat") to be yes
+    // Bare -- after options remains accepted once.
+    expect AppRestic.parse_restore_options(["id", "--target", "a", "--"]).ok to be yes
+end
+
+test "round18 restore chunk-error and aggregate limits fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    set t_limits to AppRestic.restore_limits()
+    expect t_limits.max_total_bytes to be 67108864
+    expect t_limits.max_prior_bytes to be 67108864
+    expect t_limits.max_chunk_errors to be 64
+    expect t_limits.max_errors to be 256
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r18_restore_caps").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    // A file referencing 80 missing chunks must stop at the bounded error cap.
+    set t_chunks to []
+    set t_i to 0
+    while t_i < 80
+        append("t_chunks", {id: hash.sha256("round18 missing chunk " + to_text(t_i)), size: 1})
+        set t_i to t_i + 1
+    end
+    set t_file to {path: "big.txt", size: 80, metadata: {}, chunks: t_chunks}
+    set t_snap to {version: 1, id: "", parent: nothing, time: 160000, host: "r18", tags: [], paths: ["big.txt"], summary: {files: 1, bytes: 80, chunks: 80, new_chunks: 0, packs: 0}, files: [t_file]}
+    set t_snap_id to AppRestic.snapshot_digest(t_snap)
+    set t_snap.id to t_snap_id
+    set t_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id), "snapshot:" + t_snap_id)
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed).ok to be yes
+    set t_decoded to AppRestic.restore_decode_file(t_repo, t_file, "big.txt")
+    expect t_decoded.ok to be no
+    expect length(t_decoded.errors) <= 64 to be yes
+    expect contains(join(t_decoded.errors, " "), "limit") to be yes
+    set t_restored to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {})
+    expect t_restored.ok to be no
+    expect length(t_restored.errors) <= 65 to be yes
+    expect files.exists("tests/fixtures/restore/big.txt") to be no
+    AppRestic.remove_repo(t_store)
+end

@@ -97,7 +97,7 @@ test "sealed bytes reject malformed keys tokens and tampering"
     set t_tampered_open to AppResticTestFixture.open_bytes(t_master, t_tampered_token)
     expect t_tampered_open.ok to be no
     expect contains(t_tampered_open.error, "authentication") to be yes
-    set t_bad_utf8_token to AppRestic.seal_bytes_with_nonce(t_master, [255, 254], t_nonce)
+    set t_bad_utf8_token to AppRestic.seal_object_bytes_with_nonce(t_master, [255, 254], t_nonce, "public:sealed-text:v1")
     expect AppRestic.open(t_master, t_bad_utf8_token).ok to be no
     expect AppRestic.open(t_master, t_bad_utf8_token).value to be nothing
     expect AppRestic.open(t_master, "short").ok to be no

@@ -1,0 +1,143 @@
+// Review round 22 findings: production "invalid" key sentinels removed,
+// CLI salt/key bounds enforced at parse boundaries, and structured rollback
+// status on restore failures.
+
+test "round22 invalid upload sentinel is not accepted by key predicates"
+    import AppRestic
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-invalid") to be no
+    expect AppRestic.is_repo_base_owned_key("upload-part-safe-id-invalid") to be no
+    expect AppRestic.is_repo_owned_key("upload-part-up-invalid") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-invalid", "up") to be no
+    expect AppRestic.upload_part_key_belongs("upload-part-up-0", "up") to be yes
+    expect AppRestic.upload_part_key_belongs("upload-part-up-12", "up") to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-0") to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-12") to be yes
+    expect AppRestic.upload_part_key("up", -1) to be ""
+    expect AppRestic.upload_part_key("up", 1.5) to be ""
+    expect AppRestic.upload_part_key("up", 100000) to be ""
+    expect AppRestic.upload_part_key("up", 0) to be "upload-part-up-0"
+end
+
+test "round22 CLI salt and master key parsers enforce production bounds"
+    import AppRestic
+    set t_min_salt to text.pad("", 32, "a")
+    set t_max_salt to text.pad("", 128, "b")
+    set t_too_short to text.pad("", 30, "a")
+    set t_too_long to text.pad("", 130, "a")
+    expect AppRestic.parse_init_options(["--salt", t_min_salt]).ok to be yes
+    expect AppRestic.parse_init_options(["--salt", t_max_salt]).ok to be yes
+    expect AppRestic.parse_init_options(["--salt", t_too_short]).ok to be no
+    expect AppRestic.parse_init_options(["--salt", t_too_long]).ok to be no
+    expect AppRestic.parse_init_options(["--salt", ""]).ok to be no
+    expect AppRestic.parse_init_options(["--salt", "abc"]).ok to be no
+    expect AppRestic.parse_init_options(["--salt", "00112233445566778899aabbccddeeff0"]).ok to be no
+    expect AppRestic.parse_init_options(["--salt", "zz112233445566778899aabbccddeeff"]).ok to be no
+    set t_missing to AppRestic.parse_init_options(["--salt"])
+    expect t_missing.ok to be no
+    expect contains(t_missing.message, "--salt") to be yes
+    set t_weak to AppRestic.parse_init_options(["--salt", t_too_short])
+    expect contains(t_weak.message, "32") to be yes
+
+    // Key file bounds: short/long/weak/non-hex fail, valid 64-hex succeeds.
+    set t_valid_key to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    files.write("tests/restic_r22_key_short.txt", text.slice(t_valid_key, 0, 62) + "\n")
+    files.write("tests/restic_r22_key_long.txt", t_valid_key + "00\n")
+    files.write("tests/restic_r22_key_weak.txt", text.pad("", 64, "0"))
+    files.write("tests/restic_r22_key_ok.txt", t_valid_key + "\n")
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r22_key_short.txt"]).ok to be no
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r22_key_long.txt"]).ok to be no
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r22_key_weak.txt"]).ok to be no
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r22_key_ok.txt"]).ok to be yes
+    files.delete("tests/restic_r22_key_short.txt")
+    files.delete("tests/restic_r22_key_long.txt")
+    files.delete("tests/restic_r22_key_weak.txt")
+    files.delete("tests/restic_r22_key_ok.txt")
+
+    // CLI command surfaces the parser rejection before repository creation.
+    files.write("tests/restic_r22_pw.txt", "cli-pass")
+    set t_cli_bad to AppRestic.run_command(["--repo", "tests/restic_r22_cli", "--password-file", "tests/restic_r22_pw.txt", "init", "--iterations", "600000", "--salt", t_too_short])
+    expect t_cli_bad.ok to be no
+    expect contains(t_cli_bad.message, "--salt") to be yes
+    expect files.exists("tests/restic_r22_cli/config") to be no
+    files.delete("tests/restic_r22_pw.txt")
+end
+
+test "round22 restore_write_staged exposes structured rollback status on success and pre-commit failure"
+    import AppRestic
+    set t_target to "tests/fixtures/restore"
+    set t_target_real to AppRestic.path_real_text(t_target)
+    set t_name to "restic_r22_status.txt"
+    set t_out to t_target + "/" + t_name
+    if files.exists(t_out) then
+        files.delete(t_out)
+    end
+    set t_write to AppRestic.restore_write_staged(t_target, t_target_real, t_name, "status payload\n")
+    expect t_write.ok to be yes
+    expect t_write.rollback_failed to be no
+    expect is_list(t_write.dirty_paths) to be yes
+    expect length(t_write.dirty_paths) to be 0
+    files.delete(t_out)
+    set t_blocked to AppRestic.restore_write_staged(t_target, t_target_real, "../restic_r22_escape.txt", "blocked")
+    expect t_blocked.ok to be no
+    expect t_blocked.rollback_failed to be no
+    expect is_list(t_blocked.dirty_paths) to be yes
+    expect length(t_blocked.dirty_paths) to be 0
+    expect files.exists("tests/fixtures/restic_r22_escape.txt") to be no
+    set t_sym to AppRestic.restore_write_staged("tests/fixtures/symlink_restore_target", AppRestic.path_real_text("tests/fixtures/symlink_restore_target"), "escape.txt", "blocked")
+    expect t_sym.ok to be no
+    expect t_sym.rollback_failed to be no
+    expect length(t_sym.dirty_paths) to be 0
+end
+
+test "round22 multi-file restore commit failure rolls back prior and reports clean structured status"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r22_restore").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src1 to "tests/restic_r22_a.txt"
+    set t_src2 to "tests/restic_r22_b.txt"
+    files.write(t_src1, "first multi restore payload\n")
+    files.write(t_src2, "second multi restore payload\n")
+    set t_backup to AppRestic.backup(t_repo, [t_src1, t_src2], {time: 122000, host: "r22", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_snap_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
+    set t_doc to json.parse(AppRestic.open_object(t_master, t_snap_token, "snapshot:" + t_backup.snapshot.id).value)
+    // Make the second destination impossible to commit (over NAME_MAX) after
+    // the first file has already committed; staging now uses short random names.
+    set t_long_name to text.pad("", 260, "b") + ".txt"
+    set t_changed to no
+    set t_new_files to []
+    for each t_file in t_doc.files
+        if contains(t_file.path, "restic_r22_b.txt") then
+            set t_file.path to t_long_name
+            set t_changed to yes
+        end
+        append("t_new_files", t_file)
+    end
+    expect t_changed to be yes
+    set t_doc.files to t_new_files
+    set t_doc.id to ""
+    set t_bad_id to AppRestic.snapshot_digest(t_doc)
+    set t_doc.id to t_bad_id
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_object_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id)).ok to be yes
+    set t_dest_a to "tests/fixtures/restore/restic_r22_a.txt"
+    set t_prior to "prior multi-file destination\n"
+    if files.exists(t_dest_a) then
+        files.delete(t_dest_a)
+    end
+    files.write(t_dest_a, t_prior)
+    set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_bad_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restored.ok to be no
+    expect t_restored.rollback_failed to be no
+    expect is_list(t_restored.dirty_paths) to be yes
+    expect length(t_restored.dirty_paths) to be 0
+    expect files.exists(t_dest_a) to be yes
+    expect files.read(t_dest_a) to be t_prior
+    expect files.exists("tests/fixtures/restore/" + t_long_name) to be no
+    files.delete(t_dest_a)
+    files.delete(t_src1)
+    files.delete(t_src2)
+    AppRestic.remove_repo(t_store)
+end

@@ -26,8 +26,8 @@ test "adversarial crypto nonce and chunk helper edges"
     set t_empty_sealed to AppRestic.seal_bytes_with_nonce(t_master, [], "00112233445566778899aabbccddeeff")
     expect AppResticTestFixture.open_bytes(t_master, t_empty_sealed).ok to be yes
     expect AppResticTestFixture.open_bytes(t_master, t_empty_sealed).value to be []
-    set t_a to AppRestic.seal_with_nonce(t_master, "payload", "00112233445566778899aabbccddeeff")
-    set t_b to AppRestic.seal_with_nonce(t_master, "payload", "ffeeddccbbaa99887766554433221100")
+    set t_a to AppRestic.seal_object_with_nonce(t_master, "payload", "00112233445566778899aabbccddeeff", "public:sealed-text:v1")
+    set t_b to AppRestic.seal_object_with_nonce(t_master, "payload", "ffeeddccbbaa99887766554433221100", "public:sealed-text:v1")
     expect t_a is not t_b to be yes
     expect AppRestic.open(t_master, t_b).value to be "payload"
     set t_unicode to "héllo 世界\n"
@@ -61,7 +61,7 @@ test "adversarial index and snapshot metadata validation"
     expect AppRestic.snapshots_mac([], "zz") to be ""
     expect AppRestic.config_mac(t_repo.config, nothing) to be ""
     expect AppRestic.config_payload(t_repo.config).repo_id to be t_repo.config.repo_id
-    expect AppRestic.option_get("bad", "host", "default") to be "default"
+    expect AppRestic.option_get("bad", "host", "default") to be nothing
     set t_index to AppRestic.empty_index()
     set t_index to AppRestic.index_remove(t_index, hash.sha256("absent"))
     expect length(t_index.chunks) to be 0
@@ -83,14 +83,14 @@ test "adversarial index and snapshot metadata validation"
     files.write("tests/restic_adv_meta.txt", "adversarial metadata payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_meta.txt"], {time: 40000, host: "adv"})
     expect t_backup.ok to be yes
-    set t_orig_text to AppRestic.open(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_orig_text to AppRestic.open_object(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text, "snapshot:" + t_backup.snapshot.id).value
     set t_bad_snap to json.parse(t_orig_text)
     set t_bad_file to t_bad_snap.files[0]
     set t_bad_file.size to t_bad_file.size + 0.5
     set t_bad_snap.files to [t_bad_file]
     set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
     set t_bad_snap.id to t_bad_id
-    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id))
     set t_loaded to AppRestic.load_snapshot(t_repo, t_bad_id)
     expect t_loaded.ok to be no
     expect contains(t_loaded.message, "malformed") to be yes
@@ -104,7 +104,7 @@ test "adversarial index and snapshot metadata validation"
     set t_bad_snap.files to [t_bad_file]
     set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
     set t_bad_snap.id to t_bad_id
-    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id))
     expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
 
     set t_bad_snap to json.parse(t_orig_text)
@@ -113,14 +113,14 @@ test "adversarial index and snapshot metadata validation"
     set t_bad_snap.summary to t_summary
     set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
     set t_bad_snap.id to t_bad_id
-    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id))
     expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
 
     set t_bad_snap to json.parse(t_orig_text)
     set t_bad_snap.tags to [123]
     set t_bad_id to AppRestic.snapshot_digest(t_bad_snap)
     set t_bad_snap.id to t_bad_id
-    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id)))
+    AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_bad_snap), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id))
     expect AppRestic.load_snapshot(t_repo, t_bad_id).ok to be no
 
     set t_adv_built to AppRestic.build_pack("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", [])
@@ -200,7 +200,7 @@ test "adversarial cat_chunk integrity and check validation edges"
     set t_key to AppRestic.chunk_key(t_chunk.id)
     set t_original_chunk to AppRestic.store_get(t_store, t_key).text
     set t_wrong_data to bytes.from_text("different valid ciphertext")
-    set t_wrong_sealed to AppRestic.seal_bytes_with_nonce(t_repo.master_key, t_wrong_data, AppRestic.chunk_nonce(t_chunk.id))
+    set t_wrong_sealed to AppRestic.seal_object_bytes_with_nonce(t_repo.master_key, t_wrong_data, AppRestic.chunk_nonce(t_chunk.id), "chunk:" + t_chunk.id)
     expect AppRestic.store_put(t_store, t_key, t_wrong_sealed).ok to be yes
     set t_cat to AppRestic.cat_chunk(t_repo, t_chunk.id)
     expect t_cat.ok to be no

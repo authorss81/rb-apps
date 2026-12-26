@@ -1,0 +1,120 @@
+// Review round 21: closes review findings - fail-closed raw fallback (no TOCTOU
+// raw read on mutable path), chunk rolling-hash exact vectors, weak master-key
+// rejection, and adversarial crypto tamper/swap/truncation/nonce-reuse cases.
+
+test "round21 chunk rolling hash exact vectors and no stray constant"
+    import AppRestic
+    // Exact (index * 2654435761) mod 2^32 vectors.
+    expect AppRestic.chunk_table_value(0) to be 0
+    expect AppRestic.chunk_table_value(1) to be 2654435761
+    expect AppRestic.chunk_table_value(255) to be 2571253583
+    expect AppRestic.chunk_table_value(256) to be 930722048
+    expect AppRestic.chunk_table_value(65535) to be 3682174543
+    expect AppRestic.chunk_table_value(65536) to be 2041643008
+    expect AppRestic.chunk_table_value(65537) to be 401111473
+    expect AppRestic.chunk_table_value(123456) to be 16625216
+    expect AppRestic.chunk_table_value(2147483648) to be 2147483648
+end
+
+test "round21 weak master keys rejected including all-zero and periodic"
+    import AppRestic
+    set t_all_zero to text.pad("", 64, "0")
+    set t_periodic to text.pad("", 64, "00112233")
+    set t_single to text.pad("", 64, "a")
+    set t_low_div to text.pad("", 64, "0123456")
+    set t_valid to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    expect AppRestic.valid_master_hex(t_all_zero) to be no
+    expect AppRestic.valid_master_hex(t_periodic) to be no
+    expect AppRestic.valid_master_hex(t_single) to be no
+    expect AppRestic.valid_master_hex(t_low_div) to be no
+    expect AppRestic.valid_master_hex(t_valid) to be yes
+end
+
+test "round21 crypto gate blocks production without explicit unsafe opt-in"
+    import AppRestic
+    expect AppRestic.crypto_production_use_allowed() to be no
+    set t_status to AppRestic.crypto_boundary_status()
+    expect t_status.production_use_blocked to be yes
+    expect t_status.unsafe_test_only_boundary to be yes
+    expect t_status.explicit_opt_in_required to be yes
+    expect t_status.production_ready to be no
+    set t_req to AppRestic.crypto_require_audited_primitive()
+    expect t_req.ok to be no
+    expect t_req.code to be "crypto_unaudited"
+    // Only literal yes opts in.
+    expect AppRestic.crypto_unsafe_opt_in_enabled({unsafe_unaudited_crypto: yes}) to be yes
+    expect AppRestic.crypto_unsafe_opt_in_enabled({unsafe_unaudited_crypto: "yes"}) to be no
+    expect AppRestic.crypto_unsafe_opt_in_enabled({}) to be no
+end
+
+test "round21 adversarial tag forgery ciphertext swap identity confusion truncation and nonce reuse"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other_master to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("secret payload")
+    set t_other to bytes.from_text("other payload")
+    set t_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    expect AppRestic.open_bytes(t_master, t_token).ok to be yes
+
+    // Tag forgery / bit flip: mutate last char.
+    set t_bad to text.slice(t_token, 0, length(t_token) - 2) + "AA"
+    expect AppRestic.open_bytes(t_master, t_bad).ok to be no
+
+    // Wrong master key.
+    expect AppRestic.open_bytes(t_other_master, t_token).ok to be no
+
+    // Truncation / wrong length.
+    expect AppRestic.open_bytes(t_master, text.slice(t_token, 0, 20)).ok to be no
+    expect AppRestic.open_bytes(t_master, "").ok to be no
+
+    // Ciphertext swap/identity confusion for object-bound tokens.
+    set t_obj_a to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
+    set t_obj_b to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:b")
+    expect AppRestic.open_object_bytes(t_master, t_obj_a, "chunk:a").ok to be yes
+    // Same ciphertext/token must not open under different identity.
+    expect AppRestic.open_object_bytes(t_master, t_obj_a, "chunk:b").ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_obj_b, "chunk:a").ok to be no
+    // Different identity yields different token (bound tag).
+    expect (t_obj_a is t_obj_b) to be no
+
+    // Nonce reuse with different plaintext yields different effective nonce/ciphertext/tag (no keystream reuse).
+    set t_tok1 to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    set t_tok2 to AppRestic.seal_bytes_with_nonce(t_master, t_other, t_nonce)
+    expect (t_tok1 is t_tok2) to be no
+    set t_open1 to AppRestic.open_bytes(t_master, t_tok1)
+    set t_open2 to AppRestic.open_bytes(t_master, t_tok2)
+    expect t_open1.ok to be yes
+    expect t_open2.ok to be yes
+    expect t_open1.value to be t_data
+    expect t_open2.value to be t_other
+end
+
+test "round21 ambiguous line-ending raw fallback fails closed (no unsafe raw read)"
+    import AppRestic
+    // A file with mixed/ambiguous endings triggers the raw fallback path in the
+    // scanner; the hardened implementation must fail closed instead of using an
+    // unbounded raw files.read/copy on a mutable path.
+    set t_path to "tests/restic_r21_ambiguous.txt"
+    // Mixed endings: "a\r\nb\n" is ambiguous for the line scanner.
+    files.write(t_path, "a\r\nb\n")
+    set t_text to files.read(t_path)
+    set t_size to length(bytes.from_text(t_text))
+    // Call the exact scan directly (pinned path form not required; it will pin).
+    set t_res to AppRestic.exact_path_scan_bounded(t_path, t_size, t_size)
+    // Must fail closed (no unsafe raw read fallback) rather than returning content.
+    expect t_res.ok to be no
+    expect t_res.reason to be "line-endings"
+    files.delete(t_path)
+end
+
+test "round21 same-size source mutation is detected by digest check"
+    import AppRestic
+    set t_a to "AAAA"
+    set t_b to "BBBB"
+    expect AppRestic.source_content_digest(t_a, 4) is not "" to be yes
+    expect AppRestic.source_content_digest(t_b, 4) is not "" to be yes
+    expect (AppRestic.source_content_digest(t_a, 4) is AppRestic.source_content_digest(t_b, 4)) to be no
+    // Wrong size must fail closed.
+    expect AppRestic.source_content_digest(t_a, 5) to be ""
+end

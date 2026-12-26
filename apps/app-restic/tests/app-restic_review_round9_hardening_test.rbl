@@ -18,9 +18,9 @@ test "round9 crypto v1 known answer vectors are frozen"
     set t_byte_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
     set t_text_token to AppRestic.seal_with_nonce(t_master, "restic crypto vector", t_nonce)
     set t_object_token to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
-    expect t_byte_token to be "5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftN/Yq8BScE5iOTWxfIkmu4mmRVll3HMtRLn3y0lSKYgYE="
+    expect t_byte_token to be "l2J6lnkohBuEsYAkj5Zyn6a1G7u9Qy8bhsHu9/tkwe/X26RH3UtkKak9YenJ5VB8CIVUvsh8/I4m+UWR1hjT5WJ+BXM="
     expect t_text_token to be t_byte_token
-    expect t_object_token to be "5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftNHFyuS7RWwa3Fo7n+eExoK60hJ3LOvqy9PzxGXvg82g8="
+    expect t_object_token to be "l2J6lnkohBuEsYAkj5Zyn6a1G7u9Qy8bhsHu9/tkwe/X26RH1AYIbCuRKD1vrKb13mbs8Shw5gZWGzvwt5GXq97aZr8="
     expect AppResticTestFixture.open_bytes(t_master, t_byte_token).ok to be yes
     expect AppResticTestFixture.open_bytes(t_master, t_byte_token).value to be t_data
     expect AppResticTestFixture.open_bytes(t_master, t_object_token).ok to be no

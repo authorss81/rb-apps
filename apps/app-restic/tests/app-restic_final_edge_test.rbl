@@ -220,8 +220,9 @@ test "final edge path crypto and remote validators reject malformed values"
     expect t_stat.kind to be "file"
     expect AppRestic.is_symlink_path("tests/fixtures/backup_tree/a.txt") to be no
     expect AppRestic.is_symlink_path("tests/fixtures/symlink_backup_file") to be yes
-    expect AppRestic.is_symlink_path("") to be no
-    expect AppRestic.is_symlink_path(nothing) to be no
+    expect AppRestic.is_symlink_path("tests/fixtures/final_missing") to be no
+    expect AppRestic.is_symlink_path("") to be yes
+    expect AppRestic.is_symlink_path(nothing) to be yes
 end
 
 test "final edge local reads staged writes capped reads and exclusive puts"
@@ -355,7 +356,7 @@ test "final edge repo ownership pending detection and exact commits"
     expect AppRestic.is_repo_base_owned_key("snapshot-" + t_id1) to be yes
     expect AppRestic.is_repo_base_owned_key("upload-meta-up") to be yes
     expect AppRestic.is_repo_base_owned_key("upload-part-up-0") to be yes
-    expect AppRestic.is_repo_base_owned_key("upload-part-up-invalid") to be yes
+    expect AppRestic.is_repo_base_owned_key("upload-part-up-invalid") to be no
     expect AppRestic.is_repo_base_owned_key("") to be no
     expect AppRestic.is_repo_base_owned_key(nothing) to be no
     expect AppRestic.is_repo_base_owned_key("../bad") to be no
@@ -495,7 +496,7 @@ test "final edge upload ranges UTF-8 widths and cleanups reject malformed input"
     expect AppRestic.upload_part_prefix("") to be ""
     expect AppRestic.upload_part_prefix(nothing) to be ""
     expect AppRestic.upload_part_key_belongs("upload-part-up-0", "up") to be yes
-    expect AppRestic.upload_part_key_belongs("upload-part-up-invalid", "up") to be yes
+    expect AppRestic.upload_part_key_belongs("upload-part-up-invalid", "up") to be no
     expect AppRestic.upload_part_key_belongs("upload-part-up-10", "up") to be yes
     expect AppRestic.upload_part_key_belongs("upload-part-up-01", "up") to be no
     expect AppRestic.upload_part_key_belongs("upload-part-up--1", "up") to be no

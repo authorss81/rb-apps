@@ -1,0 +1,266 @@
+// Review round 19 adversarial coverage: exact rolling-hash vectors, weak
+// master-key rejection (API/CLI), production crypto opt-in gate, tag forgery,
+// ciphertext swap/identity confusion, nonce reuse separation, malformed/token
+// truncation, same-size source mutation, and private-fallback temp cleanup.
+
+test "round19 chunk rolling hash matches exact 32-bit vectors"
+    import AppRestic
+    set t_vectors to [[0, 0], [1, 2654435761], [255, 2571253583], [65535, 3682174543], [65536, 2041643008], [65537, 401111473], [305419896, 4141252856], [2147483648, 2147483648]]
+    for each t_pair in t_vectors
+        expect AppRestic.chunk_table_value(t_pair[0]) to be t_pair[1]
+    end
+    expect AppRestic.chunk_table_value("not-a-number") to be 0
+end
+
+test "round19 weak master keys rejected by validation, init, and CLI key files"
+    import AppRestic
+    import AppResticTestFixture
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_valid to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_zero_key to text.pad("", 64, "0")
+    set t_single_key to text.pad("", 64, "f")
+    set t_periodic_key to text.pad("", 64, "00112233")
+    set t_low_diversity to text.pad("", 64, "0000111")
+    expect AppRestic.valid_master_hex(t_valid) to be yes
+    expect AppRestic.valid_master_hex(t_zero_key) to be no
+    expect AppRestic.valid_master_hex(t_single_key) to be no
+    expect AppRestic.valid_master_hex(t_periodic_key) to be no
+    expect AppRestic.valid_master_hex(t_low_diversity) to be no
+
+    files.write("tests/restic_r19_key_zero.txt", t_zero_key + "\n")
+    files.write("tests/restic_r19_key_periodic.txt", t_periodic_key + "\n")
+    files.write("tests/restic_r19_key_valid.txt", t_valid + "\n")
+    set t_parse_zero to AppRestic.parse_init_options(["--master-key-file", "tests/restic_r19_key_zero.txt"])
+    expect t_parse_zero.ok to be no
+    expect contains(t_parse_zero.message, "trivially weak") to be yes
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r19_key_periodic.txt"]).ok to be no
+    expect AppRestic.parse_init_options(["--master-key-file", "tests/restic_r19_key_valid.txt"]).ok to be yes
+
+    set t_store to AppRestic.store_open("tests/restic_r19_gate").store
+    AppRestic.remove_repo(t_store)
+    set t_opts to {salt: t_salt, iterations: 600000, master_key: t_valid, created: 1000}
+    set t_no_opt to AppRestic.init_repo(t_store, "master", t_opts)
+    expect t_no_opt.ok to be no
+    expect t_no_opt.code to be "crypto_unaudited"
+    expect AppRestic.store_has(t_store, "config") to be no
+    set t_string_opt to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 600000, master_key: t_valid, created: 1000, unsafe_unaudited_crypto: "yes"})
+    expect t_string_opt.ok to be no
+    expect t_string_opt.code to be "crypto_unaudited"
+    set t_weak_init to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 600000, master_key: t_zero_key, created: 1000, unsafe_unaudited_crypto: yes})
+    expect t_weak_init.ok to be no
+    expect t_weak_init.code to be "invalid_argument"
+
+    files.write("tests/restic_r19_pw.txt", "cli-pass")
+    set t_cli_weak to AppRestic.run_command(["--repo", "tests/restic_r19_gate", "--password-file", "tests/restic_r19_pw.txt", "init", "--iterations", "600000", "--salt", t_salt, "--master-key-file", "tests/restic_r19_key_zero.txt", "--created", "1000"])
+    expect t_cli_weak.ok to be no
+    expect contains(t_cli_weak.message, "--master-key-file") to be yes
+    set t_cli_gate to AppRestic.run_command(["--repo", "tests/restic_r19_gate", "--password-file", "tests/restic_r19_pw.txt", "init", "--iterations", "600000", "--salt", t_salt, "--master-key-file", "tests/restic_r19_key_valid.txt", "--created", "1000"])
+    expect t_cli_gate.ok to be no
+    expect contains(t_cli_gate.message, "Production use is blocked") to be yes
+    AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_r19_key_zero.txt")
+    files.delete("tests/restic_r19_key_periodic.txt")
+    files.delete("tests/restic_r19_key_valid.txt")
+    files.delete("tests/restic_r19_pw.txt")
+end
+
+test "round19 production open and CLI fail closed without explicit unsafe crypto opt-in"
+    import AppRestic
+    import AppResticTestFixture
+    set t_status to AppRestic.crypto_boundary_status()
+    expect t_status.production_use_blocked to be yes
+    expect t_status.unsafe_test_only_boundary to be yes
+    expect t_status.explicit_opt_in_required to be yes
+    expect t_status.production_ready to be no
+    expect AppRestic.crypto_production_use_allowed() to be no
+    set t_required to AppRestic.crypto_require_audited_primitive()
+    expect t_required.ok to be no
+    expect t_required.code to be "crypto_unaudited"
+    expect AppRestic.crypto_unsafe_opt_in_enabled({unsafe_unaudited_crypto: yes}) to be yes
+    expect AppRestic.crypto_unsafe_opt_in_enabled({unsafe_unaudited_crypto: "yes"}) to be no
+    expect AppRestic.crypto_unsafe_opt_in_enabled({}) to be no
+
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store_path to "tests/restic_r19_open_gate"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_cfg to json.parse(AppRestic.store_get(t_store, "config").text)
+    set t_cfg.iterations to 100000
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_open_blocked to AppRestic.open_repo(t_store, "master")
+    expect t_open_blocked.ok to be no
+    expect t_open_blocked.code to be "crypto_unaudited"
+    set t_open_string_opt to AppRestic.open_repo_with_options(t_store, "master", {unsafe_unaudited_crypto: "yes"})
+    expect t_open_string_opt.ok to be no
+    expect t_open_string_opt.code to be "crypto_unaudited"
+    files.write("tests/restic_r19_open_pw.txt", "master")
+    set t_cli_open to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_r19_open_pw.txt", "stats"])
+    expect t_cli_open.ok to be no
+    expect contains(t_cli_open.message, "Production use is blocked") to be yes
+    AppRestic.remove_repo(t_store)
+    files.delete("tests/restic_r19_open_pw.txt")
+end
+
+test "round19 crypto adversarial forgery swap nonce reuse and malformed tokens fail closed"
+    import AppRestic
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other_master to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("round19 secret payload")
+    set t_other_data to bytes.from_text("round19 other payload")
+    set t_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    expect AppRestic.valid_sealed_token(t_token) to be yes
+    set t_opened to AppRestic.open_bytes(t_master, t_token)
+    expect t_opened.ok to be yes
+    expect t_opened.value to be t_data
+    expect AppRestic.open_bytes(t_other_master, t_token).ok to be no
+
+    // Tag forgery: flip one tag byte while preserving canonical base64.
+    set t_raw to base64.decode(t_token)
+    set t_last to length(t_raw) - 1
+    set t_flipped to AppRestic.positive_mod(t_raw[t_last] + 1, 256)
+    set t_forged_raw to chain(AppRestic.byte_slice(t_raw, 0, t_last), [t_flipped])
+    set t_forged to base64.encode(t_forged_raw)
+    expect AppRestic.valid_sealed_token(t_forged) to be yes
+    set t_forged_open to AppRestic.open_bytes(t_master, t_forged)
+    expect t_forged_open.ok to be no
+    expect t_forged_open.error to be "authentication failed"
+
+    // Truncation, append-length corruption, swapped tag, and malformed base64.
+    set t_short_token to base64.encode(AppRestic.byte_slice(t_raw, 0, length(t_raw) - 1))
+    expect AppRestic.open_bytes(t_master, t_short_token).ok to be no
+    expect AppRestic.open_bytes(t_master, text.slice(t_token, 0, length(t_token) - 4)).ok to be no
+    set t_appended to base64.encode(chain(t_raw, [0]))
+    expect AppRestic.open_bytes(t_master, t_appended).ok to be no
+    set t_token2 to AppRestic.seal_bytes_with_nonce(t_master, t_other_data, t_nonce)
+    set t_raw2 to base64.decode(t_token2)
+    set t_tag_swapped_raw to chain(AppRestic.byte_slice(t_raw2, 0, length(t_raw2) - 32), AppRestic.byte_slice(t_raw, length(t_raw) - 32, 32))
+    expect AppRestic.open_bytes(t_master, base64.encode(t_tag_swapped_raw)).ok to be no
+    expect AppRestic.open_bytes(t_master, "").ok to be no
+    expect AppRestic.open_bytes(t_master, "!!!!").ok to be no
+    expect AppRestic.open_bytes(t_master, " " + t_token).ok to be no
+
+    // Zero nonce token must be rejected before authentication.
+    set t_zero_nonce to []
+    set t_zi to 0
+    while t_zi < 16
+        append("t_zero_nonce", 0)
+        set t_zi to t_zi + 1
+    end
+    set t_zero_token to base64.encode(chain(t_zero_nonce, AppRestic.byte_slice(t_raw, 16, length(t_raw) - 16)))
+    set t_zero_open to AppRestic.open_bytes(t_master, t_zero_token)
+    expect t_zero_open.ok to be no
+    expect t_zero_open.error to be "nonce is malformed"
+
+    // Identity confusion: object tokens cannot be transplanted between ids.
+    set t_obj_a to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
+    set t_obj_b to AppRestic.seal_object_bytes_with_nonce(t_master, t_other_data, t_nonce, "chunk:b")
+    expect AppRestic.open_object_bytes(t_master, t_obj_a, "chunk:a").ok to be yes
+    expect AppRestic.open_object_bytes(t_master, t_obj_a, "chunk:b").ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_obj_b, "chunk:a").ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_obj_a, "").ok to be no
+
+    // Nonce reuse separation: same base nonce + different plaintext derives
+    // distinct effective nonces and tokens; same input stays deterministic.
+    set t_eff_a to AppRestic.derive_seal_nonce(t_master, t_nonce, t_data)
+    set t_eff_b to AppRestic.derive_seal_nonce(t_master, t_nonce, t_other_data)
+    expect t_eff_a is not t_eff_b to be yes
+    expect t_token is not t_token2 to be yes
+    expect AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce) to be t_token
+    expect AppRestic.open_bytes(t_master, t_token2).ok to be yes
+    expect AppRestic.open_bytes(t_master, t_token2).value to be t_other_data
+end
+
+test "round19 mixed-ending fallback uses bounded private temp and leaves no temp files"
+    import AppRestic
+    set t_mixed to "tests/restic_r19_mixed.txt"
+    set t_mixed_text to "a\r\nb\nc\rd"
+    files.write(t_mixed, t_mixed_text)
+    // Mixed endings materialize only through a pinned descriptor and private temp.
+    set t_read to AppRestic.read_path_text_exact_capped(t_mixed, 8, 100)
+    expect t_read.ok to be yes
+    expect t_read.text to be t_mixed_text
+    expect AppRestic.read_path_text_exact_capped(t_mixed, 8, 7).reason to be "cap"
+    files.write(t_mixed, "a\r\nb\nc\rde")
+    expect AppRestic.read_path_text_exact_capped(t_mixed, 8, 100).reason to be "changed"
+    set t_leftover to no
+    try
+        for each t_name in path.list("/tmp")
+            if contains(to_text(t_name), "app-restic-bounded-") then
+                set t_leftover to yes
+            end
+        end
+    catch t_list_error
+    end
+    expect t_leftover to be no
+    files.delete(t_mixed)
+
+    // Same-size content mutation between collection and read is rejected by
+    // the collection-time digest even when source identity/size still match.
+    set t_same to "tests/restic_r19_same.txt"
+    files.write(t_same, "alpha\n")
+    set t_collected to AppRestic.collect_source_files([t_same], [])
+    expect t_collected.ok to be yes
+    files.write(t_same, "omega\n")
+    set t_mutated to AppRestic.source_read_entry(t_collected.entries[0])
+    expect t_mutated.ok to be no
+    expect contains(t_mutated.message, "content changed") to be yes
+    files.delete(t_same)
+end
+
+test "round19 pinned descriptor exact scan preserves pinned content rejects growth and leaves no temp files"
+    import AppRestic
+    set t_pin to "tests/restic_r19_pin.txt"
+    set t_moved to "tests/restic_r19_pin_moved.txt"
+    set t_pin_text to "a\r\nb\nc\rd"
+    files.write(t_pin, t_pin_text)
+    set t_before to AppRestic.live_fd_names()
+    set t_handle to files.open_lines(t_pin)
+    set t_after to AppRestic.live_fd_names()
+    set t_fd_path to AppRestic.pinned_new_fd_path(t_before, t_after, AppRestic.path_real_text(t_pin))
+    // Mixed endings resolve from the pinned descriptor even after path replacement.
+    if t_fd_path is not "" then
+        files.rename(t_pin, t_moved)
+        files.write(t_pin, "XXXXXXXX")
+        set t_pinned_read to AppRestic.exact_path_scan_bounded_budget(t_fd_path, 8, 8, AppRestic.validation_budget_new())
+        expect t_pinned_read.ok to be yes
+        expect t_pinned_read.text to be t_pin_text
+    else
+        set t_direct_read to AppRestic.exact_path_scan_bounded_budget(t_pin, 8, 8, AppRestic.validation_budget_new())
+        expect t_direct_read.ok to be yes
+        expect t_direct_read.text to be t_pin_text
+    end
+    // Growth beyond the requested size is rejected before any raw read.
+    set t_grow to "tests/restic_r19_grow.txt"
+    files.write(t_grow, "short\r\nline\n")
+    set t_grow_ok to AppRestic.read_path_text_exact_capped(t_grow, 12, 12)
+    expect t_grow_ok.ok to be yes
+    expect t_grow_ok.text to be "short\r\nline\n"
+    files.write(t_grow, text.pad("", 256, "g"))
+    set t_grow_read to AppRestic.read_path_text_exact_capped(t_grow, 12, 12)
+    expect t_grow_read.ok to be no
+    expect t_grow_read.reason is "changed" or t_grow_read.reason is "cap" or t_grow_read.reason is "line-endings" to be yes
+    files.close(t_handle)
+    try
+        files.delete(t_moved)
+    catch t_del_err
+    end
+    try
+        files.delete(t_pin)
+    catch t_del_err2
+    end
+    files.delete(t_grow)
+    set t_leftover to no
+    try
+        for each t_name in path.list("/tmp")
+            if contains(to_text(t_name), "app-restic-bounded-") then
+                set t_leftover to yes
+            end
+        end
+    catch t_list_error
+    end
+    expect t_leftover to be no
+end

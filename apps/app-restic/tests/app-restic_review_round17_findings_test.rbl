@@ -1,0 +1,114 @@
+// Review round 17 coverage: init rollback failure reporting, lock stale
+// threshold/start-time fail-closed behavior, index/snapshot commit fail-closed
+// on corrupt or missing on-disk state, and safe integer generation bounds.
+
+test "round17 init rollback reports cleanup failure explicitly"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    // A normal write failure still rolls back config cleanly and reports write_failed.
+    set t_fail_store to AppRestic.store_open("tests/fixtures/write_fail").store
+    if AppRestic.store_has(t_fail_store, "config") then
+        AppRestic.store_delete(t_fail_store, "config")
+    end
+    set t_failed to AppResticTestFixture.init_repo(t_fail_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000})
+    expect t_failed.ok to be no
+    expect t_failed.code to be "write_failed"
+    expect AppRestic.store_has(t_fail_store, "config") to be no
+    expect AppRestic.store_has(t_fail_store, "snapshots") to be no
+    // init_rollback_keys retries and verifies deletion; missing keys are ok.
+    set t_retry_store to AppRestic.store_open("tests/restic_r17_rollback").store
+    AppRestic.remove_repo(t_retry_store)
+    expect AppRestic.store_put(t_retry_store, "config", "partial").ok to be yes
+    expect AppRestic.store_put(t_retry_store, "index", "partial").ok to be yes
+    set t_rb to AppRestic.init_rollback_keys(t_retry_store, ["index", "config", "config"])
+    expect t_rb.ok to be yes
+    expect AppRestic.store_has(t_retry_store, "config") to be no
+    expect AppRestic.store_has(t_retry_store, "index") to be no
+    AppRestic.remove_repo(t_retry_store)
+end
+
+test "round17 stale thresholds reject zero tiny foreign window and future timestamps"
+    import AppRestic
+    set t_now to time.now().seconds
+    set t_foreign to {version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: 1, token: "x", start_time: "123"}
+    expect AppRestic.lock_is_stale(t_foreign, 0) to be no
+    expect AppRestic.lock_is_stale(t_foreign, 1) to be no
+    expect AppRestic.lock_is_stale(t_foreign, 9) to be no
+    expect AppRestic.lock_is_stale(t_foreign, 10) to be yes
+    set t_future to {version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: t_now + 3600, token: "x", start_time: "123"}
+    expect AppRestic.lock_is_stale(t_future, 86400) to be no
+    set t_zero_time to {version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: 0, token: "x", start_time: "123"}
+    expect AppRestic.lock_is_stale(t_zero_time, 86400) to be no
+
+    set t_store to AppRestic.store_open("tests/restic_r17_lock").store
+    AppRestic.remove_repo(t_store)
+    set t_holder to AppRestic.lock_acquire(t_store, {owner: "r17-holder"})
+    expect t_holder.ok to be yes
+    expect AppRestic.lock_inspect(t_store, {stale_seconds: 0}).ok to be no
+    set t_foreign_record to {version: 1, owner: "remote", pid: 2147483647, host: "other-host", time: 1, token: "foreign", start_time: "123"}
+    expect AppRestic.store_put(t_store, "lock", json.stringify(t_foreign_record)).ok to be yes
+    expect AppRestic.lock_inspect(t_store, {stale_seconds: 9}).stale to be no
+    expect AppRestic.lock_inspect(t_store, {stale_seconds: 10}).stale to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "round17 lock start_time validation and recycled pid fail closed"
+    import AppRestic
+    set t_now to time.now().seconds
+    expect AppRestic.valid_lock_record({version: 1, owner: "pid:1", pid: 1, host: AppRestic.current_host(), time: t_now, token: "x", start_time: ""}) to be no
+    expect AppRestic.valid_lock_record({version: 1, owner: "pid:1", pid: 1, host: AppRestic.current_host(), time: 0, token: "x", start_time: "123"}) to be no
+    expect AppRestic.valid_lock_record({version: 1, owner: "pid:1", pid: 1, host: AppRestic.current_host(), time: t_now + 100000, token: "x", start_time: "123"}) to be no
+    set t_empty_start to {version: 1, owner: "pid:" + to_text(AppRestic.current_pid()), pid: AppRestic.current_pid(), host: AppRestic.current_host(), time: t_now, token: "mine", start_time: ""}
+    expect AppRestic.lock_is_mine(t_empty_start, AppRestic.current_owner()) to be no
+    set t_wrong_start to {version: 1, owner: "pid:" + to_text(AppRestic.current_pid()), pid: AppRestic.current_pid(), host: AppRestic.current_host(), time: t_now, token: "mine", start_time: "999999999999999"}
+    expect AppRestic.lock_is_mine(t_wrong_start, AppRestic.current_owner()) to be no
+    // Legacy records without start_time remain readable but empty start_time is rejected.
+    set t_legacy to {version: 1, owner: "pid:" + to_text(AppRestic.current_pid()), pid: AppRestic.current_pid(), host: AppRestic.current_host(), time: t_now, token: "mine"}
+    expect AppRestic.valid_lock_record(t_legacy) to be yes
+    expect AppRestic.lock_is_mine(t_legacy, AppRestic.current_owner()) to be yes
+end
+
+test "round17 index and snapshot commits fail closed on missing or corrupt disk state"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r17_commit").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_index_text to AppRestic.store_get(t_store, "index").text
+    set t_snap_text to AppRestic.store_get(t_store, "snapshots").text
+    AppRestic.store_delete(t_store, "index")
+    set t_missing to AppRestic.commit_index_retire(t_repo, [])
+    expect t_missing.ok to be no
+    expect t_missing.code to be "index_missing"
+    expect AppRestic.store_has(t_store, "index") to be no
+    AppRestic.store_put(t_store, "index", "{\"version\":1,\"generation\":0,\"chunks\":[123],\"packs\":[],\"mac\":\"zz\"}")
+    set t_tampered to AppRestic.commit_index_retire(t_repo, [])
+    expect t_tampered.ok to be no
+    expect t_tampered.code to be "index_tampered"
+    expect AppRestic.load_index(t_repo).ok to be no
+    AppRestic.store_put(t_store, "index", t_index_text)
+    AppRestic.store_delete(t_store, "snapshots")
+    set t_snap_missing to AppRestic.commit_snapshots(t_repo)
+    expect t_snap_missing.ok to be no
+    expect t_snap_missing.code to be "snapshots_missing"
+    expect AppRestic.store_has(t_store, "snapshots") to be no
+    AppRestic.store_put(t_store, "snapshots", "{\"version\":1,\"ids\":[123],\"mac\":\"zz\"}")
+    set t_snap_tampered to AppRestic.commit_snapshots(t_repo)
+    expect t_snap_tampered.ok to be no
+    expect t_snap_tampered.code to be "snapshots_tampered"
+    AppRestic.store_put(t_store, "snapshots", t_snap_text)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round17 index_generation rejects non-finite and unsafe values"
+    import AppRestic
+    expect AppRestic.index_generation({generation: 0}) to be 0
+    expect AppRestic.index_generation({generation: 9007199254740991}) to be 9007199254740991
+    expect AppRestic.index_generation({generation: 9007199254740992}) to be 0
+    expect AppRestic.index_generation({generation: 1.5}) to be 0
+    expect AppRestic.index_generation({generation: -1}) to be 0
+    expect AppRestic.index_generation({generation: "3"}) to be 0
+end

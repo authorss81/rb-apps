@@ -426,7 +426,7 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     set t_escape_snap to {version: 1, id: "", parent: nothing, time: 60003, host: "adv", tags: [], paths: ["../escape.txt"], summary: t_summary, files: [t_escape_file]}
     set t_escape_id to AppRestic.snapshot_digest(t_escape_snap)
     set t_escape_snap.id to t_escape_id
-    set t_escape_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_escape_snap), AppRestic.snapshot_nonce(t_escape_id))
+    set t_escape_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_escape_snap), AppRestic.snapshot_nonce(t_escape_id), "snapshot:" + t_escape_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_escape_id), t_escape_sealed).ok to be yes
     files.write("tests/restic_symlink_victim.txt", "victim untouched\n")
     set t_escape_restore to AppRestic.restore_snapshot(t_repo, t_escape_id, "tests/fixtures/symlink_restore_target", {})
@@ -438,7 +438,7 @@ test "adversarial symlink escape backup restore and write cleanup failures"
     set t_dir_snap to {version: 1, id: "", parent: nothing, time: 60004, host: "adv", tags: [], paths: ["linkdir/payload.txt"], summary: t_summary, files: [t_dir_file]}
     set t_dir_id to AppRestic.snapshot_digest(t_dir_snap)
     set t_dir_snap.id to t_dir_id
-    set t_dir_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_dir_snap), AppRestic.snapshot_nonce(t_dir_id))
+    set t_dir_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_dir_snap), AppRestic.snapshot_nonce(t_dir_id), "snapshot:" + t_dir_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_dir_id), t_dir_sealed).ok to be yes
     set t_dir_restore to AppRestic.restore_snapshot(t_repo, t_dir_id, "tests/fixtures/symlink_restore_target", {})
     expect t_dir_restore.ok to be no

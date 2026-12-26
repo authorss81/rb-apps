@@ -1,0 +1,52 @@
+// Review round 23: incremental pre-read aggregate byte accounting during
+// source collection. A tree of many maximum-size files must fail closed from
+// declared lstat sizes before content is read or hashed, and crypto remains
+// fail-closed with production readiness explicitly unavailable.
+
+test "round23 collection limits exposed and many-large-file tree rejected pre-read"
+    import AppRestic
+    set t_limits to AppRestic.source_collection_limits()
+    expect t_limits.max_entries > 0 to be yes
+    expect t_limits.max_directories > 0 to be yes
+    expect t_limits.max_file_bytes > 0 to be yes
+    expect t_limits.max_total_bytes > 0 to be yes
+    expect t_limits.max_file_bytes <= t_limits.max_total_bytes to be yes
+
+    // Build more declared bytes than the aggregate collection cap using
+    // maximum-size files. Collection must reject on cumulative metadata
+    // accounting before source_collect_digest reads any file content.
+    set t_file_count to floor(t_limits.max_total_bytes / t_limits.max_file_bytes) + 1
+    set t_unit to text.pad("", 1000000, "x")
+    set t_chunk to t_unit + t_unit + t_unit + t_unit
+    set t_rest to floor(t_limits.max_file_bytes) - length(t_chunk)
+    if t_rest > 0 then
+        set t_chunk to t_chunk + text.pad("", t_rest, "x")
+    end
+    set t_paths to []
+    set t_i to 0
+    while t_i < t_file_count
+        set t_path to "tests/restic_r23_large_" + to_text(t_i) + ".txt"
+        files.write(t_path, t_chunk)
+        append("t_paths", t_path)
+        set t_i to t_i + 1
+    end
+    set t_collected to AppRestic.collect_source_files(t_paths, [])
+    expect t_collected.ok to be no
+    expect contains(t_collected.message, "maximum total size") to be yes
+    for each t_path in t_paths
+        files.delete(t_path)
+    end
+end
+
+test "round23 crypto production boundary remains permanently fail-closed"
+    import AppRestic
+    expect AppRestic.crypto_production_use_allowed() to be no
+    set t_status to AppRestic.crypto_boundary_status()
+    expect t_status.production_ready to be no
+    expect t_status.production_use_blocked to be yes
+    expect t_status.audited to be no
+    expect t_status.blocked_by_core to be "RESTIC-011"
+    expect AppRestic.constant_time_status().blocked_by_core to be "RESTIC-012"
+    expect AppRestic.secret_lifecycle_status().blocked_by_core to be "RESTIC-013"
+    expect AppRestic.crypto_require_audited_primitive().code to be "crypto_unaudited"
+end

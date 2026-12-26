@@ -26,6 +26,7 @@ test "security property canonical module boundary and source size guard"
     expect contains(t_tables, "constant XOR_BYTE_TABLE") to be yes
     expect AppRestic.crypto_format_version() to be "app-restic-crypto:v2"
     expect AppRestic.default_iterations() to be 600000
+    expect AppRestic.min_creation_iterations() to be 600000
     expect AppRestic.min_production_iterations() to be 100000
     expect AppRestic.max_iterations() to be 600000
 end
@@ -96,8 +97,11 @@ test "security property enforces iteration cap and crypto format pair"
     import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
+    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "599999"]).ok to be no
     expect AppRestic.parse_init_options(["--iterations", "600000"]).ok to be yes
     expect AppRestic.parse_init_options(["--iterations", "600001"]).ok to be no
+    expect AppRestic.init_repo(AppRestic.store_open("tests/restic_sec_kdf").store, "master", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000, unsafe_unaudited_crypto: yes}).ok to be no
     expect AppRestic.derive_key("master", t_salt, 600001) to be ""
     expect AppRestic.init_repo(AppRestic.store_open("tests/restic_sec_kdf").store, "master", {salt: t_salt, iterations: 600001, master_key: t_master, created: 1000}).ok to be no
     set t_store to AppRestic.store_open("tests/restic_sec_cfg").store
@@ -105,7 +109,10 @@ test "security property enforces iteration cap and crypto format pair"
     set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, master_key: t_master, created: 1000}).repo
     expect t_repo.config.crypto_format to be "app-restic-crypto:v2"
     expect AppRestic.config_payload(t_repo.config).crypto_format to be "app-restic-crypto:v2"
-    expect AppRestic.check_config(t_repo).ok to be yes
+    // Exported check_config enforces the production KDF floor even for weak fixture repos.
+    set t_weak_check to AppRestic.check_config(t_repo)
+    expect t_weak_check.ok to be no
+    expect contains(join(t_weak_check.errors, " "), "production minimum") to be yes
     // Tampering with the stored config without recomputing the MAC is detected.
     set t_cfg to json.parse(AppRestic.store_get(t_store, "config").text)
     set t_cfg.iterations to 3

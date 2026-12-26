@@ -94,7 +94,7 @@ test "restore rejects mismatched file sizes without writing output"
     files.write("tests/restic_findings_restore_src.txt", "restore findings payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_findings_restore_src.txt"], {time: 94000, host: "findings", part_size: 0})
     expect t_backup.ok to be yes
-    set t_snap_text to AppRestic.open(t_master, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_snap_text to AppRestic.open_object(t_master, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text, "snapshot:" + t_backup.snapshot.id).value
     set t_doc to json.parse(t_snap_text)
     set t_bad_file to t_doc.files[0]
     set t_bad_size to t_bad_file.size + 3
@@ -106,7 +106,7 @@ test "restore rejects mismatched file sizes without writing output"
     set t_doc.id to ""
     set t_bad_id to AppRestic.snapshot_digest(t_doc)
     set t_doc.id to t_bad_id
-    set t_bad_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_id))
+    set t_bad_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_doc), AppRestic.snapshot_nonce(t_bad_id), "snapshot:" + t_bad_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_bad_id), t_bad_sealed).ok to be yes
     set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_bad_id, "tests/fixtures/restore", {flat: yes})
     expect t_restored.ok to be no

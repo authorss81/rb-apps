@@ -18,8 +18,9 @@ test "round12 hex exclusion boundary uses exact byte membership"
     expect AppRestic.path_exclusion_boundary_hex("2f2e5f2d", 4, 4) to be yes
     expect AppRestic.path_exclusion_boundary_hex("e5f2", -1, 2) to be yes
     expect AppRestic.path_exclusion_boundary_hex(nothing, 0, 1) to be yes
-    // A non-ASCII byte adjacent to a pattern is not a segment delimiter.
-    expect AppRestic.path_excluded("a\u00e9", "/tmp/a\u00e9", ["a"]) to be no
+    // Excludes use true containment (the CLI contract documents paths containing TEXT).
+    expect AppRestic.path_excluded("a\u00e9", "/tmp/a\u00e9", ["a"]) to be yes
+    expect AppRestic.path_excluded("mytoken.txt", "/tmp/mytoken.txt", ["token"]) to be yes
     expect AppRestic.path_excluded("a/b", "/tmp/a/b", ["a"]) to be yes
     expect AppRestic.path_excluded("a_b", "/tmp/a_b", ["a"]) to be yes
     expect AppRestic.path_excluded("a-b", "/tmp/a-b", ["a"]) to be yes

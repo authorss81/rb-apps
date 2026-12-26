@@ -21,11 +21,11 @@ test "round10 seal/open known-answer vector is stable for v1 crypto"
     set t_data to bytes.from_text("hello")
     set t_nonce to "00112233445566778899aabbccddeeff"
     set t_sealed to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
-    expect t_sealed to be "Ozwo89n7anMGM6ml8kZyKD8Git/otxmTD41ZtSpauwyDzJ0ZiDZYr29LwyEMcgq/rlMNcBU="
+    expect t_sealed to be "lI6hjiEApzW1mwzA+84KHIvaqsOYvIUXyMMcOTD1DIOyzpTdgxWp2lYIJgmbJD/QZlXIEJ4="
     set t_opened to AppResticTestFixture.open_bytes(t_master, t_sealed)
     expect t_opened.ok to be yes
     expect t_opened.value to be [104, 101, 108, 108, 111]
-    set t_bad to AppResticTestFixture.open_bytes(t_master, "Ozwo89n7anMGM6ml8kZyKD8Git/otxmTD41ZtSpauwyDzJ0ZiDZYr29LwyEMcgq/rlMNcBV=")
+    set t_bad to AppResticTestFixture.open_bytes(t_master, "lI6hjiEApzW1mwzA+84KHIvaqsOYvIUXyMMcOTD1DIOyzpTdgxWp2lYIJgmbJD/QZlXIEJ8=")
     expect t_bad.ok to be no
 end
 

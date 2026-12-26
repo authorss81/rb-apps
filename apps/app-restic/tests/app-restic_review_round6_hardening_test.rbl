@@ -79,8 +79,8 @@ test "round6 nonce derivation separates reused base nonces across plaintexts"
     import AppResticTestFixture
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_nonce to "00112233445566778899aabbccddeeff"
-    set t_a to AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce)
-    set t_b to AppRestic.seal_with_nonce(t_master, "second plaintext", t_nonce)
+    set t_a to AppRestic.seal_object_with_nonce(t_master, "first plaintext", t_nonce, "public:sealed-text:v1")
+    set t_b to AppRestic.seal_object_with_nonce(t_master, "second plaintext", t_nonce, "public:sealed-text:v1")
     expect t_a is not t_b to be yes
     expect AppRestic.open(t_master, t_a).ok to be yes
     expect AppRestic.open(t_master, t_a).value to be "first plaintext"
@@ -89,8 +89,8 @@ test "round6 nonce derivation separates reused base nonces across plaintexts"
     set t_raw_a to base64.decode(t_a)
     set t_raw_b to base64.decode(t_b)
     expect AppRestic.byte_slice(t_raw_a, 0, 16) is not AppRestic.byte_slice(t_raw_b, 0, 16) to be yes
-    expect AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce) to be t_a
-    set t_same to AppRestic.seal_with_nonce(t_master, "first plaintext", t_nonce)
+    expect AppRestic.seal_object_with_nonce(t_master, "first plaintext", t_nonce, "public:sealed-text:v1") to be t_a
+    set t_same to AppRestic.seal_object_with_nonce(t_master, "first plaintext", t_nonce, "public:sealed-text:v1")
     set t_raw_same to base64.decode(t_same)
     expect AppRestic.byte_slice(t_raw_same, 0, 16) to be AppRestic.byte_slice(t_raw_a, 0, 16)
     expect AppRestic.valid_nonce_hex(AppRestic.derive_seal_nonce(t_master, t_nonce, bytes.from_text("first plaintext"))) to be yes

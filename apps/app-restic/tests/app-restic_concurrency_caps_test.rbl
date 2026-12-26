@@ -154,21 +154,22 @@ test "cli empty password separator failure contract and upload journal caps"
     set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_salt to "00112233445566778899aabbccddeeff"
     // CLI commands always open repositories through production open_repo,
-    // which rejects weak-KDF fixtures; use a production-floor repo here.
-    set t_init to AppRestic.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000})
+    // which rejects weak-KDF fixtures; seed a legacy 100000-iteration fixture
+    // config (new creation requires 600000).
+    set t_init to AppResticTestFixture.init_repo(t_store, "cli-pass", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000})
     expect t_init.ok to be yes
 
-    set t_missing to AppRestic.run_command(["--repo", t_store_path, "init"])
+    set t_missing to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", t_store_path, "init"])
     expect t_missing.ok to be no
     expect contains(t_missing.message, "Missing --password") to be yes
-    set t_empty to AppRestic.run_command(["--repo", t_store_path, "--password", "", "snapshots"])
+    set t_empty to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", t_store_path, "--password", "", "snapshots"])
     expect t_empty.ok to be no
     expect contains(t_empty.message, "Raw password") to be yes
 
-    set t_sep to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "snapshots", "--", "--repo", "ignored-after-separator"])
+    set t_sep to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "snapshots", "--", "--repo", "ignored-after-separator"])
     expect t_sep.ok to be no
     expect contains(t_sep.message, "Unknown snapshots option") to be yes
-    set t_after_sep to AppRestic.run_command(["--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "--", "snapshots"])
+    set t_after_sep to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", t_store_path, "--password-file", "tests/restic_cli_pw_7_1_0.txt", "--", "snapshots"])
     expect t_after_sep.ok to be yes
     expect contains(t_after_sep.output, "No snapshots") to be yes
 

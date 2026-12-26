@@ -1,0 +1,241 @@
+// Edge-case and failure coverage for remaining exported public helpers that
+// had no direct tests in the suite: budgeted validators, unchecked HMAC pads,
+// CLI positional/no-argument parsers, repo-base registration, temp cleanup,
+// source digests, store pin identity, Unicode compat probing, and sealed token
+// payload length bounds.
+test "public uncovered budget validators charge immutably and fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    // byte_table_allowed_budgeted
+    set t_table to []
+    set t_ti to 0
+    while t_ti < 256
+        if t_ti is 97 or t_ti is 98 then
+            append("t_table", 1)
+        else
+            append("t_table", 0)
+        end
+        set t_ti to t_ti + 1
+    end
+    set t_budget to AppRestic.validation_budget_new()
+    set t_ok to AppRestic.byte_table_allowed_budgeted("aa", t_table, t_budget)
+    expect t_ok.ok to be yes
+    expect t_ok.budget.used to be 2
+    expect t_budget.used to be 0
+    expect AppRestic.byte_table_allowed_budgeted("ab", t_table, t_budget).ok to be yes
+    expect AppRestic.byte_table_allowed_budgeted("ac", t_table, t_budget).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("", t_table, t_budget).ok to be yes
+    expect AppRestic.byte_table_allowed_budgeted("a", [], t_budget).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("a", [1, 0, 1], t_budget).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted(123, t_table, t_budget).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("a", "bad", t_budget).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("a", t_table, nothing).ok to be no
+    set t_tiny to {used: 0, limit: 1}
+    expect AppRestic.byte_table_allowed_budgeted("aa", t_table, t_tiny).ok to be no
+    set t_over to {used: 2, limit: 1}
+    expect AppRestic.byte_table_allowed_budgeted("", t_table, t_over).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("aa", t_table, {used: -1, limit: 2}).ok to be no
+    expect AppRestic.byte_table_allowed_budgeted("aa", t_table, {used: 0, limit: 99999999}).ok to be no
+
+    // is_hex_string_budget
+    set t_hex to AppRestic.is_hex_string_budget("00ff", t_budget)
+    expect t_hex.ok to be yes
+    expect t_hex.budget.used to be 4
+    expect AppRestic.is_hex_string_budget("0", t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget("abc", t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget("0g", t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget("", t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget(123, t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget("aabb", nothing).ok to be no
+    expect AppRestic.is_hex_string_budget("00\n", t_budget).ok to be no
+    expect AppRestic.is_hex_string_budget("AABB", t_budget).ok to be no
+
+    // is_pack_key_budget
+    set t_id to hash.sha256("public uncovered pack id")
+    set t_pk to AppRestic.is_pack_key_budget("pack-" + t_id, t_budget)
+    expect t_pk.ok to be yes
+    expect AppRestic.is_pack_key_budget("pack-", t_budget).ok to be no
+    expect AppRestic.is_pack_key_budget("pack-nothex", t_budget).ok to be no
+    expect AppRestic.is_pack_key_budget("disk-" + t_id, t_budget).ok to be no
+    expect AppRestic.is_pack_key_budget("pack-" + t_id + "00", t_budget).ok to be no
+    expect AppRestic.is_pack_key_budget(123, t_budget).ok to be no
+    expect AppRestic.is_pack_key_budget("pack-" + t_id, t_tiny).ok to be no
+
+    // is_safe_component_budget
+    set t_sc to AppRestic.is_safe_component_budget("safe-name_1.txt", t_budget)
+    expect t_sc.ok to be yes
+    expect AppRestic.is_safe_component_budget("", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget(".", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget("..", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget(".hidden", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget("trailing.", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget("a..b", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget("a/b", t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget(text.pad("", 129, "a"), t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget(nothing, t_budget).ok to be no
+    expect AppRestic.is_safe_component_budget("safe-name_1.txt", t_tiny).ok to be no
+
+    // valid_salt_hex_budget, valid_master_hex_budget, valid_nonce_hex_budget
+    expect AppRestic.valid_salt_hex_budget("00112233445566778899aabbccddeeff", t_budget).ok to be yes
+    expect AppRestic.valid_salt_hex_budget("0011", t_budget).ok to be no
+    expect AppRestic.valid_salt_hex_budget(text.pad("", 130, "a"), t_budget).ok to be no
+    expect AppRestic.valid_master_hex_budget("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_budget).ok to be yes
+    expect AppRestic.valid_master_hex_budget("00112233445566778899aabbccddeeff", t_budget).ok to be no
+    expect AppRestic.valid_master_hex_budget(text.pad("", 64, "0"), t_budget).ok to be no
+    expect AppRestic.valid_master_hex_budget(text.pad("", 64, "00112233"), t_budget).ok to be no
+    expect AppRestic.valid_master_hex_budget("nothex", t_budget).ok to be no
+    expect AppRestic.valid_master_hex_budget("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", t_tiny).ok to be no
+    expect AppRestic.valid_nonce_hex_budget("00112233445566778899aabbccddeeff", t_budget).ok to be yes
+    expect AppRestic.valid_nonce_hex_budget(text.pad("", 32, "0"), t_budget).ok to be no
+    expect AppRestic.valid_nonce_hex_budget("0011", t_budget).ok to be no
+    expect AppRestic.valid_nonce_hex_budget("zz112233445566778899aabbccddeeff", t_budget).ok to be no
+    expect AppRestic.valid_nonce_hex_budget(nothing, t_budget).ok to be no
+end
+
+test "public uncovered canonical token pack chunk and payload length budgets"
+    import AppRestic
+    import AppResticTestFixture
+    set t_budget to AppRestic.validation_budget_new()
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_token to AppRestic.seal_bytes_with_nonce(t_master, bytes.from_text("budget token payload"), t_nonce)
+    set t_raw_ok to AppRestic.canonical_sealed_token_bytes_budget(t_token, t_budget)
+    expect t_raw_ok.ok to be yes
+    expect t_raw_ok.budget.used > 0 to be yes
+    expect t_budget.used to be 0
+    expect AppRestic.canonical_sealed_token_bytes_budget("", t_budget).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(123, t_budget).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(t_token + "!", t_budget).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(" " + t_token, t_budget).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(base64.encode([1, 2, 3]), t_budget).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(t_token, {used: 0, limit: 1}).ok to be no
+    expect AppRestic.canonical_sealed_token_bytes_budget(t_token, {used: 0, limit: -1}).ok to be no
+    expect AppRestic.valid_sealed_token_budget(t_token, t_budget).ok to be yes
+    expect AppRestic.valid_sealed_token_budget("", t_budget).ok to be no
+    set t_len to AppRestic.sealed_payload_length_budget(t_token, t_budget)
+    expect t_len.ok to be yes
+    expect t_len.length to be length(t_raw_ok.raw) - 48
+    expect t_len.length > 0 to be yes
+    expect AppRestic.sealed_payload_length_budget("", t_budget).ok to be no
+    expect AppRestic.sealed_payload_length_budget(base64.encode([1, 2, 3]), t_budget).ok to be no
+    expect AppRestic.sealed_payload_length_budget(nothing, t_budget).ok to be no
+    expect AppRestic.sealed_payload_length_budget(t_token, {used: 0, limit: 1}).ok to be no
+
+    // valid_chunk_record_budget
+    set t_id to hash.sha256("public uncovered chunk record")
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: 10}, t_budget).ok to be yes
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: 0}, t_budget).ok to be yes
+    expect AppRestic.valid_chunk_record_budget({id: "bad", size: 10}, t_budget).ok to be no
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: -1}, t_budget).ok to be no
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: 1.5}, t_budget).ok to be no
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: 2097153}, t_budget).ok to be no
+    expect AppRestic.valid_chunk_record_budget(nothing, t_budget).ok to be no
+    expect AppRestic.valid_chunk_record_budget({id: t_id, size: 10}, {used: 0, limit: 1}).ok to be no
+
+    // valid_pack_record_budget
+    set t_pack_id to hash.sha256("public uncovered pack record")
+    set t_pack_ok to {id: t_pack_id, key: "pack-" + t_pack_id, size: 0, chunks: []}
+    expect AppRestic.valid_pack_record_budget(t_pack_ok, t_budget).ok to be yes
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + t_pack_id, size: 0, chunks: [t_id]}, t_budget).ok to be yes
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + t_pack_id, size: 0, chunks: [t_id, t_id]}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + hash.sha256("other"), size: 0, chunks: []}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget({id: "bad", key: "pack-" + t_pack_id, size: 0, chunks: []}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + t_pack_id, size: -1, chunks: []}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + t_pack_id, size: 0, chunks: "bad"}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget({id: t_pack_id, key: "pack-" + t_pack_id, size: 0, chunks: ["bad"]}, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget(nothing, t_budget).ok to be no
+    expect AppRestic.valid_pack_record_budget(t_pack_ok, {used: 0, limit: 1}).ok to be no
+end
+
+test "public uncovered CLI parsers and misc helpers reject malformed inputs"
+    import AppRestic
+    import AppResticTestFixture
+    // parse_no_argument_options
+    expect AppRestic.parse_no_argument_options([], "check").ok to be yes
+    expect AppRestic.parse_no_argument_options(["--"], "check").ok to be yes
+    set t_bad_noarg to AppRestic.parse_no_argument_options(["--quiet"], "check")
+    expect t_bad_noarg.ok to be no
+    expect contains(t_bad_noarg.message, "Unknown check option") to be yes
+    set t_extra_noarg to AppRestic.parse_no_argument_options(["extra"], "stats")
+    expect t_extra_noarg.ok to be no
+    expect contains(t_extra_noarg.message, "takes no arguments") to be yes
+
+    // parse_positional_arguments
+    set t_pos_empty to AppRestic.parse_positional_arguments([], "ls")
+    expect t_pos_empty.ok to be yes
+    expect t_pos_empty.values to be []
+    set t_pos_sep to AppRestic.parse_positional_arguments(["--", "-literal", "a"], "ls")
+    expect t_pos_sep.ok to be yes
+    expect t_pos_sep.values to be ["-literal", "a"]
+    set t_pos_double_sep to AppRestic.parse_positional_arguments(["a", "--", "--", "b"], "cat")
+    expect t_pos_double_sep.ok to be yes
+    expect t_pos_double_sep.values to be ["a", "--", "b"]
+    set t_pos_bad to AppRestic.parse_positional_arguments(["a", "--bogus"], "ls")
+    expect t_pos_bad.ok to be no
+    expect contains(t_pos_bad.message, "Unknown ls option") to be yes
+
+    // register_repo_base
+    expect AppRestic.register_repo_base(nothing, "a", "b") to be nothing
+    set t_base to {index_base_checksum: "old-i", snapshots_base_checksum: "old-s"}
+    set t_registered to AppRestic.register_repo_base(t_base, "idx", "snp")
+    expect t_registered.index_base_checksum to be "idx"
+    expect t_registered.snapshots_base_checksum to be "snp"
+
+    // exact_temp_cleanup
+    set t_tmp to "tests/restic_pubcov_cleanup_temp.txt"
+    files.write(t_tmp, "temp payload\n")
+    expect files.exists(t_tmp) to be yes
+    expect AppRestic.exact_temp_cleanup(t_tmp) to be nothing
+    expect files.exists(t_tmp) to be no
+    expect AppRestic.exact_temp_cleanup(t_tmp) to be nothing
+    expect AppRestic.exact_temp_cleanup("") to be nothing
+    expect AppRestic.exact_temp_cleanup(nothing) to be nothing
+
+    // Unicode compatibility probes
+    expect AppRestic.unicode_has_compat_decomposition(65) to be no
+    expect AppRestic.unicode_has_compat_decomposition(64257) to be yes
+    expect AppRestic.unicode_has_compat_decomposition(-1) to be yes
+    expect AppRestic.unicode_has_compat_decomposition(1114112) to be yes
+    expect AppRestic.text_has_compatibility_char("plain ascii") to be no
+    expect AppRestic.text_has_compatibility_char(AppRestic.text_char_from_codepoint(64257)) to be yes
+    expect AppRestic.text_has_compatibility_char("a" + AppRestic.text_char_from_codepoint(64257)) to be yes
+    expect AppRestic.text_has_compatibility_char(nothing) to be yes
+    expect AppRestic.text_has_compatibility_char(123) to be yes
+
+    // unchecked HMAC pads fast path matches validated path
+    set t_pads to AppRestic.hmac_pads(bytes.from_text("public-key"))
+    expect t_pads.ok to be yes
+    set t_msg to bytes.from_text("public message")
+    expect AppRestic.hmac_bytes_with_pads_unchecked(t_pads, t_msg) to be AppRestic.hmac_bytes_with_pads(t_pads, t_msg)
+    expect AppRestic.hmac_bytes_with_pads_unchecked(t_pads, t_msg) to be AppRestic.hmac_bytes(bytes.from_text("public-key"), t_msg)
+    expect length(AppRestic.hmac_bytes_with_pads_unchecked(t_pads, [])) to be 32
+end
+
+test "public uncovered source digest and store root pin identity fail closed"
+    import AppRestic
+    import AppResticTestFixture
+    set t_src to "tests/restic_pubcov_src.txt"
+    set t_text to "pubcov source payload\n"
+    files.write(t_src, t_text)
+    set t_size to length(bytes.from_text(t_text))
+    set t_digest to AppRestic.source_collect_digest(t_src, t_size)
+    expect t_digest to be hash.sha256(t_text)
+    expect AppRestic.source_collect_digest(t_src, t_size + 1) to be ""
+    expect AppRestic.source_collect_digest(t_src, -1) to be ""
+    expect AppRestic.source_collect_digest(t_src, 9007199254740992) to be ""
+    expect AppRestic.source_collect_digest("", t_size) to be ""
+    expect AppRestic.source_collect_digest(nothing, t_size) to be ""
+    expect AppRestic.source_collect_digest("tests/restic_pubcov_missing.txt", 1) to be ""
+    files.delete(t_src)
+
+    set t_store_open to AppRestic.store_open("tests/fixtures/r5_store_a")
+    expect t_store_open.ok to be yes
+    set t_store to t_store_open.store
+    expect AppRestic.store_root_path_identity_matches(t_store) to be yes
+    expect AppRestic.store_root_path_identity_matches(nothing) to be no
+    expect AppRestic.store_root_path_identity_matches({}) to be no
+    expect AppRestic.store_root_path_identity_matches({root_real: t_store.root_real, root_pin_mnt: "", root_pin_ino: t_store.root_pin_ino}) to be no
+    expect AppRestic.store_root_path_identity_matches({root_real: t_store.root_real, root_pin_mnt: "0", root_pin_ino: "0"}) to be no
+    expect AppRestic.store_close(t_store).ok to be yes
+    expect AppRestic.store_root_path_identity_matches(t_store) to be yes
+end

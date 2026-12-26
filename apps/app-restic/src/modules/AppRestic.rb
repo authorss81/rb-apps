@@ -43,13 +43,21 @@ module AppRestic
     constant DEFAULT_PACK_SIZE to 8192
     constant DEFAULT_PART_SIZE to 4096
     constant DEFAULT_LOCK_STALE_SECONDS to 86400
+    constant MIN_LOCK_STALE_SECONDS to 1
+    constant MIN_FOREIGN_LOCK_STALE_SECONDS to 10
     // Tight ceiling enforced for both creation options and untrusted repository
     // configs, bounding KDF CPU work during unlock. This ceiling is also the
     // maximum PBKDF2 work factor that fits Redblue's default 32M step budget
     // for a single key derivation (tracked in RESTIC-011).
     constant MAX_ITERATIONS to 600000
-    constant MIN_HASH_ITERATIONS to 2
+    // Lower bound accepted ONLY by the isolated test fixture repo marker in
+    // internal operation checks; production APIs/validate/open enforce
+    // MIN_PRODUCTION_ITERATIONS and exported check_config always does too.
+    constant MIN_FIXTURE_ITERATIONS to 2
     constant MIN_PRODUCTION_ITERATIONS to 100000
+    // New repository creation must use the OWASP-aligned default work factor;
+    // the lower production floor remains readable-only for legacy configs.
+    constant MIN_CREATION_ITERATIONS to 600000
     constant MAX_SOURCE_DEPTH to 32
     constant MAX_SOURCE_DIRECTORIES to 1024
     constant MAX_SOURCE_ENTRIES to 100000
@@ -95,7 +103,12 @@ module AppRestic
     constant MAX_SCAN_FILES to 1000000
     constant MAX_SCAN_CHUNKS to 5000000
     constant MAX_SCAN_WORK to 10000000
+    constant MAX_FIND_PATTERN_BYTES to 4096
+    constant MAX_FIND_WORK to 4194304
     constant MAX_RESTORE_TOTAL_BYTES to 67108864
+    constant MAX_RESTORE_PRIOR_BYTES to 67108864
+    constant MAX_RESTORE_CHUNK_ERRORS to 64
+    constant MAX_RESTORE_ERRORS to 256
     constant MAX_RANDOM_HEX_CHARS to 256
     constant MAX_PASSWORD_FILE_BYTES to 4096
     constant MAX_SAFE_INTEGER to 9007199254740991
@@ -139,12 +152,83 @@ module AppRestic
         give back cfs_format is CRYPTO_FORMAT_VERSION
     end
 
+    to crypto_boundary_status()
+        // Formal restriction for the bespoke construction: it is only used
+        // inside versioned app-restic containers with random per-repository
+        // master keys, authenticated encrypt-then-MAC tokens, canonical
+        // base64, and frozen cross-implementation vectors. It must never be
+        // used as a general-purpose AEAD/KDF interface or claimed audited.
+        give back {format: CRYPTO_FORMAT_VERSION, audited: no, production_ready: no, production_use_blocked: yes, unsafe_test_only_boundary: yes, explicit_opt_in_required: yes, opt_in_option: "unsafe_unaudited_crypto", opt_in_cli_flag: "--unsafe-unaudited-crypto", cli_opt_in_test_only: yes, cli_opt_in_safe_for_production: no, production_audit_required: yes, requires_audited_primitive_or_explicit_opt_in: yes, restricted_domain: yes, native_aead: no, restricted_kdf: yes, deterministic_content_nonces: yes, nonce_derivation: "hmac-sha256-keyed-v2", plaintext_hash_unkeyed: no, default_bytes_identity: "bytes:v1", cross_implementation_vectors: yes, future_audited_format: "app-restic-crypto:v3", missing_core_primitives: ["native_aead", "native_pbkdf2_hmac", "native_constant_time_compare", "zeroizable_mlock_secret_buffers"], blocked_by_core: "RESTIC-011"}
+    end
+
+    to crypto_production_use_allowed()
+        // Hard boundary: the in-language construction is not audited and may
+        // never be reported as production-ready. Callers must not expose it as
+        // a general AEAD/KDF; v3 migration requires native audited primitives.
+        give back no
+    end
+
+    to crypto_require_audited_primitive()
+        // Fail closed for production release checks until core exposes an
+        // audited native AEAD/KDF. Restricted container tests use the explicit
+        // unsafe/test-only boundary instead of claiming production readiness.
+        give back {ok: no, code: "crypto_unaudited", message: "Production use is blocked: the pure-Redblue crypto construction is unaudited; migrate to native audited primitives (RESTIC-011), or explicitly opt in to the unsafe test-only boundary with unsafe_unaudited_crypto: yes / --unsafe-unaudited-crypto."}
+    end
+
+    to constant_time_status()
+        // Redblue exposes no native constant-time comparison or bitwise
+        // primitive. equal_bytes_fixed uses a fixed-length branchless
+        // arithmetic accumulator for valid fixed-size inputs, but validation
+        // and interpreter arithmetic remain timing/allocation residuals.
+        give back {native_primitive: no, fixed_length_compare: "equal_bytes_fixed", branchless_arithmetic_accumulator: yes, early_exit_on_valid_fixed_inputs: no, hardware_constant_time: no, timing_side_channel_residual: yes, allocation_side_channel_residual: yes, missing_core_primitives: ["bytes.constant_time_equal", "native_bitwise_ops"], blocked_by_core: "RESTIC-012"}
+    end
+
+    to secret_lifecycle_status()
+        // Redblue text/bytes values are immutable and there is no secure
+        // zeroization or mlock API. CLI password references are dropped as
+        // soon as repository unlock completes and results/errors never echo
+        // secrets, but process memory/core-dump exposure remains residual.
+        give back {core_zeroization_supported: no, immutable_secret_values: yes, mlock_supported: no, core_dump_protection: no, zeroization_helpers_are_reference_drop: yes, reference_drop_helpers_only: yes, canonical_reference_drop_helpers: ["drop_secret_reference_text", "drop_secret_reference_bytes"], erasure_verified: no, production_secret_lifecycle_safe: no, residual_memory_exposure: yes, cli_password_scope: "unlock-only-reference-drop", cli_key_file_scope: "parse-only-reference-drop", errors_include_secrets: no, missing_core_primitives: ["zeroizable_secret_buffer", "memory.mlock", "memory.zeroize"], blocked_by_core: "RESTIC-013"}
+    end
+
+    to drop_secret_reference_text(dsrt_value)
+        // Explicitly named reference-drop helper: Redblue values are immutable
+        // and core exposes no zeroization primitive, so this does not erase
+        // caller-held copies; see secret_lifecycle_status().
+        give back ""
+    end
+
+    to drop_secret_reference_bytes(dsrb_value)
+        // Explicitly named reference-drop helper; no erasure is claimed.
+        give back []
+    end
+
+    to zeroize_secret_text(zst_value)
+        // Deprecated misleading name retained for compatibility only. This
+        // cannot zeroize immutable Redblue values; use drop_secret_reference_text.
+        give back drop_secret_reference_text(zst_value)
+    end
+
+    to zeroize_secret_bytes(zsb_value)
+        // Deprecated misleading name retained for compatibility only. This
+        // cannot zeroize immutable Redblue values; use drop_secret_reference_bytes.
+        give back drop_secret_reference_bytes(zsb_value)
+    end
+
+    to restore_limits()
+        give back {max_total_bytes: MAX_RESTORE_TOTAL_BYTES, max_prior_bytes: MAX_RESTORE_PRIOR_BYTES, max_chunk_errors: MAX_RESTORE_CHUNK_ERRORS, max_errors: MAX_RESTORE_ERRORS}
+    end
+
     to default_iterations()
         give back DEFAULT_ITERATIONS
     end
 
     to min_production_iterations()
         give back MIN_PRODUCTION_ITERATIONS
+    end
+
+    to min_creation_iterations()
+        give back MIN_CREATION_ITERATIONS
     end
 
     to max_iterations()
@@ -229,12 +313,59 @@ module AppRestic
         give back sb_value is yes or sb_value is no
     end
 
+    to option_known_keys()
+        // Every option name understood by option_get. Per-API allowlists still
+        // reject names that are valid elsewhere but unsupported at that entry
+        // point, so a typo or cross-command flag can never be silently ignored.
+        give back ["salt", "iterations", "master_key", "chunker", "created", "excludes", "min", "max", "divisor", "dry_run", "time", "parent", "host", "tags", "flat", "keep_file", "pack_size", "part_size", "upload_id", "owner", "stale_seconds", "force", "metadata", "defer_delete", "note", "unsafe_unaudited_crypto", "allow_weak_kdf"]
+    end
+
+    to option_name_allowed(ona_name, ona_allowed)
+        if not is_list(ona_allowed) then
+            give back no
+        end
+        set ona_i to 0
+        while ona_i < length(ona_allowed)
+            if ona_allowed[ona_i] is ona_name then
+                give back yes
+            end
+            set ona_i to ona_i + 1
+        end
+        give back no
+    end
+
+    to option_record_validate(orv_options, orv_allowed, orv_context)
+        if orv_options is nothing then
+            give back {ok: yes, message: ""}
+        end
+        if not is_record(orv_options) then
+            give back {ok: no, message: orv_context + " options must be a record."}
+        end
+        if not is_list(orv_allowed) then
+            give back {ok: no, message: orv_context + " option allowlist is malformed."}
+        end
+        for each orv_key in keys(orv_options)
+            set orv_name to to_text(orv_key)
+            if option_name_allowed(orv_name, orv_allowed) is no then
+                give back {ok: no, message: orv_context + " has unknown or unsupported option for production use: " + orv_name + "."}
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to option_get(og_options, og_name, og_default)
         if og_options is nothing then
             give back og_default
         end
         if not is_record(og_options) then
-            give back og_default
+            // Fail closed: a malformed options value never masquerades as an
+            // empty record that silently selects the caller's default.
+            give back nothing
+        end
+        for each og_key in keys(og_options)
+            if option_name_allowed(to_text(og_key), option_known_keys()) is no then
+                give back nothing
+            end
         end
         set og_value to nothing
         if og_name is "salt" then
@@ -287,14 +418,51 @@ module AppRestic
             set og_value to og_options.defer_delete
         else if og_name is "note" then
             set og_value to og_options.note
+        else if og_name is "unsafe_unaudited_crypto" then
+            set og_value to og_options.unsafe_unaudited_crypto
+        else if og_name is "allow_weak_kdf" then
+            set og_value to og_options.allow_weak_kdf
         end
         if og_value is nothing then
             give back og_default
         end
         give back og_value
     end
+    to crypto_unsafe_opt_in_enabled(cuoe_options)
+        // Explicit unsafe/test-only boundary: only the literal boolean yes in
+        // an explicit options record enables the restricted v2 construction
+        // for production-facing API/CLI entry points. The default is fail-closed.
+        if not is_record(cuoe_options) then
+            give back no
+        end
+        set cuoe_check to option_record_validate(cuoe_options, option_known_keys(), "Crypto")
+        if cuoe_check.ok is no then
+            give back no
+        end
+        if option_get(cuoe_options, "unsafe_unaudited_crypto", no) is yes then
+            give back yes
+        end
+        give back no
+    end
+
     to option_bool(ob_options, ob_name, ob_default)
-        set ob_value to option_get(ob_options, ob_name, ob_default)
+        if strict_bool(ob_default) is no then
+            give back {ok: no, value: no, message: ob_name + " default must be a boolean yes or no."}
+        end
+        if ob_options is nothing then
+            give back {ok: yes, value: ob_default, message: ""}
+        end
+        if not is_record(ob_options) then
+            give back {ok: no, value: ob_default, message: ob_name + " options must be a record."}
+        end
+        set ob_check to option_record_validate(ob_options, option_known_keys(), "Boolean")
+        if ob_check.ok is no then
+            give back {ok: no, value: ob_default, message: ob_check.message}
+        end
+        if option_name_allowed(ob_name, keys(ob_options)) is no then
+            give back {ok: yes, value: ob_default, message: ""}
+        end
+        set ob_value to option_get(ob_options, ob_name, nothing)
         if strict_bool(ob_value) is no then
             give back {ok: no, value: ob_default, message: ob_name + " must be a boolean yes or no."}
         end
@@ -748,26 +916,167 @@ module AppRestic
         give back hash.sha256("app-restic:invalid-id:" + json.stringify(sit_value))
     end
 
-    to safe_lstat(sl_path)
-        if not is_text(sl_path) or sl_path is "" then
-            give back nothing
+    to path_conclusively_absent(pca_path)
+        // Prove absence from directory listings instead of parsing localized
+        // OS error strings: walk upward until a readable directory listing is
+        // found and confirm the next component is not present. Any unreadable
+        // ancestor, non-directory ancestor, malformed path, or race returns no
+        // so callers fail closed on unknown filesystem errors.
+        if not is_text(pca_path) or pca_path is "" then
+            give back no
+        end
+        set pca_current to pca_path
+        set pca_guard to 0
+        while pca_guard < 256
+            set pca_guard to pca_guard + 1
+            if pca_current is "" or pca_current is "/" or pca_current is "." then
+                give back no
+            end
+            set pca_parent_raw to nothing
+            set pca_name_raw to nothing
+            try
+                set pca_parent_raw to path.parent(pca_current)
+                set pca_name_raw to path.filename(pca_current)
+            catch pca_split_error
+                give back no
+            end
+            if pca_parent_raw is nothing or pca_name_raw is nothing then
+                give back no
+            end
+            set pca_parent to to_text(pca_parent_raw)
+            set pca_name to to_text(pca_name_raw)
+            if pca_parent is "" or pca_name is "" or pca_name is "." or pca_name is ".." then
+                give back no
+            end
+            set pca_parent_stat to nothing
+            set pca_parent_present to no
+            try
+                set pca_parent_stat to path.lstat(pca_parent)
+                set pca_parent_present to yes
+            catch pca_parent_error
+                set pca_parent_present to no
+            end
+            if pca_parent_present is yes then
+                if is_record(pca_parent_stat) is no then
+                    give back no
+                end
+                set pca_list_parent to pca_parent
+                if pca_parent_stat.is_symlink is yes or pca_parent_stat.kind is "symlink" then
+                    // Pinned descriptor paths such as /proc/self/fd/NN are
+                    // symlinks to real directories. Resolve them explicitly
+                    // before inspecting the directory; dangling or
+                    // unreadable symlinks stay fail-closed.
+                    set pca_parent_real to path_real_text(pca_parent)
+                    if pca_parent_real is "" then
+                        give back no
+                    end
+                    set pca_real_stat to safe_lstat(pca_parent_real)
+                    if is_record(pca_real_stat) is no or pca_real_stat.is_symlink is yes then
+                        give back no
+                    end
+                    if pca_real_stat.kind is not "directory" then
+                        give back yes
+                    end
+                    set pca_list_parent to pca_parent_real
+                else if pca_parent_stat.kind is not "directory" then
+                    // Parent exists as a non-symlink non-directory (for
+                    // example a regular file): a child path cannot exist.
+                    give back yes
+                end
+                set pca_entries to []
+                try
+                    set pca_entries to path.list(pca_list_parent)
+                catch pca_list_error
+                    give back no
+                end
+                if is_list(pca_entries) is no then
+                    give back no
+                end
+                for each pca_entry in pca_entries
+                    if is_text(pca_entry) and pca_entry is pca_name then
+                        give back no
+                    end
+                    if is_text(pca_entry) and (pca_list_parent + "/" + pca_name) is pca_entry then
+                        give back no
+                    end
+                end
+                give back yes
+            end
+            if pca_parent is pca_current then
+                give back no
+            end
+            set pca_current to pca_parent
+        end
+        give back no
+    end
+
+    to safe_lstat_detail(sld_path)
+        // Return structured classification alongside the raw OS error kind.
+        // Conclusive absence is proven by parent-listing inspection rather
+        // than English substrings or attacker-influenced message text, so a
+        // localized or spoofed permission/I/O error can never be misclassified
+        // as missing.
+        if not is_text(sld_path) or sld_path is "" then
+            give back {ok: no, stat: nothing, conclusive_missing: no, classification: "invalid", error_kind: "Malformed", error: "Path is malformed."}
         end
         try
-            give back path.lstat(sl_path)
-        catch sl_lstat_error
-            give back nothing
+            set sld_stat to path.lstat(sld_path)
+            give back {ok: yes, stat: sld_stat, conclusive_missing: no, classification: "present", error_kind: "", error: ""}
+        catch error of Error sld_error
+            set sld_message to ""
+            try
+                set sld_message to to_text(sld_error.message)
+            catch sld_msg_error
+                set sld_message to ""
+            end
+            set sld_kind to ""
+            try
+                set sld_kind to to_text(sld_error.kind)
+            catch sld_kind_error
+                set sld_kind to ""
+            end
+            set sld_missing to no
+            if sld_kind is "Io" then
+                set sld_missing to path_conclusively_absent(sld_path)
+            end
+            set sld_classification to "error"
+            if sld_missing is yes then
+                set sld_classification to "missing"
+            end
+            give back {ok: no, stat: nothing, conclusive_missing: sld_missing, classification: sld_classification, error_kind: sld_kind, error: sld_message}
         end
     end
 
-    to is_symlink_path(isp_path)
-        set isp_stat to safe_lstat(isp_path)
-        if isp_stat is nothing or not is_record(isp_stat) then
-            give back no
+    to safe_lstat(sl_path)
+        set sl_detail to safe_lstat_detail(sl_path)
+        if sl_detail.ok is yes then
+            give back sl_detail.stat
         end
-        if isp_stat.is_symlink is yes or isp_stat.kind is "symlink" then
+        give back nothing
+    end
+
+    to is_symlink_path(isp_path)
+        // Fail-closed predicate: return yes for malformed or unprobeable paths
+        // (permission/I/O/unknown errors). Only a present non-symlink or a
+        // conclusively absent path returns no.
+        if not is_text(isp_path) or isp_path is "" then
             give back yes
         end
-        give back no
+        set isp_detail to safe_lstat_detail(isp_path)
+        if isp_detail.ok is yes then
+            set isp_stat to isp_detail.stat
+            if is_record(isp_stat) is no then
+                give back yes
+            end
+            if isp_stat.is_symlink is yes or isp_stat.kind is "symlink" then
+                give back yes
+            end
+            give back no
+        end
+        if isp_detail.conclusive_missing is yes then
+            give back no
+        end
+        give back yes
     end
 
     to path_real_text(prt_path)
@@ -945,6 +1254,19 @@ module AppRestic
             set tbl_pos to tbl_pos + tbl_count
         end
         give back tbl_total
+    end
+
+    to safe_text_byte_length_capped(stbl_text, stbl_limit)
+        // Bounded UTF-8 byte length for untrusted stored/input text. Never
+        // raises: invalid text returns -1 so callers can emit structured
+        // repository-integrity errors instead of uncaught interpreter errors.
+        set stbl_result to -1
+        try
+            set stbl_result to text_byte_length_capped(stbl_text, stbl_limit)
+        catch stbl_error
+            set stbl_result to -1
+        end
+        give back stbl_result
     end
 
     to is_pinned_fd_path_text(ipfp_path)
@@ -1304,14 +1626,187 @@ module AppRestic
         give back nothing
     end
 
+    to exact_bounded_private_copy_read(ebpc_source_path, ebpc_expected, ebpc_max, ebpc_budget)
+        // Raw byte materialization for ambiguous/mixed line endings after a
+        // bounded line preflight. Only an already-pinned /proc/self/fd/N source
+        // descriptor is accepted. Its bytes are copied into a private
+        // CSPRNG-named exclusive temp, the temp descriptor is pinned, both
+        // descriptors' sizes are revalidated against the expected/max bounds,
+        // the temp pathname is unlinked, and only the unlinked private
+        // descriptor is read (files.read) after the budget charge. No raw read
+        // or copy ever resolves a caller-mutable source pathname.
+        if not is_text(ebpc_source_path) or ebpc_source_path is "" then
+            give back {ok: no, text: "", reason: "invalid", budget: ebpc_budget}
+        end
+        if finite_integer(ebpc_expected) is no or finite_integer(ebpc_max) is no or ebpc_expected < 0 or ebpc_max < 0 or ebpc_expected > ebpc_max or ebpc_max > MAX_SOURCE_FILE_BYTES then
+            give back {ok: no, text: "", reason: "cap", budget: ebpc_budget}
+        end
+        if is_pinned_fd_path_text(ebpc_source_path) is no then
+            give back {ok: no, text: "", reason: "changed", budget: ebpc_budget}
+        end
+        set ebpc_source_stat to bounded_read_path_stat(ebpc_source_path)
+        if is_record(ebpc_source_stat) is no or valid_nonnegative_integer(ebpc_source_stat.size, nothing) is no or ebpc_source_stat.size is not ebpc_expected or ebpc_source_stat.size > ebpc_max then
+            give back {ok: no, text: "", reason: "changed", budget: ebpc_budget}
+        end
+        set ebpc_rand to random_hex(16)
+        if ebpc_rand is "" then
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_tmp to "/tmp/app-restic-bounded-" + ebpc_rand
+        set ebpc_created to no
+        try
+            set ebpc_created to files.create_exclusive(ebpc_tmp, "")
+        catch ebpc_create_error
+            set ebpc_created to no
+        end
+        if ebpc_created is not yes then
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_copied to yes
+        try
+            files.copy(ebpc_source_path, ebpc_tmp)
+        catch ebpc_copy_error
+            set ebpc_copied to no
+        end
+        if ebpc_copied is no then
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_fds_before to []
+        try
+            set ebpc_fds_before to live_fd_names()
+        catch ebpc_fd_before_error
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_handle to nothing
+        try
+            set ebpc_handle to files.open_lines(ebpc_tmp)
+        catch ebpc_open_error
+            set ebpc_handle to nothing
+        end
+        if ebpc_handle is nothing then
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_fds_after to []
+        set ebpc_fd_ok to yes
+        try
+            set ebpc_fds_after to live_fd_names()
+        catch ebpc_fd_after_error
+            set ebpc_fd_ok to no
+        end
+        set ebpc_tmp_real to ""
+        if ebpc_fd_ok is yes then
+            set ebpc_tmp_real to path_real_text(ebpc_tmp)
+        end
+        set ebpc_tmp_fd to ""
+        if ebpc_fd_ok is yes and ebpc_tmp_real is not "" then
+            set ebpc_tmp_fd to pinned_new_fd_path(ebpc_fds_before, ebpc_fds_after, ebpc_tmp_real)
+        end
+        if ebpc_fd_ok is no or ebpc_tmp_real is "" or ebpc_tmp_fd is "" then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        set ebpc_tmp_stat to bounded_read_path_stat(ebpc_tmp_fd)
+        set ebpc_post_src_stat to bounded_read_path_stat(ebpc_source_path)
+        if is_record(ebpc_tmp_stat) is no or valid_nonnegative_integer(ebpc_tmp_stat.size, nothing) is no then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_budget}
+        end
+        if ebpc_tmp_stat.size > ebpc_max then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "cap", budget: ebpc_budget}
+        end
+        if ebpc_tmp_stat.size is not ebpc_expected then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "changed", budget: ebpc_budget}
+        end
+        if is_record(ebpc_post_src_stat) is no or valid_nonnegative_integer(ebpc_post_src_stat.size, nothing) is no or ebpc_post_src_stat.size is not ebpc_expected or ebpc_post_src_stat.size > ebpc_max then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "changed", budget: ebpc_budget}
+        end
+        set ebpc_charge to validation_budget_charge(ebpc_budget, ebpc_expected)
+        if ebpc_charge.ok is no then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "cap", budget: ebpc_charge.budget}
+        end
+        // Unlink the private temp while its descriptor stays pinned, so the
+        // subsequent raw read resolves only the unlinked private inode.
+        set ebpc_unlinked to no
+        try
+            files.delete(ebpc_tmp)
+            if files.exists(ebpc_tmp) is no then
+                set ebpc_unlinked to yes
+            end
+        catch ebpc_unlink_error
+            set ebpc_unlinked to no
+        end
+        if ebpc_unlinked is no then
+            try
+                files.close(ebpc_handle)
+            catch ebpc_close_error
+            end
+            exact_temp_cleanup(ebpc_tmp)
+            give back {ok: no, text: "", reason: "read", budget: ebpc_charge.budget}
+        end
+        set ebpc_raw to ""
+        set ebpc_read_ok to yes
+        try
+            set ebpc_raw to files.read(ebpc_tmp_fd)
+        catch ebpc_read_error
+            set ebpc_read_ok to no
+        end
+        try
+            files.close(ebpc_handle)
+        catch ebpc_close_error
+        end
+        if ebpc_read_ok is no or not is_text(ebpc_raw) then
+            give back {ok: no, text: "", reason: "read", budget: ebpc_charge.budget}
+        end
+        set ebpc_raw_bytes to text_byte_length_capped(ebpc_raw, ebpc_max)
+        if ebpc_raw_bytes < 0 then
+            give back {ok: no, text: "", reason: "read", budget: ebpc_charge.budget}
+        end
+        if ebpc_raw_bytes > ebpc_max then
+            give back {ok: no, text: "", reason: "cap", budget: ebpc_charge.budget}
+        end
+        if ebpc_raw_bytes is not ebpc_expected then
+            give back {ok: no, text: "", reason: "changed", budget: ebpc_charge.budget}
+        end
+        give back {ok: yes, text: ebpc_raw, reason: "", budget: ebpc_charge.budget}
+    end
+
     to exact_path_scan_bounded_budget(epsb_path, epsb_expected, epsb_max, epsb_budget)
         // Stream the validated source line by line under an explicit immutable
-        // validation budget and the MAX_STREAM_LINES ceiling. The line preflight
-        // aborts as soon as the accumulated bytes or line count exceed the cap;
-        // once the line ceiling is reached it releases the line list and uses
-        // the bounded raw fallback. The returned raw bytes are only
-        // materialized after this bounded pass succeeds (with a narrow core read
-        // race documented in RESTIC-APP-011/028/033/037).
+        // validation budget and the MAX_STREAM_LINES ceiling. The source path
+        // is pinned through /proc/self/fd/N before any scan; ambiguous-ending
+        // fallback copies from that pinned descriptor into a bounded private
+        // temp and never applies raw files.read to the mutable source path.
         if not is_text(epsb_path) or epsb_path is "" then
             give back {ok: no, text: "", reason: "invalid", budget: epsb_budget}
         end
@@ -1331,13 +1826,59 @@ module AppRestic
         if is_record(epsb_pre_stat) is no or valid_nonnegative_integer(epsb_pre_stat.size, nothing) is no or epsb_pre_stat.size is not epsb_expected or epsb_pre_stat.size > epsb_max then
             give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
         end
+        set epsb_fd_path to epsb_path
+        if is_pinned_fd_path_text(epsb_path) is no then
+            set epsb_pre_real to path_real_text(epsb_path)
+            if epsb_pre_real is "" then
+                give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
+            end
+            set epsb_fds_before to []
+            try
+                set epsb_fds_before to live_fd_names()
+            catch epsb_fd_error
+                give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            end
+            set epsb_pin_handle to nothing
+            try
+                set epsb_pin_handle to files.open_lines(epsb_path)
+            catch epsb_pin_open_error
+                give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            end
+            if epsb_pin_handle is nothing then
+                give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            end
+            set epsb_fds_after to []
+            try
+                set epsb_fds_after to live_fd_names()
+            catch epsb_fd_after_error
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+                give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            end
+            set epsb_fd_path to pinned_new_fd_path(epsb_fds_before, epsb_fds_after, epsb_pre_real)
+            if epsb_fd_path is "" then
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+                give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            end
+        end
         set epsb_handle to nothing
         try
-            set epsb_handle to files.open_lines(epsb_path)
+            set epsb_handle to files.open_lines(epsb_fd_path)
         catch epsb_open_error
-            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+            set epsb_handle to nothing
         end
         if epsb_handle is nothing then
+            if is_pinned_fd_path_text(epsb_path) is no then
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+            end
             give back {ok: no, text: "", reason: "read", budget: epsb_budget}
         end
         set epsb_lines to []
@@ -1347,16 +1888,12 @@ module AppRestic
         set epsb_more to yes
         set epsb_failed to ""
         while epsb_more is yes and epsb_failed is "" and epsb_overflow is no
-            set epsb_stat to bounded_read_path_stat(epsb_path)
+            set epsb_stat to bounded_read_path_stat(epsb_fd_path)
             if is_record(epsb_stat) is no or valid_nonnegative_integer(epsb_stat.size, nothing) is no or epsb_stat.size is not epsb_expected then
                 set epsb_failed to "changed"
             else if epsb_stat.size > epsb_max then
                 set epsb_failed to "cap"
             else if epsb_count >= MAX_STREAM_LINES then
-                // Enforce the line/iteration ceiling before reading another
-                // line; many empty lines cannot grow epsb_lines or force
-                // millions of next_line/stat iterations. Drop accumulated lines
-                // and verify the bounded raw payload below.
                 set epsb_overflow to yes
                 set epsb_lines to []
                 set epsb_more to no
@@ -1407,63 +1944,100 @@ module AppRestic
         catch epsb_close_error
         end
         if epsb_failed is not "" then
+            if is_pinned_fd_path_text(epsb_path) is no then
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+            end
             give back {ok: no, text: "", reason: epsb_failed, budget: epsb_budget}
         end
         if epsb_overflow is no then
             if epsb_count is 0 then
+                if is_pinned_fd_path_text(epsb_path) is no then
+                    try
+                        files.close(epsb_pin_handle)
+                    catch epsb_pin_close_error
+                    end
+                end
                 if epsb_expected is 0 then
                     give back {ok: yes, text: "", reason: "", budget: epsb_budget}
                 end
                 give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
             end
-            // The line reader strips LF/CRLF, so only a minimum-size LF-only
-            // reconstruction or a single-line ending is unambiguous without a
-            // raw read. Mixed endings and multi-line CRLF/trailing ambiguity
-            // take the bounded raw read path below.
             if epsb_expected is epsb_content_bytes + epsb_count - 1 then
+                if is_pinned_fd_path_text(epsb_path) is no then
+                    try
+                        files.close(epsb_pin_handle)
+                    catch epsb_pin_close_error
+                    end
+                end
                 give back {ok: yes, text: join(epsb_lines, "\n"), reason: "", budget: epsb_budget}
             end
             if epsb_count is 1 then
                 if epsb_expected is epsb_content_bytes + 1 then
+                    if is_pinned_fd_path_text(epsb_path) is no then
+                        try
+                            files.close(epsb_pin_handle)
+                        catch epsb_pin_close_error
+                        end
+                    end
                     give back {ok: yes, text: epsb_lines[0] + "\n", reason: "", budget: epsb_budget}
                 end
                 if epsb_expected is epsb_content_bytes + 2 then
+                    if is_pinned_fd_path_text(epsb_path) is no then
+                        try
+                            files.close(epsb_pin_handle)
+                        catch epsb_pin_close_error
+                        end
+                    end
                     give back {ok: yes, text: epsb_lines[0] + "\r\n", reason: "", budget: epsb_budget}
                 end
             end
         end
-        set epsb_post_scan_stat to bounded_read_path_stat(epsb_path)
+        set epsb_post_scan_stat to bounded_read_path_stat(epsb_fd_path)
         if is_record(epsb_post_scan_stat) is no or valid_nonnegative_integer(epsb_post_scan_stat.size, nothing) is no or epsb_post_scan_stat.size is not epsb_expected or epsb_post_scan_stat.size > epsb_max then
+            if is_pinned_fd_path_text(epsb_path) is no then
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+            end
             give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
         end
-        set epsb_raw to ""
-        try
-            set epsb_raw to files.read(epsb_path)
-        catch epsb_raw_error
-            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+        if is_pinned_fd_path_text(epsb_path) is no then
+            set epsb_post_real to path_real_text(epsb_path)
+            set epsb_post_fd_real to path_real_text(epsb_fd_path)
+            if epsb_post_real is "" or epsb_post_real is not epsb_pre_real or epsb_post_fd_real is not epsb_pre_real or path_same_file_text(epsb_fd_path, epsb_pre_real) is no then
+                try
+                    files.close(epsb_pin_handle)
+                catch epsb_pin_close_error
+                end
+                give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
+            end
         end
-        if not is_text(epsb_raw) then
-            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+        set epsb_raw_res to exact_bounded_private_copy_read(epsb_fd_path, epsb_expected, epsb_max, epsb_budget)
+        if is_pinned_fd_path_text(epsb_path) is no then
+            try
+                files.close(epsb_pin_handle)
+            catch epsb_pin_close_error
+            end
         end
-        set epsb_raw_bytes to text_byte_length_capped(epsb_raw, epsb_max)
-        if epsb_raw_bytes < 0 then
-            give back {ok: no, text: "", reason: "read", budget: epsb_budget}
+        if epsb_raw_res.ok is no then
+            give back {ok: no, text: "", reason: epsb_raw_res.reason, budget: epsb_raw_res.budget}
         end
-        if epsb_raw_bytes > epsb_max then
-            give back {ok: no, text: "", reason: "cap", budget: epsb_budget}
-        end
-        if epsb_raw_bytes is not epsb_expected then
-            give back {ok: no, text: "", reason: "changed", budget: epsb_budget}
-        end
-        set epsb_raw_charge to validation_budget_charge(epsb_budget, epsb_raw_bytes)
-        if epsb_raw_charge.ok is no then
-            give back {ok: no, text: "", reason: "cap", budget: epsb_raw_charge.budget}
-        end
-        give back {ok: yes, text: epsb_raw, reason: "", budget: epsb_raw_charge.budget}
+        give back {ok: yes, text: epsb_raw_res.text, reason: "", budget: epsb_raw_res.budget}
     end
 
     to exact_path_scan_bounded(epsb_path, epsb_expected, epsb_max)
+        // Strict three-argument wrapper: ambiguous/mixed line endings are
+        // rejected explicitly instead of being raw-materialized. Exact callers
+        // that accept the pinned-descriptor private fallback use the budgeted
+        // entrypoint directly.
         set epsb_res to exact_path_scan_bounded_budget(epsb_path, epsb_expected, epsb_max, validation_budget_new())
+        if epsb_res.ok is yes and text_line_endings_uniform(epsb_res.text) is no then
+            give back {ok: no, text: "", reason: "line-endings"}
+        end
         give back {ok: epsb_res.ok, text: epsb_res.text, reason: epsb_res.reason}
     end
 
@@ -1507,7 +2081,7 @@ module AppRestic
         set rpt_real to rpt_validated.real
         set rpt_copy_source to rpt_validated.source
         set rpt_check_source to rpt_copy_source
-        set rpt_scanned to exact_path_scan_bounded(rpt_copy_source, rpt_expected, rpt_max)
+        set rpt_scanned to exact_path_scan_bounded_budget(rpt_copy_source, rpt_expected, rpt_max, validation_budget_new())
         if rpt_scanned.ok is no then
             give back {ok: no, text: "", reason: rpt_scanned.reason}
         end
@@ -1563,13 +2137,11 @@ module AppRestic
         if finite_integer(scd_size) is no or scd_size < 0 or scd_size > MAX_SOURCE_FILE_BYTES then
             give back ""
         end
-        set scd_text to ""
-        try
-            set scd_text to files.read(scd_path)
-        catch scd_read_error
+        set scd_read to read_path_text_exact_capped(scd_path, scd_size, MAX_SOURCE_FILE_BYTES)
+        if scd_read.ok is no then
             give back ""
         end
-        give back source_content_digest(scd_text, scd_size)
+        give back source_content_digest(scd_read.text, scd_size)
     end
 
     to source_read_entry(sre_entry)
@@ -1783,7 +2355,47 @@ module AppRestic
     end
 
     to valid_master_hex_budget(vmh_value, vmh_budget)
-        give back is_hex_text_budget(vmh_value, 64, vmh_budget)
+        set vmh_res to is_hex_text_budget(vmh_value, 64, vmh_budget)
+        if vmh_res.ok is no then
+            give back {ok: no, budget: vmh_res.budget}
+        end
+        // Reject all-zero, repeated-single-nibble/byte, and trivially low
+        // diversity master keys. Valid production/fixture keys contain many
+        // distinct hex digits; weak keys otherwise disable key separation.
+        set vmh_budget to vmh_res.budget
+        set vmh_seen to []
+        set vmh_i to 0
+        while vmh_i < length(vmh_value)
+            set vmh_ch to text.slice(vmh_value, vmh_i, 1)
+            if contains(vmh_seen, vmh_ch) is no then
+                append("vmh_seen", vmh_ch)
+            end
+            set vmh_i to vmh_i + 1
+        end
+        if length(vmh_seen) < 8 then
+            give back {ok: no, budget: vmh_budget}
+        end
+        // Reject all-zero explicitly even if future diversity checks change.
+        set vmh_nonzero to no
+        set vmh_j to 0
+        while vmh_j < length(vmh_value)
+            if text.slice(vmh_value, vmh_j, 1) is not "0" then
+                set vmh_nonzero to yes
+            end
+            set vmh_j to vmh_j + 1
+        end
+        if vmh_nonzero is no then
+            give back {ok: no, budget: vmh_budget}
+        end
+        // Reject trivially periodic keys (period 1..8 hex nibbles) such as
+        // repeating/all-zero hex patterns while preserving structured test and
+        // production keys with a longer period.
+        for each vmh_period in [1, 2, 3, 4, 5, 6, 7, 8]
+            if text.pad("", 64, text.slice(vmh_value, 0, vmh_period)) is vmh_value then
+                give back {ok: no, budget: vmh_budget}
+            end
+        end
+        give back {ok: yes, budget: vmh_budget}
     end
 
     to valid_master_hex(vmh_value)
@@ -2419,6 +3031,7 @@ module AppRestic
     end
 
     to xor_bytes_result(xbr_left, xbr_right)
+        import AppResticTables
         set xbr_out to []
         if valid_byte_list(xbr_left) is no or valid_byte_list(xbr_right) is no then
             give back xbr_out
@@ -2427,15 +3040,10 @@ module AppRestic
         if length(xbr_right) < xbr_count then
             set xbr_count to length(xbr_right)
         end
+        set xbr_table to AppResticTables.xor_byte_table()
         set xbr_i to 0
         while xbr_i < xbr_count
-            // Inline nibble-table XOR to avoid two interpreter function calls
-            // per byte; inputs were validated above.
-            set xbr_a to xbr_left[xbr_i]
-            set xbr_b to xbr_right[xbr_i]
-            set xbr_low to XOR_NIBBLE_TABLE[(xbr_a % 16) * 16 + (xbr_b % 16)]
-            set xbr_high to XOR_NIBBLE_TABLE[floor(xbr_a / 16) * 16 + floor(xbr_b / 16)]
-            append("xbr_out", xbr_high * 16 + xbr_low)
+            append("xbr_out", xbr_table[xbr_left[xbr_i] * 256 + xbr_right[xbr_i]])
             set xbr_i to xbr_i + 1
         end
         give back xbr_out
@@ -2509,7 +3117,7 @@ module AppRestic
         if finite_integer(dkr_iterations) is no or finite_integer(dkr_min) is no then
             give back ""
         end
-        if dkr_min is not MIN_HASH_ITERATIONS and dkr_min is not MIN_PRODUCTION_ITERATIONS then
+        if dkr_min is not MIN_PRODUCTION_ITERATIONS then
             give back ""
         end
         set dkr_rounds to dkr_iterations
@@ -2549,9 +3157,9 @@ module AppRestic
     end
 
     to derive_key_test(dk_password, dk_salt_hex, dk_iterations)
-        // Explicit test-only escape for deterministic low-cost vectors. Never
-        // accept weak parameters through derive_key or init_repo.
-        give back derive_key_rounds_min(dk_password, dk_salt_hex, dk_iterations, MIN_HASH_ITERATIONS)
+        // Deprecated no-op compatibility shim: production module exposes no
+        // weak-KDF escape. Tests use AppResticTestFixture.derive_key_test.
+        give back derive_key_rounds(dk_password, dk_salt_hex, dk_iterations)
     end
 
     to subkey_text(skt_master_hex, skt_label)
@@ -2563,15 +3171,72 @@ module AppRestic
         give back hmac_bytes(at_key, chain(at_label, at_nonce, at_ciphertext))
     end
 
+    to identity_text_has_control_char(ithc_value)
+        // Early helper usable by object sealing/open before the general path
+        // text validator is declared. Rejects NUL, C0/C1 controls and DEL
+        // bytes in the UTF-8 encoding.
+        if not is_text(ithc_value) then
+            give back yes
+        end
+        set ithc_bytes to []
+        try
+            set ithc_bytes to bytes.from_text(ithc_value)
+        catch ithc_error
+            give back yes
+        end
+        if valid_byte_list(ithc_bytes) is no then
+            give back yes
+        end
+        set ithc_i to 0
+        while ithc_i < length(ithc_bytes)
+            set ithc_b to ithc_bytes[ithc_i]
+            if ithc_b < 32 or ithc_b is 127 then
+                give back yes
+            end
+            // C1 controls are UTF-8 0xC2 0x80..0x9F.
+            if ithc_b is 194 and ithc_i + 1 < length(ithc_bytes) then
+                set ithc_b2 to ithc_bytes[ithc_i + 1]
+                if ithc_b2 >= 128 and ithc_b2 <= 159 then
+                    give back yes
+                end
+            end
+            set ithc_i to ithc_i + 1
+        end
+        give back no
+    end
+
     to auth_tag_bound(atb_key, atb_nonce, atb_ciphertext, atb_identity)
         // Bind the authenticated tag to the logical object identity so a
         // sealed chunk/pack entry cannot be transplanted to another object.
-        if not is_text(atb_identity) or atb_identity is "" or length(bytes.from_text(atb_identity)) > 512 then
+        // Identity must be control-free UTF-8 <= 512 bytes: the legacy v2
+        // framing uses a single NUL delimiter, which is unambiguous only when
+        // the identity itself cannot contain NUL/control bytes. For the
+        // canonical 16-byte nonce used by stored tokens, that framing is
+        // injective and keeps frozen v2 vectors stable. Non-canonical
+        // nonce lengths use explicit length-prefixed framing so the direct
+        // helper is unambiguous for arbitrary callers too.
+        set atb_id_len to safe_text_byte_length_capped(atb_identity, 512)
+        if not is_text(atb_identity) or atb_identity is "" or atb_id_len < 0 or atb_id_len > 512 then
             give back []
         end
-        set atb_label to bytes.from_text(TAG_LABEL + "bound:v1:")
+        if identity_text_has_control_char(atb_identity) is yes then
+            give back []
+        end
+        if valid_byte_list(atb_nonce) is no or valid_byte_list(atb_ciphertext) is no then
+            give back []
+        end
         set atb_id to bytes.from_text(atb_identity)
-        give back hmac_bytes(atb_key, chain(atb_label, atb_id, [0], atb_nonce, atb_ciphertext))
+        if length(atb_nonce) is 16 then
+            set atb_label to bytes.from_text(TAG_LABEL + "bound:v1:")
+            give back hmac_bytes(atb_key, chain(atb_label, atb_id, [0], atb_nonce, atb_ciphertext))
+        end
+        set atb_label to bytes.from_text(TAG_LABEL + "bound:v2:lp:")
+        set atb_id_len_bytes to [floor(atb_id_len / 16777216) % 256, floor(atb_id_len / 65536) % 256, floor(atb_id_len / 256) % 256, atb_id_len % 256]
+        set atb_nonce_len to length(atb_nonce)
+        set atb_nonce_len_bytes to [floor(atb_nonce_len / 16777216) % 256, floor(atb_nonce_len / 65536) % 256, floor(atb_nonce_len / 256) % 256, atb_nonce_len % 256]
+        set atb_cipher_len to length(atb_ciphertext)
+        set atb_cipher_len_bytes to [floor(atb_cipher_len / 16777216) % 256, floor(atb_cipher_len / 65536) % 256, floor(atb_cipher_len / 256) % 256, atb_cipher_len % 256]
+        give back hmac_bytes(atb_key, chain(atb_label, atb_id_len_bytes, atb_id, atb_nonce_len_bytes, atb_nonce, atb_cipher_len_bytes, atb_ciphertext))
     end
 
     to derive_chunk_id(dc_id_master_hex, dc_id_data)
@@ -2588,20 +3253,29 @@ module AppRestic
     end
 
     to derive_seal_nonce(dsn_master_hex, dsn_base_nonce_hex, dsn_data)
-        // Bind the effective stream nonce to the master-key domain, caller
-        // nonce, and plaintext digest. Reusing a caller nonce with different
-        // plaintext therefore yields distinct effective nonces instead of
-        // keystream reuse; identical plaintext/nonce pairs stay deterministic
-        // for content-addressed chunk/snapshot storage and tests.
+        // Bind the effective stream nonce with HMAC-SHA256 under the
+        // master-derived nonce subkey over the caller nonce, plaintext byte
+        // length, and plaintext bytes. The plaintext is never hashed with an
+        // unkeyed digest before keyed binding, so an unkeyed collision cannot
+        // collapse two plaintexts to the same (nonce, keystream) pair.
+        // Reusing a caller nonce with different plaintext still yields
+        // distinct effective nonces; identical master/nonce/plaintext stays
+        // deterministic for content-addressed chunk/snapshot storage.
         if valid_master_hex(dsn_master_hex) is no or valid_nonce_hex(dsn_base_nonce_hex) is no or valid_byte_list(dsn_data) is no then
             give back ""
         end
-        set dsn_data_hash to hash.sha256(dsn_data)
-        set dsn_material to subkey_text(dsn_master_hex, "nonce") + ":" + dsn_base_nonce_hex + ":" + dsn_data_hash
-        set dsn_derived to text.slice(hash.sha256(dsn_material), 0, 32)
-        if valid_nonce_hex(dsn_derived) is no then
-            set dsn_derived to text.slice(hash.sha256("app-restic:nonce-fallback:" + dsn_material), 0, 32)
+        set dsn_nonce_key to hex.decode(subkey_text(dsn_master_hex, "nonce"))
+        if valid_byte_list(dsn_nonce_key) is no or length(dsn_nonce_key) is not 32 then
+            give back ""
         end
+        set dsn_len to length(dsn_data)
+        set dsn_len_bytes to [floor(dsn_len / 16777216) % 256, floor(dsn_len / 65536) % 256, floor(dsn_len / 256) % 256, dsn_len % 256]
+        set dsn_message to chain(bytes.from_text("app-restic:seal-nonce:v2:"), hex.decode(dsn_base_nonce_hex), dsn_len_bytes, dsn_data)
+        set dsn_mac to hmac_bytes(dsn_nonce_key, dsn_message)
+        if valid_byte_list(dsn_mac) is no or length(dsn_mac) is not 32 then
+            give back ""
+        end
+        set dsn_derived to text.slice(hex.encode(dsn_mac), 0, 32)
         if valid_nonce_hex(dsn_derived) is no then
             give back ""
         end
@@ -2609,6 +3283,10 @@ module AppRestic
     end
 
     to seal_bytes_with_nonce(sbw_master_hex, sbw_data, sbw_nonce_hex)
+        // Bytes tokens are always authenticated with the explicit default
+        // identity "bytes:v1"; there is no unbound legacy tag path.
+        // Implemented inline (not via a forward call) because module
+        // functions resolve in declaration order.
         if valid_master_hex(sbw_master_hex) is no or valid_nonce_hex(sbw_nonce_hex) is no then
             give back ""
         end
@@ -2623,7 +3301,10 @@ module AppRestic
         set sbw_mac_key to hex.decode(subkey_text(sbw_master_hex, "mac"))
         set sbw_nonce to hex.decode(sbw_effective_nonce_hex)
         set sbw_ciphertext to xor_keystream(sbw_enc_key, sbw_nonce, sbw_data)
-        set sbw_tag to auth_tag(sbw_mac_key, sbw_nonce, sbw_ciphertext)
+        set sbw_tag to auth_tag_bound(sbw_mac_key, sbw_nonce, sbw_ciphertext, "bytes:v1")
+        if length(sbw_tag) is not 32 then
+            give back ""
+        end
         give back base64.encode(chain(chain(sbw_nonce, sbw_ciphertext), sbw_tag))
     end
 
@@ -2634,7 +3315,8 @@ module AppRestic
         if valid_byte_list(sobw_data) is no then
             give back ""
         end
-        if not is_text(sobw_identity) or sobw_identity is "" or length(bytes.from_text(sobw_identity)) > 512 then
+        set sobw_id_len to safe_text_byte_length_capped(sobw_identity, 512)
+        if not is_text(sobw_identity) or sobw_identity is "" or sobw_id_len < 0 or sobw_id_len > 512 or identity_text_has_control_char(sobw_identity) is yes then
             give back ""
         end
         set sobw_effective_nonce_hex to derive_seal_nonce(sobw_master_hex, sobw_nonce_hex, sobw_data)
@@ -2653,7 +3335,9 @@ module AppRestic
     end
 
     to open_bytes(ob_master_hex, ob_token)
-        set ob_raw to []
+        // Legacy compatibility entrypoint: strictly requires the default
+        // identity-bound tag produced by seal_bytes_with_nonce ("bytes:v1").
+        // Unbound auth_tag tokens are rejected instead of accepted.
         if valid_master_hex(ob_master_hex) is no then
             give back {ok: no, value: [], error: "master key is malformed"}
         end
@@ -2663,6 +3347,7 @@ module AppRestic
         if length(ob_token) > MAX_SEALED_TOKEN_CHARS then
             give back {ok: no, value: [], error: "token exceeds the maximum supported size"}
         end
+        set ob_raw to []
         try
             set ob_raw to base64.decode(ob_token)
         catch ob_decode_error
@@ -2684,19 +3369,23 @@ module AppRestic
         set ob_ciphertext to byte_slice(ob_raw, 16, length(ob_raw) - 48)
         set ob_tag to byte_slice(ob_raw, length(ob_raw) - 32, 32)
         set ob_mac_key to hex.decode(subkey_text(ob_master_hex, "mac"))
-        set ob_expected to auth_tag(ob_mac_key, ob_nonce, ob_ciphertext)
-        if equal_bytes_fixed(ob_tag, ob_expected, 32) is no then
+        set ob_expected to auth_tag_bound(ob_mac_key, ob_nonce, ob_ciphertext, "bytes:v1")
+        if length(ob_expected) is not 32 or equal_bytes_fixed(ob_tag, ob_expected, 32) is no then
             give back {ok: no, value: [], error: "authentication failed"}
         end
+        set ob_mac_key to drop_secret_reference_bytes(ob_mac_key)
         set ob_enc_key to hex.decode(subkey_text(ob_master_hex, "enc"))
-        give back {ok: yes, value: xor_keystream(ob_enc_key, ob_nonce, ob_ciphertext), error: nothing}
+        set ob_value to xor_keystream(ob_enc_key, ob_nonce, ob_ciphertext)
+        set ob_enc_key to drop_secret_reference_bytes(ob_enc_key)
+        give back {ok: yes, value: ob_value, error: nothing}
     end
 
     to open_object_bytes(oob_master_hex, oob_token, oob_identity)
         if valid_master_hex(oob_master_hex) is no then
             give back {ok: no, value: [], error: "master key is malformed"}
         end
-        if not is_text(oob_identity) or oob_identity is "" or length(bytes.from_text(oob_identity)) > 512 then
+        set oob_id_len to safe_text_byte_length_capped(oob_identity, 512)
+        if not is_text(oob_identity) or oob_identity is "" or oob_id_len < 0 or oob_id_len > 512 or identity_text_has_control_char(oob_identity) is yes then
             give back {ok: no, value: [], error: "object identity is malformed"}
         end
         if not is_text(oob_token) then
@@ -2718,7 +3407,7 @@ module AppRestic
             give back {ok: no, value: [], error: "token exceeds the maximum supported size"}
         end
         if length(oob_raw) < 48 then
-            give back {ok: no, value: [], error: "token is not valid base64"}
+            give back {ok: no, value: [], error: "token is too short"}
         end
         set oob_nonce to byte_slice(oob_raw, 0, 16)
         if temp_zero_nonce_check(oob_nonce) is yes then
@@ -2731,12 +3420,15 @@ module AppRestic
         if equal_bytes_fixed(oob_tag, oob_expected, 32) is no then
             give back {ok: no, value: [], error: "authentication failed"}
         end
+        set oob_mac_key to drop_secret_reference_bytes(oob_mac_key)
         set oob_enc_key to hex.decode(subkey_text(oob_master_hex, "enc"))
-        give back {ok: yes, value: xor_keystream(oob_enc_key, oob_nonce, oob_ciphertext), error: nothing}
+        set oob_value to xor_keystream(oob_enc_key, oob_nonce, oob_ciphertext)
+        set oob_enc_key to drop_secret_reference_bytes(oob_enc_key)
+        give back {ok: yes, value: oob_value, error: nothing}
     end
 
     to slice_hex(sh_value, sh_start, sh_count)
-        if not is_text(sh_value) or is_number(sh_start) is no or is_number(sh_count) is no then
+        if not is_text(sh_value) or finite_number(sh_start) is no or finite_number(sh_count) is no then
             give back ""
         end
         if sh_start < 0 then
@@ -2746,7 +3438,17 @@ module AppRestic
             give back ""
         end
         set sh_start to floor(sh_start)
-        set sh_stop to sh_start + floor(sh_count)
+        set sh_count to floor(sh_count)
+        if finite_number(sh_start) is no or finite_number(sh_count) is no or sh_start < 0 or sh_count <= 0 then
+            give back ""
+        end
+        if sh_start > MAX_SAFE_INTEGER or sh_count > MAX_SAFE_INTEGER then
+            give back ""
+        end
+        set sh_stop to sh_start + sh_count
+        if finite_number(sh_stop) is no then
+            give back ""
+        end
         if sh_stop > length(sh_value) then
             set sh_stop to length(sh_value)
         end
@@ -2773,7 +3475,13 @@ module AppRestic
         if valid_master_hex(se_master_hex) is no or not is_text(se_text) then
             give back ""
         end
-        give back seal_with_nonce(se_master_hex, se_text, fresh_nonce())
+        set se_bytes to []
+        try
+            set se_bytes to bytes.from_text(se_text)
+        catch se_bytes_error
+            give back ""
+        end
+        give back seal_object_bytes_with_nonce(se_master_hex, se_bytes, fresh_nonce(), "public:sealed-text:v1")
     end
 
     to seal_object_with_nonce(sow_master_hex, sow_text, sow_nonce_hex, sow_identity)
@@ -2790,17 +3498,19 @@ module AppRestic
     end
 
     to open(op_master_hex, op_token)
-        set op_opened to open_bytes(op_master_hex, op_token)
+        // Public tokens must carry the identity-bound object authentication
+        // tag. Unbound legacy byte tokens are never accepted as a downgrade.
+        set op_opened to open_object_bytes(op_master_hex, op_token, "public:sealed-text:v1")
         if op_opened.ok is no then
             give back {ok: no, value: nothing, error: op_opened.error}
         end
-        set op_text to ""
+        set op_bound_text to ""
         try
-            set op_text to bytes.text(op_opened.value)
-        catch op_text_error
+            set op_bound_text to bytes.text(op_opened.value)
+        catch op_bound_text_error
             give back {ok: no, value: nothing, error: "plaintext is not valid text"}
         end
-        give back {ok: yes, value: op_text, error: nothing}
+        give back {ok: yes, value: op_bound_text, error: nothing}
     end
 
     to open_object(oo_master_hex, oo_token, oo_identity)
@@ -2837,7 +3547,7 @@ module AppRestic
         // HASH_MULTIPLIER = 40503 * 65536 + 31153.  The direct product with
         // valid source offsets can exceed IEEE-754's exact 2^53 integer range,
         // so split both operands into 16-bit limbs and reduce modulo 2^32
-        // using only products below 2^32.
+        // using only products below 2^32. Result is (index * HASH_MULTIPLIER) mod 2^32.
         set ctv_value to floor(ctv_index)
         set ctv_high_mult to 40503
         set ctv_low_mult to 31153
@@ -2846,7 +3556,7 @@ module AppRestic
         set ctv_q to positive_mod(ctv_q, 65536)
         set ctv_r to positive_mod(ctv_r, 65536)
         set ctv_high_coeff to positive_mod(ctv_q * ctv_low_mult + ctv_r * ctv_high_mult, 65536)
-        set ctv_low_full to ctv_r * ctv_low_mult + 40503
+        set ctv_low_full to ctv_r * ctv_low_mult
         set ctv_low_carry to floor(ctv_low_full / 65536)
         set ctv_low to ctv_low_full - ctv_low_carry * 65536
         set ctv_high to positive_mod(ctv_high_coeff + ctv_low_carry, 65536)
@@ -2931,7 +3641,13 @@ module AppRestic
         if not is_text(ctk_text) then
             give back []
         end
-        give back chunk_bytes(ctk_master_hex, bytes.from_text(ctk_text), ctk_min, ctk_max, ctk_divisor)
+        set ctk_data to []
+        try
+            set ctk_data to bytes.from_text(ctk_text)
+        catch ctk_bytes_error
+            give back []
+        end
+        give back chunk_bytes(ctk_master_hex, ctk_data, ctk_min, ctk_max, ctk_divisor)
     end
 
     to chunk_nonce(cn_id)
@@ -3113,7 +3829,7 @@ module AppRestic
         if not is_text(pups_segment) or pups_segment is "" or pups_segment is "." or pups_segment is ".." then
             give back yes
         end
-        if contains(pups_segment, ":") or contains(pups_segment, "<") or contains(pups_segment, ">") or contains(pups_segment, "\"") or contains(pups_segment, "|") or contains(pups_segment, "?") or contains(pups_segment, "*") then
+        if contains(pups_segment, ":") or contains(pups_segment, "<") or contains(pups_segment, ">") or contains(pups_segment, "\\") or contains(pups_segment, "\"") or contains(pups_segment, "|") or contains(pups_segment, "?") or contains(pups_segment, "*") then
             give back yes
         end
         if text.ends_with(pups_segment, ".") or text.ends_with(pups_segment, " ") then
@@ -3281,9 +3997,9 @@ module AppRestic
         set uhd_index to uhd_code - 44032
         set uhd_l to 4352 + floor(uhd_index / 588)
         set uhd_v to 4449 + (floor(uhd_index / 28) % 21)
-        set uhd_t to 4520 + (uhd_index % 28)
+        set uhd_t to 4519 + (uhd_index % 28)
         set uhd_out to text_char_from_codepoint(uhd_l) + text_char_from_codepoint(uhd_v)
-        if uhd_t is not 4520 then
+        if uhd_t is not 4519 then
             set uhd_out to uhd_out + text_char_from_codepoint(uhd_t)
         end
         give back uhd_out
@@ -3627,6 +4343,278 @@ module AppRestic
         give back yes
     end
 
+    to parsed_ipv4_public(ppv_addr)
+        // Canonical dotted-quad IPv4 only: rejects alternate bases, short
+        // forms, leading zeros, and all non-public/reserved ranges.
+        if not is_text(ppv_addr) or ppv_addr is "" then
+            give back no
+        end
+        if contains(ppv_addr, ":") is yes or text_has_control_char(ppv_addr) is yes then
+            give back no
+        end
+        set ppv_parts to split(ppv_addr, ".")
+        if length(ppv_parts) is not 4 then
+            give back no
+        end
+        for each ppv_part in ppv_parts
+            if not is_text(ppv_part) or ppv_part is "" then
+                give back no
+            end
+            if length(ppv_part) > 3 then
+                give back no
+            end
+            if length(ppv_part) > 1 and starts_with(ppv_part, "0") then
+                give back no
+            end
+            set ppv_j to 0
+            while ppv_j < length(ppv_part)
+                if contains("0123456789", text.slice(ppv_part, ppv_j, 1)) is no then
+                    give back no
+                end
+                set ppv_j to ppv_j + 1
+            end
+            set ppv_num to 0
+            try
+                set ppv_num to to_number(ppv_part)
+            catch ppv_num_error
+                give back no
+            end
+            if finite_integer(ppv_num) is no or ppv_num < 0 or ppv_num > 255 then
+                give back no
+            end
+        end
+        if host_is_safe_remote(ppv_addr) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to hex_digit_nibble(hdn_char)
+        set hdn_i to 0
+        while hdn_i < 16
+            if text.slice("0123456789abcdef", hdn_i, 1) is hdn_char then
+                give back hdn_i
+            end
+            set hdn_i to hdn_i + 1
+        end
+        give back -1
+    end
+
+    to ipv6_side_groups(ish_text)
+        // Returns {ok: yes, groups: [...]} or {ok: no, groups: []}.
+        if not is_text(ish_text) then
+            give back {ok: no, groups: []}
+        end
+        if ish_text is "" then
+            give back {ok: yes, groups: []}
+        end
+        set ish_parts to split(ish_text, ":")
+        set ish_groups to []
+        for each ish_part in ish_parts
+            if not is_text(ish_part) or ish_part is "" or length(ish_part) > 4 then
+                give back {ok: no, groups: []}
+            end
+            set ish_val to 0
+            set ish_j to 0
+            while ish_j < length(ish_part)
+                set ish_nib to hex_digit_nibble(text.slice(ish_part, ish_j, 1))
+                if ish_nib < 0 then
+                    give back {ok: no, groups: []}
+                end
+                set ish_val to ish_val * 16 + ish_nib
+                set ish_j to ish_j + 1
+            end
+            append("ish_groups", ish_val)
+        end
+        give back {ok: yes, groups: ish_groups}
+    end
+
+    to ipv6_public_remote(ipr_addr)
+        if not is_text(ipr_addr) or ipr_addr is "" then
+            give back no
+        end
+        if text_has_control_char(ipr_addr) is yes or contains(ipr_addr, "%") is yes then
+            give back no
+        end
+        set ipr_lower to lowercase(ipr_addr)
+        if contains(ipr_lower, ".") is yes then
+            // Fail closed on mixed IPv4-embedded forms (including
+            // ::ffff:127.0.0.1 and IPv4-compatible addresses).
+            give back no
+        end
+        set ipr_i to 0
+        while ipr_i < length(ipr_lower)
+            if contains("0123456789abcdef:", text.slice(ipr_lower, ipr_i, 1)) is no then
+                give back no
+            end
+            set ipr_i to ipr_i + 1
+        end
+        set ipr_split to split(ipr_lower, "::")
+        if length(ipr_split) > 2 then
+            give back no
+        end
+        if length(ipr_split) is 2 then
+            if contains(ipr_split[0], "::") is yes or contains(ipr_split[1], "::") is yes then
+                give back no
+            end
+            set ipr_left_res to ipv6_side_groups(ipr_split[0])
+            set ipr_right_res to ipv6_side_groups(ipr_split[1])
+            if ipr_left_res.ok is no or ipr_right_res.ok is no then
+                give back no
+            end
+            set ipr_left to ipr_left_res.groups
+            set ipr_right to ipr_right_res.groups
+            if length(ipr_left) + length(ipr_right) >= 8 then
+                give back no
+            end
+            set ipr_groups to []
+            for each ipr_g in ipr_left
+                append("ipr_groups", ipr_g)
+            end
+            while length(ipr_groups) < 8 - length(ipr_right)
+                append("ipr_groups", 0)
+            end
+            for each ipr_g in ipr_right
+                append("ipr_groups", ipr_g)
+            end
+        else
+            if length(ipr_split) is not 1 then
+                give back no
+            end
+            set ipr_plain_res to ipv6_side_groups(ipr_lower)
+            if ipr_plain_res.ok is no or length(ipr_plain_res.groups) is not 8 then
+                give back no
+            end
+            set ipr_groups to ipr_plain_res.groups
+        end
+        if length(ipr_groups) is not 8 then
+            give back no
+        end
+        set ipr_g0 to ipr_groups[0]
+        set ipr_g1 to ipr_groups[1]
+        // Unspecified ::, loopback ::1, and IPv4-mapped ::ffff:0:0/96.
+        set ipr_all_zero to yes
+        for each ipr_g in ipr_groups
+            if ipr_g is not 0 then
+                set ipr_all_zero to no
+            end
+        end
+        if ipr_all_zero is yes then
+            give back no
+        end
+        if ipr_groups[7] is 1 and ipr_groups[0] is 0 and ipr_groups[1] is 0 and ipr_groups[2] is 0 and ipr_groups[3] is 0 and ipr_groups[4] is 0 and ipr_groups[5] is 0 and ipr_groups[6] is 0 then
+            give back no
+        end
+        if ipr_groups[0] is 0 and ipr_groups[1] is 0 and ipr_groups[2] is 0 and ipr_groups[3] is 0 and ipr_groups[4] is 0 and ipr_groups[5] is 65535 then
+            give back no
+        end
+        // Multicast ff00::/8, link-local/site-local fe80::/10 and fec0::/10.
+        if ipr_g0 >= 65280 then
+            give back no
+        end
+        if ipr_g0 >= 65152 and ipr_g0 <= 65215 then
+            give back no
+        end
+        // Unique-local fc00::/7 (includes deprecated site-local).
+        if ipr_g0 >= 64512 and ipr_g0 <= 65023 then
+            give back no
+        end
+        // Documentation 2001:db8::/32 and ORCHID 2001:10::/28.
+        if ipr_g0 is 8193 and ipr_g1 is 3512 then
+            give back no
+        end
+        if ipr_g0 is 8193 and ipr_g1 >= 16 and ipr_g1 <= 31 then
+            give back no
+        end
+        give back yes
+    end
+
+    to resolved_address_is_public(rap_addr)
+        if not is_text(rap_addr) or rap_addr is "" then
+            give back no
+        end
+        if contains(rap_addr, ":") is yes then
+            give back ipv6_public_remote(rap_addr)
+        end
+        give back parsed_ipv4_public(rap_addr)
+    end
+
+    to host_resolved_addresses_safe(hra_host, hra_addresses)
+        // DNS-aware SSRF gate: a lexical hostname is only acceptable once
+        // every connection-time resolved address is verified public. Any
+        // empty/unparseable resolution or private/loopback/link-local/
+        // reserved/metadata address fails closed; callers must pin the
+        // verified addresses to the actual connection (no re-resolution).
+        if host_is_safe_remote(hra_host) is no then
+            give back no
+        end
+        if not is_list(hra_addresses) then
+            give back no
+        end
+        if length(hra_addresses) is 0 then
+            give back no
+        end
+        for each hra_addr in hra_addresses
+            if resolved_address_is_public(hra_addr) is no then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to remote_egress_policy()
+        // The network API performs its own DNS resolution and cannot pin a
+        // resolved address or replace the Host header, so app-restic never
+        // claims resolution-time SSRF safety for live transport. Live remote
+        // I/O stays disabled; callers validating an external transport must
+        // resolve once, call host_resolved_addresses_safe, and connect to the
+        // pinned public address with TLS SNI/Host verification intact.
+        give back {live_network_enabled: no, dns_resolution_required: yes, address_pinning_required: yes, validate_with: "host_resolved_addresses_safe", reject_private_loopback_linklocal: yes, reject_ipv6_local_and_mapped: yes, explicit_egress_policy_required: yes, reason: "Redblue network API cannot pin resolved addresses; live remote access remains disabled and resolution-aware validation is exposed for audited transports."}
+    end
+
+    to remote_store_pin_resolution(rspr_store, rspr_addresses)
+        if not is_record(rspr_store) or rspr_store.kind is not "remote" then
+            give back {ok: no, store: nothing, message: "Remote store is malformed."}
+        end
+        set rspr_host to split(text.slice(rspr_store.base, length("https://"), length(rspr_store.base) - length("https://")), "/")[0]
+        if host_resolved_addresses_safe(rspr_host, rspr_addresses) is no then
+            give back {ok: no, store: nothing, message: "Remote host resolution is empty or includes a private/loopback/link-local/reserved address."}
+        end
+        set rspr_pinned to []
+        for each rspr_addr in rspr_addresses
+            set rspr_dup to no
+            for each rspr_existing in rspr_pinned
+                if rspr_existing is rspr_addr then
+                    set rspr_dup to yes
+                end
+            end
+            if rspr_dup is no then
+                append("rspr_pinned", rspr_addr)
+            end
+        end
+        set rspr_store.pinned_addresses to rspr_pinned
+        set rspr_store.egress_verified to yes
+        set rspr_store.egress_policy to "resolved-public-pinned"
+        give back {ok: yes, store: rspr_store, message: ""}
+    end
+
+    to remote_store_egress_allowed(rsea_store)
+        if not is_record(rsea_store) or rsea_store.kind is not "remote" then
+            give back no
+        end
+        if rsea_store.egress_verified is not yes then
+            give back no
+        end
+        if not is_list(rsea_store.pinned_addresses) then
+            give back no
+        end
+        if length(rsea_store.pinned_addresses) is 0 then
+            give back no
+        end
+        set rsea_host to split(text.slice(rsea_store.base, length("https://"), length(rsea_store.base) - length("https://")), "/")[0]
+        give back host_resolved_addresses_safe(rsea_host, rsea_store.pinned_addresses)
+    end
+
     to url_segments_safe(uss_text)
         if not is_text(uss_text) then
             give back no
@@ -3806,7 +4794,7 @@ module AppRestic
             if valid_remote_base(so_remote_base) is no then
                 give back {ok: no, store: nothing, message: "Remote URI has an invalid or unsafe base URL."}
             end
-            give back {ok: yes, store: {kind: "remote", base: so_remote_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: yes, store: {kind: "remote", base: so_remote_base, mirror: nothing, root: "", list_dir: "", list_prefix: "", egress_policy: "dns-resolve-and-pin-public", egress_verified: no, pinned_addresses: []}, message: ""}
         end
         if starts_with(so_lower, "s3://") then
             set so_s3_rest to text.slice(so_clean, 5, length(so_clean) - 5)
@@ -3827,7 +4815,7 @@ module AppRestic
             if valid_remote_base(so_s3_base) is no then
                 give back {ok: no, store: nothing, message: "S3 URI maps to an invalid base URL."}
             end
-            give back {ok: yes, store: {kind: "remote", base: so_s3_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: yes, store: {kind: "remote", base: so_s3_base, mirror: nothing, root: "", list_dir: "", list_prefix: "", egress_policy: "dns-resolve-and-pin-public", egress_verified: no, pinned_addresses: []}, message: ""}
         end
         if starts_with(so_lower, "s3+http://") then
             give back {ok: no, store: nothing, message: "S3-compatible URI must use s3+https://; cleartext endpoints are refused."}
@@ -3843,7 +4831,7 @@ module AppRestic
             if trim(so_s3s_rest) is "" or length(so_s3s_parts) < 2 or so_s3s_bucket is "" or trim(so_s3s_bucket) is not so_s3s_bucket or so_s3s_bucket is "." or so_s3s_bucket is ".." or valid_remote_base(so_s3s_base) is no then
                 give back {ok: no, store: nothing, message: "S3-compatible URI needs a safe endpoint host and bucket."}
             end
-            give back {ok: yes, store: {kind: "remote", base: so_s3s_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: yes, store: {kind: "remote", base: so_s3s_base, mirror: nothing, root: "", list_dir: "", list_prefix: "", egress_policy: "dns-resolve-and-pin-public", egress_verified: no, pinned_addresses: []}, message: ""}
         end
         if starts_with(so_lower, "http://") then
             give back {ok: no, store: nothing, message: "Remote URI must use https://; cleartext http:// is refused."}
@@ -3852,7 +4840,7 @@ module AppRestic
             if valid_remote_base(so_clean) is no then
                 give back {ok: no, store: nothing, message: "Remote URI has an invalid or unsafe base URL."}
             end
-            give back {ok: yes, store: {kind: "remote", base: so_clean, mirror: nothing, root: "", list_dir: "", list_prefix: ""}, message: ""}
+            give back {ok: yes, store: {kind: "remote", base: so_clean, mirror: nothing, root: "", list_dir: "", list_prefix: "", egress_policy: "dns-resolve-and-pin-public", egress_verified: no, pinned_addresses: []}, message: ""}
         end
         if starts_with(so_lower, "local:") then
             set so_clean to text.slice(so_clean, 6, length(so_clean) - 6)
@@ -3933,21 +4921,57 @@ module AppRestic
 
     to store_close(sc_store)
         // Explicit lifecycle cleanup for directory descriptors pinned by
-        // store_open (including mirrored stores). Idempotent close failures on
-        // already-closed handles are ignored; callers that keep using a store
-        // after remove_repo fall back to path-revalidated root checks.
+        // store_open (including mirrored stores). Strictly idempotent without
+        // relying on caller-record mutation: each handle is closed only while
+        // its pinned /proc/self/fd path still names the recorded directory
+        // identity, so repeated close calls (including finally +
+        // command_finish_store paths) never touch a recycled descriptor.
         if not is_record(sc_store) then
-            give back {ok: no, closed: 0, message: "Repository store is malformed."}
+            give back {ok: no, closed: 0, already_closed: no, message: "Repository store is malformed."}
         end
         set sc_closed to 0
         set sc_current to sc_store
         set sc_steps to 0
         while is_record(sc_current) and sc_steps < 8
-            if sc_current.root_handle is not nothing then
-                try
-                    files.close(sc_current.root_handle)
-                    set sc_closed to sc_closed + 1
-                catch sc_close_error
+            set sc_handle to nothing
+            set sc_fd_path to ""
+            set sc_root_real to ""
+            try
+                set sc_handle to sc_current.root_handle
+                set sc_fd_path to sc_current.root_fd
+                set sc_root_real to sc_current.root_real
+            catch sc_field_error
+                set sc_handle to nothing
+            end
+            if sc_handle is not nothing then
+                set sc_close_allowed to yes
+                if is_text(sc_fd_path) and sc_fd_path is not "" then
+                    set sc_fd_exists to no
+                    try
+                        set sc_fd_exists to files.exists(sc_fd_path)
+                    catch sc_fd_error
+                        set sc_fd_exists to no
+                    end
+                    if sc_fd_exists is no then
+                        set sc_close_allowed to no
+                    else if is_text(sc_root_real) and sc_root_real is not "" then
+                        set sc_same to no
+                        try
+                            set sc_same to path_same_file_text(sc_fd_path, sc_root_real)
+                        catch sc_same_error
+                            set sc_same to no
+                        end
+                        if sc_same is no then
+                            set sc_close_allowed to no
+                        end
+                    end
+                end
+                if sc_close_allowed is yes then
+                    try
+                        files.close(sc_handle)
+                        set sc_closed to sc_closed + 1
+                    catch sc_close_error
+                    end
                 end
             end
             set sc_steps to sc_steps + 1
@@ -3957,7 +4981,10 @@ module AppRestic
                 set sc_steps to 8
             end
         end
-        give back {ok: yes, closed: sc_closed, message: ""}
+        if sc_closed is 0 then
+            give back {ok: yes, closed: 0, already_closed: yes, message: ""}
+        end
+        give back {ok: yes, closed: sc_closed, already_closed: no, message: ""}
     end
 
     to local_parent_real(lpr_path)
@@ -4206,7 +5233,12 @@ module AppRestic
         if valid_remote_base(ors_base) is no then
             give back {ok: no, store: nothing, message: "Remote store base URL is invalid or unsafe."}
         end
-        set ors_store to {kind: "remote", base: ors_base, mirror: nothing, root: "", list_dir: "", list_prefix: ""}
+        // DNS resolution-aware egress policy marker: lexical host validation
+        // is not sufficient against DNS rebinding/private-address resolution,
+        // so any future transport must resolve once, validate with
+        // host_resolved_addresses_safe, pin, and connect only to public IPs.
+        // Live remote I/O remains disabled in this module.
+        set ors_store to {kind: "remote", base: ors_base, mirror: nothing, root: "", list_dir: "", list_prefix: "", egress_policy: "dns-resolve-and-pin-public", egress_verified: no, pinned_addresses: []}
         if ors_mirror_uri is not nothing and ors_mirror_uri is not "" then
             set ors_mirror to store_open(ors_mirror_uri)
             if ors_mirror.ok is no then
@@ -4511,6 +5543,22 @@ module AppRestic
         give back {ok: yes, message: ""}
     end
 
+    to committed_read_matches(crm_read, crm_text)
+        // Shared post-commit verification: bounded reader truncation/oversized
+        // flags must never be accepted even when the truncated text equals the
+        // staged payload prefix.
+        if not is_record(crm_read) or not is_text(crm_text) then
+            give back no
+        end
+        if crm_read.ok is not yes or crm_read.found is not yes or crm_read.oversized is not no then
+            give back no
+        end
+        if not is_text(crm_read.text) then
+            give back no
+        end
+        give back crm_read.text is crm_text
+    end
+
     to pinned_parent_matches(pin_path, expected_real)
         if not is_text(pin_path) or pin_path is "" or not is_text(expected_real) or expected_real is "" then
             give back no
@@ -4636,7 +5684,7 @@ module AppRestic
                             end
                         else
                             set slw_committed to safe_local_read(slw_pinned_path, length(bytes.from_text(slw_text)) + 1)
-                            if slw_committed.ok is yes and slw_committed.found is yes and slw_committed.text is slw_text then
+                            if committed_read_matches(slw_committed, slw_text) then
                                 set slw_ok to yes
                             else
                                 set slw_stage to "verify committed contents"
@@ -4938,7 +5986,7 @@ module AppRestic
             give back {ok: no, message: sel_post_parent.message}
         end
         set sel_readback to safe_local_read(sel_pinned_path, length(bytes.from_text(sel_text)) + 1)
-        if sel_readback.ok is no or sel_readback.found is no or sel_readback.text is not sel_text then
+        if committed_read_matches(sel_readback, sel_text) is no then
             set sel_cleanup_ok to yes
             try
                 files.delete(sel_pinned_path)
@@ -5053,7 +6101,11 @@ module AppRestic
                 if sgc_primary.oversized is yes then
                     give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
                 end
-                if length(bytes.from_text(sgc_primary.text)) > sgc_max then
+                set sgc_primary_len to safe_text_byte_length_capped(sgc_primary.text, sgc_max)
+                if sgc_primary_len < 0 then
+                    give back {ok: no, found: yes, text: "", oversized: no, message: "Repository object is not valid UTF-8."}
+                end
+                if sgc_primary_len > sgc_max then
                     give back {ok: yes, found: yes, text: "", oversized: yes, message: "Repository object exceeds the maximum supported size."}
                 end
                 give back sgc_primary
@@ -5315,9 +6367,6 @@ module AppRestic
                 set irb_id_part to text.slice(irb_rest, 0, irb_sep)
                 set irb_index_part to text.slice(irb_rest, irb_sep + 1, length(irb_rest) - irb_sep - 1)
                 if is_safe_component(irb_id_part) then
-                    if irb_index_part is "invalid" then
-                        give back yes
-                    end
                     if length(irb_index_part) > 0 then
                         set irb_all_digits to yes
                         set irb_j to 0
@@ -5407,10 +6456,7 @@ module AppRestic
         if not is_record(ig_index) then
             give back 0
         end
-        if is_number(ig_index.generation) is no then
-            give back 0
-        end
-        if floor(ig_index.generation) is not ig_index.generation or ig_index.generation < 0 then
+        if valid_nonnegative_integer(ig_index.generation, MAX_SAFE_INTEGER) is no then
             give back 0
         end
         give back ig_index.generation
@@ -5565,12 +6611,51 @@ module AppRestic
         give back yes
     end
 
+    to init_rollback_keys(irk_store, irk_keys)
+        // Rollback partial initialization writes. Retry each delete and fail
+        // explicitly if any object cannot be removed, rather than silently
+        // leaving a half-initialized repository behind.
+        set irk_errors to []
+        for each irk_key in irk_keys
+            set irk_removed to no
+            set irk_attempt to 0
+            while irk_attempt < 3 and irk_removed is no
+                set irk_result to store_delete(irk_store, irk_key)
+                if result_locally_ok(irk_result) then
+                    set irk_removed to yes
+                else
+                    set irk_attempt to irk_attempt + 1
+                    if irk_attempt >= 3 then
+                        append("irk_errors", irk_key + ": " + irk_result.message)
+                    end
+                end
+            end
+            if irk_removed is no then
+                // Final read-back guards against an unobserved delete failure.
+                if store_has(irk_store, irk_key) is no then
+                    // Remove the recorded error only if the object is really gone.
+                    if length(irk_errors) > 0 then
+                        set irk_errors to take(irk_errors, length(irk_errors) - 1)
+                    end
+                end
+            end
+        end
+        if length(irk_errors) > 0 then
+            give back {ok: no, message: "Initialization rollback cleanup failed: " + join(irk_errors, "; ")}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to init_repo(ir_store, ir_password, ir_options)
         if not is_text(ir_password) then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Password must be text."}
         end
         if trim(ir_password) is "" then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Password must not be empty or blank."}
+        end
+        set ir_options_check to option_record_validate(ir_options, ["salt", "iterations", "master_key", "chunker", "created", "unsafe_unaudited_crypto"], "init")
+        if ir_options_check.ok is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: ir_options_check.message}
         end
         if store_has(ir_store, CONFIG_KEY) then
             give back {ok: no, repo: nothing, code: "already_exists", message: "Repository already exists."}
@@ -5587,8 +6672,8 @@ module AppRestic
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations must be a finite whole number."}
         end
         set ir_iterations to ir_iterations_raw
-        if ir_iterations < MIN_PRODUCTION_ITERATIONS or ir_iterations > MAX_ITERATIONS then
-            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the production-supported range (" + to_text(MIN_PRODUCTION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
+        if ir_iterations < MIN_CREATION_ITERATIONS or ir_iterations > MAX_ITERATIONS then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: "Iterations are outside the production creation range (" + to_text(MIN_CREATION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + "); legacy configs below " + to_text(MIN_CREATION_ITERATIONS) + " remain readable only."}
         end
         set ir_master to option_get(ir_options, "master_key", random_hex(64))
         if not is_text(ir_master) or ir_master is "" then
@@ -5609,12 +6694,18 @@ module AppRestic
         if valid_nonnegative_integer(ir_created, nothing) is no then
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Created time must be a finite non-negative whole number."}
         end
+        if crypto_unsafe_opt_in_enabled(ir_options) is no then
+            set ir_crypto_blocked to crypto_require_audited_primitive()
+            give back {ok: no, repo: nothing, code: ir_crypto_blocked.code, message: ir_crypto_blocked.message}
+        end
         set ir_kek to derive_key(ir_password, ir_salt, ir_iterations)
         if ir_kek is "" then
+            set ir_kek to drop_secret_reference_text(ir_kek)
             give back {ok: no, repo: nothing, code: "invalid_argument", message: "Repository key derivation parameters are invalid."}
         end
         set ir_key_sealed to seal_object_with_nonce(ir_kek, ir_master, fresh_nonce(), "config:key")
         set ir_check_sealed to seal_object_with_nonce(ir_kek, CHECK_PLAINTEXT, fresh_nonce(), "config:check")
+        set ir_kek to drop_secret_reference_text(ir_kek)
         if ir_key_sealed is "" or ir_check_sealed is "" then
             give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository sealed tokens from the OS CSPRNG."}
         end
@@ -5650,7 +6741,10 @@ module AppRestic
         end
         set ir_index_written to store_put_atomic(ir_store, INDEX_KEY, json.stringify(ir_index))
         if result_locally_failed(ir_index_written) then
-            store_delete(ir_store, CONFIG_KEY)
+            set ir_rollback to init_rollback_keys(ir_store, [CONFIG_KEY])
+            if result_locally_failed(ir_rollback) then
+                give back {ok: no, repo: nothing, code: "init_rollback_failed", message: ir_index_written.message + " " + ir_rollback.message}
+            end
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_index_written.message}
         end
         if ir_index_written.remote_ok is no then
@@ -5659,8 +6753,10 @@ module AppRestic
         end
         set ir_snapshots_written to store_put_atomic(ir_store, SNAPSHOTS_KEY, json.stringify(ir_snapshots))
         if result_locally_failed(ir_snapshots_written) then
-            store_delete(ir_store, INDEX_KEY)
-            store_delete(ir_store, CONFIG_KEY)
+            set ir_rollback to init_rollback_keys(ir_store, [INDEX_KEY, CONFIG_KEY])
+            if result_locally_failed(ir_rollback) then
+                give back {ok: no, repo: nothing, code: "init_rollback_failed", message: ir_snapshots_written.message + " " + ir_rollback.message}
+            end
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_snapshots_written.message}
         end
         if ir_snapshots_written.remote_ok is no then
@@ -5698,8 +6794,12 @@ module AppRestic
         if li_read.ok is no or li_read.found is no then
             give back {ok: no, index: empty_index(), code: "index_missing", message: "Repository index is missing."}
         end
-        if li_read.oversized is yes or length(bytes.from_text(li_read.text)) > MAX_INDEX_BYTES then
+        set li_text_len to safe_text_byte_length_capped(li_read.text, MAX_INDEX_BYTES + 1)
+        if li_read.oversized is yes or (li_text_len >= 0 and li_text_len > MAX_INDEX_BYTES) then
             give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index exceeds the maximum supported size."}
+        end
+        if li_text_len < 0 then
+            give back {ok: no, index: empty_index(), code: "index_corrupt", message: "Repository index is not valid UTF-8."}
         end
         set li_parsed to nothing
         try
@@ -5780,8 +6880,12 @@ module AppRestic
         if ls_read.ok is no or ls_read.found is no then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_missing", message: "Snapshot list is missing."}
         end
-        if ls_read.oversized is yes or length(bytes.from_text(ls_read.text)) > MAX_SNAPSHOTS_BYTES then
+        set ls_text_len to safe_text_byte_length_capped(ls_read.text, MAX_SNAPSHOTS_BYTES + 1)
+        if ls_read.oversized is yes or (ls_text_len >= 0 and ls_text_len > MAX_SNAPSHOTS_BYTES) then
             give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list exceeds the maximum supported size."}
+        end
+        if ls_text_len < 0 then
+            give back {ok: no, snapshots: empty_snapshots(), code: "snapshots_corrupt", message: "Snapshot list is not valid UTF-8."}
         end
         set ls_parsed to nothing
         try
@@ -5959,7 +7063,10 @@ module AppRestic
         if finite_integer(vlr_lock.time) is no then
             give back no
         end
-        if floor(vlr_lock.time) < 0 then
+        if floor(vlr_lock.time) <= 0 then
+            give back no
+        end
+        if floor(vlr_lock.time) > time.now().seconds + 300 then
             give back no
         end
         if not is_text(vlr_lock.token) then
@@ -5987,14 +7094,15 @@ module AppRestic
                 give back no
             end
             set vlr_st to vlr_lock.start_time
-            if vlr_st is not "" then
-                set vlr_i to 0
-                while vlr_i < length(vlr_st)
-                    if contains("0123456789", text.slice(vlr_st, vlr_i, 1)) is no then
-                        give back no
-                    end
-                    set vlr_i to vlr_i + 1
+            if vlr_st is "" then
+                give back no
+            end
+            set vlr_i to 0
+            while vlr_i < length(vlr_st)
+                if contains("0123456789", text.slice(vlr_st, vlr_i, 1)) is no then
+                    give back no
                 end
+                set vlr_i to vlr_i + 1
             end
         end
         give back yes
@@ -6008,7 +7116,8 @@ module AppRestic
         if ll_read.found is no then
             give back {ok: yes, locked: no, lock: nothing, malformed: no, code: "", message: ""}
         end
-        if ll_read.oversized is yes or length(bytes.from_text(ll_read.text)) > MAX_LOCK_BYTES then
+        set ll_text_len to safe_text_byte_length_capped(ll_read.text, MAX_LOCK_BYTES + 1)
+        if ll_read.oversized is yes or ll_text_len < 0 or ll_text_len > MAX_LOCK_BYTES then
             set ll_preview to ""
             if is_text(ll_read.text) and ll_read.text is not "" then
                 set ll_preview to text.slice(ll_read.text, 0, MAX_LOCK_BYTES)
@@ -6029,6 +7138,9 @@ module AppRestic
 
     to lock_is_stale_with_proc(lis_lock, lis_seconds, lis_proc_root)
         if valid_nonnegative_integer(lis_seconds, 315360000) is no then
+            give back no
+        end
+        if floor(lis_seconds) < MIN_LOCK_STALE_SECONDS then
             give back no
         end
         if lis_lock is nothing then
@@ -6077,7 +7189,7 @@ module AppRestic
             end
             set lis_declared_start to nothing
             if lis_lock.start_time is not nothing then
-                if not is_text(lis_lock.start_time) then
+                if not is_text(lis_lock.start_time) or lis_lock.start_time is "" then
                     give back no
                 end
                 set lis_declared_start to lis_lock.start_time
@@ -6090,14 +7202,23 @@ module AppRestic
             // still be running or whose identity cannot be proven.
             give back no
         end
+        if lis_seconds < MIN_FOREIGN_LOCK_STALE_SECONDS then
+            // Non-local locks cannot be verified via procfs; require a sane
+            // minimum stale window to avoid immediate theft of active locks.
+            give back no
+        end
         if lis_lock.time is not nothing then
             if finite_integer(lis_lock.time) is no then
                 give back no
             end
-            if floor(lis_lock.time) < 0 then
+            if floor(lis_lock.time) <= 0 then
                 give back no
             end
-            set lis_age to time.now().seconds - floor(lis_lock.time)
+            set lis_now to time.now().seconds
+            if floor(lis_lock.time) > lis_now then
+                give back no
+            end
+            set lis_age to lis_now - floor(lis_lock.time)
             if lis_age > lis_seconds then
                 give back yes
             end
@@ -6133,20 +7254,22 @@ module AppRestic
             give back no
         end
         if lim_lock.start_time is not nothing then
-            if not is_text(lim_lock.start_time) then
+            if not is_text(lim_lock.start_time) or lim_lock.start_time is "" then
                 give back no
             end
-            if lim_lock.start_time is not "" then
-                set lim_current_start to current_process_start_time()
-                if lim_current_start is "" or lim_current_start is not lim_lock.start_time then
-                    give back no
-                end
+            set lim_current_start to current_process_start_time()
+            if lim_current_start is not "" and lim_current_start is not lim_lock.start_time then
+                give back no
             end
         end
         give back yes
     end
 
     to lock_inspect(li_store, li_options)
+        set li_options_check to option_record_validate(li_options, ["stale_seconds", "force", "owner", "note"], "lock")
+        if li_options_check.ok is no then
+            give back {ok: no, locked: no, stale: no, lock: nothing, code: "invalid_argument", message: li_options_check.message}
+        end
         set li_loaded to lock_load(li_store)
         if li_loaded.ok is no then
             give back {ok: no, locked: no, stale: no, lock: nothing, code: li_loaded.code, message: li_loaded.message}
@@ -6154,6 +7277,9 @@ module AppRestic
         set li_seconds to option_get(li_options, "stale_seconds", DEFAULT_LOCK_STALE_SECONDS)
         if valid_nonnegative_integer(li_seconds, 315360000) is no then
             give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: "stale_seconds must be a finite non-negative integer number of seconds."}
+        end
+        if li_seconds < MIN_LOCK_STALE_SECONDS then
+            give back {ok: no, locked: li_loaded.locked, stale: no, lock: li_loaded.lock, malformed: li_loaded.malformed, code: "invalid_argument", message: "stale_seconds must be at least 1 second."}
         end
         set li_force to option_bool(li_options, "force", no)
         if li_force.ok is no then
@@ -6167,6 +7293,10 @@ module AppRestic
     end
 
     to lock_guard(lg_store, lg_options)
+        set lg_options_check to option_record_validate(lg_options, ["stale_seconds", "force", "owner", "note"], "lock")
+        if lg_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: lg_options_check.message}
+        end
         set lg_inspected to lock_inspect(lg_store, lg_options)
         if lg_inspected.ok is no then
             set lg_code to "lock_read_failed"
@@ -6291,6 +7421,10 @@ module AppRestic
     end
 
     to lock_acquire_with_token(la_store, la_options, la_supplied_token)
+        set la_options_check to option_record_validate(la_options, ["stale_seconds", "force", "owner", "note"], "lock")
+        if la_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", lock: nothing, message: la_options_check.message}
+        end
         if not is_record(la_store) then
             give back {ok: no, code: "invalid_argument", lock: nothing, message: "Repository store is malformed."}
         end
@@ -6479,6 +7613,10 @@ module AppRestic
     // use this so direct API callers get real mutual exclusion, while callers
     // that already hold the lock (for example the CLI) keep their outer lock.
     to lock_enter(le_store, le_options)
+        set le_options_check to option_record_validate(le_options, ["stale_seconds", "force", "owner", "note"], "lock")
+        if le_options_check.ok is no then
+            give back {ok: no, acquired: no, token: "", lock: nothing, code: "invalid_argument", message: le_options_check.message}
+        end
         set le_owner to to_text(option_get(le_options, "owner", current_owner()))
         set le_inspected to lock_inspect(le_store, le_options)
         if le_inspected.ok is no then
@@ -6571,14 +7709,12 @@ module AppRestic
         set ci_remote_msg to ""
         while ci_attempt < 3
             set ci_disk_loaded to load_index(ci_repo)
-            set ci_disk_chunks to []
-            set ci_disk_packs to []
-            set ci_disk_gen to 0
-            if ci_disk_loaded.ok is yes then
-                set ci_disk_chunks to index_payload(ci_disk_loaded.index).chunks
-                set ci_disk_packs to index_packs(ci_disk_loaded.index)
-                set ci_disk_gen to index_generation(ci_disk_loaded.index)
+            if ci_disk_loaded.ok is no then
+                give back {ok: no, code: ci_disk_loaded.code, message: ci_disk_loaded.message}
             end
+            set ci_disk_chunks to index_payload(ci_disk_loaded.index).chunks
+            set ci_disk_packs to index_packs(ci_disk_loaded.index)
+            set ci_disk_gen to index_generation(ci_disk_loaded.index)
             set ci_memory_packs to index_packs(ci_repo.index)
             set ci_memory_pack_ids to collections.defaultdict(no)
             for each ci_memory_pack in ci_memory_packs
@@ -6829,10 +7965,10 @@ module AppRestic
         set cs_attempt to 0
         while cs_attempt < 3
             set cs_disk to load_snapshots(cs_repo)
-            set cs_disk_ids to []
-            if cs_disk.ok is yes then
-                set cs_disk_ids to cs_disk.snapshots.ids
+            if cs_disk.ok is no then
+                give back {ok: no, code: cs_disk.code, message: cs_disk.message}
             end
+            set cs_disk_ids to cs_disk.snapshots.ids
             set cs_mem_ids to []
             if is_record(cs_repo.snapshots) and is_list(cs_repo.snapshots.ids) then
                 set cs_mem_ids to cs_repo.snapshots.ids
@@ -7038,7 +8174,11 @@ module AppRestic
         give back commit_snapshots(ss_repo)
     end
 
-    to open_repo(opr_store, opr_password)
+    to open_repo_with_options(opr_store, opr_password, opr_options)
+        set opr_options_check to option_record_validate(opr_options, ["unsafe_unaudited_crypto"], "open")
+        if opr_options_check.ok is no then
+            give back {ok: no, repo: nothing, code: "invalid_argument", message: opr_options_check.message}
+        end
         set opr_read to store_get_capped(opr_store, CONFIG_KEY, MAX_CONFIG_BYTES)
         if opr_read.ok is no then
             give back {ok: no, repo: nothing, code: "config_unreadable", message: opr_read.message}
@@ -7046,8 +8186,12 @@ module AppRestic
         if opr_read.found is no then
             give back {ok: no, repo: nothing, code: "repo_missing", message: "Repository not found. Run init first."}
         end
-        if opr_read.oversized is yes or length(bytes.from_text(opr_read.text)) > MAX_CONFIG_BYTES then
+        set opr_text_len to safe_text_byte_length_capped(opr_read.text, MAX_CONFIG_BYTES + 1)
+        if opr_read.oversized is yes or (opr_text_len >= 0 and opr_text_len > MAX_CONFIG_BYTES) then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository config exceeds the maximum supported size."}
+        end
+        if opr_text_len < 0 then
+            give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository config is not valid UTF-8."}
         end
         set opr_config to nothing
         try
@@ -7064,7 +8208,7 @@ module AppRestic
         if valid_salt_hex(opr_config.salt) is no then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository salt is malformed."}
         end
-        if finite_integer(opr_config.iterations) is no or opr_config.iterations < MIN_HASH_ITERATIONS or opr_config.iterations > MAX_ITERATIONS then
+        if finite_integer(opr_config.iterations) is no or opr_config.iterations < MIN_FIXTURE_ITERATIONS or opr_config.iterations > MAX_ITERATIONS then
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations are outside the supported range."}
         end
         if valid_sealed_token(opr_config.key) is no or valid_sealed_token(opr_config.check) is no then
@@ -7085,15 +8229,22 @@ module AppRestic
             // through AppResticTestFixture.open_repo_test.
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository iterations are below the production minimum."}
         end
+        if crypto_unsafe_opt_in_enabled(opr_options) is no then
+            set opr_crypto_blocked to crypto_require_audited_primitive()
+            give back {ok: no, repo: nothing, code: opr_crypto_blocked.code, message: opr_crypto_blocked.message}
+        end
         set opr_kek to derive_key(opr_password, opr_config.salt, opr_config.iterations)
         if opr_kek is "" then
+            set opr_kek to drop_secret_reference_text(opr_kek)
             give back {ok: no, repo: nothing, code: "config_corrupt", message: "Repository key derivation parameters are invalid."}
         end
         set opr_opened to open_object(opr_kek, opr_config.key, "config:key")
         if opr_opened.ok is no then
+            set opr_kek to drop_secret_reference_text(opr_kek)
             give back {ok: no, repo: nothing, code: "password_mismatch", message: "Wrong password or corrupted repository."}
         end
         set opr_check to open_object(opr_kek, opr_config.check, "config:check")
+        set opr_kek to drop_secret_reference_text(opr_kek)
         if opr_check.ok is no or opr_check.value is not CHECK_PLAINTEXT then
             give back {ok: no, repo: nothing, code: "key_mismatch", message: "Repository key check failed (key mismatch or tampering)."}
         end
@@ -7130,6 +8281,13 @@ module AppRestic
         set opr_repo to {store: opr_store, config: opr_config, master_key: opr_opened.value, index: opr_loaded_index.index, snapshots: opr_loaded_snapshots.snapshots, index_base_generation: index_generation(opr_loaded_index.index), index_base_checksum: index_digest(opr_loaded_index.index), snapshots_base_checksum: snapshots_digest(opr_loaded_snapshots.snapshots.ids), _base_id: opr_base_id}
         set opr_repo to register_repo_base(opr_repo, index_digest(opr_loaded_index.index), snapshots_digest(opr_loaded_snapshots.snapshots.ids))
         give back {ok: yes, repo: opr_repo, code: "", message: ""}
+    end
+
+    to open_repo(opr_store, opr_password)
+        // Default production-facing entry point fails closed on the unaudited
+        // bespoke crypto boundary. Callers with an explicit unsafe opt-in use
+        // open_repo_with_options(..., {unsafe_unaudited_crypto: yes}).
+        give back open_repo_with_options(opr_store, opr_password, {})
     end
 
     to remove_repo(rr_store)
@@ -7372,10 +8530,11 @@ module AppRestic
         if cov_read.ok is no or cov_read.found is no then
             give back no
         end
-        if cov_read.oversized is yes or length(bytes.from_text(cov_read.text)) > MAX_CHUNK_TOKEN_CHARS then
+        set cov_text_len to safe_text_byte_length_capped(cov_read.text, MAX_CHUNK_TOKEN_CHARS + 1)
+        if cov_read.oversized is yes or cov_text_len < 0 or cov_text_len > MAX_CHUNK_TOKEN_CHARS then
             give back no
         end
-        set cov_opened to open_bytes(cov_master, cov_read.text)
+        set cov_opened to open_object_bytes(cov_master, cov_read.text, "chunk:" + cov_chunk.id)
         if cov_opened.ok is no then
             give back no
         end
@@ -7409,7 +8568,7 @@ module AppRestic
             if bp_chunk.sealed is not nothing then
                 set bp_data to bp_chunk.sealed
             else
-                set bp_data to seal_bytes_with_nonce(bp_master, bp_chunk.data, chunk_nonce(bp_chunk.id))
+                set bp_data to seal_object_bytes_with_nonce(bp_master, bp_chunk.data, chunk_nonce(bp_chunk.id), "chunk:" + bp_chunk.id)
             end
             append("bp_entries", {id: bp_chunk.id, size: bp_chunk.size, data: bp_data})
             append("bp_ids", bp_chunk.id)
@@ -7431,9 +8590,12 @@ module AppRestic
         if not is_text(pp_text) then
             give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack is not valid text."}
         end
-        set pp_text_bytes to length(bytes.from_text(pp_text))
-        if pp_text_bytes > MAX_PACK_BYTES then
+        set pp_text_bytes to safe_text_byte_length_capped(pp_text, MAX_PACK_BYTES + 1)
+        if pp_text_bytes >= 0 and pp_text_bytes > MAX_PACK_BYTES then
             give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack exceeds the maximum supported size."}
+        end
+        if pp_text_bytes < 0 then
+            give back {ok: no, code: "pack_corrupt", pack: nothing, message: "Pack is not valid UTF-8."}
         end
         set pp_budget to validation_budget_new()
         set pp_text_charge to validation_budget_charge(pp_budget, pp_text_bytes)
@@ -7542,7 +8704,7 @@ module AppRestic
         set vp_count to 0
         set vp_ids to []
         for each vp_entry in vp_loaded.pack.chunks
-            set vp_opened to open_bytes(lp_repo.master_key, vp_entry.data)
+            set vp_opened to open_object_bytes(lp_repo.master_key, vp_entry.data, "chunk:" + vp_entry.id)
             if vp_opened.ok is no then
                 append("vp_errors", "Key mismatch or tampering in pack " + lp_pack_record.id + " chunk " + vp_entry.id + ".")
             else if derive_chunk_id(lp_repo.master_key, vp_opened.value) is not vp_entry.id then
@@ -7586,15 +8748,14 @@ module AppRestic
     end
 
     to upload_part_key(upk_id, upk_index)
+        if finite_integer(upk_index) is no or upk_index < 0 or upk_index >= MAX_UPLOAD_PARTS then
+            give back ""
+        end
         set upk_safe to hash.sha256("app-restic:invalid-upload:" + json.stringify(upk_id))
         if is_safe_component(upk_id) then
             set upk_safe to upk_id
         end
-        set upk_index_text to "invalid"
-        if finite_integer(upk_index) and upk_index >= 0 and upk_index < MAX_UPLOAD_PARTS then
-            set upk_index_text to to_text(upk_index)
-        end
-        give back UPLOAD_PART_PREFIX + upk_safe + "-" + upk_index_text
+        give back UPLOAD_PART_PREFIX + upk_safe + "-" + to_text(upk_index)
     end
 
     to upload_part_count(upc_total, upc_size)
@@ -7707,7 +8868,12 @@ module AppRestic
         if upr_size < 1 then
             give back upr_ranges
         end
-        set upr_data to bytes.from_text(upr_text)
+        set upr_data to []
+        try
+            set upr_data to bytes.from_text(upr_text)
+        catch upr_bytes_error
+            give back []
+        end
         set upr_total to length(upr_data)
         if upr_total is 0 then
             append("upr_ranges", {index: 0, start: 0, count: 0})
@@ -7798,7 +8964,12 @@ module AppRestic
         if upt_index >= length(upt_ranges) then
             give back ""
         end
-        set upt_data to bytes.from_text(upt_text)
+        set upt_data to []
+        try
+            set upt_data to bytes.from_text(upt_text)
+        catch upt_bytes_error
+            give back ""
+        end
         give back upload_range_text(upt_data, upt_ranges[upt_index])
     end
 
@@ -7808,8 +8979,12 @@ module AppRestic
             give back upm_parts
         end
         set upm_size to floor(upm_size)
+        set upm_text_len to safe_text_byte_length_capped(upm_text, MAX_PACK_BYTES + MAX_UPLOAD_PART_SIZE + 1)
+        if upm_text_len < 0 then
+            give back []
+        end
         if upm_size < 1 then
-            set upm_size to length(bytes.from_text(upm_text))
+            set upm_size to upm_text_len
         end
         if upm_size < 1 then
             set upm_size to 1
@@ -7824,7 +8999,12 @@ module AppRestic
         if length(upm_ranges) > MAX_UPLOAD_PARTS then
             give back []
         end
-        set upm_data to bytes.from_text(upm_text)
+        set upm_data to []
+        try
+            set upm_data to bytes.from_text(upm_text)
+        catch upm_bytes_error
+            give back []
+        end
         set upm_total to length(upm_data)
         set upm_expected_index to 0
         set upm_expected_start to 0
@@ -7855,7 +9035,8 @@ module AppRestic
             if upm_range.count > 0 and upm_part_text is "" then
                 give back []
             end
-            if length(bytes.from_text(upm_part_text)) is not upm_range.count then
+            set upm_part_len to safe_text_byte_length_capped(upm_part_text, upm_range.count + 1)
+            if upm_part_len < 0 or upm_part_len is not upm_range.count then
                 give back []
             end
             append("upm_parts", {index: upm_range.index, size: upm_range.count, hash: hash.sha256(upm_part_text)})
@@ -7985,8 +9166,12 @@ module AppRestic
         if ul_read.ok is no or ul_read.found is no then
             give back {ok: no, code: "upload_missing", upload: nothing, message: "Upload " + ul_id + " is not pending."}
         end
-        if ul_read.oversized is yes or length(bytes.from_text(ul_read.text)) > MAX_UPLOAD_META_BYTES then
+        set ul_text_len to safe_text_byte_length_capped(ul_read.text, MAX_UPLOAD_META_BYTES + 1)
+        if ul_read.oversized is yes or (ul_text_len >= 0 and ul_text_len > MAX_UPLOAD_META_BYTES) then
             give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " exceeds the maximum supported size."}
+        end
+        if ul_text_len < 0 then
+            give back {ok: no, code: "upload_corrupt", upload: nothing, message: "Upload journal " + ul_id + " is not valid UTF-8."}
         end
         set ul_parsed to nothing
         try
@@ -8019,9 +9204,6 @@ module AppRestic
             give back no
         end
         set upk_suffix to text.slice(upk_key, length(upk_prefix), length(upk_key) - length(upk_prefix))
-        if upk_suffix is "invalid" then
-            give back yes
-        end
         if length(upk_suffix) < 1 then
             give back no
         end
@@ -8148,7 +9330,11 @@ module AppRestic
                 give back {ok: no, code: "upload_write_failed", upload: nothing, message: "Remote store does not support atomic upload journal claims; refusing upload " + ub_id + "."}
             end
         end
-        if length(bytes.from_text(ub_text)) > MAX_PACK_BYTES then
+        set ub_text_len to safe_text_byte_length_capped(ub_text, MAX_PACK_BYTES + 1)
+        if ub_text_len < 0 then
+            give back {ok: no, code: "invalid_argument", upload: nothing, message: "Upload text is not valid UTF-8."}
+        end
+        if ub_text_len > MAX_PACK_BYTES then
             give back {ok: no, code: "upload_too_large", upload: nothing, message: "Upload payload exceeds the maximum supported pack size."}
         end
         set ub_size to floor(ub_part_size)
@@ -8158,7 +9344,7 @@ module AppRestic
         if ub_size > MAX_UPLOAD_PART_SIZE then
             set ub_size to MAX_UPLOAD_PART_SIZE
         end
-        set ub_total_bytes to length(bytes.from_text(ub_text))
+        set ub_total_bytes to ub_text_len
         set ub_estimated_count to upload_part_count(ub_total_bytes, ub_size)
         if ub_estimated_count > MAX_UPLOAD_PARTS then
             give back {ok: no, code: "upload_too_large", upload: nothing, message: "Upload requires " + to_text(ub_estimated_count) + " parts; the maximum is " + to_text(MAX_UPLOAD_PARTS) + "."}
@@ -8253,7 +9439,7 @@ module AppRestic
             set us_read to store_get_capped(us_store, upload_part_key(us_id, us_part.index), us_cap)
             if us_read.ok is no or us_read.found is no or us_read.oversized is yes then
                 append("us_missing", us_part.index)
-            else if length(bytes.from_text(us_read.text)) is not us_part.size then
+            else if safe_text_byte_length_capped(us_read.text, us_part.size + 1) is not us_part.size then
                 append("us_bad", us_part.index)
                 append("us_missing", us_part.index)
             else if hash.sha256(us_read.text) is not us_part.hash then
@@ -8290,8 +9476,8 @@ module AppRestic
             give back {ok: no, wrote: no, code: "upload_part_missing", message: "Upload " + uwp_id + " has no part " + to_text(uwp_index) + "."}
         end
         set uwp_data to upload_part_text(uwp_text, uwp_part.index, uwp_loaded.upload.part_size)
-        set uwp_data_len to length(bytes.from_text(uwp_data))
-        if uwp_data_len is not floor(uwp_part.size) then
+        set uwp_data_len to safe_text_byte_length_capped(uwp_data, floor(uwp_part.size) + 1)
+        if uwp_data_len < 0 or uwp_data_len is not floor(uwp_part.size) then
             give back {ok: no, wrote: no, code: "upload_part_invalid", message: "Upload part " + to_text(uwp_part.index) + " content does not match its declared byte size."}
         end
         set uwp_key to upload_part_key(uwp_id, uwp_part.index)
@@ -8335,12 +9521,12 @@ module AppRestic
                 set uf_read to store_get_capped(uf_store, upload_part_key(uf_id, uf_part.index), floor(uf_part.size) + 1)
                 if uf_read.ok is no or uf_read.found is no or uf_read.oversized is yes then
                     append("uf_missing", uf_part.index)
-                else if length(bytes.from_text(uf_read.text)) is not floor(uf_part.size) then
+                else if safe_text_byte_length_capped(uf_read.text, floor(uf_part.size) + 1) is not floor(uf_part.size) then
                     append("uf_missing", uf_part.index)
                 else if hash.sha256(uf_read.text) is not uf_part.hash then
                     append("uf_missing", uf_part.index)
                 else
-                    set uf_assembled_bytes to uf_assembled_bytes + length(bytes.from_text(uf_read.text))
+                    set uf_assembled_bytes to uf_assembled_bytes + floor(uf_part.size)
                     append("uf_part_texts", uf_read.text)
                 end
             end
@@ -8414,7 +9600,11 @@ module AppRestic
                 give back {ok: no, code: "upload_write_failed", upload: nothing, resumed: 0, message: "Remote store does not support atomic upload claims; refusing resumable upload."}
             end
         end
-        if length(bytes.from_text(upr_text)) > MAX_PACK_BYTES then
+        set upr_text_len to safe_text_byte_length_capped(upr_text, MAX_PACK_BYTES + 1)
+        if upr_text_len < 0 then
+            give back {ok: no, code: "invalid_argument", upload: nothing, resumed: 0, message: "Upload text is not valid UTF-8."}
+        end
+        if upr_text_len > MAX_PACK_BYTES then
             give back {ok: no, code: "upload_too_large", upload: nothing, resumed: 0, message: "Upload payload exceeds the maximum supported pack size."}
         end
         set upr_size to floor(upr_part_size)
@@ -8425,7 +9615,7 @@ module AppRestic
             set upr_size to MAX_UPLOAD_PART_SIZE
         end
         set upr_ranges to upload_part_ranges(upr_text, upr_size)
-        set upr_range_total_bytes to length(bytes.from_text(upr_text))
+        set upr_range_total_bytes to upr_text_len
         if upr_range_total_bytes > 0 and length(upr_ranges) is 0 then
             give back {ok: no, code: "invalid_argument", upload: nothing, resumed: 0, message: "Upload payload cannot be split on UTF-8 character boundaries at the requested part size."}
         end
@@ -8463,7 +9653,12 @@ module AppRestic
             set upr_manifest to upr_started.upload
         end
         set upr_manifest_ranges to upload_part_ranges(upr_text, upr_manifest.part_size)
-        set upr_data_bytes to bytes.from_text(upr_text)
+        set upr_data_bytes to []
+        try
+            set upr_data_bytes to bytes.from_text(upr_text)
+        catch upr_data_bytes_error
+            give back {ok: no, code: "invalid_argument", upload: upr_manifest, resumed: 0, message: "Upload text is not valid UTF-8."}
+        end
         set upr_resumed to 0
         for each upr_part in upr_manifest.parts
             set upr_existing to store_get_capped(upr_store, upload_part_key(upr_upload_id, upr_part.index), floor(upr_part.size) + 1)
@@ -8519,7 +9714,10 @@ module AppRestic
                 if not is_text(ppb_chunk.sealed) then
                     give back MAX_PACK_BYTES + 1
                 end
-                set ppb_token_len to length(bytes.from_text(ppb_chunk.sealed))
+                set ppb_token_len to safe_text_byte_length_capped(ppb_chunk.sealed, MAX_CHUNK_TOKEN_CHARS + 1)
+                if ppb_token_len < 0 or ppb_token_len > MAX_CHUNK_TOKEN_CHARS then
+                    give back MAX_PACK_BYTES + 1
+                end
             else
                 if not is_list(ppb_chunk.data) then
                     give back MAX_PACK_BYTES + 1
@@ -8529,7 +9727,10 @@ module AppRestic
             end
             set ppb_id_len to 64
             if is_text(ppb_chunk.id) then
-                set ppb_id_len to length(bytes.from_text(ppb_chunk.id))
+                set ppb_id_len to safe_text_byte_length_capped(ppb_chunk.id, 128)
+                if ppb_id_len < 0 then
+                    give back MAX_PACK_BYTES + 1
+                end
             end
             set ppb_total to ppb_total + ppb_token_len + ppb_id_len + 96
             if ppb_total > MAX_PACK_BYTES then
@@ -8540,6 +9741,10 @@ module AppRestic
     end
 
     to write_pack(wp_store, wp_master, wp_chunks, wp_options)
+        set wp_options_check to option_record_validate(wp_options, ["part_size", "upload_id"], "pack write")
+        if wp_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: wp_options_check.message}
+        end
         if not is_list(wp_chunks) then
             give back {ok: no, code: "invalid_argument", pack: nothing, dedup: no, resumed: 0, message: "Pack chunks must be a list."}
         end
@@ -8561,7 +9766,8 @@ module AppRestic
             give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum supported size."}
         end
         set wp_built to build_pack(wp_master, wp_chunks)
-        if wp_built.bytes > MAX_PACK_BYTES or length(bytes.from_text(wp_built.text)) > MAX_PACK_BYTES then
+        set wp_built_len to safe_text_byte_length_capped(wp_built.text, MAX_PACK_BYTES + 1)
+        if wp_built.bytes > MAX_PACK_BYTES or wp_built_len < 0 or wp_built_len > MAX_PACK_BYTES then
             give back {ok: no, code: "pack_too_large", pack: nothing, dedup: no, resumed: 0, message: "Pack exceeds the maximum supported size."}
         end
         set wp_part_size to floor(wp_part_raw)
@@ -8655,6 +9861,10 @@ module AppRestic
     end
 
     to pack_writer_add(pwa_writer, pwa_chunk, pwa_options)
+        set pwa_options_check to option_record_validate(pwa_options, ["part_size", "upload_id"], "pack write")
+        if pwa_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", writer: pwa_writer, pack: nothing, message: pwa_options_check.message}
+        end
         set pwa_writer.chunks to push(pwa_writer.chunks, pwa_chunk)
         set pwa_writer.bytes to pwa_writer.bytes + pwa_chunk.size
         if pwa_writer.bytes >= pwa_writer.target then
@@ -8684,6 +9894,10 @@ module AppRestic
     end
 
     to pack_writer_finish(pwf_writer, pwf_options)
+        set pwf_options_check to option_record_validate(pwf_options, ["part_size", "upload_id"], "pack write")
+        if pwf_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", writer: pwf_writer, pack: nothing, message: pwf_options_check.message}
+        end
         set pwf_flush to write_pack(pwf_writer.store, pwf_writer.master, pwf_writer.chunks, pwf_options)
         if result_locally_failed(pwf_flush) then
             set pwf_writer.errors to push(pwf_writer.errors, pwf_flush.message)
@@ -8823,16 +10037,16 @@ module AppRestic
         if pmb_work > MAX_EXCLUDE_WORK then
             give back {ok: no, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: "Backup exclude matching exceeded the maximum work budget."}
         end
+        if pmb_steps >= MAX_EXCLUDE_MATCH_STEPS then
+            give back {ok: no, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: "Backup exclude matching exceeded the maximum step budget."}
+        end
         if pmb_path_hex is pmb_pattern_hex then
             give back {ok: yes, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
         end
-        if starts_with(pmb_path_hex, pmb_pattern_hex + "2f") then
+        if starts_with(pmb_path_hex, pmb_pattern_hex) then
+            // True containment semantics: CLI documents --exclude TEXT as
+            // skipping paths containing TEXT, including non-segment matches.
             give back {ok: yes, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
-        end
-        if starts_with(pmb_path_hex, pmb_pattern_hex) and pmb_plen < pmb_len then
-            if path_exclusion_boundary_hex(pmb_path_hex, pmb_plen, pmb_len) is yes then
-                give back {ok: yes, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
-            end
         end
         set pmb_scan to 1
         while pmb_scan < pmb_len
@@ -8855,11 +10069,7 @@ module AppRestic
                 set pmb_scan to pmb_scan + floor(pmb_rel_hex / 2) + 1
             else
                 set pmb_pos to pmb_scan + floor(pmb_rel_hex / 2)
-                set pmb_end to pmb_pos + pmb_plen
-                if path_exclusion_boundary_hex(pmb_path_hex, pmb_pos - 1, pmb_len) is yes and path_exclusion_boundary_hex(pmb_path_hex, pmb_end, pmb_len) is yes then
-                    give back {ok: yes, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
-                end
-                set pmb_scan to pmb_pos + 1
+                give back {ok: yes, matched: yes, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
             end
         end
         give back {ok: yes, matched: no, budget: {steps: pmb_steps, work: pmb_work}, message: ""}
@@ -8976,6 +10186,10 @@ module AppRestic
         give back {ok: yes, names: ldnsc_sorted, message: ""}
     end
 
+    to source_collection_limits()
+        give back {max_entries: MAX_SOURCE_ENTRIES, max_directories: MAX_SOURCE_DIRECTORIES, max_file_bytes: MAX_SOURCE_FILE_BYTES, max_total_bytes: MAX_SOURCE_TOTAL_BYTES}
+    end
+
     to collect_source_files(csf_sources, csf_excludes)
         set csf_entries to []
         if not is_list(csf_sources) then
@@ -8989,6 +10203,11 @@ module AppRestic
         set csf_exclude_budget to {steps: 0, work: 0}
         set csf_directories to 0
         set csf_entries_seen to 0
+        // Incremental pre-read byte accounting: reject as soon as declared
+        // entry sizes exceed MAX_SOURCE_TOTAL_BYTES, before any file content
+        // is read or hashed. This bounds collection work even for an
+        // attacker-controlled tree of many maximum-size files.
+        set csf_declared_total to 0
         if length(csf_sources) > MAX_SNAPSHOT_PATHS then
             give back {ok: no, entries: [], message: "Backup has too many source paths; the maximum is " + to_text(MAX_SNAPSHOT_PATHS) + "."}
         end
@@ -8996,7 +10215,11 @@ module AppRestic
             if not is_text(csf_source) or csf_source is "" then
                 give back {ok: no, entries: [], message: "Backup source path is malformed."}
             end
-            if length(bytes.from_text(csf_source)) > MAX_SNAPSHOT_PATH_BYTES then
+            set csf_source_len to safe_text_byte_length_capped(csf_source, MAX_SNAPSHOT_PATH_BYTES + 1)
+            if csf_source_len < 0 then
+                give back {ok: no, entries: [], message: "Backup source path is not valid UTF-8."}
+            end
+            if csf_source_len > MAX_SNAPSHOT_PATH_BYTES then
                 give back {ok: no, entries: [], message: "Backup source path exceeds the maximum supported size."}
             end
             if text_has_control_char(csf_source) is yes then
@@ -9077,7 +10300,14 @@ module AppRestic
                                 end
                                 append("csf_stack", {dir: csf_full, rel: csf_rel, depth: floor(csf_frame.depth) + 1})
                             else if csf_child_stat.kind is "file" then
-                                append("csf_entries", {path: csf_rel, source: csf_full, root_real: csf_source_real, real: csf_child_real, size: csf_child_stat.size, digest: source_collect_digest(csf_full, csf_child_stat.size)})
+                                if valid_nonnegative_integer(csf_child_stat.size, MAX_SOURCE_FILE_BYTES) is no then
+                                    give back {ok: no, entries: [], message: "Backup source file exceeds the maximum supported size or has an invalid size: " + csf_full + "."}
+                                end
+                                set csf_declared_total to csf_declared_total + floor(csf_child_stat.size)
+                                if csf_declared_total > MAX_SOURCE_TOTAL_BYTES then
+                                    give back {ok: no, entries: [], message: "Backup sources exceed the maximum total size (" + to_text(MAX_SOURCE_TOTAL_BYTES) + " bytes)."}
+                                end
+                                append("csf_entries", {path: csf_rel, source: csf_full, root_real: csf_source_real, real: csf_child_real, size: csf_child_stat.size, digest: ""})
                             else
                                 give back {ok: no, entries: [], message: "Refusing unsupported backup source entry type: " + csf_full}
                             end
@@ -9095,7 +10325,14 @@ module AppRestic
                     give back {ok: no, entries: [], message: csf_exclude_result.message}
                 end
                 if csf_exclude_result.excluded is no then
-                    append("csf_entries", {path: to_text(csf_name), source: csf_source, root_real: csf_source_real, real: csf_source_real, size: csf_source_stat.size, digest: source_collect_digest(csf_source, csf_source_stat.size)})
+                    if valid_nonnegative_integer(csf_source_stat.size, MAX_SOURCE_FILE_BYTES) is no then
+                        give back {ok: no, entries: [], message: "Backup source file exceeds the maximum supported size or has an invalid size: " + csf_source + "."}
+                    end
+                    set csf_declared_total to csf_declared_total + floor(csf_source_stat.size)
+                    if csf_declared_total > MAX_SOURCE_TOTAL_BYTES then
+                        give back {ok: no, entries: [], message: "Backup sources exceed the maximum total size (" + to_text(MAX_SOURCE_TOTAL_BYTES) + " bytes)."}
+                    end
+                    append("csf_entries", {path: to_text(csf_name), source: csf_source, root_real: csf_source_real, real: csf_source_real, size: csf_source_stat.size, digest: ""})
                 end
             else
                 give back {ok: no, entries: [], message: "Refusing unsupported backup source type: " + csf_source}
@@ -9128,7 +10365,16 @@ module AppRestic
                 give back {ok: no, entries: [], message: "Backup sources exceed the maximum total size (" + to_text(MAX_SOURCE_TOTAL_BYTES) + " bytes)."}
             end
         end
-        give back {ok: yes, entries: csf_sorted, message: ""}
+        // Compute collection-time content digests only after every path and
+        // aggregate-size invariant passed. Accepted trees are bounded by
+        // MAX_SOURCE_TOTAL_BYTES, so hashing work is bounded as well. Build a
+        // new entry list because records/lists have value semantics.
+        set csf_digested to []
+        for each csf_digest_entry in csf_sorted
+            set csf_digest_value to source_collect_digest(csf_digest_entry.source, csf_digest_entry.size)
+            append("csf_digested", {path: csf_digest_entry.path, source: csf_digest_entry.source, root_real: csf_digest_entry.root_real, real: csf_digest_entry.real, size: csf_digest_entry.size, digest: csf_digest_value})
+        end
+        give back {ok: yes, entries: csf_digested, message: ""}
     end
 
     // ---- Snapshots --------------------------------------------------------
@@ -9174,7 +10420,8 @@ module AppRestic
             if vsm_mode is "" then
                 give back no
             end
-            if length(bytes.from_text(vsm_mode)) > 32 then
+            set vsm_mode_len to safe_text_byte_length_capped(vsm_mode, 33)
+            if vsm_mode_len < 0 or vsm_mode_len > 32 then
                 give back no
             end
             if text_has_control_char(vsm_mode) is yes then
@@ -9186,7 +10433,8 @@ module AppRestic
             if is_text(vsm_owner) is no then
                 give back no
             end
-            if length(bytes.from_text(vsm_owner)) > MAX_SNAPSHOT_TAG_BYTES then
+            set vsm_owner_len to safe_text_byte_length_capped(vsm_owner, MAX_SNAPSHOT_TAG_BYTES + 1)
+            if vsm_owner_len < 0 or vsm_owner_len > MAX_SNAPSHOT_TAG_BYTES then
                 give back no
             end
             if text_has_control_char(vsm_owner) is yes then
@@ -9202,107 +10450,127 @@ module AppRestic
         give back yes
     end
 
-    to load_snapshot(lsr_repo, lsr_id)
-        set lsr_budget to validation_budget_new()
+    to load_snapshot_budget(lsr_repo, lsr_id, lsr_input_budget)
+        set lsr_budget to lsr_input_budget
+        if not is_record(lsr_budget) then
+            set lsr_budget to validation_budget_new()
+        end
         set lsr_id_res to is_valid_id_budget(lsr_id, lsr_budget)
         set lsr_budget to lsr_id_res.budget
         if lsr_id_res.ok is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot id is malformed."}
+            give back {ok: no, snapshot: nothing, message: "Snapshot id is malformed.", budget: lsr_budget}
         end
         set lsr_read to store_get_capped(lsr_repo.store, snapshot_key(lsr_id), MAX_SNAPSHOT_TOKEN_CHARS)
         if lsr_read.ok is no or lsr_read.found is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot not found: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot not found: " + lsr_id, budget: lsr_budget}
         end
-        if lsr_read.oversized is yes or length(bytes.from_text(lsr_read.text)) > MAX_SNAPSHOT_TOKEN_CHARS then
-            give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id}
+        set lsr_token_len to safe_text_byte_length_capped(lsr_read.text, MAX_SNAPSHOT_TOKEN_CHARS)
+        if lsr_read.oversized is yes or lsr_token_len < 0 or lsr_token_len > MAX_SNAPSHOT_TOKEN_CHARS then
+            give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id, budget: lsr_budget}
         end
-        set lsr_opened to open(lsr_repo.master_key, lsr_read.text)
+        set lsr_token_charge to validation_budget_charge(lsr_budget, lsr_token_len)
+        if lsr_token_charge.ok is no then
+            give back {ok: no, snapshot: nothing, message: "Snapshot validation exceeded the aggregate validation budget: " + lsr_id, budget: lsr_budget}
+        end
+        set lsr_budget to lsr_token_charge.budget
+        set lsr_opened to open_object(lsr_repo.master_key, lsr_read.text, "snapshot:" + lsr_id)
         if lsr_opened.ok is no then
-            give back {ok: no, snapshot: nothing, message: "Cannot decrypt snapshot " + lsr_id + "."}
+            give back {ok: no, snapshot: nothing, message: "Cannot decrypt snapshot " + lsr_id + " (filename or object identity mismatch).", budget: lsr_budget}
         end
-        set lsr_snapshot_bytes to length(bytes.from_text(lsr_opened.value))
+        set lsr_snapshot_bytes to safe_text_byte_length_capped(lsr_opened.value, MAX_SNAPSHOT_BYTES + 1)
+        if lsr_snapshot_bytes < 0 then
+            give back {ok: no, snapshot: nothing, message: "Snapshot plaintext is not valid UTF-8: " + lsr_id, budget: lsr_budget}
+        end
         if lsr_snapshot_bytes > MAX_SNAPSHOT_BYTES then
-            give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot exceeds the maximum supported size: " + lsr_id, budget: lsr_budget}
         end
         set lsr_text_charge to validation_budget_charge(lsr_budget, lsr_snapshot_bytes)
         if lsr_text_charge.ok is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot validation exceeded the aggregate validation budget: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot validation exceeded the aggregate validation budget: " + lsr_id, budget: lsr_budget}
         end
         set lsr_budget to lsr_text_charge.budget
         set lsr_snapshot to nothing
         try
             set lsr_snapshot to json.parse(lsr_opened.value)
         catch lsr_parse_error
-            give back {ok: no, snapshot: nothing, message: "Snapshot is not valid JSON: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot is not valid JSON: " + lsr_id, budget: lsr_budget}
         end
         if not is_record(lsr_snapshot) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot is malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot is malformed: " + lsr_id, budget: lsr_budget}
         end
         if lsr_snapshot.version is not FORMAT_VERSION then
-            give back {ok: no, snapshot: nothing, message: "Unsupported snapshot version: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Unsupported snapshot version: " + lsr_id, budget: lsr_budget}
         end
         if not is_list(lsr_snapshot.files) or not is_record(lsr_snapshot.summary) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot is malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot is malformed: " + lsr_id, budget: lsr_budget}
         end
         if length(lsr_snapshot.files) > MAX_SNAPSHOT_FILES then
-            give back {ok: no, snapshot: nothing, message: "Snapshot contains too many files; the maximum is " + to_text(MAX_SNAPSHOT_FILES) + ": " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot contains too many files; the maximum is " + to_text(MAX_SNAPSHOT_FILES) + ": " + lsr_id, budget: lsr_budget}
         end
         if valid_nonnegative_integer(lsr_snapshot.summary.files, nothing) is no or valid_nonnegative_integer(lsr_snapshot.summary.bytes, nothing) is no or valid_nonnegative_integer(lsr_snapshot.summary.chunks, nothing) is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary is malformed: " + lsr_id, budget: lsr_budget}
         end
         if lsr_snapshot.summary.files > MAX_SNAPSHOT_FILES or lsr_snapshot.summary.chunks > MAX_SNAPSHOT_CHUNKS or lsr_snapshot.summary.bytes > MAX_SOURCE_TOTAL_BYTES then
-            give back {ok: no, snapshot: nothing, message: "Snapshot summary exceeds supported limits: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary exceeds supported limits: " + lsr_id, budget: lsr_budget}
         end
         if not is_list(lsr_snapshot.paths) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot paths are malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot paths are malformed: " + lsr_id, budget: lsr_budget}
         end
         if length(lsr_snapshot.paths) > MAX_SNAPSHOT_PATHS then
-            give back {ok: no, snapshot: nothing, message: "Snapshot contains too many paths; the maximum is " + to_text(MAX_SNAPSHOT_PATHS) + ": " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot contains too many paths; the maximum is " + to_text(MAX_SNAPSHOT_PATHS) + ": " + lsr_id, budget: lsr_budget}
         end
         for each lsr_path in lsr_snapshot.paths
             if not is_text(lsr_path) or lsr_path is "" then
-                give back {ok: no, snapshot: nothing, message: "Snapshot paths are malformed: " + lsr_id}
+                give back {ok: no, snapshot: nothing, message: "Snapshot paths are malformed: " + lsr_id, budget: lsr_budget}
             end
-            if length(bytes.from_text(lsr_path)) > MAX_SNAPSHOT_PATH_BYTES then
-                give back {ok: no, snapshot: nothing, message: "Snapshot path exceeds the maximum supported size: " + lsr_id}
+            set lsr_path_len to safe_text_byte_length_capped(lsr_path, MAX_SNAPSHOT_PATH_BYTES + 1)
+            if lsr_path_len < 0 then
+                give back {ok: no, snapshot: nothing, message: "Snapshot path is not valid UTF-8: " + lsr_id, budget: lsr_budget}
+            end
+            if lsr_path_len > MAX_SNAPSHOT_PATH_BYTES then
+                give back {ok: no, snapshot: nothing, message: "Snapshot path exceeds the maximum supported size: " + lsr_id, budget: lsr_budget}
             end
             if text_has_control_char(lsr_path) is yes then
-                give back {ok: no, snapshot: nothing, message: "Snapshot path contains control characters: " + lsr_id}
+                give back {ok: no, snapshot: nothing, message: "Snapshot path contains control characters: " + lsr_id, budget: lsr_budget}
             end
         end
         if lsr_snapshot.tags is not nothing and not is_list(lsr_snapshot.tags) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id, budget: lsr_budget}
         end
         if is_list(lsr_snapshot.tags) then
             if length(lsr_snapshot.tags) > MAX_SNAPSHOT_TAGS then
-                give back {ok: no, snapshot: nothing, message: "Snapshot contains too many tags; the maximum is " + to_text(MAX_SNAPSHOT_TAGS) + ": " + lsr_id}
+                give back {ok: no, snapshot: nothing, message: "Snapshot contains too many tags; the maximum is " + to_text(MAX_SNAPSHOT_TAGS) + ": " + lsr_id, budget: lsr_budget}
             end
             for each lsr_tag in lsr_snapshot.tags
                 if not is_text(lsr_tag) then
-                    give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id}
+                    give back {ok: no, snapshot: nothing, message: "Snapshot tags are malformed: " + lsr_id, budget: lsr_budget}
                 end
-                if length(bytes.from_text(lsr_tag)) > MAX_SNAPSHOT_TAG_BYTES then
-                    give back {ok: no, snapshot: nothing, message: "Snapshot tag exceeds the maximum supported size: " + lsr_id}
+                set lsr_tag_len to safe_text_byte_length_capped(lsr_tag, MAX_SNAPSHOT_TAG_BYTES + 1)
+                if lsr_tag_len < 0 then
+                    give back {ok: no, snapshot: nothing, message: "Snapshot tag is not valid UTF-8: " + lsr_id, budget: lsr_budget}
+                end
+                if lsr_tag_len > MAX_SNAPSHOT_TAG_BYTES then
+                    give back {ok: no, snapshot: nothing, message: "Snapshot tag exceeds the maximum supported size: " + lsr_id, budget: lsr_budget}
                 end
                 if text_has_control_char(lsr_tag) is yes then
-                    give back {ok: no, snapshot: nothing, message: "Snapshot tag contains control characters: " + lsr_id}
+                    give back {ok: no, snapshot: nothing, message: "Snapshot tag contains control characters: " + lsr_id, budget: lsr_budget}
                 end
             end
         end
         if not is_text(lsr_snapshot.host) or is_number(lsr_snapshot.time) is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id, budget: lsr_budget}
         end
         if valid_snapshot_text_field(lsr_snapshot.host, MAX_SNAPSHOT_TAG_BYTES, no) is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot host is malformed or contains control characters: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot host is malformed or contains control characters: " + lsr_id, budget: lsr_budget}
         end
         if valid_nonnegative_integer(lsr_snapshot.time, nothing) is no then
-            give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot metadata is malformed: " + lsr_id, budget: lsr_budget}
         end
         if lsr_snapshot.parent is not nothing and lsr_snapshot.parent is not "" then
             set lsr_parent_res to is_valid_id_budget(lsr_snapshot.parent, lsr_budget)
             set lsr_budget to lsr_parent_res.budget
             if lsr_parent_res.ok is no then
-                give back {ok: no, snapshot: nothing, message: "Snapshot parent id is malformed: " + lsr_id}
+                give back {ok: no, snapshot: nothing, message: "Snapshot parent id is malformed: " + lsr_id, budget: lsr_budget}
             end
         end
         set lsr_bad_entry to no
@@ -9316,7 +10584,7 @@ module AppRestic
             if is_record(lsr_file) and is_text(lsr_file.path) and valid_snapshot_path_text(lsr_file.path) is yes then
                 set lsr_path_key to canonical_restore_path_key(lsr_file.path)
                 if collections.get(lsr_seen_paths, lsr_path_key).value is yes then
-                    give back {ok: no, snapshot: nothing, message: "Duplicate restore path " + lsr_file.path + " in snapshot: " + lsr_id}
+                    give back {ok: no, snapshot: nothing, message: "Duplicate restore path " + lsr_file.path + " in snapshot: " + lsr_id, budget: lsr_budget}
                 end
                 set lsr_seen_paths to collections.put(lsr_seen_paths, lsr_path_key, yes)
                 append("lsr_seen_keys", lsr_path_key)
@@ -9326,7 +10594,7 @@ module AppRestic
             else if not is_text(lsr_file.path) then
                 set lsr_bad_entry to yes
             else if valid_snapshot_path_text(lsr_file.path) is no then
-                give back {ok: no, snapshot: nothing, message: "Snapshot contains a malformed file entry or unsafe restore path: " + lsr_id}
+                give back {ok: no, snapshot: nothing, message: "Snapshot contains a malformed file entry or unsafe restore path: " + lsr_id, budget: lsr_budget}
             else if valid_snapshot_metadata(lsr_file.metadata) is no then
                 set lsr_bad_entry to yes
             else if valid_nonnegative_integer(lsr_file.size, MAX_SOURCE_FILE_BYTES) is no then
@@ -9364,21 +10632,27 @@ module AppRestic
             end
         end
         if canonical_paths_have_prefix_conflict(lsr_seen_keys) is yes then
-            give back {ok: no, snapshot: nothing, message: "Conflicting restore paths (one path is the parent of another) in snapshot: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Conflicting restore paths (one path is the parent of another) in snapshot: " + lsr_id, budget: lsr_budget}
         end
         if lsr_bad_entry is yes then
-            give back {ok: no, snapshot: nothing, message: "Snapshot contains a malformed file or chunk entry: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot contains a malformed file or chunk entry: " + lsr_id, budget: lsr_budget}
         end
         if lsr_total_files is not floor(lsr_snapshot.summary.files) or lsr_total_bytes is not floor(lsr_snapshot.summary.bytes) or lsr_total_chunks is not floor(lsr_snapshot.summary.chunks) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot summary does not match its files: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot summary does not match its files: " + lsr_id, budget: lsr_budget}
         end
         if lsr_snapshot.id is not lsr_id then
-            give back {ok: no, snapshot: nothing, message: "Snapshot id does not match its filename: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot id does not match its filename: " + lsr_id, budget: lsr_budget}
         end
         if snapshot_digest(lsr_snapshot) is not lsr_snapshot.id then
-            give back {ok: no, snapshot: nothing, message: "Snapshot id does not match its content: " + lsr_id}
+            give back {ok: no, snapshot: nothing, message: "Snapshot id does not match its content: " + lsr_id, budget: lsr_budget}
         end
-        give back {ok: yes, snapshot: lsr_snapshot, message: ""}
+        give back {ok: yes, snapshot: lsr_snapshot, message: "", budget: lsr_budget}
+    end
+
+
+    to load_snapshot(lsr_repo, lsr_id)
+        set lsr_wrapped to load_snapshot_budget(lsr_repo, lsr_id, validation_budget_new())
+        give back {ok: lsr_wrapped.ok, snapshot: lsr_wrapped.snapshot, message: lsr_wrapped.message}
     end
 
     to key_id_for(kif_master_hex)
@@ -9403,13 +10677,17 @@ module AppRestic
 
     // Re-read and authenticate the config from the store instead of trusting
     // the in-memory record.  This catches a config tampered after open.
-    to check_config(cc_repo)
+    to check_config_with_floor(cc_repo, cc_floor)
         set cc_read to store_get_capped(cc_repo.store, CONFIG_KEY, MAX_CONFIG_BYTES)
         if cc_read.ok is no or cc_read.found is no then
             give back {ok: no, code: "config_missing", errors: ["Repository config is missing or unreadable."]}
         end
-        if cc_read.oversized is yes or length(bytes.from_text(cc_read.text)) > MAX_CONFIG_BYTES then
+        set cc_text_len to safe_text_byte_length_capped(cc_read.text, MAX_CONFIG_BYTES + 1)
+        if cc_read.oversized is yes or (cc_text_len >= 0 and cc_text_len > MAX_CONFIG_BYTES) then
             give back {ok: no, code: "config_corrupt", errors: ["Repository config exceeds the maximum supported size."]}
+        end
+        if cc_text_len < 0 then
+            give back {ok: no, code: "config_corrupt", errors: ["Repository config is not valid UTF-8."]}
         end
         set cc_parsed to nothing
         try
@@ -9434,8 +10712,8 @@ module AppRestic
             append("cc_errors", "Repository config iterations are outside the supported range.")
         else if floor(cc_parsed.iterations) is not cc_parsed.iterations then
             append("cc_errors", "Repository config iterations are outside the supported range.")
-        else if floor(cc_parsed.iterations) < MIN_HASH_ITERATIONS then
-            append("cc_errors", "Repository config iterations are outside the supported range.")
+        else if floor(cc_parsed.iterations) < cc_floor then
+            append("cc_errors", "Repository config iterations are below the production minimum.")
         else if floor(cc_parsed.iterations) > MAX_ITERATIONS then
             append("cc_errors", "Repository config iterations are outside the supported range.")
         end
@@ -9472,6 +10750,23 @@ module AppRestic
         give back {ok: yes, code: "", errors: []}
     end
 
+    to check_config_for_repo(cc_repo)
+        // Internal operations honor only the explicit fixture repo marker so
+        // deterministic low-cost test repos keep functioning; callers cannot
+        // opt into this via production options or serialized config.
+        set ccfr_floor to MIN_PRODUCTION_ITERATIONS
+        if is_record(cc_repo) and cc_repo._fixture_weak_kdf is yes then
+            set ccfr_floor to MIN_FIXTURE_ITERATIONS
+        end
+        give back check_config_with_floor(cc_repo, ccfr_floor)
+    end
+
+    to check_config(cc_repo)
+        // Exported defense-in-depth validation always enforces the single
+        // production KDF floor, including for fixture-created weak configs.
+        give back check_config_with_floor(cc_repo, MIN_PRODUCTION_ITERATIONS)
+    end
+
     to metadata_for(metadata_value, metadata_path)
         if metadata_value is nothing then
             give back nothing
@@ -9492,10 +10787,14 @@ module AppRestic
     end
 
     to backup_impl(bk_repo, bk_sources, bk_options)
+        set bk_options_check to option_record_validate(bk_options, ["time", "host", "tags", "excludes", "dry_run", "force", "min", "max", "divisor", "pack_size", "part_size", "parent", "metadata", "owner", "stale_seconds"], "backup")
+        if bk_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_options_check.message], message: bk_options_check.message}
+        end
         if repo_key_matches(bk_repo) is no then
             give back {ok: no, code: "key_mismatch", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Repository master key does not match config key id (key mismatch)."], message: "Repository master key does not match config key id (key mismatch)."}
         end
-        set bk_config_checked to check_config(bk_repo)
+        set bk_config_checked to check_config_for_repo(bk_repo)
         if bk_config_checked.ok is no then
             give back {ok: no, code: bk_config_checked.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: bk_config_checked.errors, message: join(bk_config_checked.errors, " ")}
         end
@@ -9521,7 +10820,11 @@ module AppRestic
             if not is_text(bk_tag_opt) then
                 give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup tags must be text."], message: "Backup tags must be text."}
             end
-            if length(bytes.from_text(bk_tag_opt)) > MAX_SNAPSHOT_TAG_BYTES then
+            set bk_tag_len to safe_text_byte_length_capped(bk_tag_opt, MAX_SNAPSHOT_TAG_BYTES + 1)
+            if bk_tag_len < 0 then
+                give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup tag is not valid UTF-8."], message: "Backup tag is not valid UTF-8."}
+            end
+            if bk_tag_len > MAX_SNAPSHOT_TAG_BYTES then
                 give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Backup tag exceeds the maximum supported size."], message: "Backup tag exceeds the maximum supported size."}
             end
             if text_has_control_char(bk_tag_opt) is yes then
@@ -9606,7 +10909,17 @@ module AppRestic
         // missing chunks and packs, leaving check_repo clean afterward.
         set bk_verified_packs to []
         set bk_invalid_packs to []
+        set bk_verify_work to 0
         for each bk_existing_pack in index_packs(bk_index)
+            if is_record(bk_existing_pack) and is_list(bk_existing_pack.chunks) then
+                set bk_verify_work to bk_verify_work + length(bk_existing_pack.chunks) + 1
+            else
+                set bk_verify_work to bk_verify_work + 1
+            end
+            if bk_verify_work > MAX_SCAN_CHUNKS or bk_verify_work > MAX_SCAN_WORK then
+                set bk_scan_msg to "Backup pack verification exceeds the maximum global scan/work budget."
+                give back {ok: no, code: "backup_failed", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_scan_msg], message: bk_scan_msg}
+            end
             set bk_existing_checked to verify_pack(bk_repo, bk_existing_pack)
             if bk_existing_checked.ok is yes then
                 append("bk_verified_packs", bk_existing_pack)
@@ -9665,7 +10978,15 @@ module AppRestic
                 set bk_text to bk_read_entry.text
             end
             if bk_read_ok is yes then
-                set bk_data to bytes.from_text(bk_text)
+                set bk_data to []
+                try
+                    set bk_data to bytes.from_text(bk_text)
+                catch bk_bytes_error
+                    set bk_read_ok to no
+                    append("bk_errors", "Backup source file is not valid UTF-8: " + bk_entry.source + ".")
+                end
+            end
+            if bk_read_ok is yes then
                 set bk_chunks to chunk_bytes(bk_repo.master_key, bk_data, bk_min, bk_max, bk_divisor)
                 set bk_file_chunks to []
                 for each bk_chunk in bk_chunks
@@ -9722,12 +11043,12 @@ module AppRestic
                         set bk_sealed to nothing
                         if bk_object_valid is yes then
                             set bk_existing to store_get_capped(bk_repo.store, chunk_key(bk_chunk.id), MAX_CHUNK_TOKEN_CHARS)
-                            if bk_existing.ok is yes and bk_existing.found is yes and bk_existing.oversized is not yes and length(bytes.from_text(bk_existing.text)) <= MAX_CHUNK_TOKEN_CHARS then
+                            if bk_existing.ok is yes and bk_existing.found is yes and bk_existing.oversized is not yes and safe_text_byte_length_capped(bk_existing.text, MAX_CHUNK_TOKEN_CHARS) >= 0 and safe_text_byte_length_capped(bk_existing.text, MAX_CHUNK_TOKEN_CHARS) <= MAX_CHUNK_TOKEN_CHARS then
                                 set bk_sealed to bk_existing.text
                             end
                         end
                         if bk_sealed is nothing then
-                            set bk_sealed to seal_bytes_with_nonce(bk_repo.master_key, bk_chunk.data, chunk_nonce(bk_chunk.id))
+                            set bk_sealed to seal_object_bytes_with_nonce(bk_repo.master_key, bk_chunk.data, chunk_nonce(bk_chunk.id), "chunk:" + bk_chunk.id)
                             set bk_written to store_put_atomic(bk_repo.store, chunk_key(bk_chunk.id), bk_sealed)
                             if result_locally_failed(bk_written) then
                                 append("bk_errors", bk_written.message)
@@ -9794,11 +11115,13 @@ module AppRestic
         set bk_snapshot.id to bk_id
         if bk_dry is no then
             set bk_snapshot_json to json.stringify(bk_snapshot)
-            if length(bytes.from_text(bk_snapshot_json)) > MAX_SNAPSHOT_BYTES then
+            set bk_snapshot_json_len to safe_text_byte_length_capped(bk_snapshot_json, MAX_SNAPSHOT_BYTES + 1)
+            if bk_snapshot_json_len < 0 or bk_snapshot_json_len > MAX_SNAPSHOT_BYTES then
                 give back {ok: no, code: "snapshot_too_large", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Snapshot exceeds the maximum supported size."], message: "Snapshot exceeds the maximum supported size."}
             end
-            set bk_snapshot_text to seal_with_nonce(bk_repo.master_key, bk_snapshot_json, fresh_nonce())
-            if length(bytes.from_text(bk_snapshot_text)) > MAX_SNAPSHOT_TOKEN_CHARS then
+            set bk_snapshot_text to seal_object_with_nonce(bk_repo.master_key, bk_snapshot_json, fresh_nonce(), "snapshot:" + bk_id)
+            set bk_snapshot_text_len to safe_text_byte_length_capped(bk_snapshot_text, MAX_SNAPSHOT_TOKEN_CHARS + 1)
+            if bk_snapshot_text_len < 0 or bk_snapshot_text_len > MAX_SNAPSHOT_TOKEN_CHARS then
                 give back {ok: no, code: "snapshot_too_large", repo: bk_repo, snapshot: nothing, summary: nothing, errors: ["Snapshot exceeds the maximum supported size."], message: "Snapshot exceeds the maximum supported size."}
             end
             set bk_repo.index to bk_index
@@ -9849,6 +11172,10 @@ module AppRestic
     end
 
     to backup(bk_repo, bk_sources, bk_options)
+        set bk_options_check to option_record_validate(bk_options, ["time", "host", "tags", "excludes", "dry_run", "force", "min", "max", "divisor", "pack_size", "part_size", "parent", "metadata", "owner", "stale_seconds"], "backup")
+        if bk_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_options_check.message], message: bk_options_check.message}
+        end
         set bk_dry_check to option_bool(bk_options, "dry_run", no)
         if bk_dry_check.ok is no then
             give back {ok: no, code: "invalid_argument", repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_dry_check.message], message: bk_dry_check.message}
@@ -9865,8 +11192,13 @@ module AppRestic
             give back {ok: no, code: bk_entry.code, repo: bk_repo, snapshot: nothing, summary: nothing, errors: [bk_entry.message], lock: bk_entry.lock, message: bk_entry.message}
         end
         set bk_repo._lock_owner to to_text(option_get(bk_options, "owner", current_owner()))
-        set bk_result to backup_impl(bk_repo, bk_sources, bk_options)
-        set bk_left to lock_leave(bk_repo.store, bk_entry)
+        set bk_result to nothing
+        set bk_left to nothing
+        try
+            set bk_result to backup_impl(bk_repo, bk_sources, bk_options)
+        finally
+            set bk_left to lock_leave(bk_repo.store, bk_entry)
+        end
         if result_locally_failed(bk_left) then
             set bk_lock_msg to "Repository lock release failed: " + bk_left.message
             if result_locally_failed(bk_result) then
@@ -9891,8 +11223,15 @@ module AppRestic
         if length(lsn_repo.snapshots.ids) > MAX_SNAPSHOT_IDS then
             give back {ok: no, snapshots: [], message: "Snapshot list exceeds the maximum snapshot count."}
         end
+        set lsn_budget to validation_budget_new()
+        set lsn_work to 0
         for each lsn_id in lsn_repo.snapshots.ids
-            set lsn_loaded to load_snapshot(lsn_repo, lsn_id)
+            set lsn_work to lsn_work + 1
+            if lsn_work > MAX_SNAPSHOT_IDS or lsn_work > MAX_SCAN_WORK then
+                give back {ok: no, snapshots: [], message: "Snapshot listing exceeds the maximum global snapshot/work budget."}
+            end
+            set lsn_loaded to load_snapshot_budget(lsn_repo, lsn_id, lsn_budget)
+            set lsn_budget to lsn_loaded.budget
             if lsn_loaded.ok is no then
                 give back {ok: no, snapshots: [], message: lsn_loaded.message}
             end
@@ -9935,8 +11274,16 @@ module AppRestic
         if not is_text(rphs_base) or rphs_base is "" or not is_text(rphs_name) then
             give back yes
         end
-        set rphs_base_stat to safe_lstat(rphs_base)
-        if is_record(rphs_base_stat) and (rphs_base_stat.is_symlink is yes or rphs_base_stat.kind is "symlink") then
+        set rphs_base_detail to safe_lstat_detail(rphs_base)
+        if rphs_base_detail.ok is no then
+            // A missing or unreadable base cannot be proven symlink-free.
+            give back yes
+        end
+        set rphs_base_stat to rphs_base_detail.stat
+        if not is_record(rphs_base_stat) then
+            give back yes
+        end
+        if rphs_base_stat.is_symlink is yes or rphs_base_stat.kind is "symlink" then
             give back yes
         end
         set rphs_current to rphs_base
@@ -9953,11 +11300,19 @@ module AppRestic
             if rphs_current is "" then
                 give back yes
             end
-            set rphs_stat to safe_lstat(rphs_current)
-            if rphs_stat is nothing then
-                give back no
+            set rphs_detail to safe_lstat_detail(rphs_current)
+            if rphs_detail.ok is no then
+                if rphs_detail.conclusive_missing is yes then
+                    give back no
+                end
+                // Unknown filesystem errors fail closed as unsafe/unknown.
+                give back yes
             end
-            if is_record(rphs_stat) and (rphs_stat.is_symlink is yes or rphs_stat.kind is "symlink") then
+            set rphs_stat to rphs_detail.stat
+            if not is_record(rphs_stat) then
+                give back yes
+            end
+            if rphs_stat.is_symlink is yes or rphs_stat.kind is "symlink" then
                 give back yes
             end
         end
@@ -10053,6 +11408,17 @@ module AppRestic
         if rrpo_prior_present is yes and not is_text(rrpo_prior_text) then
             give back {ok: no, message: "rollback prior bytes are malformed."}
         end
+        set rrpo_expected_len to safe_text_byte_length_capped(rrpo_expected_text, MAX_SOURCE_FILE_BYTES + 1)
+        if rrpo_expected_len < 0 or rrpo_expected_len > MAX_SOURCE_FILE_BYTES then
+            give back {ok: no, message: "rollback expected bytes are malformed."}
+        end
+        set rrpo_prior_len to 0
+        if rrpo_prior_present is yes then
+            set rrpo_prior_len to safe_text_byte_length_capped(rrpo_prior_text, MAX_SOURCE_FILE_BYTES + 1)
+            if rrpo_prior_len < 0 or rrpo_prior_len > MAX_SOURCE_FILE_BYTES then
+                give back {ok: no, message: "rollback prior bytes are malformed."}
+            end
+        end
         set rrpo_stat to safe_lstat(rrpo_pinned_out)
         if rrpo_stat is not nothing then
             if is_record(rrpo_stat) is no or rrpo_stat.is_symlink is yes or rrpo_stat.kind is not "file" then
@@ -10063,7 +11429,7 @@ module AppRestic
             if rrpo_stat is nothing then
                 give back {ok: yes, message: ""}
             end
-            set rrpo_current to safe_local_read(rrpo_pinned_out, length(bytes.from_text(rrpo_expected_text)) + 1)
+            set rrpo_current to safe_local_read(rrpo_pinned_out, rrpo_expected_len + 1)
             if rrpo_current.ok is no or rrpo_current.found is no or rrpo_current.oversized is yes or rrpo_current.text is not rrpo_expected_text then
                 give back {ok: no, message: "committed object changed before rollback."}
             end
@@ -10086,7 +11452,9 @@ module AppRestic
         if rrpo_rand is "" then
             give back {ok: no, message: "cannot generate rollback staging name."}
         end
-        set rrpo_tmp to rrpo_pin_fd + "/" + rrpo_child + ".restic-undo-" + rrpo_rand
+        // Use a fixed-length random sibling name instead of appending to the
+        // destination basename so near-NAME_MAX filenames remain restorable.
+        set rrpo_tmp to rrpo_pin_fd + "/.restic-undo-" + rrpo_rand
         set rrpo_created to no
         try
             set rrpo_created to files.create_exclusive(rrpo_tmp, rrpo_prior_text)
@@ -10101,7 +11469,7 @@ module AppRestic
             restore_cleanup_temp(rrpo_tmp)
             give back {ok: no, message: "rollback staging file is unsafe."}
         end
-        set rrpo_tmp_read to safe_local_read(rrpo_tmp, length(bytes.from_text(rrpo_prior_text)) + 1)
+        set rrpo_tmp_read to safe_local_read(rrpo_tmp, rrpo_prior_len + 1)
         if rrpo_tmp_read.ok is no or rrpo_tmp_read.found is no or rrpo_tmp_read.oversized is yes or rrpo_tmp_read.text is not rrpo_prior_text then
             restore_cleanup_temp(rrpo_tmp)
             give back {ok: no, message: "rollback staging verification failed."}
@@ -10128,7 +11496,7 @@ module AppRestic
         if is_record(rrpo_post_stat) is no or rrpo_post_stat.is_symlink is yes or rrpo_post_stat.kind is not "file" then
             give back {ok: no, message: "restored prior destination is unsafe."}
         end
-        set rrpo_post_read to safe_local_read(rrpo_pinned_out, length(bytes.from_text(rrpo_prior_text)) + 1)
+        set rrpo_post_read to safe_local_read(rrpo_pinned_out, rrpo_prior_len + 1)
         if rrpo_post_read.ok is no or rrpo_post_read.found is no or rrpo_post_read.oversized is yes or rrpo_post_read.text is not rrpo_prior_text then
             give back {ok: no, message: "restored prior destination verification failed."}
         end
@@ -10138,7 +11506,11 @@ module AppRestic
     to restore_write_staged(rws_target, rws_target_real, rws_name, rws_content)
         set rws_out to path_join_text(rws_target, rws_name)
         if rws_out is "" then
-            give back {ok: no, message: "destination path is malformed."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination path is malformed."}
+        end
+        set rws_content_len to safe_text_byte_length_capped(rws_content, MAX_SOURCE_FILE_BYTES + 1)
+        if rws_content_len < 0 or rws_content_len > MAX_SOURCE_FILE_BYTES then
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "staged content is malformed."}
         end
         set rws_parent to nothing
         try
@@ -10147,26 +11519,26 @@ module AppRestic
             set rws_parent to nothing
         end
         if rws_parent is nothing then
-            give back {ok: no, message: "destination parent is malformed."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination parent is malformed."}
         end
         set rws_parent_text to to_text(rws_parent)
         if restore_path_has_symlink(rws_target, rws_name) is yes then
-            give back {ok: no, message: "destination path contains a symlink."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination path contains a symlink."}
         end
         if is_directory(rws_parent_text) is no then
-            give back {ok: no, message: "destination directory is missing or unsafe."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination directory is missing or unsafe."}
         end
         set rws_parent_real to path_real_text(rws_parent_text)
         if rws_parent_real is "" or path_is_under(rws_target_real, rws_parent_real) is no then
-            give back {ok: no, message: "destination escapes the restore target via symlink."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination escapes the restore target via symlink."}
         end
         if path_same_file_text(rws_parent_text, rws_parent_real) is no then
-            give back {ok: no, message: "destination directory identity changed during staging."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination directory identity changed during staging."}
         end
         set rws_dest_stat to safe_lstat(rws_out)
         if is_record(rws_dest_stat) then
             if rws_dest_stat.is_symlink is yes or rws_dest_stat.kind is "symlink" then
-                give back {ok: no, message: "destination is a symlink."}
+                give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination is a symlink."}
             end
         end
         set rws_child_raw to nothing
@@ -10176,12 +11548,12 @@ module AppRestic
             set rws_child_raw to nothing
         end
         if rws_child_raw is nothing or to_text(rws_child_raw) is "" then
-            give back {ok: no, message: "destination path is malformed."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination path is malformed."}
         end
         set rws_child to to_text(rws_child_raw)
         set rws_pin to pin_directory_fd(rws_parent_text, rws_parent_real)
         if rws_pin.ok is no then
-            give back {ok: no, message: rws_pin.message}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: rws_pin.message}
         end
         set rws_pin_fd to rws_pin.fd_path
         set rws_pin_handle to rws_pin.handle
@@ -10192,9 +11564,11 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "cannot stage write (OS CSPRNG unavailable)."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "cannot stage write (OS CSPRNG unavailable)."}
         end
-        set rws_tmp to rws_pin_fd + "/" + rws_child + ".restic-tmp-" + rws_rand
+        // Use a fixed-length random sibling name so appending a staging suffix
+        // cannot push near-NAME_MAX destination filenames over the component limit.
+        set rws_tmp to rws_pin_fd + "/.restic-tmp-" + rws_rand
         set rws_created to no
         try
             set rws_created to files.create_exclusive(rws_tmp, rws_content)
@@ -10206,7 +11580,7 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "cannot create staging file."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "cannot create staging file."}
         end
         set rws_tmp_stat to safe_lstat(rws_tmp)
         set rws_tmp_safe to yes
@@ -10221,11 +11595,11 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "staging file is unsafe."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "staging file is unsafe."}
         end
         set rws_stage_text to nothing
         try
-            set rws_stage_read to safe_local_read(rws_tmp, length(bytes.from_text(rws_content)) + 1)
+            set rws_stage_read to safe_local_read(rws_tmp, rws_content_len + 1)
             if rws_stage_read.ok is yes and rws_stage_read.found is yes and rws_stage_read.oversized is no then
                 set rws_stage_text to rws_stage_read.text
             end
@@ -10238,7 +11612,7 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "staged content verification failed."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "staged content verification failed."}
         end
         if restore_path_has_symlink(rws_target, rws_name) is yes then
             restore_cleanup_temp(rws_tmp)
@@ -10246,7 +11620,7 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "destination path gained a symlink during staging."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination path gained a symlink during staging."}
         end
         set rws_parent_real2 to path_real_text(rws_parent_text)
         if rws_parent_real2 is not rws_parent_real or pinned_parent_matches(rws_pin_fd, rws_parent_real) is no or path_is_under(rws_target_real, rws_parent_real2) is no or path_same_file_text(rws_parent_text, rws_parent_real2) is no then
@@ -10255,7 +11629,7 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "destination directory identity changed during staging."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination directory identity changed during staging."}
         end
         set rws_dest_stat2 to safe_lstat(rws_pinned_out)
         if is_record(rws_dest_stat2) then
@@ -10265,7 +11639,7 @@ module AppRestic
                     files.close(rws_pin_handle)
                 catch rws_close_error
                 end
-                give back {ok: no, message: "destination became a symlink during staging."}
+                give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination became a symlink during staging."}
             end
         end
         // Capture the exact prior destination bytes before rename so a
@@ -10281,7 +11655,7 @@ module AppRestic
                     files.close(rws_pin_handle)
                 catch rws_close_error
                 end
-                give back {ok: no, message: "destination is not a regular file."}
+                give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination is not a regular file."}
             end
             set rws_prior_read to safe_local_read(rws_pinned_out, MAX_SOURCE_FILE_BYTES)
             if rws_prior_read.ok is no or rws_prior_read.found is no or rws_prior_read.oversized is yes then
@@ -10290,7 +11664,7 @@ module AppRestic
                     files.close(rws_pin_handle)
                 catch rws_close_error
                 end
-                give back {ok: no, message: "cannot read existing destination before commit."}
+                give back {ok: no, rollback_failed: no, dirty_paths: [], message: "cannot read existing destination before commit."}
             end
             set rws_prior_present to yes
             set rws_prior_text to rws_prior_read.text
@@ -10308,7 +11682,7 @@ module AppRestic
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: no, message: "cannot atomically commit staged file."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "cannot atomically commit staged file."}
         end
         set rws_post_parent_real to path_real_text(rws_parent_text)
         if rws_post_parent_real is not rws_parent_real or pinned_parent_matches(rws_pin_fd, rws_parent_real) is no or path_same_file_text(rws_parent_text, rws_parent_real) is no then
@@ -10318,17 +11692,17 @@ module AppRestic
             catch rws_close_error
             end
             if rws_rollback.ok is no then
-                give back {ok: no, message: "destination parent identity changed during commit; rollback failed: " + rws_rollback.message}
+                give back {ok: no, rollback_failed: yes, dirty_paths: [rws_out], message: "destination parent identity changed during commit; rollback failed: " + rws_rollback.message}
             end
-            give back {ok: no, message: "destination parent identity changed during commit."}
+            give back {ok: no, rollback_failed: no, dirty_paths: [], message: "destination parent identity changed during commit."}
         end
-        set rws_committed to safe_local_read(rws_pinned_out, length(bytes.from_text(rws_content)) + 1)
-        if rws_committed.ok is yes and rws_committed.found is yes and rws_committed.text is rws_content then
+        set rws_committed to safe_local_read(rws_pinned_out, rws_content_len + 1)
+        if committed_read_matches(rws_committed, rws_content) then
             try
                 files.close(rws_pin_handle)
             catch rws_close_error
             end
-            give back {ok: yes, message: "", prior_present: rws_prior_present, prior_text: rws_prior_text}
+            give back {ok: yes, message: "", prior_present: rws_prior_present, prior_text: rws_prior_text, rollback_failed: no, dirty_paths: []}
         end
         set rws_rollback to restore_rollback_pinned_output(rws_pin_fd, rws_pinned_out, rws_child, rws_content, rws_prior_present, rws_prior_text)
         try
@@ -10336,15 +11710,19 @@ module AppRestic
         catch rws_close_error
         end
         if rws_rollback.ok is no then
-            give back {ok: no, message: "committed file verification failed; rollback failed: " + rws_rollback.message}
+            give back {ok: no, rollback_failed: yes, dirty_paths: [rws_out], message: "committed file verification failed; rollback failed: " + rws_rollback.message}
         end
-        give back {ok: no, message: "committed file verification failed."}
+        give back {ok: no, rollback_failed: no, dirty_paths: [], message: "committed file verification failed."}
     end
 
     to restore_delete_committed(rdc_target, rdc_target_real, rdc_name, rdc_expected_text)
         set rdc_out to path_join_text(rdc_target, rdc_name)
         if rdc_out is "" or not is_text(rdc_expected_text) then
             give back {ok: no, message: "rollback path is malformed."}
+        end
+        set rdc_expected_len to safe_text_byte_length_capped(rdc_expected_text, MAX_SOURCE_FILE_BYTES + 1)
+        if rdc_expected_len < 0 or rdc_expected_len > MAX_SOURCE_FILE_BYTES then
+            give back {ok: no, message: "rollback expected bytes are malformed."}
         end
         set rdc_parent to nothing
         try
@@ -10384,7 +11762,7 @@ module AppRestic
         set rdc_deleted to no
         if is_record(rdc_stat) then
             if rdc_stat.is_symlink is not yes and rdc_stat.kind is "file" then
-                set rdc_current to safe_local_read(rdc_pinned_out, length(bytes.from_text(rdc_expected_text)) + 1)
+                set rdc_current to safe_local_read(rdc_pinned_out, rdc_expected_len + 1)
                 if rdc_current.ok is yes and rdc_current.found is yes and rdc_current.oversized is no and rdc_current.text is rdc_expected_text then
                     try
                         files.delete(rdc_pinned_out)
@@ -10427,44 +11805,49 @@ module AppRestic
         end
         if rd_chunk_ok is yes then
             for each rd_chunk in rd_file.chunks
+                if length(rd_errors) >= MAX_RESTORE_CHUNK_ERRORS - 1 then
+                    append("rd_errors", "Restore chunk error limit (" + to_text(MAX_RESTORE_CHUNK_ERRORS) + ") exceeded for " + rd_name + ".")
+                    set rd_chunk_ok to no
+                    break
+                end
+                set rd_chunk_msg to ""
+                set rd_chunk_data to nothing
                 if not is_record(rd_chunk) or is_valid_id(rd_chunk.id) is no then
-                    append("rd_errors", "Restore chunk entry is malformed for " + rd_name + ".")
-                    set rd_chunk_ok to no
+                    set rd_chunk_msg to "Restore chunk entry is malformed for " + rd_name + "."
                 else if valid_nonnegative_integer(rd_chunk.size, MAX_CHUNK_BYTES) is no then
-                    append("rd_errors", "Restore chunk size is malformed for " + rd_chunk.id + " in " + rd_name + ".")
-                    set rd_chunk_ok to no
+                    set rd_chunk_msg to "Restore chunk size is malformed for " + rd_chunk.id + " in " + rd_name + "."
                 else
                     set rd_declared_total to rd_declared_total + rd_chunk.size
                     if rd_declared_total > MAX_SOURCE_FILE_BYTES then
-                        append("rd_errors", "Restore chunk sizes exceed the maximum supported file size for " + rd_name + ".")
-                        set rd_chunk_ok to no
+                        set rd_chunk_msg to "Restore chunk sizes exceed the maximum supported file size for " + rd_name + "."
                     else
                         set rd_read to store_get_capped(rd_repo.store, chunk_key(rd_chunk.id), MAX_CHUNK_TOKEN_CHARS)
                         if rd_read.ok is no or rd_read.found is no then
-                            append("rd_errors", "Missing chunk " + rd_chunk.id + " for " + rd_name + ".")
-                            set rd_chunk_ok to no
-                        else if rd_read.oversized is yes or length(bytes.from_text(rd_read.text)) > MAX_CHUNK_TOKEN_CHARS then
-                            append("rd_errors", "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size.")
-                            set rd_chunk_ok to no
+                            set rd_chunk_msg to "Missing chunk " + rd_chunk.id + " for " + rd_name + "."
+                        else if rd_read.oversized is yes or safe_text_byte_length_capped(rd_read.text, MAX_CHUNK_TOKEN_CHARS + 1) > MAX_CHUNK_TOKEN_CHARS then
+                            set rd_chunk_msg to "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size."
+                        else if safe_text_byte_length_capped(rd_read.text, MAX_CHUNK_TOKEN_CHARS + 1) < 0 then
+                            set rd_chunk_msg to "Chunk " + rd_chunk.id + " for " + rd_name + " is not valid UTF-8."
                         else
-                            set rd_opened to open_bytes(rd_repo.master_key, rd_read.text)
+                            set rd_opened to open_object_bytes(rd_repo.master_key, rd_read.text, "chunk:" + rd_chunk.id)
                             if rd_opened.ok is no then
-                                append("rd_errors", "Cannot decrypt chunk " + rd_chunk.id + " for " + rd_name + " (key mismatch or tampered chunk).")
-                                set rd_chunk_ok to no
+                                set rd_chunk_msg to "Cannot decrypt chunk " + rd_chunk.id + " for " + rd_name + " (key mismatch or tampered chunk)."
                             else if length(rd_opened.value) > MAX_CHUNK_BYTES then
-                                append("rd_errors", "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size.")
-                                set rd_chunk_ok to no
+                                set rd_chunk_msg to "Chunk " + rd_chunk.id + " for " + rd_name + " exceeds the maximum supported size."
                             else if derive_chunk_id(rd_repo.master_key, rd_opened.value) is not rd_chunk.id then
-                                append("rd_errors", "Chunk content does not match id " + rd_chunk.id + " for " + rd_name + " (tampered chunk).")
-                                set rd_chunk_ok to no
+                                set rd_chunk_msg to "Chunk content does not match id " + rd_chunk.id + " for " + rd_name + " (tampered chunk)."
                             else if length(rd_opened.value) is not rd_chunk.size then
-                                append("rd_errors", "Chunk size does not match index for " + rd_chunk.id + " in " + rd_name + ".")
-                                set rd_chunk_ok to no
+                                set rd_chunk_msg to "Chunk size does not match index for " + rd_chunk.id + " in " + rd_name + "."
                             else
-                                append("rd_parts", rd_opened.value)
+                                set rd_chunk_data to rd_opened.value
+                                append("rd_parts", rd_chunk_data)
                             end
                         end
                     end
+                end
+                if rd_chunk_msg is not "" then
+                    append("rd_errors", rd_chunk_msg)
+                    set rd_chunk_ok to no
                 end
             end
             if rd_chunk_ok is yes and rd_declared_total is not rd_file.size then
@@ -10474,7 +11857,10 @@ module AppRestic
         end
         if rd_chunk_ok is yes then
             set rd_data to concat_byte_parts(rd_parts)
-            if length(rd_data) is not rd_file.size then
+            if length(rd_data) > MAX_SOURCE_FILE_BYTES then
+                append("rd_errors", "Reassembled file exceeds the maximum supported file size for " + rd_name + ".")
+                set rd_chunk_ok to no
+            else if length(rd_data) is not rd_file.size then
                 append("rd_errors", "Reassembled file length does not match the snapshot size for " + rd_name + ".")
                 set rd_chunk_ok to no
             end
@@ -10496,20 +11882,24 @@ module AppRestic
     end
 
     to restore_snapshot(rs_repo, rs_id, rs_target, rs_options)
+        set rs_options_check to option_record_validate(rs_options, ["flat"], "restore")
+        if rs_options_check.ok is no then
+            give back {ok: no, restored: [], errors: [rs_options_check.message], message: rs_options_check.message, rollback_failed: no, dirty_paths: []}
+        end
         if not is_text(rs_target) or rs_target is "" or is_directory(rs_target) is no then
-            give back {ok: no, restored: [], errors: ["Restore target is not an existing directory: " + to_text(rs_target)], message: "Restore target is not an existing directory."}
+            give back {ok: no, restored: [], errors: ["Restore target is not an existing directory: " + to_text(rs_target)], message: "Restore target is not an existing directory.", rollback_failed: no, dirty_paths: []}
         end
         set rs_target_real to path_real_text(rs_target)
         if rs_target_real is "" then
-            give back {ok: no, restored: [], errors: ["Cannot resolve restore target: " + rs_target], message: "Cannot resolve restore target."}
+            give back {ok: no, restored: [], errors: ["Cannot resolve restore target: " + rs_target], message: "Cannot resolve restore target.", rollback_failed: no, dirty_paths: []}
         end
         set rs_loaded to load_snapshot(rs_repo, rs_id)
         if rs_loaded.ok is no then
-            give back {ok: no, restored: [], errors: [rs_loaded.message], message: rs_loaded.message}
+            give back {ok: no, restored: [], errors: [rs_loaded.message], message: rs_loaded.message, rollback_failed: no, dirty_paths: []}
         end
         set rs_flat_check to option_bool(rs_options, "flat", no)
         if rs_flat_check.ok is no then
-            give back {ok: no, restored: [], errors: [rs_flat_check.message], message: rs_flat_check.message}
+            give back {ok: no, restored: [], errors: [rs_flat_check.message], message: rs_flat_check.message, rollback_failed: no, dirty_paths: []}
         end
         set rs_flat to rs_flat_check.value
         set rs_restored to []
@@ -10518,6 +11908,7 @@ module AppRestic
         // writing anything. Mixed snapshots with one unsafe entry must not
         // partially restore safe files before failing.
         set rs_planned to []
+        set rs_planned_keys to []
         set rs_planned_seen to collections.defaultdict(no)
         set rs_plan_errors to []
         for each rs_plan_file in rs_loaded.snapshot.files
@@ -10538,6 +11929,7 @@ module AppRestic
                     append("rs_plan_errors", "Duplicate restore path " + rs_plan_name + ".")
                 else
                     set rs_planned_seen to collections.put(rs_planned_seen, rs_plan_key, yes)
+                    append("rs_planned_keys", rs_plan_key)
                     append("rs_planned", rs_plan_name)
                 end
                 set rs_plan_out to path_join_text(rs_target, rs_plan_name)
@@ -10572,14 +11964,26 @@ module AppRestic
                 end
             end
         end
+        if canonical_paths_have_prefix_conflict(rs_planned_keys) is yes then
+            append("rs_plan_errors", "Conflicting restore paths (one path is the parent of another).")
+        end
         if length(rs_plan_errors) > 0 then
-            give back {ok: no, restored: [], errors: rs_plan_errors, message: join(rs_plan_errors, " ")}
+            give back {ok: no, restored: [], errors: rs_plan_errors, message: join(rs_plan_errors, " "), rollback_failed: no, dirty_paths: []}
         end
         // Decode, decrypt, authenticate, size-check, and UTF-8-validate every
         // file before committing any destination path. A later bad chunk or
         // non-UTF-8 file therefore cannot leave an earlier file restored.
+        // Aggregate decoded and prior-destination memory is bounded so a
+        // snapshot with many files cannot exhaust interpreter memory during
+        // preflight/rollback staging.
         set rs_prepared to []
+        set rs_prepared_bytes to 0
+        set rs_prior_bytes to 0
         for each rs_file in rs_loaded.snapshot.files
+            if length(rs_errors) >= MAX_RESTORE_ERRORS then
+                append("rs_errors", "Restore error limit (" + to_text(MAX_RESTORE_ERRORS) + ") exceeded.")
+                break
+            end
             set rs_name to rs_file.path
             if rs_flat is yes then
                 set rs_flat_name to path.filename(rs_file.path)
@@ -10593,9 +11997,22 @@ module AppRestic
             set rs_decoded to restore_decode_file(rs_repo, rs_file, rs_name)
             if rs_decoded.ok is no then
                 for each rs_decode_error in rs_decoded.errors
+                    if length(rs_errors) >= MAX_RESTORE_ERRORS then
+                        break
+                    end
                     append("rs_errors", rs_decode_error)
                 end
             else
+                set rs_decoded_bytes to safe_text_byte_length_capped(rs_decoded.text, MAX_SOURCE_FILE_BYTES + 1)
+                if rs_decoded_bytes < 0 then
+                    append("rs_errors", "Decoded restore content for " + rs_name + " is not valid UTF-8.")
+                    break
+                end
+                if rs_prepared_bytes + rs_decoded_bytes > MAX_RESTORE_TOTAL_BYTES then
+                    append("rs_errors", "Restore aggregate decoded size exceeds the maximum supported limit (" + to_text(MAX_RESTORE_TOTAL_BYTES) + " bytes).")
+                    break
+                end
+                set rs_prepared_bytes to rs_prepared_bytes + rs_decoded_bytes
                 // Snapshot any existing destination before the first commit so
                 // a later staging failure can roll back to the exact prior bytes.
                 set rs_prior to {present: no, text: ""}
@@ -10610,6 +12027,16 @@ module AppRestic
                         if rs_existing_read.ok is no or rs_existing_read.found is no or rs_existing_read.oversized is yes then
                             append("rs_errors", "Cannot read existing destination before commit " + rs_name + ".")
                         else
+                            set rs_prior_len to safe_text_byte_length_capped(rs_existing_read.text, MAX_RESTORE_PRIOR_BYTES + 1)
+                            if rs_prior_len < 0 then
+                                append("rs_errors", "Existing restore destination is not valid UTF-8 " + rs_name + ".")
+                                break
+                            end
+                            set rs_prior_bytes to rs_prior_bytes + rs_prior_len
+                            if rs_prior_bytes > MAX_RESTORE_PRIOR_BYTES then
+                                append("rs_errors", "Restore aggregate rollback snapshot size exceeds the maximum supported limit (" + to_text(MAX_RESTORE_PRIOR_BYTES) + " bytes).")
+                                break
+                            end
                             set rs_prior to {present: yes, text: rs_existing_read.text}
                         end
                     end
@@ -10618,15 +12045,43 @@ module AppRestic
             end
         end
         if length(rs_errors) > 0 then
-            give back {ok: no, restored: [], errors: rs_errors, message: join(rs_errors, " ")}
+            give back {ok: no, restored: [], errors: rs_errors, message: join(rs_errors, " "), rollback_failed: no, dirty_paths: []}
         end
         set rs_committed to []
+        set rs_dirty_paths to []
+        set rs_rollback_failed to no
         for each rs_item in rs_prepared
             set rs_written to restore_write_staged(rs_target, rs_target_real, rs_item.name, rs_item.text)
             if rs_written.ok is yes then
-                append("rs_committed", {name: rs_item.name, prior_present: rs_written.prior_present, prior_text: rs_written.prior_text, expected_text: rs_item.text})
+                append("rs_committed", {name: rs_item.name, out: rs_item.out, prior_present: rs_written.prior_present, prior_text: rs_written.prior_text, expected_text: rs_item.text})
             else
                 append("rs_errors", "Cannot write " + rs_item.out + ": " + rs_written.message)
+                set rs_write_rf to no
+                try
+                    set rs_write_rf to rs_written.rollback_failed
+                catch rs_write_rf_error
+                    set rs_write_rf to no
+                end
+                if rs_write_rf is yes then
+                    set rs_rollback_failed to yes
+                    if contains(rs_dirty_paths, rs_item.out) is no then
+                        append("rs_dirty_paths", rs_item.out)
+                    end
+                end
+                set rs_write_dirty to []
+                try
+                    if is_list(rs_written.dirty_paths) then
+                        set rs_write_dirty to rs_written.dirty_paths
+                    end
+                catch rs_write_dirty_error
+                    set rs_write_dirty to []
+                end
+                for each rs_write_dirty_path in rs_write_dirty
+                    set rs_rollback_failed to yes
+                    if contains(rs_dirty_paths, rs_write_dirty_path) is no then
+                        append("rs_dirty_paths", rs_write_dirty_path)
+                    end
+                end
             end
         end
         if length(rs_errors) > 0 then
@@ -10638,11 +12093,19 @@ module AppRestic
                     set rs_restored_prior to restore_write_staged(rs_target, rs_target_real, rs_undo.name, rs_undo.prior_text)
                     if rs_restored_prior.ok is no then
                         append("rs_rollback_errors", "Rollback failed for " + rs_undo.name + ": " + rs_restored_prior.message)
+                        set rs_rollback_failed to yes
+                        if contains(rs_dirty_paths, rs_undo.out) is no then
+                            append("rs_dirty_paths", rs_undo.out)
+                        end
                     end
                 else
                     set rs_removed to restore_delete_committed(rs_target, rs_target_real, rs_undo.name, rs_undo.expected_text)
                     if rs_removed.ok is no then
                         append("rs_rollback_errors", "Rollback failed for " + rs_undo.name + ": " + rs_removed.message)
+                        set rs_rollback_failed to yes
+                        if contains(rs_dirty_paths, rs_undo.out) is no then
+                            append("rs_dirty_paths", rs_undo.out)
+                        end
                     end
                 end
                 set rs_rollback_i to rs_rollback_i - 1
@@ -10650,12 +12113,12 @@ module AppRestic
             for each rs_rollback_error in rs_rollback_errors
                 append("rs_errors", rs_rollback_error)
             end
-            give back {ok: no, restored: [], errors: rs_errors, message: join(rs_errors, " ")}
+            give back {ok: no, restored: [], errors: rs_errors, message: join(rs_errors, " "), rollback_failed: rs_rollback_failed, dirty_paths: rs_dirty_paths}
         end
         for each rs_item in rs_prepared
             append("rs_restored", rs_item.out)
         end
-        give back {ok: yes, restored: rs_restored, errors: [], message: ""}
+        give back {ok: yes, restored: rs_restored, errors: [], message: "", rollback_failed: no, dirty_paths: []}
     end
 
     // Report objects that exist in the store but are not described by the
@@ -10746,7 +12209,7 @@ module AppRestic
         for each ck_lock_error in ck_lock.errors
             append("ck_errors", ck_lock_error)
         end
-        set ck_config to check_config(ck_repo)
+        set ck_config to check_config_for_repo(ck_repo)
         for each ck_config_error in ck_config.errors
             append("ck_errors", ck_config_error)
         end
@@ -10797,11 +12260,13 @@ module AppRestic
             set ck_read to store_get_capped(ck_repo.store, chunk_key(ck_chunk.id), MAX_CHUNK_TOKEN_CHARS)
             if ck_read.ok is no or ck_read.found is no then
                 append("ck_errors", "Missing chunk " + ck_chunk.id + ".")
-            else if ck_read.oversized is yes or length(bytes.from_text(ck_read.text)) > MAX_CHUNK_TOKEN_CHARS then
+            else if ck_read.oversized is yes or safe_text_byte_length_capped(ck_read.text, MAX_CHUNK_TOKEN_CHARS + 1) > MAX_CHUNK_TOKEN_CHARS then
                 append("ck_errors", "Chunk " + ck_chunk.id + " exceeds the maximum supported size.")
+            else if safe_text_byte_length_capped(ck_read.text, MAX_CHUNK_TOKEN_CHARS + 1) < 0 then
+                append("ck_errors", "Chunk " + ck_chunk.id + " is not valid UTF-8.")
             else
                 set ck_object_exists to collections.put(ck_object_exists, ck_chunk.id, yes)
-                set ck_opened to open_bytes(ck_repo.master_key, ck_read.text)
+                set ck_opened to open_object_bytes(ck_repo.master_key, ck_read.text, "chunk:" + ck_chunk.id)
                 if ck_opened.ok is no then
                     set ck_auth_failures to ck_auth_failures + 1
                     append("ck_errors", "Cannot decrypt chunk " + ck_chunk.id + " (key mismatch or tampered chunk).")
@@ -10847,13 +12312,19 @@ module AppRestic
             append("ck_errors", "Snapshot list exceeds the maximum snapshot count.")
             set ck_scan_abort to yes
         end
+        set ck_budget to validation_budget_new()
         for each ck_id in ck_repo.snapshots.ids
             if ck_scan_abort is yes then
                 break
             end
-            set ck_loaded to load_snapshot(ck_repo, ck_id)
+            set ck_loaded to load_snapshot_budget(ck_repo, ck_id, ck_budget)
+            set ck_budget to ck_loaded.budget
             if ck_loaded.ok is no then
                 append("ck_errors", ck_loaded.message)
+                if contains(ck_loaded.message, "budget") then
+                    set ck_scan_abort to yes
+                    break
+                end
             else
                 set ck_snapshots to ck_snapshots + 1
                 for each ck_file in ck_loaded.snapshot.files
@@ -10936,6 +12407,7 @@ module AppRestic
         set rc_seen to collections.defaultdict(no)
         set rc_error to ""
         set rc_work to 0
+        set rc_budget to validation_budget_new()
         if not is_record(rc_repo.snapshots) or not is_list(rc_repo.snapshots.ids) then
             give back {ok: no, refs: [], message: "Snapshot list is malformed."}
         end
@@ -10946,7 +12418,8 @@ module AppRestic
             if rc_error is not "" then
                 break
             end
-            set rc_loaded to load_snapshot(rc_repo, rc_id)
+            set rc_loaded to load_snapshot_budget(rc_repo, rc_id, rc_budget)
+            set rc_budget to rc_loaded.budget
             if rc_loaded.ok is no then
                 set rc_error to rc_loaded.message
             else
@@ -10995,6 +12468,10 @@ module AppRestic
     end
 
     to prune_impl(pr_repo, pr_options)
+        set pr_options_check to option_record_validate(pr_options, ["defer_delete", "force", "owner", "stale_seconds", "note"], "prune")
+        if pr_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: pr_options_check.message}
+        end
         set pr_defer_check to option_bool(pr_options, "defer_delete", no)
         if pr_defer_check.ok is no then
             give back {ok: no, code: "invalid_argument", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: pr_defer_check.message}
@@ -11004,7 +12481,7 @@ module AppRestic
         if repo_key_matches(pr_repo) is no then
             give back {ok: no, code: "key_mismatch", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, message: "Repository master key does not match config key id (key mismatch)."}
         end
-        set pr_config_checked to check_config(pr_repo)
+        set pr_config_checked to check_config_for_repo(pr_repo)
         if pr_config_checked.ok is no then
             give back {ok: no, code: pr_config_checked.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: pr_config_checked.errors, message: join(pr_config_checked.errors, " ")}
         end
@@ -11211,6 +12688,10 @@ module AppRestic
     end
 
     to prune_repo_with(pr_repo, pr_options)
+        set pr_options_check to option_record_validate(pr_options, ["defer_delete", "force", "owner", "stale_seconds", "note"], "prune")
+        if pr_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: [pr_options_check.message], message: pr_options_check.message}
+        end
         set pr_force_check to option_bool(pr_options, "force", no)
         if pr_force_check.ok is no then
             give back {ok: no, code: "invalid_argument", repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, errors: [pr_force_check.message], message: pr_force_check.message}
@@ -11220,8 +12701,13 @@ module AppRestic
             give back {ok: no, code: pr_entry.code, repo: pr_repo, removed: 0, kept: 0, removed_packs: 0, kept_packs: 0, lock: pr_entry.lock, message: pr_entry.message}
         end
         set pr_repo._lock_owner to to_text(option_get(pr_options, "owner", current_owner()))
-        set pr_result to prune_impl(pr_repo, pr_options)
-        set pr_left to lock_leave(pr_repo.store, pr_entry)
+        set pr_result to nothing
+        set pr_left to nothing
+        try
+            set pr_result to prune_impl(pr_repo, pr_options)
+        finally
+            set pr_left to lock_leave(pr_repo.store, pr_entry)
+        end
         if result_locally_failed(pr_left) then
             set pr_lock_msg to "Repository lock release failed: " + pr_left.message
             if result_locally_failed(pr_result) then
@@ -11243,6 +12729,10 @@ module AppRestic
     end
 
     to forget_impl(fs_repo, fs_id, fs_options)
+        set fs_options_check to option_record_validate(fs_options, ["keep_file", "defer_delete", "force", "owner", "stale_seconds", "note"], "forget")
+        if fs_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: fs_repo, message: fs_options_check.message}
+        end
         set fs_keep_check to option_bool(fs_options, "keep_file", no)
         if fs_keep_check.ok is no then
             give back {ok: no, code: "invalid_argument", repo: fs_repo, message: fs_keep_check.message}
@@ -11307,6 +12797,10 @@ module AppRestic
     end
 
     to forget_snapshot(fs_repo, fs_id, fs_options)
+        set fs_options_check to option_record_validate(fs_options, ["keep_file", "defer_delete", "force", "owner", "stale_seconds", "note"], "forget")
+        if fs_options_check.ok is no then
+            give back {ok: no, code: "invalid_argument", repo: fs_repo, lock: nothing, message: fs_options_check.message}
+        end
         set fs_force_check to option_bool(fs_options, "force", no)
         if fs_force_check.ok is no then
             give back {ok: no, code: "invalid_argument", repo: fs_repo, lock: nothing, message: fs_force_check.message}
@@ -11316,8 +12810,13 @@ module AppRestic
             give back {ok: no, code: fs_entry.code, repo: fs_repo, lock: fs_entry.lock, message: fs_entry.message}
         end
         set fs_repo._lock_owner to to_text(option_get(fs_options, "owner", current_owner()))
-        set fs_result to forget_impl(fs_repo, fs_id, fs_options)
-        set fs_left to lock_leave(fs_repo.store, fs_entry)
+        set fs_result to nothing
+        set fs_left to nothing
+        try
+            set fs_result to forget_impl(fs_repo, fs_id, fs_options)
+        finally
+            set fs_left to lock_leave(fs_repo.store, fs_entry)
+        end
         if result_locally_failed(fs_left) then
             set fs_lock_msg to "Repository lock release failed: " + fs_left.message
             if result_locally_failed(fs_result) then
@@ -11354,15 +12853,20 @@ module AppRestic
             append("st_errors", "Snapshot list exceeds the maximum snapshot count.")
         end
         set st_snapshot_work to 0
+        set st_budget to validation_budget_new()
         for each st_id in st_ids
             set st_snapshot_work to st_snapshot_work + 1
             if st_snapshot_work > MAX_SNAPSHOT_IDS or st_snapshot_work > MAX_SCAN_WORK then
                 append("st_errors", "Repository scan exceeds the maximum snapshot/work budget.")
                 break
             end
-            set st_loaded to load_snapshot(st_repo, st_id)
+            set st_loaded to load_snapshot_budget(st_repo, st_id, st_budget)
+            set st_budget to st_loaded.budget
             if st_loaded.ok is no then
                 append("st_errors", st_loaded.message)
+                if contains(st_loaded.message, "budget") then
+                    break
+                end
             else
                 set st_snapshots to st_snapshots + 1
                 set st_files to st_files + st_loaded.snapshot.summary.files
@@ -11439,6 +12943,13 @@ module AppRestic
         if not is_text(ff_pattern) then
             give back {ok: no, files: [], errors: ["Find pattern must be text."], message: "Find pattern must be text."}
         end
+        set ff_pattern_bytes to safe_text_byte_length_capped(ff_pattern, MAX_FIND_PATTERN_BYTES + 1)
+        if ff_pattern_bytes < 0 then
+            give back {ok: no, files: [], errors: ["Find pattern is not valid UTF-8."], message: "Find pattern is not valid UTF-8."}
+        end
+        if ff_pattern_bytes > MAX_FIND_PATTERN_BYTES then
+            give back {ok: no, files: [], errors: ["Find pattern exceeds the maximum supported size."], message: "Find pattern exceeds the maximum supported size."}
+        end
         if not is_record(ff_repo.snapshots) or not is_list(ff_repo.snapshots.ids) then
             give back {ok: no, files: [], errors: ["Snapshot list is malformed."], message: "Snapshot list is malformed."}
         end
@@ -11449,19 +12960,38 @@ module AppRestic
         set ffr_lower to lowercase(ff_pattern)
         set ffr_errors to []
         set ffr_file_work to 0
+        set ffr_char_work to ff_pattern_bytes
         set ffr_scan_abort to no
+        set ffr_budget to validation_budget_new()
         for each ffr_id in ff_repo.snapshots.ids
             if ffr_scan_abort is yes then
                 break
             end
-            set ffr_loaded to load_snapshot(ff_repo, ffr_id)
+            set ffr_loaded to load_snapshot_budget(ff_repo, ffr_id, ffr_budget)
+            set ffr_budget to ffr_loaded.budget
             if ffr_loaded.ok is no then
                 append("ffr_errors", ffr_loaded.message)
+                if contains(ffr_loaded.message, "budget") then
+                    set ffr_scan_abort to yes
+                    break
+                end
             else
                 for each ffr_file in ffr_loaded.snapshot.files
                     set ffr_file_work to ffr_file_work + 1
                     if ffr_file_work > MAX_SCAN_FILES or ffr_file_work > MAX_SCAN_WORK then
                         append("ffr_errors", "Repository scan exceeds the maximum global file/work budget.")
+                        set ffr_scan_abort to yes
+                        break
+                    end
+                    set ffr_path_bytes to safe_text_byte_length_capped(ffr_file.path, MAX_SNAPSHOT_PATH_BYTES)
+                    if ffr_path_bytes < 0 then
+                        append("ffr_errors", "Repository snapshot path is not valid UTF-8.")
+                        set ffr_scan_abort to yes
+                        break
+                    end
+                    set ffr_char_work to ffr_char_work + ffr_path_bytes + ff_pattern_bytes
+                    if ffr_char_work > MAX_FIND_WORK then
+                        append("ffr_errors", "Repository scan exceeds the maximum global find character/work budget.")
                         set ffr_scan_abort to yes
                         break
                     end
@@ -11486,10 +13016,14 @@ module AppRestic
         if cc_read.ok is no or cc_read.found is no then
             give back {ok: no, value: nothing, message: "Chunk not found: " + cc_id}
         end
-        if cc_read.oversized is yes or length(bytes.from_text(cc_read.text)) > MAX_CHUNK_TOKEN_CHARS then
+        set cc_text_len to safe_text_byte_length_capped(cc_read.text, MAX_CHUNK_TOKEN_CHARS + 1)
+        if cc_read.oversized is yes or (cc_text_len >= 0 and cc_text_len > MAX_CHUNK_TOKEN_CHARS) then
             give back {ok: no, value: nothing, message: "Chunk exceeds the maximum supported size: " + cc_id}
         end
-        set cc_opened to open_bytes(cc_repo.master_key, cc_read.text)
+        if cc_text_len < 0 then
+            give back {ok: no, value: nothing, message: "Chunk token is not valid UTF-8: " + cc_id}
+        end
+        set cc_opened to open_object_bytes(cc_repo.master_key, cc_read.text, "chunk:" + cc_id)
         if cc_opened.ok is no then
             give back {ok: no, value: nothing, message: cc_opened.error}
         end
@@ -11587,14 +13121,17 @@ module AppRestic
                 if finite_integer(pi_number.value) is no then
                     give back {ok: no, options: {}, message: "--iterations must be a finite whole number."}
                 end
-                if floor(pi_number.value) < MIN_PRODUCTION_ITERATIONS or floor(pi_number.value) > MAX_ITERATIONS then
-                    give back {ok: no, options: {}, message: "--iterations is outside the production-supported range (" + to_text(MIN_PRODUCTION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
+                if floor(pi_number.value) < MIN_CREATION_ITERATIONS or floor(pi_number.value) > MAX_ITERATIONS then
+                    give back {ok: no, options: {}, message: "--iterations is outside the production creation range (" + to_text(MIN_CREATION_ITERATIONS) + "-" + to_text(MAX_ITERATIONS) + ")."}
                 end
                 set pi_options.iterations to floor(pi_number.value)
                 set pi_i to pi_i + 2
-            else if pi_token is "--salt" and pi_i + 1 < length(pi_arguments) then
-                if is_hex_string(pi_arguments[pi_i + 1]) is no then
-                    give back {ok: no, options: {}, message: "--salt must be an even-length hexadecimal string."}
+            else if pi_token is "--salt" then
+                if pi_i + 1 >= length(pi_arguments) then
+                    give back {ok: no, options: {}, message: "--salt needs a hexadecimal value."}
+                end
+                if valid_salt_hex(pi_arguments[pi_i + 1]) is no then
+                    give back {ok: no, options: {}, message: "--salt must be a hexadecimal string of " + to_text(MIN_SALT_HEX) + "-" + to_text(MAX_SALT_HEX) + " characters."}
                 end
                 set pi_options.salt to pi_arguments[pi_i + 1]
                 set pi_i to pi_i + 2
@@ -11616,8 +13153,12 @@ module AppRestic
                     give back {ok: no, options: {}, message: "Master key file exceeds the maximum supported size (" + to_text(MAX_PASSWORD_FILE_BYTES) + " bytes): " + to_text(pi_key_path)}
                 end
                 set pi_master to strip_password_line_ending(pi_key_read.text)
+                set pi_key_read.text to drop_secret_reference_text(pi_key_read.text)
                 if is_hex_string(pi_master) is no then
                     give back {ok: no, options: {}, message: "--master-key-file must contain an even-length hexadecimal string."}
+                end
+                if valid_master_hex(pi_master) is no then
+                    give back {ok: no, options: {}, message: "--master-key-file must contain a 64-character hexadecimal master key that is not all-zero or trivially weak."}
                 end
                 set pi_options.master_key to pi_master
                 set pi_i to pi_i + 2
@@ -11776,6 +13317,8 @@ module AppRestic
         end
         set pr_options to {flat: no}
         set pr_target to ""
+        set pr_target_seen to no
+        set pr_flat_seen to no
         set pr_id to pr_arguments[0]
         set pr_i to 1
         if pr_id is "--" then
@@ -11793,10 +13336,18 @@ module AppRestic
                 if pr_i + 1 >= length(pr_arguments) then
                     give back {ok: no, id: pr_id, target: "", options: pr_options, message: "--target needs a directory."}
                 end
+                if pr_target_seen is yes then
+                    give back {ok: no, id: pr_id, target: pr_target, options: pr_options, message: "Duplicate --target option."}
+                end
                 set pr_target to pr_arguments[pr_i + 1]
+                set pr_target_seen to yes
                 set pr_i to pr_i + 2
             else if pr_token is "--flat" then
+                if pr_flat_seen is yes then
+                    give back {ok: no, id: pr_id, target: pr_target, options: pr_options, message: "Duplicate --flat option."}
+                end
                 set pr_options.flat to yes
+                set pr_flat_seen to yes
                 set pr_i to pr_i + 1
             else if pr_token is "--" then
                 if pr_i + 1 < length(pr_arguments) then
@@ -11832,6 +13383,8 @@ module AppRestic
         set rc_password to ""
         set rc_password_file to ""
         set rc_password_file_seen to no
+        set rc_unsafe_crypto to no
+        set rc_unsafe_crypto_seen to no
         set rc_rest to []
         // Global options are recognized only in the pre-command segment.
         // Once the command token is seen, every remaining token is passed to
@@ -11865,6 +13418,13 @@ module AppRestic
                 set rc_password_file to rc_arguments[rc_i + 1]
                 set rc_password_file_seen to yes
                 set rc_i to rc_i + 2
+            else if rc_token is "--unsafe-unaudited-crypto" then
+                if rc_unsafe_crypto_seen is yes then
+                    give back command_error("Duplicate --unsafe-unaudited-crypto option.")
+                end
+                set rc_unsafe_crypto to yes
+                set rc_unsafe_crypto_seen to yes
+                set rc_i to rc_i + 1
             else if rc_token is "--password" or rc_token is "-p" or starts_with(rc_token, "--password=") then
                 give back command_error("Raw password flags (--password/-p) are not supported because they expose the password in argv; use --password-file instead.")
             else if starts_with(rc_token, "-") and rc_token is not "--help" and rc_token is not "-h" then
@@ -11888,6 +13448,7 @@ module AppRestic
                 give back command_error("Password file exceeds the maximum supported size (" + to_text(MAX_PASSWORD_FILE_BYTES) + " bytes): " + rc_password_file)
             end
             set rc_password to strip_password_line_ending(rc_pw_read.text)
+            set rc_pw_read.text to ""
         end
         if length(rc_rest) is 0 then
             give back command_error("No command. Try 'help'.")
@@ -11913,7 +13474,12 @@ module AppRestic
             if rc_init_parsed.ok is no then
                 give back command_finish_store(rc_store, command_error(rc_init_parsed.message))
             end
-            set rc_initialized to init_repo(rc_store, rc_password, rc_init_parsed.options)
+            set rc_init_options to rc_init_parsed.options
+            if rc_unsafe_crypto is yes then
+                set rc_init_options.unsafe_unaudited_crypto to yes
+            end
+            set rc_initialized to init_repo(rc_store, rc_password, rc_init_options)
+            set rc_password to drop_secret_reference_text(rc_password)
             if rc_initialized.remote_ok is no or rc_initialized.degraded is yes then
                 give back command_finish_store(rc_store, degraded_command_error("Repository was initialized only in the local mirror", rc_initialized))
             end
@@ -11922,7 +13488,8 @@ module AppRestic
             end
             give back command_finish_store(rc_store, command_success("Created restic repository " + rc_initialized.repo.config.repo_id + " at " + rc_repo_uri + "."))
         end
-        set rc_opened_repo to open_repo(rc_store, rc_password)
+        set rc_opened_repo to open_repo_with_options(rc_store, rc_password, {unsafe_unaudited_crypto: rc_unsafe_crypto})
+        set rc_password to drop_secret_reference_text(rc_password)
         if rc_opened_repo.ok is no then
             give back command_finish_store(rc_store, command_error(rc_opened_repo.message))
         end
@@ -11940,8 +13507,12 @@ module AppRestic
                 if result_locally_failed(rc_lock) then
                     give back command_finish_store(rc_store, command_error(rc_lock.message))
                 end
-                set rc_result to backup(rc_repo, rc_parsed.sources, rc_parsed.options)
-                set rc_unlock to lock_release(rc_store, rc_lock.token)
+                set rc_unlock to nothing
+                try
+                    set rc_result to backup(rc_repo, rc_parsed.sources, rc_parsed.options)
+                finally
+                    set rc_unlock to lock_release(rc_store, rc_lock.token)
+                end
                 if result_locally_failed(rc_unlock) then
                     set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
                     if result_locally_failed(rc_result) then
@@ -12057,17 +13628,24 @@ module AppRestic
             if result_locally_failed(rc_lock) then
                 give back command_finish_store(rc_store, command_error(rc_lock.message))
             end
-            set rc_forgotten to forget_snapshot(rc_repo, rc_args[0], rc_forget_options)
-            if result_locally_failed(rc_forgotten) then
+            set rc_forgotten to nothing
+            set rc_pruned to nothing
+            set rc_unlock to nothing
+            try
+                set rc_forgotten to forget_snapshot(rc_repo, rc_args[0], rc_forget_options)
+                if result_locally_failed(rc_forgotten) is no and rc_prune is yes then
+                    set rc_pruned to prune_repo(rc_forgotten.repo)
+                end
+            finally
                 set rc_unlock to lock_release(rc_store, rc_lock.token)
+            end
+            if result_locally_failed(rc_forgotten) then
                 if result_locally_failed(rc_unlock) then
                     give back command_finish_store(rc_store, command_error(rc_forgotten.message + " Repository lock release failed: " + rc_unlock.message))
                 end
                 give back command_finish_store(rc_store, command_error(rc_forgotten.message))
             end
             if rc_prune is yes then
-                set rc_pruned to prune_repo(rc_forgotten.repo)
-                set rc_unlock to lock_release(rc_store, rc_lock.token)
                 if result_locally_failed(rc_unlock) then
                     set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
                     if result_locally_failed(rc_pruned) then
@@ -12083,7 +13661,6 @@ module AppRestic
                 end
                 give back command_finish_store(rc_store, command_success("Forgot " + rc_args[0] + " and removed " + to_text(rc_pruned.removed) + " chunk(s) and " + to_text(rc_pruned.removed_packs) + " pack(s)."))
             end
-            set rc_unlock to lock_release(rc_store, rc_lock.token)
             if result_locally_failed(rc_unlock) then
                 give back command_finish_store(rc_store, command_error("Repository lock release failed: " + rc_unlock.message))
             end
@@ -12101,8 +13678,13 @@ module AppRestic
             if result_locally_failed(rc_lock) then
                 give back command_finish_store(rc_store, command_error(rc_lock.message))
             end
-            set rc_pruned to prune_repo(rc_repo)
-            set rc_unlock to lock_release(rc_store, rc_lock.token)
+            set rc_pruned to nothing
+            set rc_unlock to nothing
+            try
+                set rc_pruned to prune_repo(rc_repo)
+            finally
+                set rc_unlock to lock_release(rc_store, rc_lock.token)
+            end
             if result_locally_failed(rc_unlock) then
                 set rc_unlock_msg to "Repository lock release failed: " + rc_unlock.message
                 if result_locally_failed(rc_pruned) then
@@ -12229,5 +13811,5 @@ module AppRestic
         set mn_result to main_result(mn_arguments)
     end
 
-    export auth_tag, auth_tag_bound, crypto_format_supported, default_iterations, min_production_iterations, max_iterations, backup, backup_impl, build_pack, byte_slice, canonical_marks_sorted, canonical_restore_path_key, canonical_sealed_token_bytes, canonical_unicode_fold, cat_chunk, cat_snapshot, check_config, check_lock_errors, check_orphans, check_repo, chunk_bytes, chunk_key, chunk_nonce, chunk_object_valid, chunk_sealed_token_chars, chunk_table_value, chunk_text, chunker_pack_invariant_ok, collect_source_files, command_error, command_success, commit_index, commit_index_exact, commit_index_retire, commit_snapshots, commit_snapshots_exact, concat_byte_parts, config_mac, config_payload, constant_time_equal_bytes, counter_bytes, crypto_format_version, current_host, current_host_from_proc, current_host_useable, current_owner, current_pid, current_pid_from_proc, current_process_start_time, default_chunker, degraded_command_error, derive_chunk_id, derive_key, derive_key_rounds, derive_seal_nonce, diff_snapshots, empty_index, empty_snapshots, equal_bytes, equal_bytes_fixed, fallback_host_identity, fallback_process_pid, file_digest, files_path_map, find_file, find_files, finite_integer, finite_number, forget_impl, forget_snapshot, format_snapshot_line, fresh_nonce, has_duplicates, hmac_bytes, hmac_bytes_with_pads, hmac_bytes_with_pads_unchecked, hmac_hex, hmac_pads, host_is_safe_remote, index_add, index_add_pack, index_chunk_map, index_digest, index_find, index_find_pack, index_generation, index_mac, index_normalized, index_pack_map, index_packs, index_payload, index_remove, index_with_mac, index_write_problem, init_repo, is_directory, is_hex_string, is_hex_text, is_pack_key, is_pinned_fd_path_text, is_repo_base_owned_key, is_repo_owned_key, is_repo_pending_key, is_safe_component, is_symlink_path, is_valid_id, kernel_random_uuid, key_id_for, list_add_unique, list_contains, list_directory_names_sorted_capped, list_snapshots, live_fd_names, load_index, load_pack, load_snapshot, load_snapshots, local_parent_identity, local_parent_identity_matches, local_parent_real, local_path_check, local_root_identity_ok, local_root_listing_check, lock_acquire, lock_acquire_with_token, lock_enter, lock_force_release, lock_guard, lock_inspect, lock_is_mine, lock_is_stale, lock_is_stale_with_proc, lock_leave, lock_load, lock_release, main, main_result, merge_degraded, merge_records_by_id, merge_records_by_id_prefer_right, metadata_for, new_repo_base_token, normalize_chunker, number_value, open, open_object, open_object_bytes, open_remote_store, open_repo, option_bool, option_get, pack_has_reference, pack_id_from_key, pack_key, pack_writer_add, pack_writer_finish, pack_writer_flush, pack_writer_new, parse_backup_options, parse_init_options, parse_no_argument_options, parse_number_option, parse_pack, parse_positional_arguments, parse_prune_options, parse_restore_options, path_excluded, path_excluded_bounded, path_exclusion_boundary, path_exclusion_boundary_hex, path_is_under, path_join_text, path_pattern_anchored_match, path_pattern_anchored_match_bounded, path_real_text, path_same_file_text, pin_directory_fd, pinned_new_fd_path, pinned_parent_matches, platform_unsafe_path_segment, positive_mod, proc_identity_from_root, proc_liveness_state_in, proc_liveness_trusted, proc_start_text_valid, proc_start_time_from_root, proc_start_time_from_text, proc_stat_pid_from_text, process_alive, process_alive_in, process_alive_with_start_in, projected_pack_bytes, prune_impl, prune_repo, prune_repo_with, random_hex, random_hex_from_draws, read_handle_text_capped, read_path_text_exact_capped, referenced_chunks, register_repo_base, remote_delete_raw, remote_get_capped_raw, remote_get_raw, remote_put_raw, remote_url, remove_repo, repo_key_matches, restore_cleanup_temp, restore_decode_file, restore_delete_committed, restore_path_has_symlink, restore_rollback_pinned_output, restore_snapshot, restore_write_staged, result_locally_failed, result_locally_ok, rollback_committed_pinned_output, run_command, safe_id_text, safe_local_read, safe_local_write_staged_in, safe_lstat, save_index, save_snapshots, seal, seal_bytes_with_nonce, seal_object_bytes_with_nonce, seal_with_nonce, sealed_payload_length, secure_text_equal, secure_text_equal_fixed, slice_hex, snapshot_digest, snapshot_key, snapshot_nonce, snapshot_unsigned, snapshots_digest, snapshots_mac, snapshots_normalized, snapshots_with_mac, snapshots_write_problem, sorted_contains, sorted_lists_equal, sorted_unique_list, source_read_entry, stats_repo, store_clear, store_close, store_delete, store_delete_local, store_get, store_get_capped, store_get_local, store_has, store_key_path, store_list, store_local_backend, store_open, store_put, store_put_atomic, store_put_atomic_local, store_put_exclusive, store_put_exclusive_local, store_put_local, store_root_pin_state, strict_bool, strip_password_line_ending, subkey_text, temp_zero_nonce_check, text_byte_length_capped, text_char_codepoint, text_char_from_codepoint, text_has_control_char, text_has_non_ascii, text_line_endings_uniform, unicode_ccc, unsafe_restore_path, upload_abort, upload_begin, upload_cleanup, upload_finish, upload_load, upload_meta_key, upload_pack_resumable, upload_part_count, upload_part_key, upload_part_key_belongs, upload_part_prefix, upload_part_ranges, upload_part_text, upload_parts_meta, upload_range_text, upload_status, upload_utf8_width, upload_write_part, url_segments_safe, usage, valid_byte_list, valid_byte_or_text, valid_byte_value, valid_chunk_record, valid_lock_record, valid_master_hex, valid_nonce_hex, valid_nonnegative_integer, valid_pack_record, valid_random_hex_count, valid_remote_base, valid_s3_bucket, valid_salt_hex, valid_sealed_token, valid_snapshot_metadata, valid_snapshot_path_text, valid_snapshot_text_field, valid_upload_record, validate_excludes, validate_pack_text_for_key, verify_pack, write_pack, xor_byte, xor_bytes_result, xor_keystream, exact_path_scan_bounded, exact_path_scan_bounded_budget, exact_temp_cleanup, byte_table_allowed_budgeted, canonical_sealed_token_bytes_budget, is_hex_string_budget, is_hex_text_budget, is_pack_key_budget, is_safe_component_budget, is_valid_id_budget, sealed_payload_length_budget, source_collect_digest, source_content_digest, store_root_path_identity_matches, text_has_compatibility_char, unicode_has_compat_decomposition, valid_chunk_record_budget, valid_master_hex_budget, valid_nonce_hex_budget, valid_pack_record_budget, valid_salt_hex_budget, valid_sealed_token_budget, validation_budget_charge, validation_budget_get, validation_budget_new, validation_charge
+    export auth_tag, drop_secret_reference_bytes, drop_secret_reference_text, auth_tag_bound, constant_time_status, crypto_boundary_status, crypto_format_supported, open_repo_with_options, crypto_unsafe_opt_in_enabled, crypto_production_use_allowed, crypto_require_audited_primitive, default_iterations, min_creation_iterations, min_production_iterations, max_iterations, backup, backup_impl, build_pack, byte_slice, canonical_marks_sorted, canonical_restore_path_key, canonical_sealed_token_bytes, canonical_unicode_fold, cat_chunk, cat_snapshot, check_config, check_lock_errors, check_orphans, check_repo, chunk_bytes, chunk_key, chunk_nonce, chunk_object_valid, chunk_sealed_token_chars, chunk_table_value, chunk_text, chunker_pack_invariant_ok, collect_source_files, command_error, command_success, commit_index, commit_index_exact, commit_index_retire, commit_snapshots, commit_snapshots_exact, committed_read_matches, concat_byte_parts, config_mac, config_payload, constant_time_equal_bytes, counter_bytes, crypto_format_version, current_host, current_host_from_proc, current_host_useable, current_owner, current_pid, current_pid_from_proc, current_process_start_time, default_chunker, degraded_command_error, derive_chunk_id, derive_key, derive_key_rounds, derive_seal_nonce, diff_snapshots, empty_index, empty_snapshots, equal_bytes, equal_bytes_fixed, fallback_host_identity, fallback_process_pid, file_digest, files_path_map, find_file, find_files, finite_integer, finite_number, forget_impl, forget_snapshot, format_snapshot_line, fresh_nonce, has_duplicates, hmac_bytes, hmac_bytes_with_pads, hmac_bytes_with_pads_unchecked, hmac_hex, hmac_pads, host_is_safe_remote, host_resolved_addresses_safe, ipv6_public_remote, parsed_ipv4_public, remote_egress_policy, remote_store_egress_allowed, remote_store_pin_resolution, resolved_address_is_public, index_add, index_add_pack, index_chunk_map, index_digest, index_find, index_find_pack, index_generation, index_mac, index_normalized, index_pack_map, index_packs, index_payload, index_remove, index_with_mac, index_write_problem, init_repo, init_rollback_keys, is_directory, is_hex_string, is_hex_text, is_pack_key, is_pinned_fd_path_text, is_repo_base_owned_key, is_repo_owned_key, is_repo_pending_key, is_safe_component, is_symlink_path, is_valid_id, kernel_random_uuid, key_id_for, list_add_unique, list_contains, list_directory_names_sorted_capped, list_snapshots, live_fd_names, load_index, load_pack, load_snapshot, load_snapshots, local_parent_identity, local_parent_identity_matches, local_parent_real, local_path_check, local_root_identity_ok, local_root_listing_check, lock_acquire, lock_acquire_with_token, lock_enter, lock_force_release, lock_guard, lock_inspect, lock_is_mine, lock_is_stale, lock_is_stale_with_proc, lock_leave, lock_load, lock_release, main, main_result, merge_degraded, merge_records_by_id, merge_records_by_id_prefer_right, metadata_for, new_repo_base_token, normalize_chunker, number_value, open, open_object, open_object_bytes, open_remote_store, open_repo, option_bool, option_get, option_record_validate, pack_has_reference, pack_id_from_key, pack_key, pack_writer_add, pack_writer_finish, pack_writer_flush, pack_writer_new, parse_backup_options, parse_init_options, parse_no_argument_options, parse_number_option, parse_pack, parse_positional_arguments, parse_prune_options, parse_restore_options, path_excluded, path_excluded_bounded, path_exclusion_boundary, path_exclusion_boundary_hex, path_is_under, path_join_text, path_pattern_anchored_match, path_pattern_anchored_match_bounded, path_real_text, path_same_file_text, pin_directory_fd, pinned_new_fd_path, pinned_parent_matches, platform_unsafe_path_segment, positive_mod, proc_identity_from_root, proc_liveness_state_in, proc_liveness_trusted, proc_start_text_valid, proc_start_time_from_root, proc_start_time_from_text, proc_stat_pid_from_text, process_alive, process_alive_in, process_alive_with_start_in, projected_pack_bytes, prune_impl, prune_repo, prune_repo_with, random_hex, random_hex_from_draws, read_handle_text_capped, read_path_text_exact_capped, referenced_chunks, register_repo_base, remote_delete_raw, remote_get_capped_raw, remote_get_raw, remote_put_raw, remote_url, remove_repo, repo_key_matches, restore_cleanup_temp, restore_decode_file, restore_delete_committed, restore_path_has_symlink, restore_rollback_pinned_output, restore_snapshot, restore_write_staged, result_locally_failed, result_locally_ok, restore_limits, rollback_committed_pinned_output, run_command, secret_lifecycle_status, zeroize_secret_bytes, zeroize_secret_text, safe_id_text, safe_local_read, safe_local_write_staged_in, safe_lstat, safe_lstat_detail, save_index, save_snapshots, seal, seal_bytes_with_nonce, seal_object_bytes_with_nonce, seal_with_nonce, sealed_payload_length, secure_text_equal, secure_text_equal_fixed, slice_hex, snapshot_digest, snapshot_key, snapshot_nonce, snapshot_unsigned, snapshots_digest, snapshots_mac, snapshots_normalized, snapshots_with_mac, snapshots_write_problem, sorted_contains, sorted_lists_equal, sorted_unique_list, source_read_entry, stats_repo, store_clear, store_close, store_delete, store_delete_local, store_get, store_get_capped, store_get_local, store_has, store_key_path, store_list, store_local_backend, store_open, store_put, store_put_atomic, store_put_atomic_local, store_put_exclusive, store_put_exclusive_local, store_put_local, store_root_pin_state, strict_bool, strip_password_line_ending, subkey_text, temp_zero_nonce_check, text_byte_length_capped, text_char_codepoint, text_char_from_codepoint, text_has_control_char, text_has_non_ascii, text_line_endings_uniform, unicode_ccc, unsafe_restore_path, upload_abort, upload_begin, upload_cleanup, upload_finish, upload_load, upload_meta_key, upload_pack_resumable, upload_part_count, upload_part_key, upload_part_key_belongs, upload_part_prefix, upload_part_ranges, upload_part_text, upload_parts_meta, upload_range_text, upload_status, upload_utf8_width, upload_write_part, url_segments_safe, usage, valid_byte_list, valid_byte_or_text, valid_byte_value, valid_chunk_record, valid_lock_record, valid_master_hex, valid_nonce_hex, valid_nonnegative_integer, valid_pack_record, valid_random_hex_count, valid_remote_base, valid_s3_bucket, valid_salt_hex, valid_sealed_token, valid_snapshot_metadata, valid_snapshot_path_text, valid_snapshot_text_field, valid_upload_record, validate_excludes, validate_pack_text_for_key, verify_pack, write_pack, xor_byte, xor_bytes_result, xor_keystream, exact_path_scan_bounded, exact_path_scan_bounded_budget, exact_temp_cleanup, byte_table_allowed_budgeted, canonical_sealed_token_bytes_budget, is_hex_string_budget, is_hex_text_budget, is_pack_key_budget, is_safe_component_budget, is_valid_id_budget, sealed_payload_length_budget, source_collect_digest, source_collection_limits, source_content_digest, store_root_path_identity_matches, text_has_compatibility_char, unicode_has_compat_decomposition, valid_chunk_record_budget, valid_master_hex_budget, valid_nonce_hex_budget, valid_pack_record_budget, valid_salt_hex_budget, valid_sealed_token_budget, validation_budget_charge, validation_budget_get, validation_budget_new, validation_charge
 end

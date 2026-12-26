@@ -1,0 +1,215 @@
+// Review round 31 findings: OWASP-aligned creation KDF floor with legacy
+// read compatibility, honest reference-drop naming, structured lstat
+// classification without error-string matching, restore preflight prefix
+// conflicts, and post-commit oversized-read rejection.
+
+test "round31 creation KDF floor rejects legacy floor for new repositories"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r31_kdf").store
+    AppRestic.remove_repo(t_store)
+    expect AppRestic.default_iterations() to be 600000
+    expect AppRestic.min_creation_iterations() to be 600000
+    expect AppRestic.min_production_iterations() to be 100000
+    expect AppRestic.max_iterations() to be 600000
+    expect AppRestic.parse_init_options(["--iterations", "100000"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "599999"]).ok to be no
+    expect AppRestic.parse_init_options(["--iterations", "600000"]).ok to be yes
+    expect AppRestic.parse_init_options(["--iterations", "600001"]).ok to be no
+    set t_low to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 100000, master_key: t_master, created: 1000, unsafe_unaudited_crypto: yes})
+    expect t_low.ok to be no
+    expect t_low.code to be "invalid_argument"
+    expect contains(t_low.message, "creation range") to be yes
+    set t_just_below to AppRestic.init_repo(t_store, "master", {salt: t_salt, iterations: 599999, master_key: t_master, created: 1000, unsafe_unaudited_crypto: yes})
+    expect t_just_below.ok to be no
+    expect t_just_below.code to be "invalid_argument"
+    expect AppRestic.store_has(t_store, "config") to be no
+    // Legacy 100000-floor config validation remains accepted (read path is not
+    // narrowed), while weak configs below that read floor stay rejected.
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_cfg to json.parse(AppRestic.store_get(t_store, "config").text)
+    set t_cfg.iterations to 100000
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_check to AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg})
+    expect t_check.ok to be yes
+    set t_cfg.iterations to 99999
+    set t_cfg.mac to AppRestic.config_mac(t_cfg, t_master)
+    expect AppRestic.store_put(t_store, "config", json.stringify(t_cfg)).ok to be yes
+    set t_below_check to AppRestic.check_config({store: t_store, master_key: t_master, config: t_cfg})
+    expect t_below_check.ok to be no
+    expect contains(join(t_below_check.errors, " "), "production minimum") to be yes
+    AppRestic.remove_repo(t_store)
+end
+
+test "round31 secret helpers use explicit reference-drop naming without erasure claims"
+    import AppRestic
+    set t_status to AppRestic.secret_lifecycle_status()
+    expect t_status.reference_drop_helpers_only to be yes
+    expect t_status.canonical_reference_drop_helpers to be ["drop_secret_reference_text", "drop_secret_reference_bytes"]
+    expect t_status.zeroization_helpers_are_reference_drop to be yes
+    expect t_status.erasure_verified to be no
+    expect t_status.production_secret_lifecycle_safe to be no
+    expect t_status.residual_memory_exposure to be yes
+    expect t_status.blocked_by_core to be "RESTIC-013"
+    expect AppRestic.drop_secret_reference_text("round31-secret") to be ""
+    expect AppRestic.drop_secret_reference_text(nothing) to be ""
+    expect AppRestic.drop_secret_reference_bytes([1, 2, 3]) to be []
+    expect AppRestic.drop_secret_reference_bytes("not-bytes") to be []
+    // Deprecated aliases remain detached reference drops for compatibility.
+    expect AppRestic.zeroize_secret_text("round31-secret") to be ""
+    expect AppRestic.zeroize_secret_bytes([1, 2, 3]) to be []
+    set t_src to files.read("src/modules/AppRestic.rb")
+    expect contains(t_src, "to drop_secret_reference_text") to be yes
+    expect contains(t_src, "to drop_secret_reference_bytes") to be yes
+end
+
+test "round31 lstat classification avoids message matching and fails closed"
+    import AppRestic
+    set t_regular to "tests/restic_r31_regular.txt"
+    files.write(t_regular, "regular\n")
+    set t_missing to "tests/restic_r31_missing_file.txt"
+    if files.exists(t_missing) then
+        files.delete(t_missing)
+    end
+    set t_bad to AppRestic.safe_lstat_detail("")
+    expect t_bad.ok to be no
+    expect t_bad.conclusive_missing to be no
+    expect t_bad.classification to be "invalid"
+    set t_absent to AppRestic.safe_lstat_detail(t_missing)
+    expect t_absent.ok to be no
+    expect t_absent.conclusive_missing to be yes
+    expect t_absent.classification to be "missing"
+    expect t_absent.error_kind to be "Io"
+    // A non-symlink regular file ancestor proves the child cannot exist even
+    // though the OS reports ENOTDIR rather than ENOENT.
+    set t_under_file to AppRestic.safe_lstat_detail(t_regular + "/child.txt")
+    expect t_under_file.ok to be no
+    expect t_under_file.conclusive_missing to be yes
+    expect t_under_file.classification to be "missing"
+    // Permission-denied path whose own text contains the old spoofable
+    // English error phrase must not be classified as missing.
+    set t_spoof to AppRestic.safe_lstat_detail("/root/no such file or directory/restic_r31_secret")
+    expect t_spoof.ok to be no
+    expect t_spoof.conclusive_missing to be no
+    expect t_spoof.classification to be "error"
+    expect AppRestic.is_symlink_path("/root/no such file or directory/restic_r31_secret") to be yes
+    // Unprobeable/malformed paths fail closed as unsafe/unknown.
+    expect AppRestic.is_symlink_path("") to be yes
+    expect AppRestic.is_symlink_path(nothing) to be yes
+    expect AppRestic.is_symlink_path(123) to be yes
+    expect AppRestic.is_symlink_path(t_missing) to be no
+    expect AppRestic.is_symlink_path(t_regular) to be no
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "safe.txt") to be no
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", t_missing) to be no
+    expect AppRestic.restore_path_has_symlink("/root/restic_r31_denied", "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore_r31_missing_base", "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("", "safe.txt") to be yes
+    files.delete(t_regular)
+end
+
+test "round31 restore preflight rejects prefix conflicts before destination changes"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r31_prefix").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: "00112233445566778899aabbccddeeff", iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r31_prefix_src.txt"
+    files.write(t_src, "prefix conflict payload\n")
+    set t_backup to AppRestic.backup(t_repo, [t_src], {time: 310000, host: "r31", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_file to t_backup.snapshot.files[0]
+    set t_parent_file to {path: "x", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_child_file to {path: "x/y", size: t_file.size, metadata: t_file.metadata, chunks: t_file.chunks}
+    set t_snap to {version: 1, id: "", parent: nothing, time: 310001, host: "r31", tags: [], paths: ["x", "x/y"], summary: {files: 2, bytes: t_file.size + t_file.size, chunks: length(t_file.chunks) * 2, new_chunks: 0, packs: 0}, files: [t_parent_file, t_child_file]}
+    set t_snap_id to AppRestic.snapshot_digest(t_snap)
+    set t_snap.id to t_snap_id
+    set t_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id), "snapshot:" + t_snap_id)
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed).ok to be yes
+    set t_dest_parent to "tests/fixtures/restore/x"
+    set t_dest_child to "tests/fixtures/restore/x/y"
+    if files.exists(t_dest_parent) then
+        files.delete(t_dest_parent)
+    end
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {})
+    expect t_restore.ok to be no
+    expect contains(t_restore.message, "Conflicting restore paths") to be yes
+    expect files.exists(t_dest_parent) to be no
+    expect files.exists(t_dest_child) to be no
+    set t_src_code to files.read("src/modules/AppRestic.rb")
+    expect contains(t_src_code, "if canonical_paths_have_prefix_conflict(rs_planned_keys) is yes then") to be yes
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round31 post-commit verification rejects oversized truncated reads"
+    import AppRestic
+    expect AppRestic.committed_read_matches({ok: yes, found: yes, oversized: no, text: "exact"}, "exact") to be yes
+    expect AppRestic.committed_read_matches({ok: yes, found: yes, oversized: yes, text: "exact"}, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: yes, found: yes, oversized: yes, text: "exa"}, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: yes, found: yes, oversized: no, text: "other"}, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: no, found: yes, oversized: no, text: "exact"}, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: yes, found: no, oversized: no, text: ""}, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: yes, found: yes}, "exact") to be no
+    expect AppRestic.committed_read_matches(nothing, "exact") to be no
+    expect AppRestic.committed_read_matches({ok: yes, found: yes, oversized: no, text: "exact"}, nothing) to be no
+    set t_src_code to files.read("src/modules/AppRestic.rb")
+    expect contains(t_src_code, "if committed_read_matches(rws_committed, rws_content) then") to be yes
+    expect contains(t_src_code, "if committed_read_matches(slw_committed, slw_text) then") to be yes
+    expect contains(t_src_code, "if committed_read_matches(sel_readback, sel_text) is no then") to be yes
+end
+
+test "round31 symlink rollback and constant-time nonce edge checks"
+    import AppRestic
+    set t_target to "tests/fixtures/restore"
+    set t_target_real to AppRestic.path_real_text(t_target)
+    set t_name to "restic_r31_swap.txt"
+    set t_out to t_target + "/" + t_name
+    if files.exists(t_out) then
+        files.delete(t_out)
+    end
+    set t_write to AppRestic.restore_write_staged(t_target, t_target_real, t_name, "round31 staged payload\n")
+    expect t_write.ok to be yes
+    expect t_write.prior_present to be no
+    expect files.read(t_out) to be "round31 staged payload\n"
+    // Overwrite preserves prior bytes on success and reports them for rollback.
+    set t_write2 to AppRestic.restore_write_staged(t_target, t_target_real, t_name, "round31 replacement\n")
+    expect t_write2.ok to be yes
+    expect t_write2.prior_present to be yes
+    expect t_write2.prior_text to be "round31 staged payload\n"
+    expect files.read(t_out) to be "round31 replacement\n"
+    files.delete(t_out)
+    set t_sym_write to AppRestic.restore_write_staged("tests/fixtures/symlink_restore_target", AppRestic.path_real_text("tests/fixtures/symlink_restore_target"), "escape.txt", "blocked")
+    expect t_sym_write.ok to be no
+    expect t_sym_write.rollback_failed to be no
+    expect length(t_sym_write.dirty_paths) to be 0
+    // Constant-time comparison boundaries and nonce reuse separation.
+    set t_left to bytes.from_text("abcdef")
+    set t_first_bad to chain([0], AppRestic.byte_slice(t_left, 1, 6))
+    set t_last_bad to chain(AppRestic.byte_slice(t_left, 0, 5), [0])
+    expect AppRestic.equal_bytes_fixed(t_left, t_left, 6) to be yes
+    expect AppRestic.equal_bytes_fixed(t_left, t_first_bad, 6) to be no
+    expect AppRestic.equal_bytes_fixed(t_left, t_last_bad, 6) to be no
+    expect AppRestic.equal_bytes_fixed(t_left, t_left, 5) to be no
+    expect AppRestic.equal_bytes_fixed(t_left, t_left, -1) to be no
+    expect AppRestic.constant_time_equal_bytes([], [], 0) to be no
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data1 to bytes.from_text("round31 nonce payload one")
+    set t_data2 to bytes.from_text("round31 nonce payload two")
+    set t_n1 to AppRestic.derive_seal_nonce(t_master, t_nonce, t_data1)
+    expect t_n1 is not "" to be yes
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, t_data1) to be t_n1
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, t_data2) is not t_n1 to be yes
+    expect AppRestic.derive_seal_nonce(t_master, "00000000000000000000000000000000", t_data1) to be ""
+    set t_token1 to AppRestic.seal_bytes_with_nonce(t_master, t_data1, t_nonce)
+    set t_token2 to AppRestic.seal_bytes_with_nonce(t_master, t_data2, t_nonce)
+    expect t_token1 is not t_token2 to be yes
+    expect AppRestic.open_bytes(t_master, t_token1).value to be t_data1
+    expect AppRestic.open_bytes(t_master, t_token2).value to be t_data2
+    expect AppRestic.open_bytes(t_master, t_token1 + "\n").ok to be no
+    expect AppRestic.open_bytes(t_master, "bad").ok to be no
+end

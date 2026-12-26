@@ -1,0 +1,99 @@
+// Review round 25: Hangul NFD TBase correctness, unambiguous object-tag
+// framing with control-byte-free identities, and DNS-resolution-aware SSRF
+// validation for remote endpoints.
+
+test "round25 Hangul NFD decomposition uses UAX 15 TBase 4519 for TIndex 1 and 27"
+    import AppRestic
+    set t_ga to AppRestic.text_char_from_codepoint(44032)
+    set t_gak to AppRestic.text_char_from_codepoint(44033)
+    set t_last to AppRestic.text_char_from_codepoint(44032 + 27)
+    set t_l to AppRestic.text_char_from_codepoint(4352)
+    set t_v to AppRestic.text_char_from_codepoint(4449)
+    set t_t8 to AppRestic.text_char_from_codepoint(4520)
+    set t_t27 to AppRestic.text_char_from_codepoint(4519 + 27)
+    // U+AC00 (가) has no trailing consonant.
+    expect AppRestic.canonical_unicode_fold(t_ga) to be t_l + t_v
+    // U+AC01 (각) TIndex 1 must decompose to U+11A8, not off-by-one U+11A9.
+    expect AppRestic.canonical_unicode_fold(t_gak) to be t_l + t_v + t_t8
+    expect AppRestic.unicode_hangul_decompose(44033) to be t_l + t_v + t_t8
+    // TIndex 27 must decompose to U+11C2.
+    expect AppRestic.canonical_unicode_fold(t_last) to be t_l + t_v + t_t27
+    expect AppRestic.canonical_restore_path_key("dir/" + t_gak) to be AppRestic.canonical_restore_path_key("dir/" + t_l + t_v + t_t8)
+    expect AppRestic.canonical_restore_path_key("dir/" + t_last) to be AppRestic.canonical_restore_path_key("dir/" + t_l + t_v + t_t27)
+    expect AppRestic.canonical_restore_path_key(t_gak) is not AppRestic.canonical_restore_path_key(t_ga) to be yes
+    // NFC/NFD Hangul aliases must collide for prefix-conflict detection.
+    expect AppRestic.canonical_paths_have_prefix_conflict([AppRestic.canonical_restore_path_key(t_gak), AppRestic.canonical_restore_path_key(t_l + t_v + t_t8 + "/child.txt")]) to be yes
+end
+
+test "round25 auth_tag_bound rejects control identities and separates colliding tuples"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("round25 identity bound payload")
+    set t_key to hex.decode(AppRestic.subkey_text(t_master, "mac"))
+    set t_nonce_bytes to hex.decode(t_nonce)
+    set t_nul to AppRestic.text_char_from_codepoint(0)
+    set t_bad_id to "chunk:a" + t_nul + "b"
+    // NUL/control bytes can no longer shift the identity/nonce boundary.
+    expect AppRestic.auth_tag_bound(t_key, t_nonce_bytes, [1, 2, 3], t_bad_id) to be []
+    expect AppRestic.auth_tag_bound(t_key, t_nonce_bytes, [1, 2, 3], "chunk:a\n") to be []
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, t_bad_id) to be ""
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a\tb") to be ""
+    set t_good to AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "chunk:a")
+    expect t_good is not "" to be yes
+    expect AppRestic.open_object_bytes(t_master, t_good, t_bad_id).ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_good, "chunk:ac").ok to be no
+    expect AppRestic.open_object_bytes(t_master, t_good, "chunk:a").ok to be yes
+    // Non-canonical nonce lengths use explicit length-prefixed framing so
+    // splitting nonce/ciphertext differently cannot collide the MAC input.
+    set t_split_a to AppRestic.auth_tag_bound(t_key, [1], [2, 3], "chunk:a")
+    set t_split_b to AppRestic.auth_tag_bound(t_key, [1, 2], [3], "chunk:a")
+    expect t_split_a is not [] to be yes
+    expect t_split_b is not [] to be yes
+    expect t_split_a is t_split_b to be no
+    // Canonical 16-byte nonce framing remains unambiguous for control-free ids.
+    set t_canon_a to AppRestic.auth_tag_bound(t_key, t_nonce_bytes, [1, 2], "chunk:a")
+    set t_canon_b to AppRestic.auth_tag_bound(t_key, t_nonce_bytes, [1, 2], "chunk:a" + AppRestic.text_char_from_codepoint(1))
+    expect t_canon_b to be []
+    expect t_canon_a is not [] to be yes
+end
+
+test "round25 DNS resolution-aware SSRF checks reject private and local resolutions"
+    import AppRestic
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["93.184.216.34"]) to be yes
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]) to be yes
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["127.0.0.1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["169.254.169.254"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["10.0.0.5"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["172.16.0.1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["192.168.1.1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["100.64.0.1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["0.0.0.0"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["::"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["fe80::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["fc00::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["fd12:3456:789a::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["ff02::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["::ffff:127.0.0.1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["2001:db8::1"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["127.0.0.1", "93.184.216.34"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", []) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", nothing) to be no
+    expect AppRestic.host_resolved_addresses_safe("example.test", ["not-an-address"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("127.0.0.1", ["93.184.216.34"]) to be no
+    expect AppRestic.host_resolved_addresses_safe("localhost", ["93.184.216.34"]) to be no
+    set t_store to AppRestic.open_remote_store("https://example.test/repo", nothing).store
+    expect AppRestic.remote_store_egress_allowed(t_store) to be no
+    set t_pinned_bad to AppRestic.remote_store_pin_resolution(t_store, ["93.184.216.34", "127.0.0.1"])
+    expect t_pinned_bad.ok to be no
+    set t_pinned_ok to AppRestic.remote_store_pin_resolution(t_store, ["93.184.216.34"])
+    expect t_pinned_ok.ok to be yes
+    expect AppRestic.remote_store_egress_allowed(t_pinned_ok.store) to be yes
+    set t_policy to AppRestic.remote_egress_policy()
+    expect t_policy.live_network_enabled to be no
+    expect t_policy.dns_resolution_required to be yes
+    expect t_policy.address_pinning_required to be yes
+    expect t_policy.reject_private_loopback_linklocal to be yes
+end

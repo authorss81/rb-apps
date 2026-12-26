@@ -82,7 +82,7 @@ test "snapshot metadata validation rejects impossible sizes and parent ids"
     files.write("tests/restic_extra_meta.txt", "snapshot metadata payload\n")
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_extra_meta.txt"], {time: 20200, host: "meta"})
     expect t_backup.ok to be yes
-    set t_original to AppRestic.open(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text).value
+    set t_original to AppRestic.open_object(t_repo.master_key, AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text, "snapshot:" + t_backup.snapshot.id).value
     set t_size_doc to json.parse(t_original)
     set t_size_file to t_size_doc.files[0]
     set t_size_file.size to t_size_file.size + 1
@@ -90,7 +90,7 @@ test "snapshot metadata validation rejects impossible sizes and parent ids"
     set t_size_doc.id to ""
     set t_size_id to AppRestic.snapshot_digest(t_size_doc)
     set t_size_doc.id to t_size_id
-    set t_size_sealed to AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_size_doc), AppRestic.snapshot_nonce(t_size_id))
+    set t_size_sealed to AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_size_doc), AppRestic.snapshot_nonce(t_size_id), "snapshot:" + t_size_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_size_id), t_size_sealed).ok to be yes
     set t_bad_size to AppRestic.load_snapshot(t_backup.repo, t_size_id)
     expect t_bad_size.ok to be no
@@ -100,7 +100,7 @@ test "snapshot metadata validation rejects impossible sizes and parent ids"
     set t_parent_doc.id to ""
     set t_parent_id to AppRestic.snapshot_digest(t_parent_doc)
     set t_parent_doc.id to t_parent_id
-    set t_parent_sealed to AppRestic.seal_with_nonce(t_repo.master_key, json.stringify(t_parent_doc), AppRestic.snapshot_nonce(t_parent_id))
+    set t_parent_sealed to AppRestic.seal_object_with_nonce(t_repo.master_key, json.stringify(t_parent_doc), AppRestic.snapshot_nonce(t_parent_id), "snapshot:" + t_parent_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_parent_id), t_parent_sealed).ok to be yes
     set t_bad_parent to AppRestic.load_snapshot(t_backup.repo, t_parent_id)
     expect t_bad_parent.ok to be no

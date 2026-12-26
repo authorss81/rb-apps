@@ -1,0 +1,116 @@
+// Review round 30 findings coverage: honest secret-lifecycle boundary, keyed
+// nonce derivation, rejection of unbound legacy byte-token authentication,
+// idempotent store_close, and production-floor password-derived integration.
+
+test "round30 secret lifecycle remains honestly fail-closed and non-echoing"
+    import AppRestic
+    set t_status to AppRestic.secret_lifecycle_status()
+    expect t_status.core_zeroization_supported to be no
+    expect t_status.mlock_supported to be no
+    expect t_status.core_dump_protection to be no
+    expect t_status.erasure_verified to be no
+    expect t_status.production_secret_lifecycle_safe to be no
+    expect t_status.residual_memory_exposure to be yes
+    expect t_status.blocked_by_core to be "RESTIC-013"
+    expect t_status.reference_drop_helpers_only to be yes
+    expect t_status.canonical_reference_drop_helpers to be ["drop_secret_reference_text", "drop_secret_reference_bytes"]
+    // Reference-drop helpers return detached empty values and never echo input.
+    expect AppRestic.drop_secret_reference_text("round30-secret-password") to be ""
+    expect AppRestic.drop_secret_reference_bytes([1, 2, 3, 4]) to be []
+    expect AppRestic.drop_secret_reference_text("") to be ""
+    expect AppRestic.drop_secret_reference_bytes([]) to be []
+    expect AppRestic.drop_secret_reference_text(nothing) to be ""
+    expect AppRestic.drop_secret_reference_bytes("not-bytes") to be []
+    expect AppRestic.zeroize_secret_text("round30-secret-password") to be ""
+    expect AppRestic.zeroize_secret_bytes([1, 2, 3, 4]) to be []
+end
+
+test "round30 nonce derivation is keyed and rejects unbound legacy byte tokens"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_other_master to "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_data to bytes.from_text("restic crypto vector")
+    set t_other to bytes.from_text("round30 other payload")
+    set t_status to AppRestic.crypto_boundary_status()
+    expect t_status.nonce_derivation to be "hmac-sha256-keyed-v2"
+    expect t_status.plaintext_hash_unkeyed to be no
+    expect t_status.default_bytes_identity to be "bytes:v1"
+
+    // Keyed HMAC nonce derivation vector (no unkeyed plaintext digest input).
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, t_data) to be "97627a967928841b84b180248f96729f"
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, t_other) is not AppRestic.derive_seal_nonce(t_master, t_nonce, t_data) to be yes
+    expect AppRestic.derive_seal_nonce(t_other_master, t_nonce, t_data) is not AppRestic.derive_seal_nonce(t_master, t_nonce, t_data) to be yes
+    expect AppRestic.derive_seal_nonce(t_master, "00000000000000000000000000000000", t_data) to be ""
+    expect AppRestic.derive_seal_nonce(t_master, t_nonce, "bad") to be ""
+
+    // Bytes tokens are identity-bound under "bytes:v1".
+    set t_token to AppRestic.seal_bytes_with_nonce(t_master, t_data, t_nonce)
+    expect t_token is not "" to be yes
+    expect AppRestic.open_bytes(t_master, t_token).ok to be yes
+    expect AppRestic.open_bytes(t_master, t_token).value to be t_data
+    expect AppRestic.open_object_bytes(t_master, t_token, "bytes:v1").ok to be yes
+    expect AppRestic.open_object_bytes(t_master, t_token, "chunk:a").ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, t_token).ok to be yes
+    expect AppResticTestFixture.open_bytes(t_other_master, t_token).ok to be no
+
+    // Construct an otherwise valid token carrying the old unbound auth_tag.
+    set t_eff_hex to AppRestic.derive_seal_nonce(t_master, t_nonce, t_data)
+    set t_eff to hex.decode(t_eff_hex)
+    set t_enc to hex.decode(AppRestic.subkey_text(t_master, "enc"))
+    set t_mac to hex.decode(AppRestic.subkey_text(t_master, "mac"))
+    set t_cipher to AppRestic.xor_keystream(t_enc, t_eff, t_data)
+    set t_unbound_tag to AppRestic.auth_tag(t_mac, t_eff, t_cipher)
+    set t_unbound_token to base64.encode(chain(chain(t_eff, t_cipher), t_unbound_tag))
+    expect AppRestic.valid_sealed_token(t_unbound_token) to be yes
+    expect AppRestic.open_bytes(t_master, t_unbound_token).ok to be no
+    expect AppResticTestFixture.open_bytes(t_master, t_unbound_token).ok to be no
+    // The old frozen unbound token also no longer opens.
+    expect AppRestic.open_bytes(t_master, "5EqxpkBv4h+Z5evedHXqXehW3tQXbzwNy3KSXQFvQ3E6BftN/Yq8BScE5iOTWxfIkmu4mmRVll3HMtRLn3y0lSKYgYE=").ok to be no
+    // Object-bound sealing with the default identity remains deterministic.
+    expect AppRestic.seal_object_bytes_with_nonce(t_master, t_data, t_nonce, "bytes:v1") to be t_token
+end
+
+test "round30 store_close is strictly idempotent on repeated calls"
+    import AppRestic
+    set t_dir_store to AppRestic.store_open("tests/fixtures").store
+    expect AppRestic.store_close(t_dir_store).ok to be yes
+    set t_second to AppRestic.store_close(t_dir_store)
+    expect t_second.ok to be yes
+    expect t_second.closed to be 0
+    expect t_second.already_closed to be yes
+    set t_third to AppRestic.store_close(t_dir_store)
+    expect t_third.closed to be 0
+    expect t_third.already_closed to be yes
+    expect AppRestic.store_close(nothing).ok to be no
+    expect AppRestic.store_close(nothing).already_closed to be no
+end
+
+test "round30 production integration reads legacy 100000 floor but rejects new creation"
+    import AppRestic
+    import AppResticTestFixture
+    set t_store_path to "tests/restic_r30_prod_boundary"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_salt to "00112233445566778899aabbccddeeff"
+    // New creation now requires 600000 iterations.
+    set t_new_low to AppRestic.init_repo(t_store, "round30-password", {salt: t_salt, iterations: 100000, created: 1000, unsafe_unaudited_crypto: yes})
+    expect t_new_low.ok to be no
+    expect t_new_low.code to be "invalid_argument"
+    expect AppRestic.store_has(t_store, "config") to be no
+    // Legacy 100000-iteration configs remain readable/unlockable via fixture seed.
+    set t_init to AppResticTestFixture.init_repo(t_store, "round30-password", {salt: t_salt, iterations: 100000, created: 1000})
+    expect t_init.ok to be yes
+    expect t_init.repo.config.iterations to be 100000
+    expect t_init.repo.config.salt to be t_salt
+    expect length(t_init.repo.master_key) to be 64
+    expect t_init.repo.config.key is not "" to be yes
+    set t_open to AppRestic.open_repo_with_options(t_store, "round30-password", {unsafe_unaudited_crypto: yes})
+    expect t_open.ok to be yes
+    expect t_open.repo.config.iterations to be 100000
+    expect t_open.repo.master_key to be t_init.repo.master_key
+    // Default production open stays blocked without explicit opt-in.
+    expect AppRestic.open_repo(t_store, "round30-password").code to be "crypto_unaudited"
+    AppRestic.remove_repo(t_store)
+end

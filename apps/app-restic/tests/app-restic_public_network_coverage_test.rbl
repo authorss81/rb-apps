@@ -1,0 +1,57 @@
+// Direct edge/failure coverage for the exported SSRF address classifiers.
+test "parsed_ipv4_public accepts canonical public quads and rejects edge encodings"
+    import AppRestic
+    expect AppRestic.parsed_ipv4_public("93.184.216.34") to be yes
+    expect AppRestic.parsed_ipv4_public("8.8.8.8") to be yes
+    expect AppRestic.parsed_ipv4_public("1.1.1.1") to be yes
+    expect AppRestic.parsed_ipv4_public("224.0.0.1") to be no
+    expect AppRestic.parsed_ipv4_public("255.255.255.255") to be no
+    expect AppRestic.parsed_ipv4_public("") to be no
+    expect AppRestic.parsed_ipv4_public(nothing) to be no
+    expect AppRestic.parsed_ipv4_public(123) to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3") to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3.4.5") to be no
+    expect AppRestic.parsed_ipv4_public("01.2.3.4") to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3.256") to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3.-1") to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3.4\n") to be no
+    expect AppRestic.parsed_ipv4_public("1.2.3.4:80") to be no
+    expect AppRestic.parsed_ipv4_public("127.0.0.1") to be no
+    expect AppRestic.parsed_ipv4_public("10.0.0.1") to be no
+    expect AppRestic.parsed_ipv4_public("169.254.169.254") to be no
+    expect AppRestic.parsed_ipv4_public("0.0.0.0") to be no
+end
+
+test "ipv6_public_remote validates canonical public IPv6 and rejects unsafe forms"
+    import AppRestic
+    expect AppRestic.ipv6_public_remote("2606:2800:220:1:248:1893:25c8:1946") to be yes
+    expect AppRestic.ipv6_public_remote("2606:2800:0220:0001:0248:1893:25c8:1946") to be yes
+    expect AppRestic.ipv6_public_remote("") to be no
+    expect AppRestic.ipv6_public_remote(nothing) to be no
+    expect AppRestic.ipv6_public_remote(123) to be no
+    expect AppRestic.ipv6_public_remote("::") to be no
+    expect AppRestic.ipv6_public_remote("::1") to be no
+    expect AppRestic.ipv6_public_remote("fe80::1") to be no
+    expect AppRestic.ipv6_public_remote("fc00::1") to be no
+    expect AppRestic.ipv6_public_remote("ff02::1") to be no
+    expect AppRestic.ipv6_public_remote("2001:db8::1") to be no
+    expect AppRestic.ipv6_public_remote("::ffff:127.0.0.1") to be no
+    expect AppRestic.ipv6_public_remote("2606:2800::1%eth0") to be no
+    expect AppRestic.ipv6_public_remote("2606:2800::1::2") to be no
+    expect AppRestic.ipv6_public_remote("2606:2800:220:1:248:1893:25c8:1946:1") to be no
+    expect AppRestic.ipv6_public_remote("2606:2800:220:1:248:1893:25c8:gggg") to be no
+    expect AppRestic.ipv6_public_remote("2606:2800:220:1:248:1893:25c8:1946\n") to be no
+end
+
+test "resolved_address_is_public dispatches IPv4, IPv6, and malformed inputs safely"
+    import AppRestic
+    expect AppRestic.resolved_address_is_public("93.184.216.34") to be yes
+    expect AppRestic.resolved_address_is_public("2606:2800:220:1:248:1893:25c8:1946") to be yes
+    expect AppRestic.resolved_address_is_public("127.0.0.1") to be no
+    expect AppRestic.resolved_address_is_public("::1") to be no
+    expect AppRestic.resolved_address_is_public("::ffff:127.0.0.1") to be no
+    expect AppRestic.resolved_address_is_public("") to be no
+    expect AppRestic.resolved_address_is_public(nothing) to be no
+    expect AppRestic.resolved_address_is_public(123) to be no
+    expect AppRestic.resolved_address_is_public("not-an-address") to be no
+end

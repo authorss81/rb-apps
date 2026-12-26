@@ -46,7 +46,7 @@ test "authenticated encryption round trips and rejects tampering"
     import AppResticTestFixture
     set t_key to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     set t_nonce to "00112233445566778899aabbccddeeff"
-    set t_token to AppRestic.seal_with_nonce(t_key, "secret payload", t_nonce)
+    set t_token to AppRestic.seal_object_with_nonce(t_key, "secret payload", t_nonce, "public:sealed-text:v1")
     expect t_token is not "secret payload" to be yes
     set t_opened to AppRestic.open(t_key, t_token)
     expect t_opened.ok to be yes
@@ -716,11 +716,11 @@ test "check reports pending writes and malformed snapshot versions"
     expect contains(join(t_checked.errors, " "), "Uncommitted write") to be yes
     AppRestic.store_delete(t_store, "index.pending-stale")
     set t_snap_read to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id))
-    set t_opened to AppRestic.open(t_backup.repo.master_key, t_snap_read.text)
+    set t_opened to AppRestic.open_object(t_backup.repo.master_key, t_snap_read.text, "snapshot:" + t_backup.snapshot.id)
     expect t_opened.ok to be yes
     set t_snap_text to t_opened.value
     set t_snap_text to replace(t_snap_text, "\"version\": 1", "\"version\": 999")
-    set t_resealed to AppRestic.seal_with_nonce(t_backup.repo.master_key, t_snap_text, AppRestic.snapshot_nonce(t_backup.snapshot.id))
+    set t_resealed to AppRestic.seal_object_with_nonce(t_backup.repo.master_key, t_snap_text, AppRestic.snapshot_nonce(t_backup.snapshot.id), "snapshot:" + t_backup.snapshot.id)
     set t_written to AppRestic.store_put(t_store, AppRestic.snapshot_key(t_backup.snapshot.id), t_resealed)
     expect t_written.ok to be yes
     set t_bad to AppRestic.load_snapshot(t_backup.repo, t_backup.snapshot.id)
@@ -776,7 +776,7 @@ test "restore rejects path traversal snapshots"
     set t_snapshot.id to ""
     set t_new_id to AppRestic.snapshot_digest(t_snapshot)
     set t_snapshot.id to t_new_id
-    set t_sealed to AppRestic.seal_with_nonce(t_backup.repo.master_key, json.stringify(t_snapshot), AppRestic.snapshot_nonce(t_new_id))
+    set t_sealed to AppRestic.seal_object_with_nonce(t_backup.repo.master_key, json.stringify(t_snapshot), AppRestic.snapshot_nonce(t_new_id), "snapshot:" + t_new_id)
     set t_written to AppRestic.store_put(t_store, AppRestic.snapshot_key(t_new_id), t_sealed)
     expect t_written.ok to be yes
     set t_restored to AppRestic.restore_snapshot(t_backup.repo, t_new_id, "tests/fixtures/restore", {})
@@ -938,27 +938,30 @@ test "invalid CLI numeric options fail cleanly"
     import AppResticTestFixture
     files.write("tests/restic_cli_pw_28_33_0.txt", "p")
     files.write("tests/restic_cli_pw_28_33_1.txt", "master")
-    set t_bad_iter to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "abc"])
+    set t_bad_iter to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "abc"])
     expect t_bad_iter.ok to be no
     expect contains(t_bad_iter.message, "iterations") to be yes
-    set t_bad_range to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "10000001"])
+    set t_bad_range to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--iterations", "10000001"])
     expect t_bad_range.ok to be no
     expect contains(t_bad_range.message, "range") to be yes
-    set t_bad_salt to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--salt", "zzzz"])
+    set t_bad_salt to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_0.txt", "init", "--salt", "zzzz"])
     expect t_bad_salt.ok to be no
     expect contains(t_bad_salt.message, "salt") to be yes
     set t_store to AppRestic.store_open("tests/restic_unit_cli_numbers").store
     AppRestic.remove_repo(t_store)
     set t_options to {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000}
-    expect AppRestic.init_repo(t_store, "master", t_options).ok to be yes
+    expect AppResticTestFixture.init_repo(t_store, "master", t_options).ok to be yes
     files.write("tests/restic_unit_cli_numbers_src.txt", "cli number payload\n")
-    set t_bad_time to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--time", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    files.write("tests/restic_cli_pw_28_33_1.txt", "master")
+    files.write("tests/restic_cli_pw_28_33_2.txt", "master")
+    files.write("tests/restic_cli_pw_28_33_3.txt", "master")
+    set t_bad_time to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--time", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_time.ok to be no
     expect contains(t_bad_time.message, "--time") to be yes
-    set t_bad_pack to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--pack-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    set t_bad_pack to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_2.txt", "backup", "--pack-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_pack.ok to be no
     expect contains(t_bad_pack.message, "--pack-size") to be yes
-    set t_bad_part to AppRestic.run_command(["--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_1.txt", "backup", "--part-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
+    set t_bad_part to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_numbers", "--password-file", "tests/restic_cli_pw_28_33_3.txt", "backup", "--part-size", "nope", "tests/restic_unit_cli_numbers_src.txt"])
     expect t_bad_part.ok to be no
     expect contains(t_bad_part.message, "--part-size") to be yes
     files.delete("tests/restic_unit_cli_numbers_src.txt")

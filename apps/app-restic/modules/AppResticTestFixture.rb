@@ -63,43 +63,9 @@ module AppResticTestFixture
     // can inspect malformed/tampered tokens without exporting production
     // low-level crypto primitives from AppRestic.
     to open_bytes(ob_master_hex, ob_token)
-        set ob_raw to []
-        if AppRestic.valid_master_hex(ob_master_hex) is no then
-            give back {ok: no, value: [], error: "master key is malformed"}
-        end
-        if not is_text(ob_token) then
-            give back {ok: no, value: [], error: "token is not valid base64"}
-        end
-        if length(ob_token) > 5592472 then
-            give back {ok: no, value: [], error: "token exceeds the maximum supported size"}
-        end
-        try
-            set ob_raw to base64.decode(ob_token)
-        catch ob_decode_error
-            give back {ok: no, value: [], error: "token is not valid base64"}
-        end
-        if AppRestic.valid_byte_list(ob_raw) is no or base64.encode(ob_raw) is not ob_token then
-            give back {ok: no, value: [], error: "token is not valid base64"}
-        end
-        if length(ob_raw) > 4194352 then
-            give back {ok: no, value: [], error: "token exceeds the maximum supported size"}
-        end
-        if length(ob_raw) < 48 then
-            give back {ok: no, value: [], error: "token is too short"}
-        end
-        set ob_nonce to AppRestic.byte_slice(ob_raw, 0, 16)
-        if AppRestic.temp_zero_nonce_check(ob_nonce) is yes then
-            give back {ok: no, value: [], error: "nonce is malformed"}
-        end
-        set ob_ciphertext to AppRestic.byte_slice(ob_raw, 16, length(ob_raw) - 48)
-        set ob_tag to AppRestic.byte_slice(ob_raw, length(ob_raw) - 32, 32)
-        set ob_mac_key to hex.decode(AppRestic.subkey_text(ob_master_hex, "mac"))
-        set ob_expected to AppRestic.auth_tag(ob_mac_key, ob_nonce, ob_ciphertext)
-        if AppRestic.equal_bytes_fixed(ob_tag, ob_expected, 32) is no then
-            give back {ok: no, value: [], error: "authentication failed"}
-        end
-        set ob_enc_key to hex.decode(AppRestic.subkey_text(ob_master_hex, "enc"))
-        give back {ok: yes, value: AppRestic.xor_keystream(ob_enc_key, ob_nonce, ob_ciphertext), error: nothing}
+        // Test wrapper for the default identity-bound bytes token path. Any
+        // unbound legacy auth_tag token is rejected by identity binding.
+        give back AppRestic.open_object_bytes(ob_master_hex, ob_token, "bytes:v1")
     end
 
     // Test-only wrapper around the identity-bound text sealing primitive.
@@ -189,7 +155,10 @@ module AppResticTestFixture
         end
         set ir_index_written to AppRestic.store_put_atomic(ir_store, "index", json.stringify(ir_index))
         if AppRestic.result_locally_failed(ir_index_written) then
-            AppRestic.store_delete(ir_store, "config")
+            set ir_cleanup to AppRestic.store_delete(ir_store, "config")
+            if AppRestic.result_locally_failed(ir_cleanup) then
+                give back {ok: no, repo: nothing, code: "init_rollback_failed", message: ir_index_written.message + " " + ir_cleanup.message}
+            end
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_index_written.message}
         end
         if ir_index_written.remote_ok is no then
@@ -198,15 +167,18 @@ module AppResticTestFixture
         end
         set ir_snapshots_written to AppRestic.store_put_atomic(ir_store, "snapshots", json.stringify(ir_snapshots))
         if AppRestic.result_locally_failed(ir_snapshots_written) then
-            AppRestic.store_delete(ir_store, "index")
-            AppRestic.store_delete(ir_store, "config")
+            set ir_cleanup_index to AppRestic.store_delete(ir_store, "index")
+            set ir_cleanup_config to AppRestic.store_delete(ir_store, "config")
+            if AppRestic.result_locally_failed(ir_cleanup_index) or AppRestic.result_locally_failed(ir_cleanup_config) then
+                give back {ok: no, repo: nothing, code: "init_rollback_failed", message: ir_snapshots_written.message}
+            end
             give back {ok: no, repo: nothing, code: "write_failed", message: ir_snapshots_written.message}
         end
         if ir_snapshots_written.remote_ok is no then
             set ir_remote_ok to no
             set ir_remote_msg to ir_snapshots_written.message
         end
-        set ir_repo to {store: ir_store, config: ir_config, master_key: ir_master, index: ir_index, snapshots: ir_snapshots, index_base_generation: ir_index.generation, index_base_checksum: AppRestic.index_digest(ir_index), snapshots_base_checksum: AppRestic.snapshots_digest(ir_snapshots.ids), _base_id: ir_base_id}
+        set ir_repo to {_fixture_weak_kdf: yes, store: ir_store, config: ir_config, master_key: ir_master, index: ir_index, snapshots: ir_snapshots, index_base_generation: ir_index.generation, index_base_checksum: AppRestic.index_digest(ir_index), snapshots_base_checksum: AppRestic.snapshots_digest(ir_snapshots.ids), _base_id: ir_base_id}
         set ir_repo to AppRestic.register_repo_base(ir_repo, AppRestic.index_digest(ir_index), AppRestic.snapshots_digest(ir_snapshots.ids))
         if ir_remote_ok is no then
             give back {ok: no, partial: yes, local_ok: yes, repo: ir_repo, remote_ok: no, degraded: yes, code: "", message: "Remote write failed; local mirror updated. " + ir_remote_msg}
@@ -304,7 +276,7 @@ module AppResticTestFixture
         if not is_text(ort_base_id) or ort_base_id is "" then
             give back {ok: no, repo: nothing, code: "csprng_unavailable", message: "Cannot generate repository handle token from the OS CSPRNG."}
         end
-        set ort_repo to {store: ort_store, config: ort_config, master_key: ort_opened.value, index: ort_loaded_index.index, snapshots: ort_loaded_snapshots.snapshots, index_base_generation: AppRestic.index_generation(ort_loaded_index.index), index_base_checksum: AppRestic.index_digest(ort_loaded_index.index), snapshots_base_checksum: AppRestic.snapshots_digest(ort_loaded_snapshots.snapshots.ids), _base_id: ort_base_id}
+        set ort_repo to {_fixture_weak_kdf: yes, store: ort_store, config: ort_config, master_key: ort_opened.value, index: ort_loaded_index.index, snapshots: ort_loaded_snapshots.snapshots, index_base_generation: AppRestic.index_generation(ort_loaded_index.index), index_base_checksum: AppRestic.index_digest(ort_loaded_index.index), snapshots_base_checksum: AppRestic.snapshots_digest(ort_loaded_snapshots.snapshots.ids), _base_id: ort_base_id}
         set ort_repo to AppRestic.register_repo_base(ort_repo, AppRestic.index_digest(ort_loaded_index.index), AppRestic.snapshots_digest(ort_loaded_snapshots.snapshots.ids))
         give back {ok: yes, repo: ort_repo, code: "", message: ""}
     end

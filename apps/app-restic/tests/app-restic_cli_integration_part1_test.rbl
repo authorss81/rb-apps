@@ -4,6 +4,7 @@
 // interpreter step budget.
 test "CLI initializes backs up snapshots and lists"
     import AppRestic
+    import AppResticTestFixture
     files.write("tests/restic_cli_pw_4_0_0.txt", "cli-pass")
     files.write("tests/restic_cli_pw_4_0_1.txt", "wrong")
     set t_store to AppRestic.store_open("tests/restic_unit_cli_a").store
@@ -13,26 +14,30 @@ test "CLI initializes backs up snapshots and lists"
     expect contains(t_help.output, "app-restic") to be yes
     expect AppRestic.run_command([]).ok to be no
     expect AppRestic.run_command(["backup", "x"]).ok to be no
-    set t_weak to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "2"])
+    set t_weak to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "2"])
     expect t_weak.ok to be no
     files.write("tests/restic_cli_master_4_0_0.txt", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n")
-    set t_init to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "100000", "--salt", "00112233445566778899aabbccddeeff", "--master-key-file", "tests/restic_cli_master_4_0_0.txt", "--created", "1000"])
+    // New creation must reject sub-600000 iterations before writing config.
+    set t_low_init to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "init", "--iterations", "100000", "--salt", "00112233445566778899aabbccddeeff", "--master-key-file", "tests/restic_cli_master_4_0_0.txt", "--created", "1000"])
+    expect t_low_init.ok to be no
+    expect contains(t_low_init.message, "creation range") to be yes
+    // Seed a legacy 100000-iteration fixture config that production open still accepts.
+    set t_init to AppResticTestFixture.init_repo(t_store, "cli-pass", {salt: "00112233445566778899aabbccddeeff", iterations: 100000, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
     expect t_init.ok to be yes
-    expect contains(t_init.output, "Created restic repository") to be yes
-    expect AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_1.txt", "stats"]).ok to be no
+    expect AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_1.txt", "stats"]).ok to be no
     files.write("tests/restic_unit_cli_a_a.txt", "cli alpha\n")
     files.write("tests/restic_unit_cli_a_b.txt", "cli beta\n")
-    set t_backup to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "backup", "--tag", "daily", "--host", "cli", "--time", "10000", "tests/restic_unit_cli_a_a.txt", "tests/restic_unit_cli_a_b.txt"])
+    set t_backup to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "backup", "--tag", "daily", "--host", "cli", "--time", "10000", "tests/restic_unit_cli_a_a.txt", "tests/restic_unit_cli_a_b.txt"])
     expect t_backup.ok to be yes
     expect contains(t_backup.output, "snapshot") to be yes
     expect contains(t_backup.output, "2 files") to be yes
-    set t_snapshots to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "snapshots"])
+    set t_snapshots to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "snapshots"])
     expect t_snapshots.ok to be yes
     expect contains(t_snapshots.output, "files: 2") to be yes
     set t_snapshot_list to json.parse(AppRestic.store_get(t_store, "snapshots").text)
     expect length(t_snapshot_list.ids) to be 1
     set t_id to t_snapshot_list.ids[0]
-    set t_ls to AppRestic.run_command(["--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "ls", t_id])
+    set t_ls to AppRestic.run_command(["--unsafe-unaudited-crypto", "--repo", "tests/restic_unit_cli_a", "--password-file", "tests/restic_cli_pw_4_0_0.txt", "ls", t_id])
     expect t_ls.ok to be yes
     expect contains(t_ls.output, "restic_unit_cli_a_a.txt") to be yes
     files.delete("tests/restic_unit_cli_a_a.txt")

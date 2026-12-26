@@ -52,7 +52,7 @@ test "round16 snapshot loader rejects parent-child path conflicts"
     set t_snap to {version: 1, id: "", parent: nothing, time: 160001, host: "r16", tags: [], paths: ["x", "x/y"], summary: {files: 2, bytes: t_file.size + t_file.size, chunks: t_chunk_count + t_chunk_count, new_chunks: 0, packs: 0}, files: [t_parent_file, t_child_file]}
     set t_snap_id to AppRestic.snapshot_digest(t_snap)
     set t_snap.id to t_snap_id
-    set t_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id))
+    set t_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_snap), AppRestic.snapshot_nonce(t_snap_id), "snapshot:" + t_snap_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_sealed).ok to be yes
     set t_loaded to AppRestic.load_snapshot(t_repo, t_snap_id)
     expect t_loaded.ok to be no
@@ -84,7 +84,7 @@ test "round16 snapshot loader handles lone-surrogate JSON and malformed text saf
     set t_i to 0
     for each t_doc_text in t_docs
         set t_doc_id to t_ids[t_i]
-        set t_sealed to AppRestic.seal_with_nonce(t_master, t_doc_text, AppRestic.snapshot_nonce(t_doc_id))
+        set t_sealed to AppRestic.seal_object_with_nonce(t_master, t_doc_text, AppRestic.snapshot_nonce(t_doc_id), "snapshot:" + t_doc_id)
         expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_doc_id), t_sealed).ok to be yes
         set t_loaded to AppRestic.load_snapshot(t_repo, t_doc_id)
         expect t_loaded.ok to be no

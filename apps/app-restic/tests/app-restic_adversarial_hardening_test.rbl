@@ -70,7 +70,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_backup to AppRestic.backup(t_repo, ["tests/restic_adv_snapshot_src.txt"], {time: 91000, host: "adv", metadata: {mode: "0644", owner: "unit", mtime: 1234}})
     expect t_backup.ok to be yes
     set t_orig_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_backup.snapshot.id)).text
-    set t_orig_text to AppRestic.open(t_master, t_orig_token).value
+    set t_orig_text to AppRestic.open_object(t_master, t_orig_token, "snapshot:" + t_backup.snapshot.id).value
 
     set t_dup_doc to json.parse(t_orig_text)
     set t_dup_file to t_dup_doc.files[0]
@@ -84,7 +84,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_dup_doc.id to ""
     set t_dup_id to AppRestic.snapshot_digest(t_dup_doc)
     set t_dup_doc.id to t_dup_id
-    set t_dup_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_dup_doc), AppRestic.snapshot_nonce(t_dup_id))
+    set t_dup_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_dup_doc), AppRestic.snapshot_nonce(t_dup_id), "snapshot:" + t_dup_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_dup_id), t_dup_sealed).ok to be yes
     set t_dup_loaded to AppRestic.load_snapshot(t_repo, t_dup_id)
     expect t_dup_loaded.ok to be no
@@ -97,7 +97,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_meta_doc.id to ""
     set t_meta_id to AppRestic.snapshot_digest(t_meta_doc)
     set t_meta_doc.id to t_meta_id
-    set t_meta_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_meta_doc), AppRestic.snapshot_nonce(t_meta_id))
+    set t_meta_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_meta_doc), AppRestic.snapshot_nonce(t_meta_id), "snapshot:" + t_meta_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_meta_id), t_meta_sealed).ok to be yes
     expect AppRestic.load_snapshot(t_repo, t_meta_id).ok to be no
 
@@ -108,7 +108,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_mode_doc.id to ""
     set t_mode_id to AppRestic.snapshot_digest(t_mode_doc)
     set t_mode_doc.id to t_mode_id
-    set t_mode_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_mode_doc), AppRestic.snapshot_nonce(t_mode_id))
+    set t_mode_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_mode_doc), AppRestic.snapshot_nonce(t_mode_id), "snapshot:" + t_mode_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_mode_id), t_mode_sealed).ok to be yes
     expect AppRestic.load_snapshot(t_repo, t_mode_id).ok to be no
 
@@ -119,7 +119,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_mtime_doc.id to ""
     set t_mtime_id to AppRestic.snapshot_digest(t_mtime_doc)
     set t_mtime_doc.id to t_mtime_id
-    set t_mtime_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_mtime_doc), AppRestic.snapshot_nonce(t_mtime_id))
+    set t_mtime_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_mtime_doc), AppRestic.snapshot_nonce(t_mtime_id), "snapshot:" + t_mtime_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_mtime_id), t_mtime_sealed).ok to be yes
     expect AppRestic.load_snapshot(t_repo, t_mtime_id).ok to be no
 
@@ -130,7 +130,7 @@ test "adversarial snapshot loader rejects duplicate restore paths and bad metada
     set t_owner_doc.id to ""
     set t_owner_id to AppRestic.snapshot_digest(t_owner_doc)
     set t_owner_doc.id to t_owner_id
-    set t_owner_sealed to AppRestic.seal_with_nonce(t_master, json.stringify(t_owner_doc), AppRestic.snapshot_nonce(t_owner_id))
+    set t_owner_sealed to AppRestic.seal_object_with_nonce(t_master, json.stringify(t_owner_doc), AppRestic.snapshot_nonce(t_owner_id), "snapshot:" + t_owner_id)
     expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_owner_id), t_owner_sealed).ok to be yes
     expect AppRestic.load_snapshot(t_repo, t_owner_id).ok to be no
 
@@ -197,16 +197,18 @@ test "adversarial Unicode controls and windows-forbidden path segments are rejec
     expect AppRestic.valid_snapshot_path_text("dir/normal_name.txt") to be yes
 end
 
-test "adversarial exclusion matching is anchored to path segments"
+test "adversarial exclusion matching uses documented true containment"
     import AppRestic
     import AppResticTestFixture
-    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be no
-    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["cret"]) to be no
-    expect AppRestic.path_excluded("notskip/keep.txt", "/tmp/notskip/keep.txt", ["skip"]) to be no
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["sec"]) to be yes
+    expect AppRestic.path_excluded("secret.txt", "/tmp/secret.txt", ["cret"]) to be yes
+    expect AppRestic.path_excluded("notskip/keep.txt", "/tmp/notskip/keep.txt", ["skip"]) to be yes
     expect AppRestic.path_excluded("restic_unit_skip.log", "/tmp/restic_unit_skip.log", ["skip"]) to be yes
     expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["dir/sub"]) to be yes
     expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["sub/file.txt"]) to be yes
-    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["ir/sub"]) to be no
+    expect AppRestic.path_excluded("dir/sub/file.txt", "/tmp/dir/sub/file.txt", ["ir/sub"]) to be yes
+    expect AppRestic.path_excluded("mytoken.txt", "/tmp/mytoken.txt", ["token"]) to be yes
+    expect AppRestic.path_excluded("mytoken.txt", "/tmp/mytoken.txt", ["missing"]) to be no
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", ["a.txt"]) to be yes
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", [""]) to be yes
     expect AppRestic.path_excluded("a.txt", "/tmp/a.txt", "bad") to be yes

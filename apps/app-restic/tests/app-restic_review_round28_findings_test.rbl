@@ -1,0 +1,41 @@
+// Review round 28 findings coverage: true substring exclude semantics,
+// fail-closed symlink/base lstat checks on unknown filesystem errors, and lock
+// cleanup on failed operations.
+
+test "round28 exclude containment matches non-boundary substrings during collection"
+    import AppRestic
+    files.write("tests/restic_r28_mytoken.txt", "round28 exclude payload\n")
+    expect AppRestic.path_excluded("mytoken.txt", "/tmp/mytoken.txt", ["token"]) to be yes
+    set t_collected to AppRestic.collect_source_files(["tests/restic_r28_mytoken.txt"], ["token"])
+    expect t_collected.ok to be yes
+    expect length(t_collected.entries) to be 0
+    set t_kept to AppRestic.collect_source_files(["tests/restic_r28_mytoken.txt"], ["not-present-token"])
+    expect t_kept.ok to be yes
+    expect length(t_kept.entries) to be 1
+    files.delete("tests/restic_r28_mytoken.txt")
+end
+
+test "round28 restore symlink validation fails closed on missing or unreadable base"
+    import AppRestic
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore", "safe.txt") to be no
+    expect AppRestic.restore_path_has_symlink("tests/fixtures/restore_r28_missing_base", "safe.txt") to be yes
+    expect AppRestic.restore_path_has_symlink("/root/restic_r28_denied_base", "safe.txt") to be yes
+    expect AppRestic.safe_lstat("tests/fixtures/restore_r28_missing_base") to be nothing
+end
+
+test "round28 advisory lock is released after failed backup"
+    import AppRestic
+    import AppResticTestFixture
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r28_lock").store
+    AppRestic.remove_repo(t_store)
+    // Lock cleanup is independent of the production creation KDF floor; use
+    // the isolated low-iteration fixture to keep this regression fast.
+    set t_init to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", created: 1000})
+    expect t_init.ok to be yes
+    set t_repo to t_init.repo
+    set t_failed to AppRestic.backup(t_repo, ["tests/fixtures/restic_r28_missing_source"], {time: 280000, host: "r28", part_size: 0})
+    expect t_failed.ok to be no
+    expect AppRestic.store_has(t_store, "lock") to be no
+    AppRestic.remove_repo(t_store)
+end

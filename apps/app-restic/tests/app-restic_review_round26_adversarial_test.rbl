@@ -1,0 +1,268 @@
+// Review round 26 adversarial regressions: canonical backslash/quote path
+// segment rejection, strict option-record validation with fail-closed
+// booleans, and removal of legacy unbound token fallbacks from public and
+// repository token-opening paths.
+
+test "round26 platform unsafe segment rejects backslash quote and windows reserved names"
+    import AppRestic
+    expect AppRestic.platform_unsafe_path_segment("normal.txt") to be no
+    expect AppRestic.platform_unsafe_path_segment("a\\b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a\"b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a:b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a<b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a>b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a|b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a?b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("a*b") to be yes
+    expect AppRestic.platform_unsafe_path_segment("name.") to be yes
+    expect AppRestic.platform_unsafe_path_segment("name ") to be yes
+    expect AppRestic.platform_unsafe_path_segment("name .txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment("CON") to be yes
+    expect AppRestic.platform_unsafe_path_segment("con.txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment("PRN") to be yes
+    expect AppRestic.platform_unsafe_path_segment("AUX.log") to be yes
+    expect AppRestic.platform_unsafe_path_segment("NUL") to be yes
+    expect AppRestic.platform_unsafe_path_segment("nul.tar.gz") to be yes
+    expect AppRestic.platform_unsafe_path_segment("COM1") to be yes
+    expect AppRestic.platform_unsafe_path_segment("com9.txt") to be yes
+    expect AppRestic.platform_unsafe_path_segment("LPT1") to be yes
+    expect AppRestic.platform_unsafe_path_segment("lpt9.log") to be yes
+    expect AppRestic.platform_unsafe_path_segment("CONIN$") to be yes
+    expect AppRestic.platform_unsafe_path_segment("conout$") to be yes
+    expect AppRestic.platform_unsafe_path_segment("") to be yes
+    expect AppRestic.platform_unsafe_path_segment(".") to be yes
+    expect AppRestic.platform_unsafe_path_segment("..") to be yes
+    expect AppRestic.platform_unsafe_path_segment(123) to be yes
+    expect AppRestic.platform_unsafe_path_segment(nothing) to be yes
+    expect AppRestic.valid_snapshot_path_text("dir\\evil.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/CON.txt") to be no
+    expect AppRestic.valid_snapshot_path_text("dir/normal_name.txt") to be yes
+end
+
+test "round26 malformed and unknown option records fail closed without writes"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store_path to "tests/restic_r26_options"
+    set t_store to AppRestic.store_open(t_store_path).store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r26_options_src.txt"
+    files.write(t_src, "round26 option validation payload\n")
+
+    expect AppRestic.option_get("not-a-record", "host", "default") to be nothing
+    expect AppRestic.option_get(123, "host", "default") to be nothing
+    expect AppRestic.option_get([], "host", "default") to be nothing
+    expect AppRestic.option_get({host: "h", typo: yes}, "host", "default") to be nothing
+    expect AppRestic.option_get({host: "h"}, "host", "default") to be "h"
+    expect AppRestic.option_get(nothing, "host", "default") to be "default"
+    expect AppRestic.option_record_validate("bad", ["host"], "test").ok to be no
+    expect AppRestic.option_record_validate({host: "h", typo: yes}, ["host"], "test").ok to be no
+    expect AppRestic.option_record_validate({host: "h"}, ["host"], "test").ok to be yes
+    expect AppRestic.option_record_validate(nothing, ["host"], "test").ok to be yes
+    expect AppRestic.option_bool("bad", "dry_run", no).ok to be no
+    expect AppRestic.option_bool({dry_run: yes, typo: yes}, "dry_run", no).ok to be no
+    expect AppRestic.option_bool({dry_run: "yes"}, "dry_run", no).ok to be no
+    set t_bool_ok to AppRestic.option_bool({dry_run: yes}, "dry_run", no)
+    expect t_bool_ok.ok to be yes
+    expect t_bool_ok.value to be yes
+
+    // Empty init/open stores prove validation rejects before any crypto work
+    // or repository object creation.
+    set t_init_store_path to "tests/restic_r26_options_init"
+    set t_init_store to AppRestic.store_open(t_init_store_path).store
+    AppRestic.remove_repo(t_init_store)
+    set t_bad_init to AppRestic.init_repo(t_init_store, "master", "not-a-record")
+    expect t_bad_init.ok to be no
+    expect t_bad_init.code to be "invalid_argument"
+    set t_unknown_init to AppRestic.init_repo(t_init_store, "master", {salt: t_salt, iterations: 600000, master_key: t_master, created: 1000, unsafe_unaudited_crypto: yes, typo: yes})
+    expect t_unknown_init.ok to be no
+    expect t_unknown_init.code to be "invalid_argument"
+    expect AppRestic.store_has(t_init_store, "config") to be no
+    set t_bad_open to AppRestic.open_repo_with_options(t_init_store, "master", {salt: t_salt})
+    expect t_bad_open.ok to be no
+    expect t_bad_open.code to be "invalid_argument"
+
+    expect AppRestic.lock_inspect(t_store, "bad").ok to be no
+    expect AppRestic.lock_inspect(t_store, "bad").code to be "invalid_argument"
+    expect AppRestic.lock_guard(t_store, {typo: yes}).ok to be no
+    expect AppRestic.lock_guard(t_store, {typo: yes}).code to be "invalid_argument"
+    expect AppRestic.lock_enter(t_store, "bad").ok to be no
+    expect AppRestic.lock_enter(t_store, "bad").code to be "invalid_argument"
+    set t_bad_lock to AppRestic.lock_acquire_with_token(t_store, {stale_seconds: 1, typo: yes}, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+    expect t_bad_lock.ok to be no
+    expect t_bad_lock.code to be "invalid_argument"
+    expect AppRestic.store_has(t_store, "lock") to be no
+
+    set t_bad_backup to AppRestic.backup(t_repo, [t_src], "bad")
+    expect t_bad_backup.ok to be no
+    expect t_bad_backup.code to be "invalid_argument"
+    set t_unknown_backup to AppRestic.backup(t_repo, [t_src], {dryrun: yes})
+    expect t_unknown_backup.ok to be no
+    expect t_unknown_backup.code to be "invalid_argument"
+    set t_bad_backup_impl to AppRestic.backup_impl(t_repo, [t_src], {typo: yes})
+    expect t_bad_backup_impl.ok to be no
+    expect t_bad_backup_impl.code to be "invalid_argument"
+    set t_bad_write_pack to AppRestic.write_pack(t_store, t_master, [], "bad")
+    expect t_bad_write_pack.ok to be no
+    expect t_bad_write_pack.code to be "invalid_argument"
+    set t_bad_write_pack_opt to AppRestic.write_pack(t_store, t_master, [], {part_size: 0, typo: yes})
+    expect t_bad_write_pack_opt.ok to be no
+    expect t_bad_write_pack_opt.code to be "invalid_argument"
+    set t_writer to AppRestic.pack_writer_new(t_store, t_master, 4096)
+    set t_bad_pw_add to AppRestic.pack_writer_add(t_writer, {id: "bad", size: 0, data: []}, "bad")
+    expect t_bad_pw_add.ok to be no
+    expect t_bad_pw_add.code to be "invalid_argument"
+    set t_bad_pw_add_opt to AppRestic.pack_writer_add(t_writer, {id: "bad", size: 0, data: []}, {part_size: 0, typo: yes})
+    expect t_bad_pw_add_opt.ok to be no
+    expect t_bad_pw_add_opt.code to be "invalid_argument"
+    set t_bad_pw_finish to AppRestic.pack_writer_finish(t_writer, {part_size: 0, typo: yes})
+    expect t_bad_pw_finish.ok to be no
+    expect t_bad_pw_finish.code to be "invalid_argument"
+
+    set t_restore_target to "tests/fixtures/restore"
+    set t_bad_restore to AppRestic.restore_snapshot(t_repo, "missing", t_restore_target, "bad")
+    expect t_bad_restore.ok to be no
+    expect contains(join(t_bad_restore.errors, " "), "must be a record") to be yes
+    set t_unknown_restore to AppRestic.restore_snapshot(t_repo, "missing", t_restore_target, {typo: yes})
+    expect t_unknown_restore.ok to be no
+    expect contains(join(t_unknown_restore.errors, " "), "unknown or unsupported option") to be yes
+
+    set t_bad_prune to AppRestic.prune_impl(t_repo, "bad")
+    expect t_bad_prune.ok to be no
+    expect t_bad_prune.code to be "invalid_argument"
+    set t_unknown_prune to AppRestic.prune_repo_with(t_repo, {typo: yes})
+    expect t_unknown_prune.ok to be no
+    expect t_unknown_prune.code to be "invalid_argument"
+    set t_bad_forget to AppRestic.forget_impl(t_repo, "missing", "bad")
+    expect t_bad_forget.ok to be no
+    expect t_bad_forget.code to be "invalid_argument"
+    set t_unknown_forget to AppRestic.forget_snapshot(t_repo, "missing", {typo: yes})
+    expect t_unknown_forget.ok to be no
+    expect t_unknown_forget.code to be "invalid_argument"
+
+    expect AppRestic.store_has(t_store, "lock") to be no
+    expect length(AppRestic.load_snapshots(t_repo).snapshots.ids) to be 0
+    expect length(AppRestic.load_index(t_repo).index.chunks) to be 0
+
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+    AppRestic.remove_repo(t_init_store)
+end
+
+test "round26 malformed dry_run fails closed before lock snapshot or index writes"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r26_dry_run").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r26_dry_run_src.txt"
+    files.write(t_src, "round26 dry run payload\n")
+
+    set t_dry_string to AppRestic.backup(t_repo, [t_src], {dry_run: "yes", time: 50000, host: "r26", part_size: 0})
+    expect t_dry_string.ok to be no
+    expect t_dry_string.code to be "invalid_argument"
+    set t_dry_number to AppRestic.backup(t_repo, [t_src], {dry_run: 1, time: 50001, host: "r26", part_size: 0})
+    expect t_dry_number.ok to be no
+    expect t_dry_number.code to be "invalid_argument"
+    set t_dry_impl to AppRestic.backup_impl(t_repo, [t_src], {dry_run: "yes", time: 50002, host: "r26", part_size: 0})
+    expect t_dry_impl.ok to be no
+    expect t_dry_impl.code to be "invalid_argument"
+
+    expect AppRestic.store_has(t_store, "lock") to be no
+    expect length(AppRestic.load_snapshots(t_repo).snapshots.ids) to be 0
+    expect length(AppRestic.load_index(t_repo).index.chunks) to be 0
+
+    set t_dry_ok to AppRestic.backup(t_repo, [t_src], {dry_run: yes, time: 50003, host: "r26", part_size: 0})
+    expect t_dry_ok.ok to be yes
+    expect t_dry_ok.summary.files to be 1
+    expect AppRestic.store_has(t_store, "lock") to be no
+    expect length(AppRestic.load_snapshots(t_repo).snapshots.ids) to be 0
+    expect length(AppRestic.load_index(t_repo).index.chunks) to be 0
+
+    set t_live to AppRestic.backup(t_repo, [t_src], {time: 50004, host: "r26", part_size: 0})
+    expect t_live.ok to be yes
+    expect length(t_live.snapshot.id) to be 64
+    expect AppRestic.store_has(t_store, "lock") to be no
+    expect length(AppRestic.load_snapshots(t_repo).snapshots.ids) to be 1
+    expect length(AppRestic.load_index(t_repo).index.chunks) to be 1
+
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end
+
+test "round26 legacy unbound tokens are rejected by open and repository paths"
+    import AppRestic
+    import AppResticTestFixture
+    set t_master to "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_nonce to "00112233445566778899aabbccddeeff"
+    set t_store to AppRestic.store_open("tests/restic_r26_legacy").store
+    AppRestic.remove_repo(t_store)
+    set t_repo to AppResticTestFixture.init_repo(t_store, "master", {salt: t_salt, iterations: 2, allow_weak_kdf: yes, master_key: t_master, created: 1000}).repo
+    set t_src to "tests/restic_r26_legacy_src.txt"
+    set t_src_text to "round26 legacy chunk payload\n"
+    files.write(t_src, t_src_text)
+    set t_backup to AppRestic.backup(t_repo, [t_src], {time: 51000, host: "r26", part_size: 0})
+    expect t_backup.ok to be yes
+    set t_snap_id to t_backup.snapshot.id
+    set t_chunk_id to t_backup.snapshot.files[0].chunks[0].id
+    set t_bytes to bytes.from_text(t_src_text)
+
+    // Public seal/open round-trip remains supported with object-bound tokens.
+    set t_bound_public to AppRestic.seal(t_master, "round26 bound public")
+    set t_bound_opened to AppRestic.open(t_master, t_bound_public)
+    expect t_bound_opened.ok to be yes
+    expect t_bound_opened.value to be "round26 bound public"
+    // Public open no longer accepts a legacy unbound token.
+    set t_unbound_public to AppRestic.seal_with_nonce(t_master, "round26 unbound public", t_nonce)
+    set t_unbound_opened to AppRestic.open(t_master, t_unbound_public)
+    expect t_unbound_opened.ok to be no
+    expect t_unbound_opened.value to be nothing
+
+    // Replace an indexed chunk with an otherwise valid unbound legacy token.
+    set t_orig_chunk_token to AppRestic.store_get(t_store, AppRestic.chunk_key(t_chunk_id)).text
+    set t_unbound_chunk to AppRestic.seal_bytes_with_nonce(t_master, t_bytes, AppRestic.chunk_nonce(t_chunk_id))
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_unbound_chunk).ok to be yes
+    expect AppRestic.chunk_object_valid(t_store, t_master, {id: t_chunk_id, size: length(t_bytes)}) to be no
+    expect AppRestic.cat_chunk(t_repo, t_chunk_id).ok to be no
+    set t_check to AppRestic.check_repo(t_repo)
+    expect t_check.ok to be no
+    expect t_check.auth_failures >= 1 to be yes
+    expect contains(join(t_check.errors, " "), "Cannot decrypt chunk") to be yes
+    set t_restore_dest to "tests/fixtures/restore/restic_r26_legacy_src.txt"
+    if files.exists(t_restore_dest) then
+        files.delete(t_restore_dest)
+    end
+    set t_restore to AppRestic.restore_snapshot(t_repo, t_snap_id, "tests/fixtures/restore", {flat: yes})
+    expect t_restore.ok to be no
+    expect contains(join(t_restore.errors, " "), "Cannot decrypt chunk") to be yes
+    expect files.exists(t_restore_dest) to be no
+
+    // Pack verification also rejects unbound entries instead of downgrading.
+    set t_crafted_pack to AppRestic.build_pack(t_master, [{id: t_chunk_id, size: length(t_bytes), data: [], sealed: t_unbound_chunk}])
+    expect AppRestic.store_put(t_store, t_crafted_pack.key, t_crafted_pack.text).ok to be yes
+    set t_pack_check to AppRestic.verify_pack(t_repo, {id: t_crafted_pack.id, key: t_crafted_pack.key, chunks: t_crafted_pack.ids})
+    expect t_pack_check.ok to be no
+    expect t_pack_check.code to be "tampered_pack"
+    expect contains(join(t_pack_check.errors, " "), "Key mismatch or tampering") to be yes
+    expect AppRestic.store_put(t_store, AppRestic.chunk_key(t_chunk_id), t_orig_chunk_token).ok to be yes
+
+    // Repository snapshots also require their identity-bound snapshot token;
+    // a legacy unbound/public-identity token is not accepted as a downgrade.
+    set t_orig_snap_token to AppRestic.store_get(t_store, AppRestic.snapshot_key(t_snap_id)).text
+    set t_doc_text to AppRestic.open_object(t_master, t_orig_snap_token, "snapshot:" + t_snap_id).value
+    set t_unbound_snap to AppRestic.seal_with_nonce(t_master, t_doc_text, AppRestic.snapshot_nonce(t_snap_id))
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_unbound_snap).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_snap_id).ok to be no
+    expect AppRestic.cat_snapshot(t_repo, t_snap_id).ok to be no
+    set t_public_snap to AppRestic.seal(t_master, t_doc_text)
+    expect AppRestic.store_put(t_store, AppRestic.snapshot_key(t_snap_id), t_public_snap).ok to be yes
+    expect AppRestic.load_snapshot(t_repo, t_snap_id).ok to be no
+
+    files.delete(t_src)
+    AppRestic.remove_repo(t_store)
+end
