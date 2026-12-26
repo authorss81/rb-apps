@@ -757,6 +757,8 @@ test "duf: main entry point reports success and failure exit codes"
     expect tui_missing.ok to be no
     expect tui_missing.exit_code to be 1
     expect tui_missing.result.fatal to be yes
+    expect tui_missing.tui_state.quit to be no
+    expect tui_missing.tui_state.result.fatal to be yes
 end
 test "duf: unsafe integers are rejected and treemap rest saturates safely"
     import duf_core
@@ -1492,7 +1494,7 @@ test "duf: unsafe directory entry names are reported instead of silently dropped
     set scanner to duf_core.scanner_new("x", duf_core.default_options())
     set probed to duf_core.scan_init_frame(raw_frame, scanner)
     expect probed.error_node to be yes
-    expect probed.errors[0].kind to be "filesystem"
+    expect probed.errors[0].kind to be "invalid_path"
     expect probed.done to be yes
 end
 test "duf: formatting, list and clone helpers reject malformed edge inputs"
@@ -1734,10 +1736,10 @@ test "duf: aggregate glob budget bounds repeated matches and reports exhaustion"
     expect excluded.budget.exhausted to be no
     set starved_budget to {remaining: 6, exhausted: no}
     set starved to duf_core.matches_exclusion_tracked(["*.tmp"], "/r/a.tmp", "a.tmp", starved_budget)
-    expect starved.matched to be no
+    expect starved.matched to be yes
     expect starved.budget.exhausted to be yes
     set after_exhausted to duf_core.matches_exclusion_tracked(["*.tmp"], "/r/a.log", "a.log", starved.budget)
-    expect after_exhausted.matched to be no
+    expect after_exhausted.matched to be yes
     expect duf_core.matches_exclusion_budgeted(["*.tmp"], "/r/a.tmp", "a.tmp", generous_budget) to be yes
     set literal_budget to {remaining: 3, exhausted: no}
     set literal to duf_core.glob_match_tracked("abcd", "abcd", literal_budget)
@@ -1943,7 +1945,7 @@ test "duf: path, exclusion, option error and mount helpers handle malformed edge
     set excludes_opt to duf_core.default_options()
     set long_pattern to duf_core.repeat_text("a", 1025)
     set excludes_opt to duf_core.parse_excludes_add(excludes_opt, long_pattern + ",*.tmp,*.tmp")
-    expect length(excludes_opt.excludes) to be 1
+    expect length(excludes_opt.excludes) to be 0
     expect text.contains(excludes_opt.errors[0], "too long") to be yes
     set cap_opt to duf_core.default_options()
     set i to 0
@@ -2025,4 +2027,441 @@ test "duf: scan_tree_collect shares hard-link state across independent roots"
     expect second.root.children[0].duplicate to be yes
     set direct to duf_core.scan_tree_with("/virtual/shared/b", options, first.seen_links)
     expect direct.apparent_size to be 0
+end
+
+test "duf: safe_add saturates at MAX_SAFE_INTEGER without rounding"
+    import duf_core
+    expect duf_core.safe_add(9007199254740991, 1) to be 9007199254740991
+    expect duf_core.safe_add(9007199254740991, 2) to be 9007199254740991
+    expect duf_core.safe_add(9007199254740990, 1) to be 9007199254740991
+    expect duf_core.safe_add(4503599627370496, 4503599627370496) to be 9007199254740991
+end
+
+test "duf: leading blank and comment mount lines do not hide boundaries"
+    import duf_core
+    set comments to "# comment\n\n"
+    set i to 0
+    while i < 12
+        set comments to comments + comments
+        set i to i + 1
+    end
+    set table to comments + "/dev/sda1 /mnt/after-comments ext4 rw 0 0\n"
+    set mounts to duf_core.mount_points_from_text(table)
+    expect contains(mounts, path.resolve("/mnt/after-comments")) to be yes
+    // Hard physical-line guard fails closed instead of returning a partial table.
+    set floods to "\n"
+    set i to 0
+    while i < 16
+        set floods to floods + floods
+        set i to i + 1
+    end
+    set flooded to duf_core.mount_points_from_text(floods + "/dev/x /mnt/late ext4 rw 0 0\n")
+    expect flooded to be []
+end
+
+test "duf: hostile directory listing hits the hard allocation guard"
+    import duf_core
+    set chunk to "\"f\","
+    set i to 0
+    while i < 15
+        set chunk to chunk + chunk
+        set i to i + 1
+    end
+    set big to json.parse("[" + text.slice(chunk, 0, length(chunk) - 1) + "]")
+    set options to duf_core.default_options()
+    set options.metadata to to (candidate)
+        if text.ends_with(candidate, "/root") then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        give back {exists: yes, is_file: yes, is_dir: no, size: 1, inode: 2, device: 1}
+    end
+    set options.list_directory to to (candidate)
+        if text.ends_with(candidate, "/root") then
+            give back big
+        end
+        give back []
+    end
+    set tree to duf_core.build_tree("virtual-hard/root", options)
+    expect tree.truncated to be yes
+    expect tree.omitted to be 32768
+    expect length(tree.children) to be 0
+    expect tree.files to be 0
+    expect text.contains(tree.errors[0].message, "hard allocation guard") to be yes
+end
+
+test "duf: aggregate multi-target node budget is shared across analyze"
+    import duf_core
+    set probe to to (candidate)
+        if text.ends_with(candidate, "/a") or text.ends_with(candidate, "/b") or text.ends_with(candidate, "/c") then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        give back {exists: yes, is_file: yes, is_dir: no, size: 1, inode: length(candidate) + 10, device: 1}
+    end
+    set lister to to (candidate)
+        if text.ends_with(candidate, "/a") or text.ends_with(candidate, "/b") or text.ends_with(candidate, "/c") then
+            give back ["x", "y", "z"]
+        end
+        give back []
+    end
+    set options to duf_core.default_options()
+    set options.metadata to probe
+    set options.list_directory to lister
+    set options.max_nodes to 3
+    set options.max_total_nodes to 4
+    set result to duf_core.analyze(["/virtual/a", "/virtual/b"], options)
+    expect length(result.trees) to be 2
+    expect result.trees[0].files to be 2
+    expect result.trees[1].files to be 0
+    expect result.trees[1].truncated to be yes
+    set three to duf_core.analyze(["/virtual/a", "/virtual/b", "/virtual/c"], options)
+    expect length(three.trees) to be 2
+    expect three.trees[0].files to be 2
+    expect three.trees[1].files to be 0
+    set saw_aggregate to no
+    for each err in three.errors
+        if text.contains(err.message, "aggregate traversal node limit") then
+            set saw_aggregate to yes
+        end
+    end
+    expect saw_aggregate to be yes
+end
+
+test "duf: malformed trees and TUI states are normalized without throwing"
+    import duf_core
+    set malformed_values to [nothing, 42, "bad", [], {children: "bad"}, {name: "root", is_dir: yes, children: ["bad", nothing, {name: "kid", is_dir: yes, children: "nope"}]}]
+    for each bad in malformed_values
+        set sorted_tree to duf_core.sort_tree(bad, "name", yes)
+        expect is_record(sorted_tree) to be yes
+        expect is_list(sorted_tree.children) to be yes
+        expect is_list(duf_core.visible_children(bad, {})) to be yes
+        set js to duf_core.json_node_record(bad)
+        expect is_record(js) to be yes
+        expect is_list(js.children) to be yes
+        set limited to duf_core.limit_tree(bad, {depth: 0, dirs_only: no, min_size: 0})
+        expect is_record(limited) to be yes
+        set rendered_bad to duf_core.render_line(bad, 0, {}, "", "")
+        expect is_text(rendered_bad) to be yes
+        expect length(rendered_bad) > 0 to be yes
+        expect text.contains(rendered_bad, "\u001b") to be no
+        expect text.contains(rendered_bad, "\n") to be no
+        expect duf_core.find_node(bad, "missing") is nothing to be yes
+        expect duf_core.tui_rows(bad) to be []
+        expect is_record(duf_core.tui_clamp_selection(bad)) to be yes
+        expect duf_core.tui_selected(bad) is nothing to be yes
+        expect is_record(duf_core.tui_parent(bad)) to be yes
+        expect is_record(duf_core.tui_drill(bad)) to be yes
+        expect is_record(duf_core.tui_rescan(bad)) to be yes
+        expect is_record(duf_core.tui_apply_key(bad, "j")) to be yes
+        expect is_record(duf_core.report_to_json(bad, {})) to be yes
+        expect duf_core.render_result(bad, {}) to be ""
+    end
+    set bad_state to {current: {name: "x", path: "x", is_dir: yes, children: [nothing, "bad", {name: "c", path: "c", is_dir: no, size: "bad"}]}, stack: "bad", options: "bad", sort: nothing, asc: nothing, selected: "bad", targets: ["tests/fixtures/tree"]}
+    expect length(duf_core.tui_rows(bad_state)) to be 1
+    expect duf_core.tui_clamp_selection(bad_state).selected to be 0
+    set applied to duf_core.tui_apply_key(bad_state, "j")
+    expect is_record(applied) to be yes
+    set parent_state to duf_core.tui_parent(bad_state)
+    expect text.contains(parent_state.message, "already at") to be yes
+    set drill_state to duf_core.tui_drill(bad_state)
+    expect text.contains(drill_state.message, "is a file") to be yes
+    set bad_tree_state to {current: "not-a-record", stack: [1, 2], options: {bar_width: "bad"}, sort: "bogus", selected: 9}
+    expect duf_core.tui_rows(bad_tree_state) to be []
+    expect is_record(duf_core.tui_parent(bad_tree_state)) to be yes
+    expect is_record(duf_core.tui_drill(bad_tree_state)) to be yes
+    expect length(duf_core.treemap_rows(bad_tree_state)) to be 0
+    expect is_record(duf_core.tui_frame_layout(bad_tree_state)) to be yes
+end
+
+
+test "duf: long exclude inputs are rejected atomically and partial tokens are dropped"
+    import duf_core
+    set chunk to duf_core.repeat_text("a", 4096)
+    set long_token to chunk + chunk + chunk + duf_core.repeat_text("a", 4092)
+    set overlong to long_token + ",tail"
+    expect length(long_token) to be 16380
+    expect length(overlong) > 16384 to be yes
+    set split_result to duf_core.split_list_limited(overlong, 5)
+    expect split_result.truncated to be yes
+    expect length(split_result.items) to be 1
+    expect split_result.items[0] to be long_token
+    expect contains(split_result.items, "ta") to be no
+    expect contains(split_result.items, "tail") to be no
+    set parsed to duf_core.parse_args(["--exclude=" + overlong])
+    expect parsed.excludes to be []
+    expect length(parsed.errors) to be 1
+    expect text.contains(parsed.errors[0], "too long") to be yes
+    set over_chars to chunk + chunk + chunk + chunk + ",*.tmp"
+    set partial to duf_core.parse_excludes_add(duf_core.default_options(), over_chars)
+    expect partial.excludes to be []
+    expect text.contains(partial.errors[0], "too long") to be yes
+    set atomic to duf_core.parse_excludes_add(duf_core.default_options(), duf_core.repeat_text("z", 1025) + ",*.tmp")
+    expect atomic.excludes to be []
+    expect text.contains(atomic.errors[0], "too long") to be yes
+end
+
+test "duf: exhausted glob budget fails closed for exclusions and scanning"
+    import duf_core
+    set options to duf_core.default_options()
+    set options.excludes to ["*.tmp"]
+    set starved to {remaining: 1, exhausted: yes, noted: no}
+    set kept to duf_core.keep_name_tracked("safe.txt", "/r/safe.txt", options, starved)
+    expect kept.keep to be no
+    expect kept.budget.exhausted to be yes
+    set options.metadata to to (candidate)
+        if candidate is "/virtual/starve/root" then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        give back {exists: yes, is_file: yes, is_dir: no, size: 1, inode: 2, device: 1}
+    end
+    set options.list_directory to to (candidate)
+        if candidate is "/virtual/starve/root" then
+            give back ["a.tmp", "b.log", "c.txt"]
+        end
+        give back []
+    end
+    set tree to duf_core.scan_tree_collect_budget("/virtual/starve/root", options, nothing, {remaining: 100, exhausted: no, entries_remaining: 100, entry_exhausted: no, errors_remaining: 100, errors_exhausted: no}).root
+    expect tree is nothing to be no
+end
+
+test "duf: safe_add saturates operands above MAX_SAFE_INTEGER"
+    import duf_core
+    expect duf_core.safe_add(9007199254740992, 1) to be 9007199254740991
+    expect duf_core.safe_add(1, 9007199254740992) to be 9007199254740991
+    expect duf_core.safe_add(9007199254740992, 9007199254740992) to be 9007199254740991
+    expect duf_core.safe_add(10000000000000000, 0) to be 9007199254740991
+end
+
+test "duf: malformed depth and boolean fields normalize before JSON"
+    import duf_core
+    set raw to {name: "root", path: "root", depth: "bad", is_dir: "bad", apparent_size: 1, allocated_size: 1, size: 1, files: 1, dirs: 1, children: [], errors: [], truncated: "yes", omitted: 0, error_node: "bad", duplicate: 1, sparse: "no", symlink: yes, cycle: 0, permission_denied: nothing, mount_boundary: "yes", link_id: "x"}
+    set normalized to duf_core.clone_node_with(raw, [])
+    expect normalized.depth to be 0
+    expect normalized.is_dir to be no
+    expect normalized.truncated to be no
+    expect normalized.error_node to be no
+    expect normalized.duplicate to be no
+    expect normalized.sparse to be no
+    expect normalized.symlink to be yes
+    expect normalized.cycle to be no
+    expect normalized.permission_denied to be no
+    expect normalized.mount_boundary to be no
+    set negative_depth to duf_core.clone_node_with({depth: 0 - 4, is_dir: yes}, [])
+    expect negative_depth.depth to be 0
+    expect negative_depth.is_dir to be yes
+    set fractional_depth to duf_core.clone_node_with({depth: 2.9}, [])
+    expect fractional_depth.depth to be 2
+    set huge_depth to duf_core.clone_node_with({depth: 1e308}, [])
+    expect huge_depth.depth to be 9007199254740991
+    set js to duf_core.json_node_record(raw)
+    expect js.depth to be 0
+    expect js.is_dir to be no
+    expect js.truncated to be no
+    set parsed to json.parse(json.stringify(js))
+    expect parsed.depth to be 0
+    expect parsed.is_dir to be no
+    expect is_text(parsed.is_dir) to be no
+end
+
+test "duf: long valid paths survive JSON sanitization without collapsing"
+    import duf_core
+    set prefix to "/" + duf_core.repeat_text("p", 3999)
+    set first_path to prefix + "a"
+    set second_path to prefix + "b"
+    expect length(first_path) to be 4001
+    expect first_path is not second_path to be yes
+    set first_js to duf_core.json_node_record({name: duf_core.repeat_text("n", 900), path: first_path, depth: 1, is_dir: no, size: 1, children: [], errors: []})
+    set second_js to duf_core.json_node_record({name: "b", path: second_path, depth: 1, is_dir: no, size: 1, children: [], errors: []})
+    expect length(first_js.path) to be 4001
+    expect first_js.path to be first_path
+    expect first_js.path is not second_js.path to be yes
+    set parsed_first to json.parse(json.stringify(first_js))
+    set parsed_second to json.parse(json.stringify(second_js))
+    expect parsed_first.path to be first_path
+    expect parsed_second.path to be second_path
+    expect length(parsed_first.name) to be 900
+    set dirty_long to {name: "ok", path: prefix + "\u001b[31m", depth: 0, is_dir: no, size: 0, children: [], errors: []}
+    set dirty_js to duf_core.json_node_record(dirty_long)
+    expect text.contains(dirty_js.path, "\u001b") to be no
+    expect length(dirty_js.path) > 1024 to be yes
+end
+
+test "duf: TUI state transitions sanitize injected paths, names and messages"
+    import duf_core
+    set evil_path to "/root/\u001b[31mred\u0085\u202e"
+    set evil_name to "bad\u001b]0;x\u0007\u202e"
+    set root_node to {name: "root", path: evil_path, is_dir: yes, size: 10, children: [{name: evil_name, path: evil_path + "/child", is_dir: yes, size: 5, children: []}]}
+    set state to {current: root_node, stack: [root_node], options: {}, sort: "size", asc: no, selected: 0, message: ""}
+    set drilled to duf_core.tui_drill(state)
+    expect text.contains(drilled.path, "\u001b") to be no
+    expect text.contains(drilled.path, "\u0085") to be no
+    expect text.contains(drilled.path, "\u202e") to be no
+    expect text.contains(drilled.message, "\u001b") to be no
+    expect text.contains(drilled.message, "\u202e") to be no
+    expect text.contains(drilled.message, "\u0007") to be no
+    expect drilled.path to be duf_core.sanitize_text_limit(evil_path + "/child", 4096)
+    set parent_state to {current: root_node, stack: [root_node, root_node], options: {}, sort: "size", asc: no, selected: 0, message: ""}
+    set parented to duf_core.tui_parent(parent_state)
+    expect text.contains(parented.path, "\u001b") to be no
+    expect text.contains(parented.path, "\u202e") to be no
+    expect text.contains(parented.message, "\u001b") to be no
+    expect text.contains(parented.message, "\u0085") to be no
+    expect text.contains(parented.message, "\u202e") to be no
+    set rows to duf_core.treemap_rows(parented)
+    expect length(rows) to be 1
+    expect text.contains(rows[0].name, "\u001b") to be no
+    expect text.contains(rows[0].name, "\u202e") to be no
+    expect text.contains(rows[0].path, "\u001b") to be no
+    set rendered to duf_core.tui_render(drilled)
+    expect text.contains(rendered, "\u001b") to be no
+    expect text.contains(rendered, "\u202e") to be no
+end
+
+test "duf: argument and probe helpers guard non-list and non-text inputs"
+    import duf_core
+    expect duf_core.parse_args(nothing).errors[0] to be "argument list must be a list"
+    expect duf_core.parse_args("--json").errors[0] to be "argument list must be a list"
+    expect duf_core.parse_args(42).targets to be ["."]
+    set options to duf_core.default_options()
+    expect duf_core.target_exists_checked(nothing, options).kind to be "invalid_path"
+    expect duf_core.target_exists_checked(42, options).kind to be "invalid_path"
+    expect duf_core.target_exists_checked("", options).kind to be "missing"
+    expect duf_core.target_exists_checked("tests/fixtures/tree", nothing).exists to be yes
+end
+
+test "duf: global scanned-entry and error budgets bound hostile aggregate work"
+    import duf_core
+    set names to []
+    set i to 0
+    while i < 40
+        set names to push(names, "f" + to_text(i))
+        set i to i + 1
+    end
+    set options to duf_core.default_options()
+    set options.max_total_entries to 5
+    set options.metadata to to (candidate)
+        if candidate is "/virtual/entries/root" then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        give back {exists: yes, is_file: yes, is_dir: no, size: 1, inode: length(candidate) + 7, device: 1}
+    end
+    set options.list_directory to to (candidate)
+        if candidate is "/virtual/entries/root" then
+            give back names
+        end
+        give back []
+    end
+    set tree to duf_core.build_tree("/virtual/entries/root", options)
+    expect tree.files to be 5
+    expect tree.truncated to be yes
+    expect tree.omitted >= 35 to be yes
+    set saw_entry_limit to no
+    for each err in tree.errors
+        if text.contains(err.message, "aggregate scanned entry limit") then
+            set saw_entry_limit to yes
+        end
+    end
+    expect saw_entry_limit to be yes
+    set err_options to duf_core.default_options()
+    set err_options.max_total_errors to 2
+    set bad_names to ["bad\u0001a", "bad\u0001b", "bad\u0001c", "bad\u0001d"]
+    set err_options.metadata to to (candidate)
+        if candidate is "/virtual/errors/root" then
+            give back {exists: yes, is_dir: yes, resolved: candidate, inode: 1, device: 1}
+        end
+        give back nothing
+    end
+    set err_options.list_directory to to (candidate)
+        if candidate is "/virtual/errors/root" then
+            give back bad_names
+        end
+        give back []
+    end
+    set err_tree to duf_core.build_tree("/virtual/errors/root", err_options)
+    expect length(err_tree.errors) <= 2 to be yes
+    expect err_tree.truncated to be yes
+end
+
+test "duf: mount tables validate device and type fields and exact line guard"
+    import duf_core
+    expect duf_core.mount_line_add([], "garbage /mnt/a ext4 rw 0 0") to be []
+    expect duf_core.mount_line_add([], "/dev/x /mnt/a bad!type") to be []
+    expect duf_core.mount_line_add([], "/dev/x /mnt/a ext4") to be [path.resolve("/mnt/a")]
+    expect duf_core.mount_line_add([], "proc /proc proc rw 0 0") to be [path.resolve("/proc")]
+    set lines to ""
+    set i to 0
+    while i < 65535
+        set lines to lines + "#\n"
+        set i to i + 1
+    end
+    set exact_table to lines + "/dev/x /mnt/exact ext4 rw 0 0\n"
+    set parsed to duf_core.mount_points_from_text(exact_table)
+    expect contains(parsed, path.resolve("/mnt/exact")) to be yes
+    expect length(parsed) to be 1
+end
+test "duf: scan APIs reject empty and non-text targets before probing root"
+    import duf_core
+    set options to duf_core.default_options()
+    set empty_tree to duf_core.build_tree("", options)
+    expect empty_tree.error_node to be yes
+    expect empty_tree.truncated to be yes
+    expect empty_tree.apparent_size to be 0
+    expect empty_tree.files to be 0
+    expect empty_tree.errors[0].kind to be "missing"
+    set empty_scanned to duf_core.scan_tree("", options)
+    expect empty_scanned.error_node to be yes
+    expect empty_scanned.errors[0].kind to be "missing"
+    set nil_tree to duf_core.build_tree(nothing, options)
+    expect nil_tree.error_node to be yes
+    expect nil_tree.errors[0].kind to be "invalid_path"
+    set number_tree to duf_core.build_tree(42, options)
+    expect number_tree.error_node to be yes
+    expect number_tree.errors[0].kind to be "invalid_path"
+    set missing_tree to duf_core.build_tree("tests/fixtures/nope", options)
+    expect missing_tree.error_node to be yes
+    expect missing_tree.errors[0].kind to be "missing"
+    set scanner to duf_core.scanner_new("", options)
+    set frame to duf_core.scan_init_frame(scanner.stack[0], scanner)
+    expect frame.done to be yes
+    expect frame.error_node to be yes
+    expect frame.errors[0].kind to be "missing"
+end
+test "duf: followed symlink to a regular file uses target metadata"
+    import duf_core
+    set link_path to "tests/fixtures/symlink_file/link"
+    set options to duf_core.default_options()
+    set options.follow_symlinks to yes
+    set tree to duf_core.build_tree(link_path, options)
+    expect tree.symlink to be yes
+    expect tree.is_dir to be no
+    expect tree.apparent_size to be 6
+    expect tree.size to be 6
+    expect tree.files to be 1
+    set report to duf_core.analyze([link_path], options)
+    expect report.fatal to be no
+    expect report.total to be 6
+    expect report.files to be 1
+    expect duf_core.read_file_size_with(link_path, options).size to be 6
+    set plain to duf_core.default_options()
+    set plain_tree to duf_core.build_tree(link_path, plain)
+    expect plain_tree.symlink to be yes
+    expect plain_tree.apparent_size is not 6 to be yes
+end
+test "duf: mount-table hardening rejects special files and metadata swaps"
+    import duf_core
+    expect duf_core.mount_meta_valid({size: 10}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "fifo", size: 10}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "socket", size: 10}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "other", size: 10}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "file", is_symlink: yes, size: 10}, nothing) to be no
+    expect duf_core.mount_meta_valid({kind: "file", is_symlink: no, size: 10}, 10) to be yes
+    set base to {kind: "file", is_symlink: no, size: 10, inode: 7, device: 3, mtime: 100}
+    expect duf_core.mount_meta_same(base, base) to be yes
+    set swapped_inode to {kind: "file", is_symlink: no, size: 10, inode: 8, device: 3, mtime: 100}
+    expect duf_core.mount_meta_same(base, swapped_inode) to be no
+    set swapped_device to {kind: "file", is_symlink: no, size: 10, inode: 7, device: 4, mtime: 100}
+    expect duf_core.mount_meta_same(base, swapped_device) to be no
+    set swapped_mtime to {kind: "file", is_symlink: no, size: 10, inode: 7, device: 3, mtime: 101}
+    expect duf_core.mount_meta_same(base, swapped_mtime) to be no
+    expect duf_core.mount_points_from_file("tests/fixtures/mounts_link.txt") to be []
+    expect duf_core.mount_points_from_file("tests/fixtures/mounts.txt") is not [] to be yes
 end

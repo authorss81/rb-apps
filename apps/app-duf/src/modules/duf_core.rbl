@@ -35,6 +35,8 @@ module Duf
     constant MAX_EXCLUDES to 256
     constant MAX_TARGETS to 256
     constant MAX_MOUNT_TABLE_BYTES to 1048576
+    constant MAX_MOUNT_LINES to 65536
+    constant MAX_LISTING_ENTRIES to 16384
     constant MAX_SPLIT_WORDS to 64
     constant MAX_REPEAT_OUTPUT to 8192
     constant MAX_DISPLAY_WIDTH_CHARS to 4096
@@ -44,6 +46,8 @@ module Duf
     constant MAX_ERROR_CHARS to 512
     constant MAX_NODE_ERRORS to 64
     constant MAX_TOTAL_ERRORS to 256
+    constant MAX_TOTAL_NODE_ERRORS to 1024
+    constant MAX_TOTAL_ENTRIES to 262144
     constant MAX_PROBE_TEXT_CHARS to 1048576
 
     // ---- generic helpers -------------------------------------------------
@@ -381,7 +385,7 @@ module Duf
         give back no
     end
 
-    to sanitize_text(snt_value)
+    to sanitize_text_limit(snt_value, snt_max_chars)
         if snt_value is nothing then
             give back ""
         end
@@ -389,9 +393,13 @@ module Duf
         if snt_text is "" then
             give back ""
         end
+        set snt_max to MAX_SANITIZE_CHARS
+        if is_finite_number(snt_max_chars) and snt_max_chars >= 1 then
+            set snt_max to math.floor(snt_max_chars)
+        end
         set snt_limit to length(snt_text)
-        if snt_limit > MAX_SANITIZE_CHARS then
-            set snt_limit to MAX_SANITIZE_CHARS
+        if snt_limit > snt_max then
+            set snt_limit to snt_max
         end
         set snt_parts to []
         set snt_index to 0
@@ -444,6 +452,10 @@ module Duf
             end
         end
         give back text.join(snt_parts, "")
+    end
+
+    to sanitize_text(snt_value)
+        give back sanitize_text_limit(snt_value, MAX_SANITIZE_CHARS)
     end
 
     to record_get(rec_value, rec_name, rec_fallback)
@@ -505,32 +517,49 @@ module Duf
             give back {items: sll_items, truncated: sll_truncated}
         end
         set sll_length to length(sll_value)
+        set sll_input_truncated to no
         if sll_length > MAX_LIST_INPUT_CHARS then
             set sll_length to MAX_LIST_INPUT_CHARS
             set sll_truncated to yes
+            set sll_input_truncated to yes
         end
+        set sll_seen to collections.defaultdict(no)
         set sll_index to 0
         set sll_start to 0
-        while sll_index <= sll_length
-            set sll_at_end to sll_index is sll_length
-            set sll_is_sep to no
-            if sll_at_end is no then
-                if text.slice(sll_value, sll_index, 1) is "," then
-                    set sll_is_sep to yes
-                end
-            end
-            if sll_at_end is yes or sll_is_sep is yes then
+        while sll_index < sll_length
+            if text.slice(sll_value, sll_index, 1) is "," then
                 set sll_part to text.trim(text.slice(sll_value, sll_start, sll_index - sll_start))
-                if sll_part is not "" and contains(sll_items, sll_part) is no then
-                    if length(sll_items) >= sll_max then
-                        set sll_truncated to yes
-                        break
+                if sll_part is not "" then
+                    set sll_seen_entry to collections.get(sll_seen, sll_part)
+                    if sll_seen_entry is nothing or sll_seen_entry.value is no then
+                        if length(sll_items) >= sll_max then
+                            set sll_truncated to yes
+                            break
+                        end
+                        set sll_items to push(sll_items, sll_part)
+                        set sll_seen to collections.put(sll_seen, sll_part, yes)
                     end
-                    set sll_items to push(sll_items, sll_part)
                 end
                 set sll_start to sll_index + 1
             end
             set sll_index to sll_index + 1
+        end
+        // Only accept a trailing token when the input was not cut by the
+        // hard character bound; a cut endpoint is a partial pattern, not a
+        // completed token.
+        if sll_input_truncated is no and sll_index is sll_length then
+            set sll_part to text.trim(text.slice(sll_value, sll_start, sll_length - sll_start))
+            if sll_part is not "" then
+                set sll_seen_entry to collections.get(sll_seen, sll_part)
+                if sll_seen_entry is nothing or sll_seen_entry.value is no then
+                    if length(sll_items) >= sll_max then
+                        set sll_truncated to yes
+                    else
+                        set sll_items to push(sll_items, sll_part)
+                        set sll_seen to collections.put(sll_seen, sll_part, yes)
+                    end
+                end
+            end
         end
         give back {items: sll_items, truncated: sll_truncated}
     end
@@ -676,7 +705,25 @@ module Duf
         if sad_a > MAX_FINITE - sad_b then
             give back MAX_FINITE
         end
+        // IEEE-754 doubles cannot represent every integer above 2^53-1.
+        // Saturate before rounding can turn the sum into a neighbouring
+        // value (for example 9007199254740991 + 2 must not become ...992).
+        if sad_a > MAX_SAFE_INTEGER or sad_b > MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
+        if sad_a + sad_b > MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
         give back sad_a + sad_b
+    end
+
+    to finite_add(fad_left, fad_right)
+        set fad_a to nonnegative(fad_left)
+        set fad_b to nonnegative(fad_right)
+        if fad_a > MAX_FINITE - fad_b then
+            give back MAX_FINITE
+        end
+        give back fad_a + fad_b
     end
 
     to normalize_size_mode(smd_value)
@@ -843,8 +890,10 @@ module Duf
             give back {matched: no, budget: mx_budget}
         end
         for each mx_pattern in mxt_patterns
+            // Fail closed on exclusion budget exhaustion: an unknown match
+            // must skip the path rather than letting excluded data through.
             if record_get(mx_budget, "exhausted", no) is yes then
-                give back {matched: no, budget: mx_budget}
+                give back {matched: yes, budget: mx_budget}
             end
             set mx_clean to to_text(mx_pattern)
             if mx_clean is "" then
@@ -855,9 +904,15 @@ module Duf
                 if mx_name_result.matched is yes then
                     give back {matched: yes, budget: mx_budget}
                 end
+                if record_get(mx_budget, "exhausted", no) is yes then
+                    give back {matched: yes, budget: mx_budget}
+                end
                 set mx_path_result to glob_match_tracked(mx_clean, to_text(mxt_path), mx_budget)
                 set mx_budget to mx_path_result.budget
                 if mx_path_result.matched is yes then
+                    give back {matched: yes, budget: mx_budget}
+                end
+                if record_get(mx_budget, "exhausted", no) is yes then
                     give back {matched: yes, budget: mx_budget}
                 end
             end
@@ -1154,26 +1209,59 @@ module Duf
     end
 
     to parse_excludes_add(pea_options, pea_raw)
-        set pea_text to to_text(pea_raw)
-        if length(pea_text) > MAX_LIST_INPUT_CHARS then
-            set pea_text to text.slice(pea_text, 0, MAX_LIST_INPUT_CHARS)
+        if not is_record(pea_options) then
+            set pea_options to default_options()
         end
-        set pea_split to split_list_limited(pea_text, MAX_LIST_INPUT_CHARS)
+        set pea_text to to_text(pea_raw)
+        // Reject over-limit exclude input atomically instead of slicing it
+        // into a silently reinterpreted partial pattern list.
+        if length(pea_text) > MAX_LIST_INPUT_CHARS then
+            set pea_input_message to "exclude input too long (max " + to_text(MAX_LIST_INPUT_CHARS) + ")"
+            if contains(pea_options.errors, pea_input_message) is no then
+                set pea_options to option_error_add(pea_options, pea_input_message)
+            end
+            give back pea_options
+        end
+        set pea_split to split_list_limited(pea_text, MAX_EXCLUDES + 1)
+        set pea_long_message to "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")"
         for each pea_pattern in pea_split.items
             if length(pea_pattern) > MAX_GLOB_PATTERN then
-                set pea_long_message to "exclude pattern too long (max " + to_text(MAX_GLOB_PATTERN) + ")"
                 if contains(pea_options.errors, pea_long_message) is no then
                     set pea_options to option_error_add(pea_options, pea_long_message)
                 end
-            else if contains(pea_options.excludes, pea_pattern) is no then
-                if length(pea_options.excludes) >= MAX_EXCLUDES then
-                    set pea_full_message to "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")"
-                    if contains(pea_options.errors, pea_full_message) is no then
-                        set pea_options to option_error_add(pea_options, pea_full_message)
+                // Keep the whole option atomic: do not apply any of the
+                // patterns from an input containing an overlong pattern.
+                give back pea_options
+            end
+        end
+        set pea_existing to pea_options.excludes
+        if not is_list(pea_existing) then
+            set pea_existing to []
+        end
+        set pea_seen to collections.defaultdict(no)
+        for each pea_existing_pattern in pea_existing
+            set pea_seen to collections.put(pea_seen, to_text(pea_existing_pattern), yes)
+        end
+        set pea_full_message to "too many --exclude patterns (max " + to_text(MAX_EXCLUDES) + ")"
+        for each pea_pattern in pea_split.items
+            if pea_pattern is not "" then
+                set pea_seen_entry to collections.get(pea_seen, pea_pattern)
+                if pea_seen_entry is nothing or pea_seen_entry.value is no then
+                    if length(pea_existing) >= MAX_EXCLUDES then
+                        if contains(pea_options.errors, pea_full_message) is no then
+                            set pea_options to option_error_add(pea_options, pea_full_message)
+                        end
+                    else
+                        set pea_existing to push(pea_existing, pea_pattern)
+                        set pea_seen to collections.put(pea_seen, pea_pattern, yes)
                     end
-                else
-                    set pea_options.excludes to push(pea_options.excludes, pea_pattern)
                 end
+            end
+        end
+        set pea_options.excludes to pea_existing
+        if pea_split.truncated is yes and length(pea_existing) >= MAX_EXCLUDES then
+            if contains(pea_options.errors, pea_full_message) is no then
+                set pea_options to option_error_add(pea_options, pea_full_message)
             end
         end
         give back pea_options
@@ -1181,6 +1269,9 @@ module Duf
 
     to parse_args(par_arguments)
         set par_options to default_options()
+        if not is_list(par_arguments) then
+            give back option_error_add(par_options, "argument list must be a list")
+        end
         set par_targets to []
         set par_index to 0
         set par_stop to no
@@ -1684,7 +1775,60 @@ module Duf
         end
     end
 
+    to safe_mount_device(smd_value)
+        if not is_text(smd_value) then
+            set smd_value to to_text(smd_value)
+        end
+        if smd_value is "" or length(smd_value) > MAX_PATH_CHARS or has_unsafe_text_code(smd_value) is yes then
+            give back no
+        end
+        if text.starts_with(smd_value, "/") or text.starts_with(smd_value, "//") then
+            give back yes
+        end
+        if text.contains(smd_value, ":") is yes or text.contains(smd_value, "=") is yes then
+            give back yes
+        end
+        set smd_lower to text.lowercase(smd_value)
+        set smd_pseudo to ["none", "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "overlay", "aufs", "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs", "pstore", "bpf", "autofs", "configfs", "fusectl", "rpc_pipefs", "binfmt_misc", "nsfs", "ramfs", "rootfs", "systemd-1", "sunrpc", "gvfsd-fuse"]
+        if contains(smd_pseudo, smd_lower) is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    to safe_mount_type(smt_value)
+        if not is_text(smt_value) then
+            set smt_value to to_text(smt_value)
+        end
+        if length(smt_value) < 2 or length(smt_value) > 64 then
+            give back no
+        end
+        if has_unsafe_text_code(smt_value) is yes then
+            give back no
+        end
+        set smt_index to 0
+        while smt_index < length(smt_value)
+            set smt_char to text.slice(smt_value, smt_index, 1)
+            set smt_code to text_char_code(smt_char)
+            set smt_ok to no
+            if (smt_code >= 48 and smt_code <= 57) or (smt_code >= 65 and smt_code <= 90) or (smt_code >= 97 and smt_code <= 122) then
+                set smt_ok to yes
+            end
+            if smt_char is "." or smt_char is "_" or smt_char is "+" or smt_char is "-" then
+                set smt_ok to yes
+            end
+            if smt_ok is no then
+                give back no
+            end
+            set smt_index to smt_index + 1
+        end
+        give back yes
+    end
+
     to mount_line_add(mla_result, mla_line)
+        if not is_list(mla_result) then
+            set mla_result to []
+        end
         if length(mla_result) >= MAX_DIR_ENTRIES then
             give back mla_result
         end
@@ -1695,12 +1839,14 @@ module Duf
         if mla_trimmed is not "" and text.starts_with(mla_trimmed, "#") is no then
             set mla_fields to split_words(text.replace(mla_trimmed, "\t", " "))
             // A mount record needs at least device, mount point and type.
-            // Two-field fragments such as "/dev/x /bad" are malformed and
-            // must never be treated as a live mount boundary.
+            // Validate the device and filesystem type fields as well so
+            // arbitrary three-token lines are not treated as mount boundaries.
             if length(mla_fields) >= 3 then
-                set mla_point to safe_mount_point(mla_fields[1])
-                if mla_point is not nothing and contains(mla_result, mla_point) is no then
-                    set mla_result to push(mla_result, mla_point)
+                if safe_mount_device(mla_fields[0]) is yes and safe_mount_type(mla_fields[2]) is yes then
+                    set mla_point to safe_mount_point(mla_fields[1])
+                    if mla_point is not nothing and contains(mla_result, mla_point) is no then
+                        set mla_result to push(mla_result, mla_point)
+                    end
                 end
             end
         end
@@ -1721,7 +1867,10 @@ module Duf
         set mpt_index to 0
         set mpt_start to 0
         set mpt_lines to 0
-        while mpt_index <= mpt_length and length(mpt_result) < MAX_DIR_ENTRIES and mpt_lines < MAX_DIR_ENTRIES
+        // Count every physical line against a hard DoS guard, but only stop
+        // collecting once real mount entries reach MAX_DIR_ENTRIES. Leading
+        // blank/comment lines therefore cannot hide later mount boundaries.
+        while mpt_index <= mpt_length and length(mpt_result) < MAX_DIR_ENTRIES and mpt_lines < MAX_MOUNT_LINES
             set mpt_at_end to mpt_index is mpt_length
             set mpt_is_break to no
             if mpt_at_end is no then
@@ -1735,6 +1884,18 @@ module Duf
                 set mpt_start to mpt_index + 1
             end
             set mpt_index to mpt_index + 1
+        end
+        // If the hard physical-line guard stopped us before consuming the
+        // complete table, fail closed: a partial mount table could miss a real
+        // boundary. An empty tail after the final newline is complete.
+        if mpt_index <= mpt_length and length(mpt_result) < MAX_DIR_ENTRIES then
+            set mpt_remaining to ""
+            if mpt_index < mpt_length then
+                set mpt_remaining to text.slice(mpt_text, mpt_index, mpt_length - mpt_index)
+            end
+            if text.trim(mpt_remaining) is not "" or mpt_index < mpt_length then
+                give back []
+            end
         end
         give back mpt_result
     end
@@ -1751,6 +1912,30 @@ module Duf
         give back nothing
     end
 
+    to mount_meta_field(mmf_meta, mmf_field)
+        if not is_record(mmf_meta) then
+            give back ""
+        end
+        set mmf_value to record_get(mmf_meta, mmf_field, nothing)
+        if mmf_value is nothing then
+            give back ""
+        end
+        give back to_text(mmf_value)
+    end
+
+    to mount_meta_same(mms_left, mms_right)
+        if not is_record(mms_left) or not is_record(mms_right) then
+            give back no
+        end
+        set mms_fields to ["kind", "size", "is_symlink", "inode", "device", "mtime", "mtime_ns", "ctime", "ctime_ns", "mode", "nlink"]
+        for each mms_field in mms_fields
+            if mount_meta_field(mms_left, mms_field) is not mount_meta_field(mms_right, mms_field) then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to mount_meta_valid(mmv_meta, mmv_expected_size)
         if not is_record(mmv_meta) then
             give back no
@@ -1758,8 +1943,7 @@ module Duf
         if record_get(mmv_meta, "is_symlink", no) is yes then
             give back no
         end
-        set mmv_kind to record_get(mmv_meta, "kind", nothing)
-        if mmv_kind is not nothing and mmv_kind is not "file" then
+        if record_get(mmv_meta, "kind", nothing) is not "file" then
             give back no
         end
         set mmv_size to record_get(mmv_meta, "size", nothing)
@@ -1805,7 +1989,7 @@ module Duf
             mount_close_quietly(mpf_handle)
             give back []
         end
-        if mount_meta_valid(mpf_mid, mpf_expected_size) is no then
+        if mount_meta_valid(mpf_mid, mpf_expected_size) is no or mount_meta_same(mpf_pre, mpf_mid) is no then
             mount_close_quietly(mpf_handle)
             give back []
         end
@@ -1814,7 +1998,7 @@ module Duf
         set mpf_failed to no
         set mpf_bytes to 0
         set mpf_lines to 0
-        while mpf_done is no and mpf_failed is no and length(mpf_result) < MAX_DIR_ENTRIES and mpf_lines < MAX_DIR_ENTRIES
+        while mpf_done is no and mpf_failed is no and length(mpf_result) < MAX_DIR_ENTRIES and mpf_lines < MAX_MOUNT_LINES
             set mpf_line to nothing
             try
                 set mpf_line to files.next_line(mpf_handle)
@@ -1840,6 +2024,9 @@ module Duf
             end
         end
         mount_close_quietly(mpf_handle)
+        if mpf_done is no and length(mpf_result) < MAX_DIR_ENTRIES then
+            set mpf_failed to yes
+        end
         if mpf_failed is yes then
             give back []
         end
@@ -1849,7 +2036,7 @@ module Duf
         catch error of Error mpf_post_problem
             give back []
         end
-        if mount_meta_valid(mpf_post, mpf_expected_size) is no then
+        if mount_meta_valid(mpf_post, mpf_expected_size) is no or mount_meta_same(mpf_pre, mpf_post) is no then
             give back []
         end
         give back mpf_result
@@ -1980,7 +2167,13 @@ module Duf
         end
         try
             // Probe metadata instead of loading file contents into memory.
-            set rfs_info to path.lstat(rfs_path)
+            // Followed symlinks must measure their resolved target, never the
+            // symlink's own lstat path-string length.
+            set rfs_probe_path to rfs_path
+            if record_get(rfs_options, "follow_symlinks", no) is yes then
+                set rfs_probe_path to safe_resolve(rfs_path)
+            end
+            set rfs_info to path.lstat(rfs_probe_path)
             set rfs_size to record_get(rfs_info, "size", nothing)
             if is_finite_number(rfs_size) then
                 give back {ok: yes, size: nonnegative(rfs_size), message: ""}
@@ -2082,44 +2275,253 @@ module Duf
         give back math.floor(wcn_value)
     end
 
-    // ---- scanner ---------------------------------------------------------
-    to scanner_new(scn_target, scn_options)
-        set scn_mounts to mount_points_for(scn_options)
-        set scn_root_meta to metadata_for(scn_target, scn_options)
-        set scn_root_device to record_get(scn_root_meta, "device", nothing)
-        set scn_name to path.filename(to_text(scn_target))
-        if scn_name is nothing or scn_name is "" then
-            set scn_name to to_text(scn_target)
+    to normalize_scan_budget(nsb_budget, nsb_options)
+        set nsb_out to {remaining: bounded_walk_limit(record_get(nsb_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), exhausted: no, entries_remaining: bounded_walk_limit(record_get(nsb_options, "max_total_entries", MAX_TOTAL_ENTRIES), MAX_TOTAL_ENTRIES), entry_exhausted: no, errors_remaining: bounded_walk_limit(record_get(nsb_options, "max_total_errors", MAX_TOTAL_NODE_ERRORS), MAX_TOTAL_NODE_ERRORS), errors_exhausted: no}
+        if not is_record(nsb_budget) then
+            give back nsb_out
         end
-        set scn_root to new_frame(to_text(scn_name), to_text(scn_target), 0, [], scn_root_meta)
-        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
+        set nsb_remaining to record_get(nsb_budget, "remaining", nothing)
+        if is_finite_number(nsb_remaining) then
+            set nsb_out.remaining to nonnegative(nsb_remaining)
+        end
+        if record_get(nsb_budget, "exhausted", no) is yes then
+            set nsb_out.exhausted to yes
+        end
+        set nsb_entries to record_get(nsb_budget, "entries_remaining", nothing)
+        if is_finite_number(nsb_entries) then
+            set nsb_out.entries_remaining to nonnegative(nsb_entries)
+        end
+        if record_get(nsb_budget, "entry_exhausted", no) is yes then
+            set nsb_out.entry_exhausted to yes
+        end
+        set nsb_errors to record_get(nsb_budget, "errors_remaining", nothing)
+        if is_finite_number(nsb_errors) then
+            set nsb_out.errors_remaining to nonnegative(nsb_errors)
+        end
+        if record_get(nsb_budget, "errors_exhausted", no) is yes then
+            set nsb_out.errors_exhausted to yes
+        end
+        give back nsb_out
+    end
+
+    to take_scan_entry(tsc_budget)
+        if not is_record(tsc_budget) then
+            give back {ok: yes, budget: tsc_budget}
+        end
+        set tsc_left to record_get(tsc_budget, "entries_remaining", nothing)
+        if not is_finite_number(tsc_left) then
+            give back {ok: yes, budget: tsc_budget}
+        end
+        if tsc_left < 1 then
+            set tsc_out to tsc_budget
+            set tsc_out.entries_remaining to 0
+            set tsc_out.entry_exhausted to yes
+            give back {ok: no, budget: tsc_out}
+        end
+        set tsc_out to tsc_budget
+        set tsc_out.entries_remaining to math.floor(tsc_left) - 1
+        give back {ok: yes, budget: tsc_out}
+    end
+
+    to take_scan_errors(tse_errors, tse_budget)
+        set tse_list to []
+        if is_list(tse_errors) then
+            set tse_list to tse_errors
+        end
+        set tse_kept to []
+        set tse_truncated to no
+        if not is_record(tse_budget) then
+            give back {errors: tse_list, budget: tse_budget, truncated: no}
+        end
+        set tse_left to record_get(tse_budget, "errors_remaining", nothing)
+        if not is_finite_number(tse_left) then
+            give back {errors: tse_list, budget: tse_budget, truncated: no}
+        end
+        set tse_left to math.floor(tse_left)
+        set tse_out to tse_budget
+        for each tse_error in tse_list
+            if tse_left < 1 then
+                set tse_truncated to yes
+                set tse_out.errors_exhausted to yes
+                break
+            end
+            set tse_kept to push(tse_kept, tse_error)
+            set tse_left to tse_left - 1
+        end
+        set tse_out.errors_remaining to tse_left
+        give back {errors: tse_kept, budget: tse_out, truncated: tse_truncated}
+    end
+
+    // ---- scanner ---------------------------------------------------------
+    to target_path_problem(tpp_path)
+        if not is_text(tpp_path) then
+            give back {message: "invalid path", kind: "invalid_path"}
+        end
+        if tpp_path is "" then
+            give back {message: "no such file or directory", kind: "missing"}
+        end
+        if length(tpp_path) > MAX_PATH_CHARS or text.contains(tpp_path, "\u0000") is yes or has_unsafe_text_code(tpp_path) is yes then
+            give back {message: "invalid path", kind: "invalid_path"}
+        end
+        give back nothing
+    end
+
+    to followed_symlink_meta(fsm_path, fsm_options)
+        if record_get(fsm_options, "follow_symlinks", no) is no then
+            give back nothing
+        end
+        set fsm_resolved to safe_resolve(fsm_path)
+        if not is_text(fsm_resolved) or fsm_resolved is "" then
+            give back {is_symlink: yes}
+        end
+        set fsm_target to nothing
+        try
+            set fsm_target to path.lstat(fsm_resolved)
+        catch error of Error fsm_problem
+            give back {is_symlink: yes, resolved: fsm_resolved}
+        end
+        if not is_record(fsm_target) then
+            give back {is_symlink: yes, resolved: fsm_resolved}
+        end
+        set fsm_kind to record_get(fsm_target, "kind", "")
+        if fsm_kind is "directory" then
+            // Preserve the scanner convention that directory own sizes are
+            // not charged unless metadata explicitly supplies them.
+            give back {is_symlink: yes, resolved: fsm_resolved, is_dir: yes, kind: "directory"}
+        end
+        if fsm_kind is not "file" then
+            return {is_symlink: yes, resolved: fsm_resolved, exists: no, error: "unsupported symlink target", kind: "filesystem"}
+        end
+        give back {exists: yes, is_symlink: yes, resolved: fsm_resolved, is_dir: no, kind: "file", size: record_get(fsm_target, "size", nothing), inode: record_get(fsm_target, "inode", nothing), device: record_get(fsm_target, "device", nothing), blocks: record_get(fsm_target, "blocks", nothing), block_size: record_get(fsm_target, "block_size", nothing), allocated: record_get(fsm_target, "allocated", nothing), sparse: record_get(fsm_target, "sparse", no), readable: yes}
+    end
+
+    to scanner_new_with_budget(scn_target, scn_options, scn_budget)
+        set scn_mounts to mount_points_for(scn_options)
+        set scn_path_problem to target_path_problem(scn_target)
+        set scn_path_text to ""
+        if is_text(scn_target) then
+            set scn_path_text to scn_target
+        end
+        if scn_path_problem is nothing then
+            set scn_root_meta to metadata_for(scn_path_text, scn_options)
+        else
+            set scn_root_meta to {exists: no, error: scn_path_problem.message, kind: scn_path_problem.kind}
+        end
+        set scn_root_device to record_get(scn_root_meta, "device", nothing)
+        set scn_name to ""
+        if is_text(scn_target) then
+            set scn_name to path.filename(scn_target)
+        end
+        if scn_name is nothing or scn_name is "" then
+            set scn_name to scn_path_text
+        end
+        set scn_root to new_frame(to_text(scn_name), scn_path_text, 0, [], scn_root_meta)
+        set scn_budget_now to normalize_scan_budget(scn_budget, scn_options)
+        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}, budget: scn_budget_now, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
+    end
+
+    to scanner_new(scn_target, scn_options)
+        give back scanner_new_with_budget(scn_target, scn_options, nothing)
     end
 
     to scan_init_frame(scf_frame, scf_scanner)
         set scf_frame.initialized to yes
-        if is_text(scf_frame.path) is yes and (length(scf_frame.path) > MAX_PATH_CHARS or has_unsafe_text_code(scf_frame.path) is yes) then
+        set scf_budget to scf_scanner.budget
+        set scf_frame.scanner_budget to scf_budget
+        set scf_meta to scf_frame.meta
+        if is_record(scf_meta) and record_get(scf_meta, "exists", nothing) is no then
+            set scf_deny_message to to_text(record_get(scf_meta, "error", ""))
+            if scf_deny_message is "" then
+                set scf_deny_message to "no such file or directory"
+            end
+            set scf_deny_kind to record_get(scf_meta, "kind", "missing")
+            if not is_text(scf_deny_kind) or scf_deny_kind is "" then
+                set scf_deny_kind to "missing"
+            end
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, scf_deny_message, scf_deny_kind)
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        set scf_path_problem to target_path_problem(scf_frame.path)
+        if scf_path_problem is not nothing then
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, scf_path_problem.message, scf_path_problem.kind)
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        if length(scf_frame.path) > MAX_PATH_CHARS or has_unsafe_text_code(scf_frame.path) is yes then
             set scf_frame.truncated to yes
             set scf_frame to frame_error(scf_frame, "invalid or unsafe filesystem path", "filesystem")
             set scf_frame.done to yes
             give back scf_frame
         end
-        set scf_meta to scf_frame.meta
         if scf_meta is nothing then
             set scf_meta to metadata_for(scf_frame.path, scf_scanner.options)
             set scf_frame.meta to scf_meta
+        end
+        if is_record(scf_meta) and record_get(scf_meta, "exists", nothing) is no then
+            set scf_deny_message to to_text(record_get(scf_meta, "error", ""))
+            if scf_deny_message is "" then
+                set scf_deny_message to "no such file or directory"
+            end
+            set scf_deny_kind to record_get(scf_meta, "kind", "missing")
+            if not is_text(scf_deny_kind) or scf_deny_kind is "" then
+                set scf_deny_kind to "missing"
+            end
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, scf_deny_message, scf_deny_kind)
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        if scf_frame.depth is 0 and scf_meta is nothing then
+            set scf_root_exists to no
+            try
+                set scf_root_exists to files.exists(scf_frame.path)
+            catch error of Error scf_root_probe_problem
+                set scf_frame.truncated to yes
+                set scf_frame to frame_error(scf_frame, to_text(scf_root_probe_problem), "filesystem")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
+            if scf_root_exists is no then
+                set scf_frame.truncated to yes
+                set scf_frame to frame_error(scf_frame, "no such file or directory", "missing")
+                set scf_frame.done to yes
+                give back scf_frame
+            end
         end
         if scf_meta is nothing then
             try
                 set scf_lstat to path.lstat(scf_frame.path)
                 if is_record(scf_lstat) then
                     if record_get(scf_lstat, "is_symlink", no) is yes then
-                        set scf_meta to {is_symlink: yes}
+                        set scf_follow_meta to followed_symlink_meta(scf_frame.path, scf_scanner.options)
+                        if scf_follow_meta is not nothing then
+                            set scf_meta to scf_follow_meta
+                        else
+                            set scf_meta to {is_symlink: yes}
+                        end
                         set scf_frame.meta to scf_meta
                     end
                 end
             catch error of Error scf_lstat_problem
                 set scf_meta to nothing
             end
+        end
+        if is_record(scf_meta) and record_get(scf_meta, "exists", nothing) is no then
+            set scf_deny_message to to_text(record_get(scf_meta, "error", ""))
+            if scf_deny_message is "" then
+                set scf_deny_message to "no such file or directory"
+            end
+            set scf_deny_kind to record_get(scf_meta, "kind", "missing")
+            if not is_text(scf_deny_kind) or scf_deny_kind is "" then
+                set scf_deny_kind to "missing"
+            end
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, scf_deny_message, scf_deny_kind)
+            set scf_frame.done to yes
+            give back scf_frame
         end
         set scf_frame.resolved to to_text(record_get(scf_meta, "resolved", safe_resolve(scf_frame.path)))
         set scf_frame.symlink to record_get(scf_meta, "is_symlink", no)
@@ -2250,14 +2652,33 @@ module Duf
             set scf_raw_listing to scf_listing
             set scf_clean_listing to []
             if is_list(scf_raw_listing) then
+              // Hard fail-closed allocation guard for pathological listings:
+              // avoid sorting or materialising entries from an absurd hook
+              // result. Core path.list still returns a complete list (see the
+              // BLOCKED_BY_CORE ledger entry); this bounds all downstream work.
+              if length(scf_raw_listing) > MAX_LISTING_ENTRIES then
+                set scf_frame.truncated to yes
+                set scf_frame.omitted to safe_add(scf_frame.omitted, length(scf_raw_listing))
+                set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "directory listing exceeded hard allocation guard", kind: "limit"})
+                set scf_raw_listing to []
+              end
               if length(scf_raw_listing) > scf_scanner.max_entries then
                 set scf_frame.truncated to yes
                 set scf_frame.omitted to safe_add(scf_frame.omitted, length(scf_raw_listing) - scf_scanner.max_entries)
                 set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "directory entry limit reached", kind: "limit"})
                 set scf_raw_listing to list_slice(scf_raw_listing, 0, scf_scanner.max_entries)
               end
-              for each scf_entry in scf_raw_listing
-                set scf_entry_name to to_text(scf_entry)
+              set scf_list_index to 0
+              while scf_list_index < length(scf_raw_listing)
+                set scf_entry_take to take_scan_entry(scf_budget)
+                set scf_budget to scf_entry_take.budget
+                if scf_entry_take.ok is no then
+                  set scf_frame.truncated to yes
+                  set scf_frame.omitted to safe_add(scf_frame.omitted, length(scf_raw_listing) - scf_list_index)
+                  set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "aggregate scanned entry limit reached", kind: "limit"})
+                  break
+                end
+                set scf_entry_name to to_text(scf_raw_listing[scf_list_index])
                 if safe_child_name(scf_entry_name) is yes then
                   set scf_clean_listing to push(scf_clean_listing, scf_entry_name)
                 else
@@ -2265,8 +2686,10 @@ module Duf
                   set scf_frame.omitted to safe_add(scf_frame.omitted, 1)
                   set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "unsafe directory entry name skipped", kind: "unsafe_name"})
                 end
+                set scf_list_index to scf_list_index + 1
               end
             end
+            set scf_frame.scanner_budget to scf_budget
             set scf_frame.listing to sort_text_list(scf_clean_listing)
             give back scf_frame
         end
@@ -2283,14 +2706,26 @@ module Duf
         give back scf_frame
     end
 
-    to scan_tree_collect(bt_target, bt_options, bt_shared_links)
-        set bt_scanner to scanner_new(bt_target, bt_options)
+    to scan_tree_collect_budget(bt_target, bt_options, bt_shared_links, bt_budget)
+        set bt_scanner to scanner_new_with_budget(bt_target, bt_options, bt_budget)
         set bt_stack to bt_scanner.stack
         set bt_seen_links to bt_shared_links
         if bt_seen_links is nothing then
             set bt_seen_links to collections.defaultdict(no)
         end
         set bt_scanner.seen_links to bt_seen_links
+        // Consume the root node from the shared aggregate budget.
+        if is_record(bt_scanner.budget) then
+            set bt_root_budget to bt_scanner.budget
+            set bt_root_left to record_get(bt_root_budget, "remaining", 0)
+            if is_finite_number(bt_root_left) is no or bt_root_left < 1 then
+                set bt_root_budget.exhausted to yes
+                set bt_root_budget.remaining to 0
+            else
+                set bt_root_budget.remaining to bt_root_left - 1
+            end
+            set bt_scanner.budget to bt_root_budget
+        end
         set bt_created to 1
         set bt_root to nothing
         set bt_batch to worker_count(bt_options)
@@ -2301,9 +2736,19 @@ module Duf
                 set bt_stack to without_last(bt_stack)
                 if bt_frame.initialized is no then
                     set bt_frame to scan_init_frame(bt_frame, bt_scanner)
+                    set bt_frame_budget to record_get(bt_frame, "scanner_budget", nothing)
+                    if is_record(bt_frame_budget) then
+                        set bt_scanner.budget to bt_frame_budget
+                    end
                 end
                 if bt_frame.done is yes then
                     set bt_node to frame_node(bt_frame, bt_options)
+                    set bt_error_take to take_scan_errors(bt_node.errors, bt_scanner.budget)
+                    set bt_scanner.budget to bt_error_take.budget
+                    set bt_node.errors to bt_error_take.errors
+                    if bt_error_take.truncated is yes then
+                        set bt_node.truncated to yes
+                    end
                     if record_get(bt_options, "hard_links", "count") is "unique" and bt_frame.is_dir is no and bt_node.link_id is not "" then
                         set bt_seen_entry to collections.get(bt_seen_links, bt_node.link_id)
                         if bt_seen_entry is not nothing and bt_seen_entry.value is yes then
@@ -2363,13 +2808,35 @@ module Duf
                             set bt_frame.errors to append_error(bt_frame.errors, {path: bt_frame.path, message: "glob match budget exhausted", kind: "glob_budget"})
                         end
                         if bt_keep_child is yes then
-                            if bt_created >= bt_scanner.max_nodes then
+                            set bt_shared_left to 1
+                            set bt_has_shared to no
+                            if is_record(bt_scanner.budget) then
+                                set bt_has_shared to yes
+                                set bt_shared_left to record_get(bt_scanner.budget, "remaining", 0)
+                                if is_finite_number(bt_shared_left) is no or bt_shared_left < 0 then
+                                    set bt_shared_left to 0
+                                end
+                            end
+                            if bt_created >= bt_scanner.max_nodes or (bt_has_shared is yes and bt_shared_left < 1) then
                                 set bt_frame.truncated to yes
                                 set bt_frame.omitted to safe_add(bt_frame.omitted, length(bt_frame.listing) - bt_frame.index + 1)
                                 set bt_frame.errors to append_error(bt_frame.errors, {path: bt_frame.path, message: "traversal node limit reached", kind: "limit"})
+                                if bt_has_shared is yes then
+                                    set bt_use_budget to bt_scanner.budget
+                                    set bt_use_budget.exhausted to yes
+                                    set bt_scanner.budget to bt_use_budget
+                                end
                                 set bt_frame.index to length(bt_frame.listing)
                             else
                                 set bt_created to bt_created + 1
+                                if bt_has_shared is yes then
+                                    set bt_use_budget to bt_scanner.budget
+                                    set bt_use_budget.remaining to bt_shared_left - 1
+                                    if bt_use_budget.remaining < 1 then
+                                        set bt_use_budget.exhausted to yes
+                                    end
+                                    set bt_scanner.budget to bt_use_budget
+                                end
                                 set bt_child_ancestors to push(bt_frame.ancestors, bt_frame.resolved)
                                 set bt_child to new_frame(to_text(bt_child_name), bt_child_path, bt_frame.depth + 1, bt_child_ancestors, nothing)
                                 set bt_child.identities to push(bt_frame.identities, bt_frame.identity)
@@ -2395,7 +2862,11 @@ module Duf
             end
             set bt_root to empty_node(to_text(bt_name), bt_target, 0)
         end
-        give back {root: bt_root, seen_links: bt_seen_links, glob_budget: bt_scanner.glob_budget}
+        give back {root: bt_root, seen_links: bt_seen_links, glob_budget: bt_scanner.glob_budget, budget: bt_scanner.budget}
+    end
+
+    to scan_tree_collect(bt_target, bt_options, bt_shared_links)
+        give back scan_tree_collect_budget(bt_target, bt_options, bt_shared_links, nothing)
     end
 
     to scan_tree_with(bt_target, bt_options, bt_shared_links)
@@ -2552,12 +3023,33 @@ module Duf
         give back clr_result
     end
 
+    to normalized_bool(nbl_value)
+        if nbl_value is yes then
+            give back yes
+        end
+        give back no
+    end
+
+    to normalized_depth(ndp_value)
+        if not is_finite_number(ndp_value) then
+            give back 0
+        end
+        if ndp_value < 0 then
+            give back 0
+        end
+        set ndp_floor to math.floor(ndp_value)
+        if ndp_floor > MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
+        give back ndp_floor
+    end
+
     to clone_node_with(cnw_node, cnw_kids)
         if not is_record(cnw_node) then
             give back {name: "", path: "", depth: 0, is_dir: no, apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, children: cnw_kids, errors: [], truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: ""}
         end
-        // Direct field access with nothing-fallbacks keeps cloning fast for
-        // very wide trees while still normalising malformed nodes.
+        // Normalise every typed field, including booleans and depth, so
+        // malformed nodes cannot leak raw strings/NaN/Infinity into JSON.
         set cnw_name to cnw_node.name
         if cnw_name is nothing then
             set cnw_name to ""
@@ -2570,46 +3062,16 @@ module Duf
         else
             set cnw_path to to_text(cnw_path)
         end
-        set cnw_depth to cnw_node.depth
-        if cnw_depth is nothing then
-            set cnw_depth to 0
-        end
-        set cnw_isdir to cnw_node.is_dir
-        if cnw_isdir is nothing then
-            set cnw_isdir to no
-        end
-        set cnw_truncated to cnw_node.truncated
-        if cnw_truncated is nothing then
-            set cnw_truncated to no
-        end
-        set cnw_error_node to cnw_node.error_node
-        if cnw_error_node is nothing then
-            set cnw_error_node to no
-        end
-        set cnw_duplicate to cnw_node.duplicate
-        if cnw_duplicate is nothing then
-            set cnw_duplicate to no
-        end
-        set cnw_sparse to cnw_node.sparse
-        if cnw_sparse is nothing then
-            set cnw_sparse to no
-        end
-        set cnw_symlink to cnw_node.symlink
-        if cnw_symlink is nothing then
-            set cnw_symlink to no
-        end
-        set cnw_cycle to cnw_node.cycle
-        if cnw_cycle is nothing then
-            set cnw_cycle to no
-        end
-        set cnw_permission_denied to cnw_node.permission_denied
-        if cnw_permission_denied is nothing then
-            set cnw_permission_denied to no
-        end
-        set cnw_mount_boundary to cnw_node.mount_boundary
-        if cnw_mount_boundary is nothing then
-            set cnw_mount_boundary to no
-        end
+        set cnw_depth to normalized_depth(cnw_node.depth)
+        set cnw_isdir to normalized_bool(cnw_node.is_dir)
+        set cnw_truncated to normalized_bool(cnw_node.truncated)
+        set cnw_error_node to normalized_bool(cnw_node.error_node)
+        set cnw_duplicate to normalized_bool(cnw_node.duplicate)
+        set cnw_sparse to normalized_bool(cnw_node.sparse)
+        set cnw_symlink to normalized_bool(cnw_node.symlink)
+        set cnw_cycle to normalized_bool(cnw_node.cycle)
+        set cnw_permission_denied to normalized_bool(cnw_node.permission_denied)
+        set cnw_mount_boundary to normalized_bool(cnw_node.mount_boundary)
         set cnw_link_id to cnw_node.link_id
         if cnw_link_id is nothing then
             set cnw_link_id to ""
@@ -2623,37 +3085,84 @@ module Duf
         give back clone_node_with(cns_node, [])
     end
 
+    constant COPY_CHILD_SHELL to to (cpy_child)
+        give back clone_node_with(cpy_child, [])
+    end
+
     to copy_node(cpy_node)
         if not is_record(cpy_node) then
             give back clone_node_shell(cpy_node)
         end
-        set cpy_children to record_get(cpy_node, "children", nothing)
-        if is_list(cpy_children) then
-            if length(cpy_children) > 0 then
-                give back clone_node_with(cpy_node, map(cpy_children, COPY_ONE))
-            end
+        set cpy_root_kids to record_get(cpy_node, "children", [])
+        if not is_list(cpy_root_kids) then
+            set cpy_root_kids to []
         end
-        give back clone_node_with(cpy_node, [])
-    end
-
-    // Module-level closure avoids capturing per-call function state for
-    // every child in wide directories, while map() builds children in O(n).
-    constant COPY_ONE to to (cpy_leaf)
-        if is_record(cpy_leaf) then
-            if is_list(cpy_leaf.children) then
-                if length(cpy_leaf.children) > 0 then
-                    give back duf_core.copy_node(cpy_leaf)
+        // Fast path for wide leaf directories: detect nested children in a
+        // plain loop, then clone every leaf with one map() pass and no stack
+        // or per-child frame records.
+        set cpy_any_nested to no
+        for each cpy_probe in cpy_root_kids
+            if is_record(cpy_probe) then
+                set cpy_probe_kids to record_get(cpy_probe, "children", [])
+                if is_list(cpy_probe_kids) then
+                    if length(cpy_probe_kids) > 0 then
+                        set cpy_any_nested to yes
+                    end
                 end
             end
         end
-        give back clone_node_with(cpy_leaf, [])
+        if cpy_any_nested is no then
+            give back clone_node_with(cpy_node, map(cpy_root_kids, COPY_CHILD_SHELL))
+        end
+        // Iterative deep clone.  Nested children are processed on an explicit
+        // stack so deep hostile trees cannot overflow calls.
+        set cpy_root_copy to clone_node_shell(cpy_node)
+        set cpy_stack to [{node: cpy_node, copy: cpy_root_copy, kids: cpy_root_kids, index: 0}]
+        set cpy_result to cpy_root_copy
+        while length(cpy_stack) > 0
+            set cpy_cur to cpy_stack[length(cpy_stack) - 1]
+            set cpy_stack to without_last(cpy_stack)
+            if cpy_cur.index < length(cpy_cur.kids) then
+                set cpy_child to cpy_cur.kids[cpy_cur.index]
+                set cpy_cur.index to cpy_cur.index + 1
+                set cpy_stack to push(cpy_stack, cpy_cur)
+                set cpy_child_copy to clone_node_shell(cpy_child)
+                set cpy_child_kids to []
+                if is_record(cpy_child) then
+                    set cpy_child_kids to record_get(cpy_child, "children", [])
+                    if not is_list(cpy_child_kids) then
+                        set cpy_child_kids to []
+                    end
+                end
+                set cpy_stack to push(cpy_stack, {node: cpy_child, copy: cpy_child_copy, kids: cpy_child_kids, index: 0})
+            else
+                if length(cpy_stack) is 0 then
+                    set cpy_result to cpy_cur.copy
+                else
+                    set cpy_parent to cpy_stack[length(cpy_stack) - 1]
+                    set cpy_stack to without_last(cpy_stack)
+                    set cpy_parent_copy to cpy_parent.copy
+                    set cpy_parent_copy.children to push(cpy_parent_copy.children, cpy_cur.copy)
+                    set cpy_parent.copy to cpy_parent_copy
+                    set cpy_stack to push(cpy_stack, cpy_parent)
+                end
+            end
+        end
+        give back cpy_result
     end
 
     to sort_tree(str_node, str_field, str_asc)
         set str_root to clone_node_shell(str_node)
         set str_root_kids to []
-        if str_node.is_dir is yes and length(str_node.children) > 0 then
-            set str_root_kids to sort_nodes(str_node.children, str_field, str_asc)
+        set str_root_children to []
+        if is_record(str_node) then
+            set str_root_children to record_get(str_node, "children", [])
+            if not is_list(str_root_children) then
+                set str_root_children to []
+            end
+        end
+        if record_get(str_node, "is_dir", no) is yes and length(str_root_children) > 0 then
+            set str_root_kids to sort_nodes(str_root_children, str_field, str_asc)
         end
         set str_stack to [{node: str_node, copy: str_root, kids: str_root_kids, index: 0}]
         set str_result to str_root
@@ -2666,8 +3175,15 @@ module Duf
                 set str_stack to push(str_stack, str_current)
                 set str_child_copy to clone_node_shell(str_child)
                 set str_child_kids to []
-                if str_child.is_dir is yes and length(str_child.children) > 0 then
-                    set str_child_kids to sort_nodes(str_child.children, str_field, str_asc)
+                set str_child_children to []
+                if is_record(str_child) then
+                    set str_child_children to record_get(str_child, "children", [])
+                    if not is_list(str_child_children) then
+                        set str_child_children to []
+                    end
+                end
+                if record_get(str_child, "is_dir", no) is yes and length(str_child_children) > 0 then
+                    set str_child_kids to sort_nodes(str_child_children, str_field, str_asc)
                 end
                 set str_stack to push(str_stack, {node: str_child, copy: str_child_copy, kids: str_child_kids, index: 0})
             else
@@ -2691,7 +3207,8 @@ module Duf
         if not is_record(vsc_node) then
             give back vsc_result
         end
-        if not is_list(vsc_node.children) then
+        set vsc_children to record_get(vsc_node, "children", nothing)
+        if not is_list(vsc_children) then
             give back vsc_result
         end
         set vsc_min_size to record_get(vsc_options, "min_size", 0)
@@ -2700,16 +3217,18 @@ module Duf
         else if vsc_min_size < 0 then
             set vsc_min_size to 0
         end
-        for each vsc_child in vsc_node.children
-            set vsc_keep to yes
-            if record_get(vsc_options, "dirs_only", no) is yes and vsc_child.is_dir is no then
-                set vsc_keep to no
-            end
-            if nonnegative(vsc_child.size) < vsc_min_size then
-                set vsc_keep to no
-            end
-            if vsc_keep is yes then
-                set vsc_result to push(vsc_result, vsc_child)
+        for each vsc_child in vsc_children
+            if is_record(vsc_child) then
+                set vsc_keep to yes
+                if record_get(vsc_options, "dirs_only", no) is yes and record_get(vsc_child, "is_dir", no) is no then
+                    set vsc_keep to no
+                end
+                if nonnegative(record_get(vsc_child, "size", 0)) < vsc_min_size then
+                    set vsc_keep to no
+                end
+                if vsc_keep is yes then
+                    set vsc_result to push(vsc_result, vsc_child)
+                end
             end
         end
         give back vsc_result
@@ -2718,25 +3237,29 @@ module Duf
     to limit_frame(lfr_node, lfr_options, lfr_limit)
         set lfr_copy to clone_node_shell(lfr_node)
         set lfr_kids to []
-        if lfr_node.is_dir is yes and length(lfr_node.children) > 0 then
-            if lfr_limit > 0 and lfr_node.depth >= lfr_limit then
+        set lfr_children to []
+        if is_record(lfr_node) then
+            set lfr_children to record_get(lfr_node, "children", [])
+            if not is_list(lfr_children) then
+                set lfr_children to []
+            end
+        end
+        if record_get(lfr_node, "is_dir", no) is yes and length(lfr_children) > 0 then
+            if lfr_limit > 0 and nonnegative(record_get(lfr_node, "depth", 0)) >= lfr_limit then
                 set lfr_copy.truncated to yes
-                set lfr_copy.omitted to lfr_copy.omitted + length(lfr_node.children)
+                set lfr_copy.omitted to safe_add(lfr_copy.omitted, length(lfr_children))
             else
                 set lfr_kids to visible_children(lfr_node, lfr_options)
-                set lfr_dropped to length(lfr_node.children) - length(lfr_kids)
+                set lfr_dropped to length(lfr_children) - length(lfr_kids)
                 if lfr_dropped > 0 then
                     set lfr_copy.truncated to yes
-                    set lfr_copy.omitted to lfr_copy.omitted + lfr_dropped
+                    set lfr_copy.omitted to safe_add(lfr_copy.omitted, lfr_dropped)
                 end
             end
         end
         give back {node: lfr_node, copy: lfr_copy, kids: lfr_kids, index: 0}
     end
 
-    // Prepare a display tree: honour --depth, --dirs-only and --min-size
-    // without changing any aggregated total.  Iterative to stay safe on deep
-    // or hostile directory trees.
     to limit_tree(lt_node, lt_options)
         set lt_limit to record_get(lt_options, "depth", 0)
         if not is_finite_number(lt_limit) then
@@ -2771,6 +3294,9 @@ module Duf
     end
 
     to target_exists_checked(tec_path, tec_options)
+        if not is_text(tec_path) then
+            give back {exists: no, message: "invalid path", kind: "invalid_path"}
+        end
         if tec_path is "" then
             give back {exists: no, message: "no such file or directory", kind: "missing"}
         end
@@ -2831,6 +3357,10 @@ module Duf
         set ans_dirs to 0
         set ans_fatal to no
         set ans_seen_links to collections.defaultdict(no)
+        set ans_total_limit to bounded_walk_limit(record_get(ans_options, "max_total_nodes", record_get(ans_options, "max_nodes", MAX_WALK_NODES)), MAX_WALK_NODES)
+        set ans_entry_limit to bounded_walk_limit(record_get(ans_options, "max_total_entries", MAX_TOTAL_ENTRIES), MAX_TOTAL_ENTRIES)
+        set ans_error_limit to bounded_walk_limit(record_get(ans_options, "max_total_errors", MAX_TOTAL_NODE_ERRORS), MAX_TOTAL_NODE_ERRORS)
+        set ans_budget to {remaining: ans_total_limit, exhausted: no, entries_remaining: ans_entry_limit, entry_exhausted: no, errors_remaining: ans_error_limit, errors_exhausted: no}
         set ans_sort to record_get(ans_options, "sort", "size")
         set ans_asc to record_get(ans_options, "asc", no)
         set ans_list to ans_targets
@@ -2845,9 +3375,12 @@ module Duf
             if ans_check.exists is no then
                 set ans_errors to append_error_limit(ans_errors, {path: ans_clean, message: ans_check.message, kind: ans_check.kind}, MAX_TOTAL_ERRORS)
                 set ans_fatal to yes
+            else if record_get(ans_budget, "remaining", 0) < 1 then
+                set ans_errors to append_error_limit(ans_errors, {path: ans_clean, message: "aggregate traversal node limit reached", kind: "limit"}, MAX_TOTAL_ERRORS)
             else
-                set ans_scan to scan_tree_collect(ans_clean, ans_options, ans_seen_links)
+                set ans_scan to scan_tree_collect_budget(ans_clean, ans_options, ans_seen_links, ans_budget)
                 set ans_seen_links to ans_scan.seen_links
+                set ans_budget to ans_scan.budget
                 set ans_tree to sort_tree(ans_scan.root, ans_sort, ans_asc)
                 if ans_tree.error_node is yes then
                     set ans_fatal to yes
@@ -2877,38 +3410,45 @@ module Duf
 
     // ---- rendering -------------------------------------------------------
     to render_line(rln_node, rln_total, rln_options, rln_prefix, rln_connector)
+        set rln_norm to clone_node_shell(rln_node)
         set rln_bar to ""
         set rln_bar_width to record_get(rln_options, "bar_width", 0)
         if is_finite_number(rln_bar_width) and rln_bar_width > 0 then
-            set rln_bar to "  " + size_bar(rln_node.size, rln_total, rln_bar_width)
+            set rln_bar to "  " + size_bar(rln_norm.size, rln_total, rln_bar_width)
         end
-        set rln_name to sanitize_text(rln_node.name)
-        if rln_node.is_dir is yes then
+        set rln_name to sanitize_text(rln_norm.name)
+        if rln_norm.is_dir is yes then
             set rln_name to rln_name + "/"
         end
         set rln_detail to ""
-        if rln_node.is_dir is yes and length(rln_node.children) > 0 then
-            set rln_detail to "  (" + to_text(rln_node.files) + " " + file_word(rln_node.files) + ")"
+        if rln_norm.is_dir is yes and length(rln_norm.children) > 0 then
+            set rln_detail to "  (" + to_text(rln_norm.files) + " " + file_word(rln_norm.files) + ")"
         end
-        if rln_node.duplicate is yes then
+        if rln_norm.duplicate is yes then
             set rln_detail to rln_detail + "  (hard link, counted once)"
         end
-        if rln_node.sparse is yes then
+        if rln_norm.sparse is yes then
             set rln_detail to rln_detail + "  (sparse)"
         end
-        if rln_node.symlink is yes then
+        if rln_norm.symlink is yes then
             set rln_detail to rln_detail + "  (symlink)"
         end
-        if rln_node.mount_boundary is yes then
+        if rln_norm.mount_boundary is yes then
             set rln_detail to rln_detail + "  (mount boundary)"
         end
-        if rln_node.truncated is yes then
+        if rln_norm.truncated is yes then
             set rln_detail to rln_detail + "  ..."
         end
-        if rln_node.error_node is yes and length(rln_node.errors) > 0 then
-            set rln_detail to rln_detail + "  [" + bounded_error_text(rln_node.errors[0].message) + "]"
+        if rln_norm.error_node is yes and length(rln_norm.errors) > 0 then
+            set rln_first to rln_norm.errors[0]
+            if is_record(rln_first) then
+                set rln_first_message to record_get(rln_first, "message", "")
+            else
+                set rln_first_message to rln_first
+            end
+            set rln_detail to rln_detail + "  [" + bounded_error_text(rln_first_message) + "]"
         end
-        give back rln_prefix + rln_connector + pad_left(format_size(rln_node.size), SIZE_WIDTH) + rln_bar + "  " + rln_name + rln_detail
+        give back rln_prefix + rln_connector + pad_left(format_size(rln_norm.size), SIZE_WIDTH) + rln_bar + "  " + rln_name + rln_detail
     end
 
     to render_tree(rt_tree, rt_options)
@@ -2953,21 +3493,34 @@ module Duf
     end
 
     to render_result(rr_result, rr_options)
+        if not is_record(rr_result) then
+            give back ""
+        end
+        set rr_trees to record_get(rr_result, "trees", [])
+        if not is_list(rr_trees) then
+            set rr_trees to []
+        end
+        set rr_errors to record_get(rr_result, "errors", [])
+        if not is_list(rr_errors) then
+            set rr_errors to []
+        end
         set rr_blocks to []
-        for each rr_tree in rr_result.trees
+        for each rr_tree in rr_trees
             set rr_blocks to push(rr_blocks, render_tree(rr_tree, rr_options))
         end
         set rr_output to text.join(rr_blocks, "\n\n")
-        if length(rr_result.trees) > 0 then
-            set rr_summary to "Total: " + format_size(rr_result.total) + " in " + to_text(rr_result.files) + " " + file_word(rr_result.files) + " across " + to_text(rr_result.dirs) + " " + directory_word(rr_result.dirs)
+        if length(rr_trees) > 0 then
+            set rr_files to record_get(rr_result, "files", 0)
+            set rr_dirs to record_get(rr_result, "dirs", 0)
+            set rr_summary to "Total: " + format_size(record_get(rr_result, "total", 0)) + " in " + to_text(rr_files) + " " + file_word(rr_files) + " across " + to_text(rr_dirs) + " " + directory_word(rr_dirs)
             if rr_output is "" then
                 set rr_output to rr_summary
             else
                 set rr_output to rr_output + "\n\n" + rr_summary
             end
         end
-        if length(rr_result.errors) > 0 then
-            set rr_output to rr_output + "\n" + to_text(length(rr_result.errors)) + " warning(s); use --json for details"
+        if length(rr_errors) > 0 then
+            set rr_output to rr_output + "\n" + to_text(length(rr_errors)) + " warning(s); use --json for details"
         end
         give back rr_output
     end
@@ -2993,13 +3546,21 @@ module Duf
         while length(jnr_stack) > 0
             set jnr_current to jnr_stack[length(jnr_stack) - 1]
             set jnr_stack to without_last(jnr_stack)
-            if jnr_current.index < length(jnr_current.node.children) then
-                set jnr_child to jnr_current.node.children[jnr_current.index]
+            set jnr_children to []
+            if is_record(jnr_current.node) then
+                set jnr_children to record_get(jnr_current.node, "children", [])
+                if not is_list(jnr_children) then
+                    set jnr_children to []
+                end
+            end
+            if jnr_current.index < length(jnr_children) then
+                set jnr_child to jnr_children[jnr_current.index]
                 set jnr_current.index to jnr_current.index + 1
                 set jnr_stack to push(jnr_stack, jnr_current)
                 set jnr_stack to push(jnr_stack, {node: jnr_child, kids: [], index: 0})
             else
-                set jnr_rec to {name: sanitize_text(jnr_current.node.name), path: sanitize_text(jnr_current.node.path), depth: jnr_current.node.depth, is_dir: jnr_current.node.is_dir, apparent_size: jnr_current.node.apparent_size, allocated_size: jnr_current.node.allocated_size, size: jnr_current.node.size, files: jnr_current.node.files, dirs: jnr_current.node.dirs, duplicate: jnr_current.node.duplicate, sparse: jnr_current.node.sparse, symlink: jnr_current.node.symlink, cycle: jnr_current.node.cycle, permission_denied: jnr_current.node.permission_denied, mount_boundary: jnr_current.node.mount_boundary, error_node: jnr_current.node.error_node, truncated: jnr_current.node.truncated, omitted: jnr_current.node.omitted, errors: plain_errors(jnr_current.node.errors), children: jnr_current.kids}
+                set jnr_norm to clone_node_with(jnr_current.node, [])
+                set jnr_rec to {name: sanitize_text_limit(jnr_norm.name, MAX_NAME_CHARS), path: sanitize_text_limit(jnr_norm.path, MAX_PATH_CHARS), depth: jnr_norm.depth, is_dir: jnr_norm.is_dir, apparent_size: jnr_norm.apparent_size, allocated_size: jnr_norm.allocated_size, size: jnr_norm.size, files: jnr_norm.files, dirs: jnr_norm.dirs, duplicate: jnr_norm.duplicate, sparse: jnr_norm.sparse, symlink: jnr_norm.symlink, cycle: jnr_norm.cycle, permission_denied: jnr_norm.permission_denied, mount_boundary: jnr_norm.mount_boundary, error_node: jnr_norm.error_node, truncated: jnr_norm.truncated, omitted: jnr_norm.omitted, errors: plain_errors(jnr_norm.errors), children: jnr_current.kids}
                 if length(jnr_stack) is 0 then
                     set jnr_result to jnr_rec
                 else
@@ -3011,31 +3572,46 @@ module Duf
             end
         end
         if jnr_result is nothing then
-            set jnr_result to {name: sanitize_text(jnr_node.name), path: sanitize_text(jnr_node.path), depth: jnr_node.depth, is_dir: jnr_node.is_dir, apparent_size: jnr_node.apparent_size, allocated_size: jnr_node.allocated_size, size: jnr_node.size, files: jnr_node.files, dirs: jnr_node.dirs, duplicate: jnr_node.duplicate, sparse: jnr_node.sparse, symlink: jnr_node.symlink, cycle: jnr_node.cycle, permission_denied: jnr_node.permission_denied, mount_boundary: jnr_node.mount_boundary, error_node: jnr_node.error_node, truncated: jnr_node.truncated, omitted: jnr_node.omitted, errors: plain_errors(jnr_node.errors), children: []}
+            set jnr_norm to clone_node_with(jnr_node, [])
+            set jnr_result to {name: sanitize_text_limit(jnr_norm.name, MAX_NAME_CHARS), path: sanitize_text_limit(jnr_norm.path, MAX_PATH_CHARS), depth: jnr_norm.depth, is_dir: jnr_norm.is_dir, apparent_size: jnr_norm.apparent_size, allocated_size: jnr_norm.allocated_size, size: jnr_norm.size, files: jnr_norm.files, dirs: jnr_norm.dirs, duplicate: jnr_norm.duplicate, sparse: jnr_norm.sparse, symlink: jnr_norm.symlink, cycle: jnr_norm.cycle, permission_denied: jnr_norm.permission_denied, mount_boundary: jnr_norm.mount_boundary, error_node: jnr_norm.error_node, truncated: jnr_norm.truncated, omitted: jnr_norm.omitted, errors: plain_errors(jnr_norm.errors), children: []}
         end
         give back jnr_result
     end
 
     to report_to_json(rj_result, rj_options)
+        set rj_trees to record_get(rj_result, "trees", [])
+        if not is_list(rj_trees) then
+            set rj_trees to []
+        end
         set rj_targets to []
-        for each rj_tree in rj_result.trees
+        for each rj_tree in rj_trees
             set rj_targets to push(rj_targets, json_node_record(limit_tree(rj_tree, rj_options)))
         end
-        give back {schema: SCHEMA, tool: APP_NAME, version: APP_VERSION, size_mode: record_get(rj_options, "size_mode", "apparent"), hard_links: record_get(rj_options, "hard_links", "count"), depth: record_get(rj_options, "depth", 0), follow_symlinks: record_get(rj_options, "follow_symlinks", no), apparent_total: rj_result.apparent_total, allocated_total: rj_result.allocated_total, total: rj_result.total, files: rj_result.files, dirs: rj_result.dirs, fatal: rj_result.fatal, targets: rj_targets, errors: plain_errors(rj_result.errors)}
+        give back {schema: SCHEMA, tool: APP_NAME, version: APP_VERSION, size_mode: record_get(rj_options, "size_mode", "apparent"), hard_links: record_get(rj_options, "hard_links", "count"), depth: record_get(rj_options, "depth", 0), follow_symlinks: record_get(rj_options, "follow_symlinks", no), apparent_total: record_get(rj_result, "apparent_total", 0), allocated_total: record_get(rj_result, "allocated_total", 0), total: record_get(rj_result, "total", 0), files: record_get(rj_result, "files", 0), dirs: record_get(rj_result, "dirs", 0), fatal: record_get(rj_result, "fatal", no), targets: rj_targets, errors: plain_errors(record_get(rj_result, "errors", []))}
     end
 
     // ---- treemap TUI -----------------------------------------------------
     to find_node(fnd_tree, fnd_path)
-        set fnd_stack to [fnd_tree]
+        set fnd_stack to []
+        if is_record(fnd_tree) then
+            set fnd_stack to [fnd_tree]
+        end
         while length(fnd_stack) > 0
             set fnd_current to fnd_stack[length(fnd_stack) - 1]
             set fnd_stack to without_last(fnd_stack)
-            if fnd_current.path is fnd_path then
-                give back fnd_current
-            end
-            if fnd_current.is_dir is yes then
-                for each fnd_child in fnd_current.children
-                    set fnd_stack to push(fnd_stack, fnd_child)
+            if is_record(fnd_current) then
+                if record_get(fnd_current, "path", nothing) is fnd_path then
+                    give back fnd_current
+                end
+                if record_get(fnd_current, "is_dir", no) is yes then
+                    set fnd_children to record_get(fnd_current, "children", nothing)
+                    if is_list(fnd_children) then
+                        for each fnd_child in fnd_children
+                            if is_record(fnd_child) then
+                                set fnd_stack to push(fnd_stack, fnd_child)
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -3053,8 +3629,8 @@ module Duf
             set tuo_current to tuo_stack[0]
         end
         set tuo_path to ""
-        if tuo_current is not nothing then
-            set tuo_path to tuo_current.path
+        if is_record(tuo_current) then
+            set tuo_path to sanitize_text_limit(record_get(tuo_current, "path", ""), MAX_PATH_CHARS)
         end
         give back {result: tuo_result, options: tuo_options, targets: tuo_targets, stack: tuo_stack, current: tuo_current, path: tuo_path, sort: record_get(tuo_options, "sort", "size"), asc: record_get(tuo_options, "asc", no), selected: 0, quit: no, message: "", width: record_get(tuo_options, "width", DEFAULT_WIDTH), height: record_get(tuo_options, "height", DEFAULT_HEIGHT)}
     end
@@ -3065,7 +3641,7 @@ module Duf
             give back twr_result
         end
         set twr_current to record_get(twr_state, "current", nothing)
-        if twr_current is nothing then
+        if not is_record(twr_current) then
             give back twr_result
         end
         if record_get(twr_current, "is_dir", no) is no then
@@ -3127,38 +3703,69 @@ module Duf
     end
 
     to tui_parent(tpr_state)
-        if length(tpr_state.stack) <= 1 then
+        if not is_record(tpr_state) then
+            give back {stack: [], current: nothing, path: "", selected: 0, message: "already at the scan root"}
+        end
+        set tpr_state.path to sanitize_text_limit(record_get(tpr_state, "path", ""), MAX_PATH_CHARS)
+        set tpr_stack to record_get(tpr_state, "stack", nothing)
+        if not is_list(tpr_stack) then
+            set tpr_stack to []
+        end
+        if length(tpr_stack) <= 1 then
+            set tpr_state.stack to tpr_stack
             set tpr_state.message to "already at the scan root"
             give back tpr_state
         end
-        set tpr_state.stack to without_last(tpr_state.stack)
-        set tpr_state.current to tpr_state.stack[length(tpr_state.stack) - 1]
-        set tpr_state.path to tpr_state.current.path
+        set tpr_state.stack to without_last(tpr_stack)
+        set tpr_stack to tpr_state.stack
+        set tpr_current to tpr_stack[length(tpr_stack) - 1]
+        set tpr_state.current to tpr_current
+        set tpr_path to ""
+        if is_record(tpr_current) then
+            set tpr_path to sanitize_text_limit(record_get(tpr_current, "path", ""), MAX_PATH_CHARS)
+        end
+        set tpr_state.path to tpr_path
         set tpr_state.selected to 0
-        set tpr_state.message to "up to " + tpr_state.path
+        set tpr_state.message to sanitize_text_limit("up to " + tpr_path, MAX_PATH_CHARS + 16)
         give back tpr_state
     end
 
     to tui_drill(tdr_state)
+        if not is_record(tdr_state) then
+            give back {stack: [], current: nothing, path: "", selected: 0, message: "nothing selected", quit: no}
+        end
+        set tdr_state.path to sanitize_text_limit(record_get(tdr_state, "path", ""), MAX_PATH_CHARS)
         set tdr_node to tui_selected(tdr_state)
-        if tdr_node is nothing then
+        if not is_record(tdr_node) then
             set tdr_state.message to "nothing selected"
             give back tdr_state
         end
-        if tdr_node.is_dir is no then
-            set tdr_state.message to sanitize_text(tdr_node.name) + " is a file"
+        set tdr_name to sanitize_text_limit(record_get(tdr_node, "name", ""), MAX_NAME_CHARS)
+        if record_get(tdr_node, "is_dir", no) is no then
+            set tdr_state.message to tdr_name + " is a file"
             give back tdr_state
         end
-        set tdr_state.stack to push(tdr_state.stack, tdr_node)
+        set tdr_stack to record_get(tdr_state, "stack", nothing)
+        if not is_list(tdr_stack) then
+            set tdr_stack to []
+        end
+        set tdr_path to sanitize_text_limit(record_get(tdr_node, "path", ""), MAX_PATH_CHARS)
+        set tdr_state.stack to push(tdr_stack, tdr_node)
         set tdr_state.current to tdr_node
-        set tdr_state.path to tdr_node.path
+        set tdr_state.path to tdr_path
         set tdr_state.selected to 0
-        set tdr_state.message to "drilled into " + tdr_node.name
+        set tdr_state.message to "drilled into " + tdr_name
         give back tdr_state
     end
 
     to tui_rescan(trs_state)
-        set trs_options to trs_state.options
+        if not is_record(trs_state) then
+            give back {result: {trees: [], errors: [], total: 0, apparent_total: 0, allocated_total: 0, files: 0, dirs: 0, fatal: no}, options: {}, targets: ["."], stack: [], current: nothing, path: "", selected: 0, message: "rescanned", quit: no}
+        end
+        set trs_options to record_get(trs_state, "options", {})
+        if not is_record(trs_options) then
+            set trs_options to {}
+        end
         set trs_targets to record_get(trs_state, "targets", nothing)
         if trs_targets is nothing then
             set trs_targets to record_get(trs_options, "targets", ["."])
@@ -3166,16 +3773,21 @@ module Duf
         set trs_result to analyze(trs_targets, trs_options)
         set trs_state.result to trs_result
         set trs_state.stack to []
-        if length(trs_result.trees) > 0 then
-            set trs_state.stack to [trs_result.trees[0]]
+        if is_list(trs_result.trees) then
+            if length(trs_result.trees) > 0 then
+                set trs_state.stack to [trs_result.trees[0]]
+            end
         end
         set trs_state.current to nothing
-        if length(trs_state.stack) > 0 then
-            set trs_state.current to trs_state.stack[0]
+        set trs_stack to record_get(trs_state, "stack", [])
+        if is_list(trs_stack) then
+            if length(trs_stack) > 0 then
+                set trs_state.current to trs_stack[0]
+            end
         end
         set trs_state.path to ""
-        if trs_state.current is not nothing then
-            set trs_state.path to trs_state.current.path
+        if is_record(record_get(trs_state, "current", nothing)) then
+            set trs_state.path to sanitize_text_limit(record_get(trs_state.current, "path", ""), MAX_PATH_CHARS)
         end
         set trs_state.selected to 0
         set trs_state.message to "rescanned"
@@ -3185,26 +3797,40 @@ module Duf
     to tui_apply_key(tak_state, tak_key)
         set tak_command to text.trim(to_text(tak_key))
         if tak_key is nothing or tak_command is "" then
+            if not is_record(tak_state) then
+                give back {quit: yes, message: "Goodbye.", selected: 0, stack: [], current: nothing, path: "", sort: "size", asc: no}
+            end
             // EOF or a blank line must terminate the TUI instead of spinning.
             set tak_state.quit to yes
             set tak_state.message to "Goodbye."
+        else if not is_record(tak_state) then
+            give back {quit: no, message: "invalid TUI state", selected: 0, stack: [], current: nothing, path: "", sort: "size", asc: no}
         else if tak_command is "q" or tak_command is "quit" or tak_command is "escape" then
             set tak_state.quit to yes
             set tak_state.message to "Goodbye."
         else if tak_command is "j" or tak_command is "down" then
-            set tak_state.selected to tak_state.selected + 1
+            set tak_selected to record_get(tak_state, "selected", 0)
+            if not is_finite_number(tak_selected) then
+                set tak_selected to 0
+            end
+            set tak_state.selected to math.floor(tak_selected) + 1
         else if tak_command is "k" or tak_command is "up" then
-            set tak_state.selected to tak_state.selected - 1
+            set tak_selected to record_get(tak_state, "selected", 0)
+            if not is_finite_number(tak_selected) then
+                set tak_selected to 0
+            end
+            set tak_state.selected to math.floor(tak_selected) - 1
         else if tak_command is "g" or tak_command is "home" then
             set tak_state.selected to 0
         else if tak_command is "G" or tak_command is "end" then
             set tak_state.selected to length(tui_rows(tak_state)) - 1
         else if tak_command is "s" or tak_command is "sort" then
-            set tak_state.sort to tui_next_sort(tak_state.sort)
+            set tak_sort to tui_next_sort(record_get(tak_state, "sort", "size"))
+            set tak_state.sort to tak_sort
             set tak_state.selected to 0
-            set tak_state.message to "sorted by " + tak_state.sort
+            set tak_state.message to "sorted by " + tak_sort
         else if tak_command is "S" or tak_command is "reverse" then
-            set tak_state.asc to not tak_state.asc
+            set tak_state.asc to not record_get(tak_state, "asc", no)
             set tak_state.selected to 0
             set tak_state.message to "reversed order"
         else if tak_command is "enter" or tak_command is "right" or tak_command is "l" or tak_command is "open" then
@@ -3292,9 +3918,9 @@ module Duf
             if trm_count < trm_limit then
                 set trm_node to trm_row.node
                 set trm_node_size to nonnegative(record_get(trm_node, "size", 0))
-                set trm_result to push(trm_result, {name: to_text(record_get(trm_node, "name", "")), path: to_text(record_get(trm_node, "path", "")), size: trm_node_size, is_dir: record_get(trm_node, "is_dir", no), selected: trm_row.index is trm_selected, bar: size_bar(trm_node_size, trm_total, trm_bar_width), percent: format_percent(percent_of(trm_node_size, trm_total)), error_node: record_get(trm_node, "error_node", no)})
+                set trm_result to push(trm_result, {name: sanitize_text_limit(record_get(trm_node, "name", ""), MAX_NAME_CHARS), path: sanitize_text_limit(record_get(trm_node, "path", ""), MAX_PATH_CHARS), size: trm_node_size, is_dir: normalized_bool(record_get(trm_node, "is_dir", no)), selected: trm_row.index is trm_selected, bar: size_bar(trm_node_size, trm_total, trm_bar_width), percent: format_percent(percent_of(trm_node_size, trm_total)), error_node: normalized_bool(record_get(trm_node, "error_node", no))})
             else
-                set trm_rest to safe_add(trm_rest, nonnegative(record_get(trm_row.node, "size", 0)))
+                set trm_rest to finite_add(trm_rest, nonnegative(record_get(trm_row.node, "size", 0)))
             end
             set trm_count to trm_count + 1
         end
@@ -3311,7 +3937,7 @@ module Duf
         set trd_current to record_get(trd_state, "current", nothing)
         set trd_layout to tui_frame_layout(trd_state)
         set trd_width to trd_layout.width
-        if trd_current is nothing then
+        if not is_record(trd_current) then
             set trd_empty to [APP_NAME + " " + APP_VERSION, "no targets to display"]
             if trd_layout.message is not "" then
                 set trd_empty to push(trd_empty, trd_layout.message)
@@ -3366,6 +3992,9 @@ module Duf
     end
 
     to tui_loop(tll_state)
+        if not is_record(tll_state) then
+            give back {quit: yes, message: "Goodbye.", result: nothing}
+        end
         while tll_state.quit is no
             say tui_render(tll_state)
             set tll_key to ""
@@ -3453,7 +4082,13 @@ module Duf
     to main(mna_arguments)
         set mna_options to parse_args(mna_arguments)
         if mna_options.tui is yes and mna_options.json is no and mna_options.help is no and mna_options.version is no and length(mna_options.errors) is 0 then
-            set mna_state to tui_loop(tui_open(mna_options.targets, mna_options))
+            set mna_state to tui_open(mna_options.targets, mna_options)
+            if record_get(mna_state.result, "fatal", no) is yes then
+                set mna_errors to record_get(mna_state.result, "errors", [])
+                emit_errors(mna_errors)
+                give back {ok: no, exit_code: 1, status: 1, output: "", errors: mna_errors, warnings: mna_errors, result: mna_state.result, tui_state: mna_state, help: no, version: no}
+            end
+            set mna_state to tui_loop(mna_state)
             set mna_errors to record_get(mna_state.result, "errors", [])
             emit_errors(mna_errors)
             // Cycles, permission denials and truncation are reported warnings:
