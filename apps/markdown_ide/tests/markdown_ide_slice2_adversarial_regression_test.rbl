@@ -36,7 +36,7 @@ test "adversarial inline: stray brackets, deep nesting and frame helpers"
     expect length(MarkdownInline.flush_frames("bad")) to be 0
     set flushed_frames to MarkdownInline.flush_frames([{nodes: [], buffer: "x", close: "*"}])
     expect MarkdownInline.render(flushed_frames) to be "x"
-    expect MarkdownInline.render(MarkdownInline.flush_current("*", [], "hi", [])) to be "hi"
+    expect MarkdownInline.render(MarkdownInline.flush_current("*", [], "hi", [])) to be "*hi"
     expect MarkdownInline.render(MarkdownInline.flush_current("", [{type: "text", text: "a"}], "b", "bad")) to be "ab"
     expect MarkdownInline.render(MarkdownInline.flush_current("", [], "", [])) to be ""
 

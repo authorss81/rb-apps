@@ -1,0 +1,155 @@
+test "slice2 resume uncovered: terminal_text_valid rejects non-text and accepts round-trippable UTF-8"
+    import MarkdownIde
+    expect MarkdownIde.terminal_text_valid(nothing) to be no
+    expect MarkdownIde.terminal_text_valid(42) to be no
+    expect MarkdownIde.terminal_text_valid([]) to be no
+    expect MarkdownIde.terminal_text_valid("") to be yes
+    expect MarkdownIde.terminal_text_valid("plain \u00e9 text") to be yes
+    expect MarkdownIde.terminal_text_valid("line" + bytes.text([0]) + "break") to be yes
+    expect MarkdownIde.terminal_line("line" + bytes.text([0]) + "break") to be "linebreak"
+    expect MarkdownIde.terminal_text("a" + bytes.text([27]) + "b") to be "ab"
+end
+
+test "slice2 resume uncovered: inline render frame helpers enforce budget and nesting"
+    import MarkdownInline
+    expect MarkdownInline.render_active() to be no
+    expect MarkdownInline.render_failed() to be no
+    set default_limit to MarkdownInline.render_default_limit()
+    expect default_limit > 0 to be yes
+    // Charging outside an explicit frame fails closed and marks the frame failed.
+    expect MarkdownInline.render_charge(1) to be no
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_begin(-5)
+    expect MarkdownInline.render_active() to be yes
+    expect MarkdownInline.render_failed() to be no
+    expect MarkdownInline.render_charge(1) to be no
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be no
+    expect MarkdownInline.render_failed() to be no
+    MarkdownInline.render_begin(2)
+    expect MarkdownInline.render_charge(nothing) to be yes
+    expect MarkdownInline.render_charge("NaN") to be yes
+    expect MarkdownInline.render_charge(-3) to be no
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_failed() to be no
+    // Nested frames must not reset an outer budget.
+    MarkdownInline.render_begin(2)
+    MarkdownInline.render_begin(1000)
+    expect MarkdownInline.render_charge(1) to be yes
+    expect MarkdownInline.render_charge(1) to be yes
+    expect MarkdownInline.render_charge(1) to be no
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be yes
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be no
+    expect MarkdownInline.render_failed() to be no
+    MarkdownInline.render_begin(100)
+    MarkdownInline.render_mark_failed()
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+end
+
+test "slice2 resume uncovered: inline render_inner handles malformed and bounded node graphs"
+    import MarkdownInline
+    MarkdownInline.render_begin(1000)
+    expect MarkdownInline.render_inner(nothing) to be ""
+    expect MarkdownInline.render_inner(42) to be ""
+    expect MarkdownInline.render_inner([]) to be ""
+    expect MarkdownInline.render_inner([42, nothing]) to be ""
+    expect MarkdownInline.render_inner([{type: "text", text: "a<b&c"}]) to be "a&lt;b&amp;c"
+    expect MarkdownInline.render_inner([{type: "strong", children: [{type: "text", text: "x"}]}]) to be "<strong>x</strong>"
+    expect MarkdownInline.render_inner([{type: "em", children: [{type: "code", text: "y"}]}]) to be "<em><code>y</code></em>"
+    expect MarkdownInline.render_inner([{type: "link", href: "javascript:alert(1)", title: nothing, children: [{type: "text", text: "safe"}]}]) to be "<a href=\"#\">safe</a>"
+    expect MarkdownInline.render_inner([{type: "image", src: "https://x.test/a.png", alt: "a\"b", title: "t"}]) to be "<img src=\"https://x.test/a.png\" alt=\"a&quot;b\" title=\"t\">"
+    expect MarkdownInline.render_inner([{type: "strong", children: []}]) to be "<strong></strong>"
+    MarkdownInline.render_end()
+    MarkdownInline.render_begin(1)
+    set over_budget to MarkdownInline.render_inner([{type: "text", text: "a"}, {type: "text", text: "b"}])
+    expect over_budget to be ""
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_failed() to be no
+end
+
+test "slice2 resume uncovered: inline_source_key validates input and changes with long content"
+    import MarkdownInline
+    expect MarkdownInline.inline_source_key(nothing) to be ""
+    expect MarkdownInline.inline_source_key(42) to be ""
+    expect MarkdownInline.inline_source_key([]) to be ""
+    set short_key to MarkdownInline.inline_source_key("hello")
+    expect starts_with(short_key, "5:") to be yes
+    expect MarkdownInline.inline_source_key("hello") is short_key to be yes
+    expect MarkdownInline.inline_source_key("hellp") is not short_key to be yes
+    set long_a to text.pad("", 70000, "a")
+    set long_b to long_a + "b"
+    set key_a to MarkdownInline.inline_source_key(long_a)
+    expect starts_with(key_a, "70000:") to be yes
+    expect MarkdownInline.inline_source_key(long_a) is key_a to be yes
+    expect MarkdownInline.inline_source_key(long_b) is not key_a to be yes
+    expect starts_with(MarkdownInline.inline_source_key(long_b), "70001:") to be yes
+end
+
+test "slice2 resume uncovered: parser parse_inner rejects malformed text and parses valid markdown"
+    import MarkdownParser
+    expect MarkdownParser.parse_inner(nothing).ok to be no
+    expect MarkdownParser.parse_inner(42).code to be "invalid_text"
+    expect MarkdownParser.parse_inner([]).code to be "invalid_text"
+    set nul_result to MarkdownParser.parse_inner("a" + bytes.text([0]) + "b")
+    expect nul_result.ok to be no
+    expect nul_result.code to be "nul"
+    expect length(nul_result.blocks) to be 0
+    set parsed to MarkdownParser.parse_inner("# Title\n\nBody")
+    expect parsed.ok to be yes
+    expect length(parsed.blocks) to be 2
+    expect parsed.outline[0].text to be "Title"
+end
+
+test "slice2 resume uncovered: HTML frame helpers track depth failure and budgets"
+    import MarkdownHtml
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    // Outside a frame charging fails closed and marking failure is a no-op.
+    expect MarkdownHtml.html_charge(1) to be no
+    expect MarkdownHtml.html_charge_rows(1) to be no
+    MarkdownHtml.html_mark_failed()
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_begin(2, 1)
+    expect MarkdownHtml.html_active() to be yes
+    expect MarkdownHtml.html_charge(nothing) to be yes
+    expect MarkdownHtml.html_charge(-3) to be yes
+    expect MarkdownHtml.html_charge(1) to be no
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_charge(1) to be no
+    MarkdownHtml.html_mark_failed()
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_begin(100, 1)
+    expect MarkdownHtml.html_charge_rows("NaN") to be yes
+    expect MarkdownHtml.html_charge_rows(0) to be no
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+    MarkdownHtml.html_begin(100, 100)
+    MarkdownHtml.html_mark_failed()
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_charge_rows(1) to be no
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_failed() to be no
+end
+
+test "slice2 resume uncovered: HTML checked block and fragment core reject malformed input safely"
+    import MarkdownHtml
+    expect MarkdownHtml.render_block_checked(nothing) to be ""
+    expect MarkdownHtml.render_block_checked(42) to be ""
+    expect MarkdownHtml.render_block_checked([]) to be ""
+    expect MarkdownHtml.render_block_checked({type: "hr"}) to be "<hr>"
+    expect MarkdownHtml.render_block_checked({type: "paragraph", inlines: [{type: "text", text: "ok"}]}) to be "<p>ok</p>"
+    expect MarkdownHtml.render_fragment_core(nothing) to be ""
+    expect MarkdownHtml.render_fragment_core(42) to be ""
+    expect MarkdownHtml.render_fragment_core({blocks: "not a list"}) to be ""
+    expect MarkdownHtml.render_fragment_core({blocks: []}) to be ""
+    expect MarkdownHtml.render_fragment_core("# Hi") to be "<h1 id=\"hi\">Hi</h1>"
+    expect MarkdownHtml.render_fragment_core({blocks: [{type: "paragraph", inlines: [{type: "text", text: "x"}]}, {type: "hr"}]}) to be "<p>x</p>\n<hr>"
+end

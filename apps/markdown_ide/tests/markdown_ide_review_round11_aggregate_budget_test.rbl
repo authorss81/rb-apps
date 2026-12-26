@@ -1,0 +1,67 @@
+test "review round11: large needle search advances by the full adaptive window"
+    import MarkdownEditor
+    set unit_b to text.pad("", 1000000, "b")
+    set needle to unit_b + unit_b
+    set needle to needle + needle
+    set needle to needle + needle
+    set unit_a to text.pad("", 1000000, "a")
+    set line to unit_a + unit_a
+    set line to line + line
+    set line to line + line
+    set state to {lines: [line], ends_with_newline: no, cursor_line: 0, cursor_col: 0, ok: yes, message: "", error_code: "", dirty: no}
+    set matches to MarkdownEditor.find_matches(state, needle)
+    expect length(matches) is 0 to be yes
+    set a2 to unit_a + unit_a
+    set a4 to a2 + a2
+    set a8 to a4 + a4
+    set tail_needle to text.pad("", 1000000, "n")
+    set tail_line to a8 + a4 + a2 + unit_a + tail_needle
+    set tail_state to {lines: [tail_line], ends_with_newline: no, cursor_line: 0, cursor_col: 0, ok: yes, message: "", error_code: "", dirty: no}
+    set tail_matches to MarkdownEditor.find_matches(tail_state, tail_needle)
+    expect length(tail_matches) is 1 to be yes
+    expect tail_matches[0].column is 15000000 to be yes
+end
+
+test "review round11: aliased table rows and inline node lists share document budgets"
+    import MarkdownHtml
+    set rows to text.split(text.pad("", 1000, "\n"), "\n")
+    set table to {type: "table", header: [], aligns: [], rows: rows}
+    set blocks to []
+    set i to 0
+    while i < 2000
+        append("blocks", table)
+        set i to i + 1
+    end
+    expect MarkdownHtml.render_fragment({blocks: blocks, outline: []}) to be ""
+    set inlines to []
+    set j to 0
+    while j < 500
+        append("inlines", {type: "text", text: "x"})
+        set j to j + 1
+    end
+    set paragraphs to []
+    set k to 0
+    while k < 500
+        append("paragraphs", {type: "paragraph", inlines: inlines})
+        set k to k + 1
+    end
+    expect MarkdownHtml.render_fragment({blocks: paragraphs, outline: []}) to be ""
+    set items to []
+    set m to 0
+    while m < 1000
+        append("items", {inlines: inlines})
+        set m to m + 1
+    end
+    expect MarkdownHtml.render_block({type: "list", ordered: no, items: items}) to be ""
+    expect MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: "ok"}]}) is "<p>ok</p>" to be yes
+end
+
+test "review round11: read-only editor view preserves ends_with_newline without mutation"
+    import MarkdownIde
+    set state to {lines: ["# Heading", "body"], ends_with_newline: yes, cursor_line: 0, cursor_col: 2, path: "doc.md", dirty: no, message: "", baseline_kind: "missing", baseline_hash: ""}
+    set rendered to MarkdownIde.render_editor(state)
+    expect contains(rendered, "Heading") to be yes
+    expect contains(rendered, "body") to be yes
+    expect state.ends_with_newline is yes to be yes
+    expect state.lines[0] is "# Heading" to be yes
+end

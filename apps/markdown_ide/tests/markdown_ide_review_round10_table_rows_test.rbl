@@ -1,0 +1,12 @@
+test "review round10: renderer bounds empty table row iteration"
+    import MarkdownHtml
+    set header to []
+    set rows to text.split(text.pad("", 100000, "\n"), "\n")
+    set crafted to {type: "table", header: header, aligns: [], rows: rows}
+    expect MarkdownHtml.block_table_cells(crafted, 1000) to be 1001
+    expect MarkdownHtml.render_block(crafted) to be ""
+    expect MarkdownHtml.render_fragment({blocks: [crafted], outline: []}) to be ""
+    set html to MarkdownHtml.to_html({blocks: [crafted], outline: []}, "t")
+    expect contains(html, "<table") to be no
+    expect contains(html, "<title>t</title>") to be yes
+end

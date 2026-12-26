@@ -1,8 +1,14 @@
 
 module MarkdownParser
     constant MAX_TABLE_COLUMNS to 256
+    constant MAX_TABLE_ROWS to 10000
+    constant MAX_TABLE_CELLS to 50000
     constant MAX_PARSE_LINES to 100000
     constant MAX_PARSE_BLOCKS to 50000
+    constant MAX_PARSE_BYTES to 16777216
+    constant MAX_SLUG_SUFFIX to 100000
+    constant MAX_SLUG_WORK to 16384
+    constant MAX_SLUG_FALLBACK_ATTEMPTS to 4096
 
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownInline
@@ -13,6 +19,12 @@ module MarkdownParser
             give back ""
         end
         if f0_start is not f0_start or f0_count is not f0_count then
+            give back ""
+        end
+        if f0_start > 9007199254740991 or f0_start < -9007199254740991 then
+            give back ""
+        end
+        if f0_count > 9007199254740991 or f0_count < -9007199254740991 then
             give back ""
         end
         set f0_total to length(f0_value)
@@ -51,16 +63,7 @@ module MarkdownParser
         if is_text(f2_value) is no then
             give back ""
         end
-        set f2_i to 0
-        while f2_i < length(f2_value)
-            set f2_ch to MarkdownParser.safe_slice(f2_value, f2_i, 1)
-            if f2_ch is " " or f2_ch is "\t" then
-                set f2_i to f2_i + 1
-            else
-                break
-            end
-        end
-        give back MarkdownParser.safe_slice(f2_value, f2_i, length(f2_value) - f2_i)
+        give back regex.replace(f2_value, "^[ \t]+", "")
     end
 
     to trim_right(f3_value)
@@ -68,16 +71,18 @@ module MarkdownParser
         if is_text(f3_value) is no then
             give back ""
         end
-        set f3_i to length(f3_value)
-        while f3_i > 0
-            set f3_ch to MarkdownParser.safe_slice(f3_value, f3_i - 1, 1)
-            if f3_ch is " " or f3_ch is "\t" then
-                set f3_i to f3_i - 1
-            else
+        set f3_end to length(f3_value)
+        while f3_end > 0
+            set f3_ch to MarkdownParser.safe_slice(f3_value, f3_end - 1, 1)
+            if f3_ch is not " " and f3_ch is not "\t" then
                 break
             end
+            set f3_end to f3_end - 1
         end
-        give back MarkdownParser.safe_slice(f3_value, 0, f3_i)
+        if f3_end is length(f3_value) then
+            give back f3_value
+        end
+        give back MarkdownParser.safe_slice(f3_value, 0, f3_end)
     end
 
     to is_blank(f4_value)
@@ -104,7 +109,7 @@ module MarkdownParser
         import MarkdownInline
         set f6_clean to MarkdownParser.trim_left(f6_value)
         set f6_count to 0
-        while f6_count < length(f6_clean) and MarkdownParser.safe_slice(f6_clean, f6_count, 1) is "#"
+        while f6_count < 7 and f6_count < length(f6_clean) and MarkdownParser.safe_slice(f6_clean, f6_count, 1) is "#"
             set f6_count to f6_count + 1
         end
         if f6_count is 0 or f6_count > 6 then
@@ -117,23 +122,36 @@ module MarkdownParser
             end
         end
         set f6_body to trim(MarkdownParser.safe_slice(f6_clean, f6_count, length(f6_clean) - f6_count))
-        while ends_with(f6_body, "#")
-            set f6_run to 0
-            set f6_scan to length(f6_body) - 1
-            while f6_scan >= 0 and MarkdownParser.safe_slice(f6_body, f6_scan, 1) is "#"
-                set f6_run to f6_run + 1
+        // Strip one or more trailing closing-# groups preceded by whitespace
+        // in a single linear right-to-left scan. The previous backtracking
+        // regex could hang on long hash/space runs.
+        set f6_end to length(f6_body)
+        while f6_end > 0
+            set f6_scan to f6_end
+            while f6_scan > 0 and MarkdownParser.safe_slice(f6_body, f6_scan - 1, 1) is "#"
                 set f6_scan to f6_scan - 1
             end
-            if f6_run is length(f6_body) then
-                set f6_body to ""
+            if f6_scan is f6_end then
                 break
             end
-            set f6_previous to MarkdownParser.safe_slice(f6_body, length(f6_body) - f6_run - 1, 1)
-            if f6_previous is " " or f6_previous is "\t" then
-                set f6_body to MarkdownParser.trim_right(MarkdownParser.safe_slice(f6_body, 0, length(f6_body) - f6_run))
-            else
+            set f6_space to f6_scan
+            while f6_space > 0
+                set f6_space_ch to MarkdownParser.safe_slice(f6_body, f6_space - 1, 1)
+                if f6_space_ch is not " " and f6_space_ch is not "\t" then
+                    break
+                end
+                set f6_space to f6_space - 1
+            end
+            if f6_space is f6_scan then
                 break
             end
+            set f6_end to f6_space
+        end
+        if f6_end is not length(f6_body) then
+            set f6_body to MarkdownParser.safe_slice(f6_body, 0, f6_end)
+        end
+        if f6_body is not "" and regex.is_match(f6_body, "^#+$") then
+            set f6_body to ""
         end
         give back {ok: yes, level: f6_count, text: f6_body}
     end
@@ -143,16 +161,9 @@ module MarkdownParser
         if is_text(f7_value) is no then
             give back ""
         end
-        set f7_parts to []
-        set f7_i to 0
-        while f7_i < length(f7_value)
-            set f7_ch to MarkdownParser.safe_slice(f7_value, f7_i, 1)
-            if f7_ch is not " " and f7_ch is not "\t" then
-                set f7_parts to push(f7_parts, f7_ch)
-            end
-            set f7_i to f7_i + 1
-        end
-        give back join(f7_parts, "")
+        set f7_result to text.replace(f7_value, " ", "")
+        set f7_result to text.replace(f7_result, "\t", "")
+        give back f7_result
     end
 
     to thematic_break(f8_value)
@@ -278,23 +289,22 @@ module MarkdownParser
             end
             give back {ok: no, ordered: no, start: 1, text: ""}
         end
-        set f13_digits to ""
         set f13_i to 0
         while f13_i < length(f13_clean)
             set f13_ch to MarkdownParser.safe_slice(f13_clean, f13_i, 1)
             if f13_ch is "0" or f13_ch is "1" or f13_ch is "2" or f13_ch is "3" or f13_ch is "4" or f13_ch is "5" or f13_ch is "6" or f13_ch is "7" or f13_ch is "8" or f13_ch is "9" then
-                set f13_digits to f13_digits + f13_ch
                 set f13_i to f13_i + 1
+                if f13_i > 9 then
+                    give back {ok: no, ordered: no, start: 1, text: ""}
+                end
             else
                 break
             end
         end
-        if f13_digits is "" then
+        if f13_i is 0 then
             give back {ok: no, ordered: no, start: 1, text: ""}
         end
-        if length(f13_digits) > 9 then
-            give back {ok: no, ordered: no, start: 1, text: ""}
-        end
+        set f13_digits to MarkdownParser.safe_slice(f13_clean, 0, f13_i)
         if f13_i >= length(f13_clean) then
             give back {ok: no, ordered: no, start: 1, text: ""}
         end
@@ -329,7 +339,7 @@ module MarkdownParser
         set f13_output to []
         set f13_i to 1
         while f13_i < length(f13_items)
-            set f13_output to push(f13_output, f13_items[f13_i])
+            append("f13_output", f13_items[f13_i])
             set f13_i to f13_i + 1
         end
         give back f13_output
@@ -343,10 +353,43 @@ module MarkdownParser
         set f14_output to []
         set f14_i to 0
         while f14_i < length(f14_items) - 1
-            set f14_output to push(f14_output, f14_items[f14_i])
+            append("f14_output", f14_items[f14_i])
             set f14_i to f14_i + 1
         end
         give back f14_output
+    end
+
+    to table_unescape_cell(tuc_value)
+        import MarkdownInline
+        if is_text(tuc_value) is no then
+            give back ""
+        end
+        set tuc_len to length(tuc_value)
+        set tuc_parts to []
+        set tuc_chunk_start to 0
+        set tuc_i to 0
+        while tuc_i < tuc_len
+            set tuc_ch to MarkdownParser.safe_slice(tuc_value, tuc_i, 1)
+            if tuc_ch is "\\" and tuc_i + 1 < tuc_len then
+                set tuc_next to MarkdownParser.safe_slice(tuc_value, tuc_i + 1, 1)
+                if tuc_next is "|" or tuc_next is "\\" then
+                    if tuc_i > tuc_chunk_start then
+                        append("tuc_parts", MarkdownParser.safe_slice(tuc_value, tuc_chunk_start, tuc_i - tuc_chunk_start))
+                    end
+                    append("tuc_parts", tuc_next)
+                    set tuc_i to tuc_i + 2
+                    set tuc_chunk_start to tuc_i
+                else
+                    set tuc_i to tuc_i + 1
+                end
+            else
+                set tuc_i to tuc_i + 1
+            end
+        end
+        if tuc_chunk_start < tuc_len then
+            append("tuc_parts", MarkdownParser.safe_slice(tuc_value, tuc_chunk_start, tuc_len - tuc_chunk_start))
+        end
+        give back join(tuc_parts, "")
     end
 
     to table_split_row(t15_value)
@@ -362,26 +405,30 @@ module MarkdownParser
         set t15_cells to []
         set t15_seg_start to 0
         set t15_i to 0
+        set t15_backslashes to 0
         while t15_i < t15_len
             set t15_ch to MarkdownParser.safe_slice(t15_clean, t15_i, 1)
-            if t15_ch is "\\" and t15_i + 1 < t15_len and MarkdownParser.safe_slice(t15_clean, t15_i + 1, 1) is "|" then
-                set t15_i to t15_i + 2
-            else if t15_ch is "|" then
+            if t15_ch is "\\" then
+                set t15_backslashes to t15_backslashes + 1
+                set t15_i to t15_i + 1
+            else if t15_ch is "|" and t15_backslashes % 2 is 0 then
                 set t15_raw to MarkdownParser.safe_slice(t15_clean, t15_seg_start, t15_i - t15_seg_start)
-                set t15_raw to text.replace(t15_raw, "\\|", "|")
-                set t15_cells to push(t15_cells, trim(t15_raw))
+                set t15_raw to MarkdownParser.table_unescape_cell(t15_raw)
+                append("t15_cells", trim(t15_raw))
                 if length(t15_cells) > MAX_TABLE_COLUMNS + 2 then
                     give back {ok: no, cells: []}
                 end
                 set t15_seg_start to t15_i + 1
+                set t15_backslashes to 0
                 set t15_i to t15_i + 1
             else
+                set t15_backslashes to 0
                 set t15_i to t15_i + 1
             end
         end
         set t15_raw to MarkdownParser.safe_slice(t15_clean, t15_seg_start, t15_len - t15_seg_start)
-        set t15_raw to text.replace(t15_raw, "\\|", "|")
-        set t15_cells to push(t15_cells, trim(t15_raw))
+        set t15_raw to MarkdownParser.table_unescape_cell(t15_raw)
+        append("t15_cells", trim(t15_raw))
         if length(t15_cells) > MAX_TABLE_COLUMNS + 2 then
             give back {ok: no, cells: []}
         end
@@ -455,7 +502,7 @@ module MarkdownParser
             if t17_align is nothing then
                 give back {ok: no, aligns: []}
             end
-            set t17_aligns to push(t17_aligns, t17_align)
+            append("t17_aligns", t17_align)
         end
         give back {ok: yes, aligns: t17_aligns}
     end
@@ -487,9 +534,9 @@ module MarkdownParser
         set t19_i to 0
         while t19_i < t19_count
             if t19_i < length(t19_cells) then
-                set t19_output to push(t19_output, t19_cells[t19_i])
+                append("t19_output", t19_cells[t19_i])
             else
-                set t19_output to push(t19_output, "")
+                append("t19_output", "")
             end
             set t19_i to t19_i + 1
         end
@@ -522,13 +569,50 @@ module MarkdownParser
             give back {ok: no, block: nothing, next: t20_index}
         end
         set t20_columns to length(t20_header.cells)
-        if t20_columns > MAX_TABLE_COLUMNS then
+        if t20_columns <= 0 or t20_columns is not length(t20_delimiter.aligns) then
             give back {ok: no, block: nothing, next: t20_index}
+        end
+        if t20_columns > MAX_TABLE_COLUMNS then
+            give back {ok: no, too_large: yes, block: nothing, next: t20_index}
+        end
+        if t20_columns > MAX_TABLE_CELLS then
+            give back {ok: no, too_large: yes, block: nothing, next: t20_index}
+        end
+        // Preflight row and total-cell caps before parsing any inline cells so
+        // a hostile table fails closed without amplified parse work.
+        set t20_cell_total to t20_columns
+        set t20_row_count to 0
+        set t20_scan to t20_index + 2
+        while t20_scan < length(t20_lines)
+            set t20_scan_line to t20_lines[t20_scan]
+            if MarkdownParser.is_blank(t20_scan_line) then
+                break
+            end
+            if MarkdownParser.table_line_candidate(t20_scan_line) is no then
+                break
+            end
+            set t20_scan_row to MarkdownParser.table_split_row(t20_scan_line)
+            if t20_scan_row.ok is no then
+                break
+            end
+            set t20_row_count to t20_row_count + 1
+            if t20_row_count > MAX_TABLE_ROWS then
+                give back {ok: no, too_large: yes, block: nothing, next: t20_index}
+            end
+            set t20_row_width to length(t20_scan_row.cells)
+            if t20_row_width < t20_columns then
+                set t20_row_width to t20_columns
+            end
+            if t20_cell_total + t20_row_width > MAX_TABLE_CELLS then
+                give back {ok: no, too_large: yes, block: nothing, next: t20_index}
+            end
+            set t20_cell_total to t20_cell_total + t20_row_width
+            set t20_scan to t20_scan + 1
         end
         set t20_aligns to MarkdownParser.table_pad_cells(t20_delimiter.aligns, t20_columns)
         set t20_header_inlines to []
         for each t20_cell in MarkdownParser.table_pad_cells(t20_header.cells, t20_columns)
-            set t20_header_inlines to push(t20_header_inlines, MarkdownInline.parse(t20_cell))
+            append("t20_header_inlines", MarkdownInline.parse(t20_cell))
         end
         set t20_rows to []
         set t20_j to t20_index + 2
@@ -545,14 +629,15 @@ module MarkdownParser
                 break
             end
             set t20_row_inlines to []
-            for each t20_cell in MarkdownParser.table_pad_cells(t20_row.cells, t20_columns)
-                set t20_row_inlines to push(t20_row_inlines, MarkdownInline.parse(t20_cell))
+            set t20_row_width to length(t20_row.cells)
+            if t20_row_width < t20_columns then
+                set t20_row_width to t20_columns
             end
-            set t20_rows to push(t20_rows, t20_row_inlines)
+            for each t20_cell in MarkdownParser.table_pad_cells(t20_row.cells, t20_row_width)
+                append("t20_row_inlines", MarkdownInline.parse(t20_cell))
+            end
+            append("t20_rows", t20_row_inlines)
             set t20_j to t20_j + 1
-            if length(t20_rows) >= 4096 then
-                break
-            end
         end
         set t20_block to {type: "table", line: t20_index + 1, header: t20_header_inlines, aligns: t20_aligns, rows: t20_rows}
         give back {ok: yes, block: t20_block, next: t20_j}
@@ -586,16 +671,16 @@ module MarkdownParser
 
     to list_set(f15_items, f15_index, f15_value)
         import MarkdownInline
-        if f15_items is nothing then
+        if type_of(f15_items) is not "list" then
             set f15_items to []
         end
         set f15_output to []
         set f15_i to 0
         while f15_i < length(f15_items)
             if f15_i is f15_index then
-                set f15_output to push(f15_output, f15_value)
+                append("f15_output", f15_value)
             else
-                set f15_output to push(f15_output, f15_items[f15_i])
+                append("f15_output", f15_items[f15_i])
             end
             set f15_i to f15_i + 1
         end
@@ -636,12 +721,12 @@ module MarkdownParser
             if f16_info.ok is yes and f16_info.ordered is f16_ordered then
                 if f16_pieces is not nothing then
                     set f16_text to trim(join(f16_pieces, " "))
-                    set f16_items to push(f16_items, {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
+                    append("f16_items", {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
                 end
                 set f16_pieces to [f16_info.text]
                 set f16_i to f16_i + 1
             else if f16_pieces is not nothing and MarkdownParser.starts_with_whitespace(f16_line) then
-                set f16_pieces to push(f16_pieces, trim(f16_line))
+                append("f16_pieces", trim(f16_line))
                 set f16_i to f16_i + 1
             else
                 break
@@ -649,7 +734,7 @@ module MarkdownParser
         end
         if f16_pieces is not nothing then
             set f16_text to trim(join(f16_pieces, " "))
-            set f16_items to push(f16_items, {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
+            append("f16_items", {text: f16_text, inlines: MarkdownInline.parse(f16_text)})
         end
         set f16_block to {type: "list", line: f16_start_index + 1, ordered: f16_ordered, start: f16_start_number, items: f16_items}
         give back {block: f16_block, next: f16_i}
@@ -661,66 +746,257 @@ module MarkdownParser
             give back "section"
         end
         set f17_lowered to lowercase(f17_value)
-        set f17_parts to []
-        set f17_pending_dash to no
-        set f17_i to 0
-        while f17_i < length(f17_lowered)
-            set f17_ch to MarkdownParser.safe_slice(f17_lowered, f17_i, 1)
-            if regex.is_match(f17_ch, "^[a-z0-9]$") then
-                if f17_pending_dash is yes and length(f17_parts) > 0 then
-                    set f17_parts to push(f17_parts, "-")
-                end
-                set f17_parts to push(f17_parts, f17_ch)
-                set f17_pending_dash to no
-            else if f17_ch is " " or f17_ch is "-" or f17_ch is "_" then
-                set f17_pending_dash to yes
-            end
-            set f17_i to f17_i + 1
-        end
-        if length(f17_parts) is 0 then
+        set f17_clean to regex.replace(f17_lowered, "[^a-z0-9 _-]", "")
+        set f17_clean to regex.replace(f17_clean, "[ _-]+", "-")
+        set f17_clean to regex.replace(f17_clean, "^[ _-]+|[ _-]+$", "")
+        if f17_clean is "" then
             give back "section"
         end
-        give back join(f17_parts, "")
+        give back f17_clean
+    end
+
+    to slug_attempt_cap(sac_value, sac_max)
+        if is_number(sac_value) is no then
+            give back sac_max
+        end
+        if sac_value is not sac_value or sac_value < 0 or sac_value > sac_max then
+            give back sac_max
+        end
+        give back floor(sac_value)
+    end
+
+    to slug_map_ready(smr_map)
+        if is_record(smr_map) is no then
+            give back collections.defaultdict(no)
+        end
+        try
+            set smr_probe to collections.get(smr_map, "__markdown_ide_probe__")
+            give back smr_map
+        catch error
+            give back collections.defaultdict(no)
+        end
     end
 
     to unique_slug_map(usm_value, usm_map)
+        give back MarkdownParser.unique_slug_map_bounded(usm_value, usm_map, MAX_SLUG_SUFFIX, 4096)
+    end
+
+    to slug_charge(sc_cost)
         import MarkdownInline
-        if is_record(usm_map) is no then
-            set usm_map to collections.defaultdict(no)
+        if MarkdownInline.work_charge(sc_cost) is no then
+            give back no
         end
+        if MarkdownInline.work_failed() is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to unique_slug_map_bounded(usm_value, usm_map, usm_suffix_cap, usm_hash_cap)
+        import MarkdownInline
+        if MarkdownInline.work_active() is yes then
+            give back MarkdownParser.unique_slug_map_bounded_inner(usm_value, usm_map, usm_suffix_cap, usm_hash_cap)
+        end
+        MarkdownInline.work_begin(MAX_SLUG_WORK)
+        set usm_outer_result to nothing
+        try
+            set usm_outer_result to MarkdownParser.unique_slug_map_bounded_inner(usm_value, usm_map, usm_suffix_cap, usm_hash_cap)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back usm_outer_result
+    end
+
+    to unique_slug_map_bounded_inner(usm_value, usm_map, usm_suffix_cap, usm_hash_cap)
+        import MarkdownInline
+        set usm_suffix_cap to MarkdownParser.slug_attempt_cap(usm_suffix_cap, MAX_SLUG_SUFFIX)
+        set usm_hash_cap to MarkdownParser.slug_attempt_cap(usm_hash_cap, 4096)
+        set usm_map to MarkdownParser.slug_map_ready(usm_map)
         set usm_base to MarkdownParser.slugify(usm_value)
         set usm_candidate to usm_base
         set usm_suffix to 2
-        while collections.get(usm_map, usm_candidate).value is yes
+        set usm_attempts to 0
+        while collections.get(usm_map, usm_candidate).value is yes and usm_attempts < usm_suffix_cap
+            if MarkdownParser.slug_charge(1) is no then
+                give back nothing
+            end
             set usm_candidate to usm_base + "-" + to_text(usm_suffix)
             set usm_suffix to usm_suffix + 1
+            set usm_attempts to usm_attempts + 1
+        end
+        if collections.get(usm_map, usm_candidate).value is yes then
+            set usm_seed to usm_base + "|" + to_text(usm_suffix)
+            if MarkdownParser.slug_charge(length(usm_seed) + 16) is no then
+                give back nothing
+            end
+            set usm_digest to hash.sha256(bytes.from_text(usm_seed))
+            set usm_candidate to usm_base + "-u" + MarkdownInline.safe_slice(usm_digest, 0, 12)
+            set usm_extra to 0
+            while collections.get(usm_map, usm_candidate).value is yes and usm_extra < usm_hash_cap
+                if MarkdownParser.slug_charge(length(usm_seed) + 16) is no then
+                    give back nothing
+                end
+                set usm_extra to usm_extra + 1
+                set usm_seed to usm_seed + "|" + to_text(usm_extra)
+                set usm_digest to hash.sha256(bytes.from_text(usm_seed))
+                set usm_candidate to usm_base + "-u" + MarkdownInline.safe_slice(usm_digest, 0, 12) + "-" + to_text(usm_extra)
+            end
+        end
+        if collections.get(usm_map, usm_candidate).value is yes then
+            // Guaranteed-unique deterministic fallback with hard work and
+            // iteration caps; fail closed instead of scanning unbounded.
+            set usm_fallback to 1
+            set usm_fallback_attempts to 0
+            while collections.get(usm_map, usm_base + "-f" + to_text(usm_fallback)).value is yes and usm_fallback_attempts < MAX_SLUG_FALLBACK_ATTEMPTS
+                if MarkdownParser.slug_charge(1) is no then
+                    give back nothing
+                end
+                set usm_fallback to usm_fallback + 1
+                set usm_fallback_attempts to usm_fallback_attempts + 1
+            end
+            if collections.get(usm_map, usm_base + "-f" + to_text(usm_fallback)).value is yes then
+                give back nothing
+            end
+            set usm_candidate to usm_base + "-f" + to_text(usm_fallback)
+        end
+        if collections.get(usm_map, usm_candidate).value is yes then
+            give back nothing
         end
         give back usm_candidate
     end
 
     to unique_slug_counted(usc_value, usc_used, usc_next)
+        give back MarkdownParser.unique_slug_counted_bounded(usc_value, usc_used, usc_next, MAX_SLUG_SUFFIX, 4096)
+    end
+
+    to unique_slug_counted_bounded(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
         import MarkdownInline
-        if is_record(usc_used) is no then
-            set usc_used to collections.defaultdict(no)
+        if MarkdownInline.work_active() is yes then
+            give back MarkdownParser.unique_slug_counted_bounded_inner(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
         end
-        if is_record(usc_next) is no then
-            set usc_next to collections.defaultdict(no)
+        MarkdownInline.work_begin(MAX_SLUG_WORK)
+        set usc_outer_result to {slug: nothing, next: usc_next, truncated: yes}
+        try
+            set usc_outer_result to MarkdownParser.unique_slug_counted_bounded_inner(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
+        finally
+            MarkdownInline.work_end()
         end
+        give back usc_outer_result
+    end
+
+    to unique_slug_counted_bounded_inner(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
+        import MarkdownInline
+        set usc_suffix_cap to MarkdownParser.slug_attempt_cap(usc_suffix_cap, MAX_SLUG_SUFFIX)
+        set usc_hash_cap to MarkdownParser.slug_attempt_cap(usc_hash_cap, 4096)
+        set usc_used to MarkdownParser.slug_map_ready(usc_used)
+        set usc_next to MarkdownParser.slug_map_ready(usc_next)
         set usc_base to MarkdownParser.slugify(usc_value)
         set usc_candidate to usc_base
         set usc_suffix to collections.get(usc_next, usc_base).value
-        if is_number(usc_suffix) is no then
-            set usc_suffix to 2
+        set usc_suffix_valid to no
+        if is_number(usc_suffix) is yes then
+            if usc_suffix is usc_suffix then
+                if usc_suffix is floor(usc_suffix) then
+                    if usc_suffix >= 2 and usc_suffix <= MAX_SLUG_SUFFIX + 4096 then
+                        set usc_suffix_valid to yes
+                    end
+                end
+            end
         end
-        if usc_suffix is not usc_suffix or usc_suffix < 2 or usc_suffix > 9007199254740991 then
+        if usc_suffix_valid is no then
             set usc_suffix to 2
+        else
+            set usc_suffix to floor(usc_suffix)
         end
-        while collections.get(usc_used, usc_candidate).value is yes
+        set usc_attempts to 0
+        set usc_max_attempts to usc_suffix_cap
+        while collections.get(usc_used, usc_candidate).value is yes and usc_attempts < usc_max_attempts
+            if MarkdownParser.slug_charge(1) is no then
+                give back {slug: nothing, next: usc_next, truncated: yes}
+            end
+            set usc_attempts to usc_attempts + 1
+            if usc_suffix > usc_suffix_cap then
+                set usc_suffix to 2
+            end
             set usc_candidate to usc_base + "-" + to_text(usc_suffix)
             set usc_suffix to usc_suffix + 1
         end
+        set usc_extended_attempts to 0
+        if collections.get(usc_used, usc_candidate).value is yes then
+            // The normal suffix window is exhausted. Continue in a bounded
+            // extended window and store the cursor so repeated headings stay
+            // O(1) instead of rescanning the capped suffix range.
+            if usc_suffix < usc_suffix_cap + 1 then
+                set usc_suffix to usc_suffix_cap + 1
+            end
+            while collections.get(usc_used, usc_candidate).value is yes and usc_extended_attempts < usc_hash_cap
+                if MarkdownParser.slug_charge(1) is no then
+                    give back {slug: nothing, next: usc_next, truncated: yes}
+                end
+                set usc_candidate to usc_base + "-" + to_text(usc_suffix)
+                set usc_suffix to usc_suffix + 1
+                set usc_extended_attempts to usc_extended_attempts + 1
+            end
+        end
+        if collections.get(usc_used, usc_candidate).value is yes then
+            // Pathological fully saturated map: return a deterministic,
+            // structurally reserved slug outside the ordinary suffix space
+            // after a postcondition check over a bounded hash chain.
+            set usc_seed to usc_base + "|" + to_text(usc_suffix) + "|" + to_text(usc_extended_attempts)
+            if MarkdownParser.slug_charge(length(usc_seed) + 16) is no then
+                give back {slug: nothing, next: usc_next, truncated: yes}
+            end
+            set usc_digest to hash.sha256(bytes.from_text(usc_seed))
+            set usc_candidate to usc_base + "-x" + MarkdownInline.safe_slice(usc_digest, 0, 16)
+            set usc_hash_attempts to 0
+            while collections.get(usc_used, usc_candidate).value is yes and usc_hash_attempts < usc_hash_cap
+                if MarkdownParser.slug_charge(length(usc_seed) + 16) is no then
+                    give back {slug: nothing, next: usc_next, truncated: yes}
+                end
+                set usc_hash_attempts to usc_hash_attempts + 1
+                set usc_seed to usc_seed + "|" + to_text(usc_hash_attempts)
+                set usc_digest to hash.sha256(bytes.from_text(usc_seed))
+                set usc_candidate to usc_base + "-x" + MarkdownInline.safe_slice(usc_digest, 0, 16)
+            end
+        end
+        if collections.get(usc_used, usc_candidate).value is yes then
+            // Guaranteed-unique deterministic fallback with a persisted cursor
+            // so repeated saturated headings stay O(1) and never collide.
+            set usc_fallback to collections.get(usc_next, "__fallback__").value
+            set usc_fallback_valid to no
+            if is_number(usc_fallback) is yes then
+                if usc_fallback is usc_fallback then
+                    if usc_fallback >= 1 and usc_fallback <= MAX_SLUG_FALLBACK_ATTEMPTS then
+                        if usc_fallback is floor(usc_fallback) then
+                            set usc_fallback_valid to yes
+                        end
+                    end
+                end
+            end
+            if usc_fallback_valid is yes then
+                set usc_fallback to floor(usc_fallback)
+            else
+                set usc_fallback to 1
+            end
+            set usc_fallback_attempts to 0
+            while collections.get(usc_used, usc_base + "-f" + to_text(usc_fallback)).value is yes and usc_fallback_attempts < MAX_SLUG_FALLBACK_ATTEMPTS
+                if MarkdownParser.slug_charge(1) is no then
+                    give back {slug: nothing, next: usc_next, truncated: yes}
+                end
+                set usc_fallback to usc_fallback + 1
+                set usc_fallback_attempts to usc_fallback_attempts + 1
+            end
+            if collections.get(usc_used, usc_base + "-f" + to_text(usc_fallback)).value is yes then
+                give back {slug: nothing, next: usc_next, truncated: yes}
+            end
+            set usc_candidate to usc_base + "-f" + to_text(usc_fallback)
+            set usc_next to collections.put(usc_next, "__fallback__", usc_fallback + 1)
+        end
         set usc_next to collections.put(usc_next, usc_base, usc_suffix)
-        give back {slug: usc_candidate, next: usc_next}
+        if collections.get(usc_used, usc_candidate).value is yes then
+            give back {slug: nothing, next: usc_next, truncated: yes}
+        end
+        give back {slug: usc_candidate, next: usc_next, truncated: no}
     end
 
     to unique_slug(f18_value, f18_used)
@@ -736,6 +1012,21 @@ module MarkdownParser
 
     to assign_outline(f19_blocks)
         import MarkdownInline
+        if MarkdownInline.work_active() is yes then
+            give back MarkdownParser.assign_outline_inner(f19_blocks)
+        end
+        MarkdownInline.work_begin(MAX_SLUG_WORK)
+        set f19_outer_result to {blocks: [], outline: []}
+        try
+            set f19_outer_result to MarkdownParser.assign_outline_inner(f19_blocks)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back f19_outer_result
+    end
+
+    to assign_outline_inner(f19_blocks)
+        import MarkdownInline
         if type_of(f19_blocks) is not "list" then
             give back {blocks: [], outline: []}
         end
@@ -743,8 +1034,15 @@ module MarkdownParser
         set f19_outline to []
         set f19_used to collections.defaultdict(no)
         set f19_next to collections.defaultdict(no)
+        set f19_section_index to 0
         for each f19_block in f19_blocks
-            if is_record(f19_block) is yes and f19_block.type is "heading" then
+            set f19_is_heading to no
+            if is_record(f19_block) is yes then
+                if f19_block.type is "heading" then
+                    set f19_is_heading to yes
+                end
+            end
+            if f19_is_heading is yes then
                 set f19_heading_text to f19_block.text
                 if is_text(f19_heading_text) is no then
                     try
@@ -756,15 +1054,46 @@ module MarkdownParser
                 if is_text(f19_heading_text) is no then
                     set f19_heading_text to ""
                 end
-                set f19_slug_result to MarkdownParser.unique_slug_counted(f19_heading_text, f19_used, f19_next)
+                set f19_slug_result to {slug: nothing, next: f19_next, truncated: yes}
+                if MarkdownInline.work_failed() is no then
+                    set f19_slug_result to MarkdownParser.unique_slug_counted(f19_heading_text, f19_used, f19_next)
+                end
                 set f19_slug to f19_slug_result.slug
                 set f19_next to f19_slug_result.next
-                set f19_used to collections.put(f19_used, f19_slug, yes)
+                if f19_slug is nothing then
+                    // Never collapse distinct headings onto an empty slug and
+                    // never hash attacker-controlled text after budget
+                    // exhaustion. Allocate from a reserved double-hyphen
+                    // namespace that slugify()/suffix/hash allocators cannot
+                    // produce, charging collision probes when budget remains.
+                    set f19_section_index to f19_section_index + 1
+                    set f19_fallback_idx to 0
+                    set f19_slug to "section"
+                    while collections.get(f19_used, f19_slug).value is yes and f19_fallback_idx < MAX_SLUG_FALLBACK_ATTEMPTS
+                        if MarkdownParser.slug_charge(1) is no then
+                            break
+                        end
+                        set f19_fallback_idx to f19_fallback_idx + 1
+                        set f19_slug to "section-" + to_text(f19_fallback_idx)
+                    end
+                    if collections.get(f19_used, f19_slug).value is yes then
+                        // Constant-time reserved candidate; recheck membership
+                        // and fail closed instead of hashing after exhaustion.
+                        set f19_slug to "section--" + to_text(f19_section_index)
+                        set f19_section_index to f19_section_index + 1
+                        if collections.get(f19_used, f19_slug).value is yes then
+                            set f19_slug to nothing
+                        end
+                    end
+                end
+                if f19_slug is not nothing then
+                    set f19_used to collections.put(f19_used, f19_slug, yes)
+                end
                 set f19_updated to {type: "heading", line: f19_block.line, level: f19_block.level, text: f19_heading_text, inlines: f19_block.inlines, slug: f19_slug}
-                set f19_output to push(f19_output, f19_updated)
-                set f19_outline to push(f19_outline, {level: f19_block.level, text: f19_heading_text, line: f19_block.line, slug: f19_slug})
+                append("f19_output", f19_updated)
+                append("f19_outline", {level: f19_block.level, text: f19_heading_text, line: f19_block.line, slug: f19_slug})
             else
-                set f19_output to push(f19_output, f19_block)
+                append("f19_output", f19_block)
             end
         end
         give back {blocks: f19_output, outline: f19_outline}
@@ -772,12 +1101,46 @@ module MarkdownParser
 
     to parse(f20_value)
         import MarkdownInline
+        // Open one shared work frame for the entire document so per-block and
+        // per-cell inline parses draw from the same bounded budget instead of
+        // each receiving an independent allowance.
+        set f20_document_budget to 131072
+        if is_text(f20_value) is yes then
+            set f20_document_budget to length(f20_value) * 64 + 131072
+            if f20_document_budget > 268435456 then
+                set f20_document_budget to 268435456
+            end
+        end
+        MarkdownInline.work_begin(f20_document_budget)
+        try
+            give back MarkdownParser.parse_inner(f20_value)
+        finally
+            MarkdownInline.work_end()
+        end
+    end
+
+    to parse_inner(f20_value)
+        import MarkdownInline
+        if is_text(f20_value) is no then
+            give back {blocks: [], outline: [], ok: no, code: "invalid_text", error: "document is not text"}
+        end
+        set f20_text_code to MarkdownInline.utf8_bounded_code(f20_value, MAX_PARSE_BYTES)
+        if f20_text_code is "invalid_utf8" then
+            give back {blocks: [], outline: [], ok: no, code: "invalid_utf8", error: "document is not valid UTF-8 text"}
+        end
+        if f20_text_code is "too_large" then
+            give back {blocks: [], outline: [], ok: no, code: "too_large", error: "document is too large"}
+        end
+        if text.index_of(f20_value, bytes.text([0])) is not nothing then
+            give back {blocks: [], outline: [], ok: no, code: "nul", error: "document contains NUL bytes"}
+        end
         set f20_normalized to MarkdownParser.normalize(f20_value)
         if text.count(f20_normalized, "\n") + 1 > MAX_PARSE_LINES then
             give back {blocks: [], outline: [], ok: no, code: "too_many_lines", error: "document has too many lines"}
         end
         set f20_lines to text.split(f20_normalized, "\n")
         set f20_blocks to []
+        set f20_table_cells_total to 0
         set f20_i to 0
         while f20_i < length(f20_lines)
             if length(f20_blocks) >= MAX_PARSE_BLOCKS then
@@ -797,6 +1160,9 @@ module MarkdownParser
                     end
                 end
             end
+            if f20_table_candidate is yes and is_record(f20_table) is yes and f20_table.too_large is yes then
+                give back {blocks: [], outline: [], ok: no, code: "too_large", error: "document has too many table cells"}
+            end
             if MarkdownParser.is_blank(f20_line) then
                 set f20_i to f20_i + 1
             else
@@ -812,21 +1178,29 @@ module MarkdownParser
                             set f20_j to f20_j + 1
                             break
                         end
-                        set f20_code_lines to push(f20_code_lines, f20_lines[f20_j])
+                        append("f20_code_lines", f20_lines[f20_j])
                         set f20_j to f20_j + 1
                     end
-                    set f20_blocks to push(f20_blocks, {type: "code", line: f20_start_line, language: f20_fence.language, text: join(f20_code_lines, "\n"), closed: f20_closed})
+                    append("f20_blocks", {type: "code", line: f20_start_line, language: f20_fence.language, text: join(f20_code_lines, "\n"), closed: f20_closed})
                     set f20_i to f20_j
                 else
                     set f20_heading to MarkdownParser.heading_info(f20_line)
                     if f20_heading.ok is yes then
-                        set f20_blocks to push(f20_blocks, {type: "heading", line: f20_i + 1, level: f20_heading.level, text: f20_heading.text, inlines: MarkdownInline.parse(f20_heading.text), slug: ""})
+                        append("f20_blocks", {type: "heading", line: f20_i + 1, level: f20_heading.level, text: f20_heading.text, inlines: MarkdownInline.parse(f20_heading.text), slug: ""})
                         set f20_i to f20_i + 1
                     else if MarkdownParser.thematic_break(f20_line) then
-                        set f20_blocks to push(f20_blocks, {type: "hr", line: f20_i + 1})
+                        append("f20_blocks", {type: "hr", line: f20_i + 1})
                         set f20_i to f20_i + 1
                     else if f20_table_candidate is yes and f20_table.ok is yes then
-                        set f20_blocks to push(f20_blocks, f20_table.block)
+                        set f20_block_cells to length(f20_table.block.header)
+                        for each f20_table_row in f20_table.block.rows
+                            set f20_block_cells to f20_block_cells + length(f20_table_row)
+                        end
+                        if f20_table_cells_total + f20_block_cells > MAX_TABLE_CELLS then
+                            give back {blocks: [], outline: [], ok: no, code: "too_large", error: "document has too many table cells"}
+                        end
+                        set f20_table_cells_total to f20_table_cells_total + f20_block_cells
+                        append("f20_blocks", f20_table.block)
                         set f20_i to f20_table.next
                     else
                         set f20_quote to MarkdownParser.blockquote_info(f20_line)
@@ -838,17 +1212,17 @@ module MarkdownParser
                                 if f20_part.ok is no then
                                     break
                                 end
-                                set f20_quote_lines to push(f20_quote_lines, f20_part.text)
+                                append("f20_quote_lines", f20_part.text)
                                 set f20_j to f20_j + 1
                             end
                             set f20_joined to join(f20_quote_lines, "\n")
-                            set f20_blocks to push(f20_blocks, {type: "blockquote", line: f20_i + 1, text: f20_joined, inlines: MarkdownInline.parse(f20_joined)})
+                            append("f20_blocks", {type: "blockquote", line: f20_i + 1, text: f20_joined, inlines: MarkdownInline.parse(f20_joined)})
                             set f20_i to f20_j
                         else
                             set f20_listed to MarkdownParser.list_info(f20_line)
                             if f20_listed.ok is yes then
                                 set f20_parsed_list to MarkdownParser.parse_list(f20_lines, f20_i, f20_listed.ordered, f20_listed.start)
-                                set f20_blocks to push(f20_blocks, f20_parsed_list.block)
+                                append("f20_blocks", f20_parsed_list.block)
                                 set f20_i to f20_parsed_list.next
                             else
                                 set f20_paragraph_lines to []
@@ -861,7 +1235,7 @@ module MarkdownParser
                                     if length(f20_paragraph_lines) > 0 and MarkdownParser.starts_block(f20_current) then
                                         break
                                     end
-                                    set f20_paragraph_lines to push(f20_paragraph_lines, trim(f20_current))
+                                    append("f20_paragraph_lines", trim(f20_current))
                                     set f20_i to f20_i + 1
                                 end
                                 if length(f20_paragraph_lines) > 0 then
@@ -875,12 +1249,12 @@ module MarkdownParser
                                     end
                                     if f20_is_setext is yes then
                                         set f20_heading_text to trim(join(f20_paragraph_lines, " "))
-                                        set f20_blocks to push(f20_blocks, {type: "heading", line: f20_start_line, level: f20_setext, text: f20_heading_text, inlines: MarkdownInline.parse(f20_heading_text), slug: ""})
+                                        append("f20_blocks", {type: "heading", line: f20_start_line, level: f20_setext, text: f20_heading_text, inlines: MarkdownInline.parse(f20_heading_text), slug: ""})
                                         set f20_i to f20_i + 1
                                     else
                                         set f20_paragraph_text to trim(join(f20_paragraph_lines, " "))
                                         if f20_paragraph_text is not "" then
-                                            set f20_blocks to push(f20_blocks, {type: "paragraph", line: f20_start_line, text: f20_paragraph_text, inlines: MarkdownInline.parse(f20_paragraph_text)})
+                                            append("f20_blocks", {type: "paragraph", line: f20_start_line, text: f20_paragraph_text, inlines: MarkdownInline.parse(f20_paragraph_text)})
                                         end
                                     end
                                 end
@@ -891,6 +1265,9 @@ module MarkdownParser
             end
         end
         set f20_assigned to MarkdownParser.assign_outline(f20_blocks)
+        if MarkdownInline.work_failed() is yes then
+            give back {blocks: [], outline: [], line_count: 0, ok: no, code: "work_exhausted", error: "document inline parsing exceeded its work budget"}
+        end
         set f20_line_count to 0
         if f20_normalized is not "" then
             set f20_line_count to length(f20_lines)
@@ -898,7 +1275,7 @@ module MarkdownParser
                 set f20_line_count to f20_line_count - 1
             end
         end
-        give back {blocks: f20_assigned.blocks, outline: f20_assigned.outline, line_count: f20_line_count}
+        give back {blocks: f20_assigned.blocks, outline: f20_assigned.outline, line_count: f20_line_count, ok: yes}
     end
 
     to outline_of(f21_value)

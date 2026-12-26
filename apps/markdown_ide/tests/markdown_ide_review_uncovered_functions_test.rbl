@@ -1,0 +1,78 @@
+test "review uncovered: finite_or_nothing handles boundaries and non-numbers"
+    import MarkdownEditor
+    expect MarkdownEditor.finite_or_nothing(0) to be 0
+    expect MarkdownEditor.finite_or_nothing(-0.5) to be -0.5
+    expect MarkdownEditor.finite_or_nothing(9007199254740991) to be 9007199254740991
+    expect MarkdownEditor.finite_or_nothing(-9007199254740991) to be -9007199254740991
+    expect MarkdownEditor.finite_or_nothing(9007199254740992) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(-9007199254740992) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(nothing) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing("1") is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(yes) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing({}) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing([1]) is nothing to be yes
+end
+
+test "review uncovered: render_text_bytes counts raw UTF-8 bytes and fails closed"
+    import MarkdownIde
+    expect MarkdownIde.render_text_bytes("") to be 0
+    expect MarkdownIde.render_text_bytes("abc") to be 3
+    expect MarkdownIde.render_text_bytes("héllo") to be 6
+    expect MarkdownIde.render_text_bytes(bytes.text([0])) to be 1
+    expect MarkdownIde.render_text_bytes(nothing) to be 0
+    expect MarkdownIde.render_text_bytes(42) to be 0
+    expect MarkdownIde.render_text_bytes({a: 1}) to be 0
+    expect MarkdownIde.render_text_bytes(yes) to be 0
+    set chunk to text.pad("", 1000000, "x")
+    set huge to chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk
+    expect MarkdownIde.render_text_bytes(huge) > 16777216 to be yes
+end
+
+test "review uncovered: render_bound_lines sanitizes sparse values and flags line cap"
+    import MarkdownIde
+    set non_list to MarkdownIde.render_bound_lines("not-a-list")
+    expect non_list.lines to be []
+    expect non_list.truncated to be no
+    set nothing_result to MarkdownIde.render_bound_lines(nothing)
+    expect nothing_result.lines to be []
+    expect nothing_result.truncated to be no
+    set mixed to MarkdownIde.render_bound_lines(["a", 42, nothing, {x: 1}])
+    expect mixed.lines[0] to be "a"
+    expect mixed.lines[1] to be "42"
+    expect mixed.lines[2] to be ""
+    expect mixed.lines[3] is not "" to be yes
+    expect mixed.truncated to be no
+    set many to []
+    set i to 0
+    while i < 100001
+        append("many", to_text(i))
+        set i to i + 1
+    end
+    set bounded to MarkdownIde.render_bound_lines(many)
+    expect length(bounded.lines) to be 100000
+    expect bounded.lines[0] to be "0"
+    expect bounded.lines[99999] to be "99999"
+    expect bounded.truncated to be yes
+    set chunk to text.pad("", 1000000, "x")
+    set huge to chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk
+    set oversized to MarkdownIde.render_bound_lines([huge])
+    expect oversized.lines to be []
+    expect oversized.truncated to be yes
+end
+
+test "review uncovered: cache_source_key_valid rejects malformed keys and accepts real digests"
+    import MarkdownInline
+    set valid_key to MarkdownInline.inline_source_key("hello")
+    expect MarkdownInline.cache_source_key_valid(valid_key) to be yes
+    expect MarkdownInline.cache_source_key_valid("digest") to be yes
+    expect MarkdownInline.cache_source_key_valid(text.pad("", 1024, "a")) to be yes
+    expect MarkdownInline.cache_source_key_valid(text.pad("", 1025, "a")) to be no
+    expect MarkdownInline.cache_source_key_valid("") to be no
+    expect MarkdownInline.cache_source_key_valid(nothing) to be no
+    expect MarkdownInline.cache_source_key_valid(42) to be no
+    expect MarkdownInline.cache_source_key_valid({key: "x"}) to be no
+    expect MarkdownInline.cache_source_key_valid(["x"]) to be no
+    expect MarkdownInline.cache_source_key_valid("bad" + bytes.text([0])) to be no
+    expect MarkdownInline.cache_source_key_valid("bad\nkey") to be no
+    expect MarkdownInline.cache_source_key_valid("bad" + bytes.text([27])) to be no
+end

@@ -1,0 +1,133 @@
+test "review round15: empty inline children render locally without aborting the document"
+    import MarkdownInline
+    import MarkdownParser
+    set empty_nodes to [
+        {type: "text", text: "before"},
+        {type: "strong", children: []},
+        {type: "em", children: []},
+        {type: "del", children: []},
+        {type: "link", href: "https://example.com", title: nothing, children: []},
+        {type: "text", text: "after"}
+    ]
+    expect MarkdownInline.render(empty_nodes) to be "before<strong></strong><em></em><del></del><a href=\"https://example.com\"></a>after"
+    set parsed to MarkdownParser.parse("[](https://example.com) after\n")
+    expect parsed.ok to be yes
+    set html to MarkdownInline.render(parsed.blocks[0].inlines)
+    expect contains(html, "<a href=\"https://example.com\"></a>") to be yes
+    expect contains(html, "after") to be yes
+    // A malformed node with a non-list children value still emits balanced tags.
+    expect MarkdownInline.render([{type: "strong", children: "bad"}, {type: "text", text: "ok"}]) to be "<strong></strong>ok"
+end
+
+test "review round15: json budget limits require positive finite whole numbers"
+    import MarkdownStore
+    expect MarkdownStore.json_within_budget("{}", 1, 10) to be yes
+    expect MarkdownStore.json_within_budget("{}", 1.5, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, 10.5) to be no
+    expect MarkdownStore.json_within_budget("{}", 0.5, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, 0.5) to be no
+    expect MarkdownStore.json_within_budget("{}", 9007199254740992, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, 9007199254740992) to be no
+    expect MarkdownStore.json_within_budget("{}", nothing, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, nothing) to be no
+    expect MarkdownStore.json_within_budget("{}", "NaN", 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, "Infinity") to be no
+    expect MarkdownStore.json_within_budget("{}", -1, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, -10) to be no
+    expect MarkdownStore.json_within_budget("{}", 0, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, 0) to be no
+end
+
+test "review round15: editor line invariant rejects embedded newlines in every validator"
+    import MarkdownEditor
+    expect MarkdownEditor.text_invalid_code("a\nb") to be "line_break"
+    expect MarkdownEditor.text_invalid_code("a\rb") to be "line_break"
+    expect contains(MarkdownEditor.text_invalid_message("line_break"), "line break") to be yes
+    expect MarkdownEditor.state_lines_invalid_code({lines: ["ok", "bad\nline"]}) to be "line_break"
+    expect MarkdownEditor.state_lines_invalid_code({lines: ["ok", "bad\rline"]}) to be "line_break"
+    set state to {lines: ["safe\nforged"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    set clamped to MarkdownEditor.clamp_column(state)
+    expect clamped.ok to be no
+    expect clamped.error_code to be "line_break"
+    expect contains(clamped.message, "line break") to be yes
+    set insert_state to MarkdownEditor.new_editor("safe", "doc.md")
+    set insert_state.lines to ["safe\rforged"]
+    set inserted to MarkdownEditor.insert_text(insert_state, "x")
+    expect inserted.ok to be no
+    expect inserted.error_code to be "line_break"
+    expect MarkdownEditor.text_of(inserted) to be "safe\rforged"
+end
+
+test "review round15: preview table cell cap is shared across header, aligns and rows"
+    import MarkdownIde
+    set huge_header to []
+    set hi to 0
+    while hi < 2000
+        append("huge_header", {type: "text", text: "h"})
+        set hi to hi + 1
+    end
+    set huge_row to []
+    set ri to 0
+    while ri < 1000
+        append("huge_row", {type: "text", text: "c"})
+        set ri to ri + 1
+    end
+    set rows to []
+    set rj to 0
+    while rj < 200
+        append("rows", huge_row)
+        set rj to rj + 1
+    end
+    set crafted to {type: "table", header: huge_header, aligns: ["---"], rows: rows}
+    set preview to MarkdownIde.render_preview({blocks: [crafted]})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "table truncated") to be yes
+    expect length(preview) < 1000000 to be yes
+end
+
+test "review round15: large inline source is hashed once and cache stays source-scoped"
+    import MarkdownInline
+    set unit to "**b** "
+    set source to ""
+    set i to 0
+    while i < 2000
+        set source to source + unit
+        set i to i + 1
+    end
+    set parsed to MarkdownInline.parse_full(source)
+    set rendered to MarkdownInline.render(parsed)
+    expect text.count(rendered, "<strong>b</strong>") to be 2000
+    set cache to collections.defaultdict(nothing)
+    set first to MarkdownInline.find_unescaped_cached("a*b*c", "*", 0, cache)
+    expect first.at to be 1
+    set cross to MarkdownInline.find_unescaped_cached("axb*c", "*", 1, first.cache)
+    expect cross.at to be 3
+    set reused to MarkdownInline.find_unescaped_cached("axb*c", "*", 2, cross.cache)
+    expect reused.at to be 3
+    set key_a to MarkdownInline.inline_source_key(text.pad("", 70000, "a"))
+    set key_b to MarkdownInline.inline_source_key(text.pad("", 70000, "a") + "b")
+    expect starts_with(key_a, "70000:") to be yes
+    expect starts_with(key_b, "70001:") to be yes
+    expect key_a is not key_b to be yes
+end
+
+test "review round15: descriptor reads revalidate regular files and reject symlink or device leaves"
+    import MarkdownStore
+    expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("/dev/zero").code to be "not_regular"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/fixtures/symlink-doc.md", 64, 13, yes).ok to be yes
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/fixtures/symlink-dir", 64, 0, yes).code to be "not_regular"
+    expect MarkdownStore.read_exact_bounded_text_mode("/dev/zero", 64, 0, yes).code to be "not_regular"
+    expect MarkdownStore.anchor_directory_open("tests/fixtures/symlink-dir").ok to be no
+    expect MarkdownStore.anchor_directory_open("/dev/zero").ok to be no
+    set path to "tests/.md_round15_regular_read.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "safe\r\nline")
+    set loaded to MarkdownStore.read_proc_text(path)
+    expect loaded.ok to be yes
+    expect loaded.text to be "safe\nline"
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 10).ok to be yes
+    files.delete(path)
+end

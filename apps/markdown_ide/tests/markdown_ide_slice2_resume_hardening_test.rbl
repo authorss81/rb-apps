@@ -54,11 +54,13 @@ test "slice2 resume: editor malformed state, helper guards and safe deletes"
     set mixed_state.lines to [1, "b"]
     set mixed_state.cursor_line to 99
     set mixed_state.cursor_col to 99
-    set mixed_state to MarkdownEditor.clamp_column(mixed_state)
-    expect mixed_state.lines[0] to be "1"
-    expect mixed_state.lines[1] to be "b"
-    expect mixed_state.cursor_line to be 1
-    expect mixed_state.cursor_col to be 1
+    set mixed_clamped to MarkdownEditor.clamp_column(mixed_state)
+    expect mixed_clamped.ok to be no
+    expect mixed_clamped.error_code to be "invalid_text"
+    expect mixed_clamped.lines[0] to be 1
+    expect mixed_clamped.lines[1] to be "b"
+    expect mixed_state.lines[0] to be 1
+    expect mixed_state.ok to be yes
     set moved_state to MarkdownEditor.move_left(empty_state)
     expect moved_state.cursor_col to be 0
     set goto_empty to MarkdownEditor.goto_position({lines: []}, 5, 5)

@@ -1,0 +1,108 @@
+test "review followup: editor text operations reject NUL and malformed input"
+    import MarkdownEditor
+    import MarkdownStore
+    set nul to bytes.text([0])
+    set state to MarkdownEditor.new_editor("abc", "doc.md")
+    set needle_result to MarkdownEditor.replace_all_text(state, nul, "x")
+    expect needle_result.ok to be no
+    expect needle_result.error_code to be "nul"
+    expect MarkdownEditor.text_of(needle_result) to be "abc"
+    set replacement_result to MarkdownEditor.replace_all_text(state, "a", nul)
+    expect replacement_result.ok to be no
+    expect replacement_result.error_code to be "nul"
+    expect MarkdownEditor.text_of(replacement_result) to be "abc"
+    expect length(MarkdownEditor.find_matches(state, nul)) to be 0
+    set corrupt_state to MarkdownEditor.new_editor("abc", "doc.md")
+    set corrupt_state.lines to ["a" + nul + "b"]
+    set corrupt_replace to MarkdownEditor.replace_all_text(corrupt_state, "a", "z")
+    expect corrupt_replace.ok to be no
+    expect corrupt_replace.error_code to be "nul"
+    expect MarkdownEditor.text_of(corrupt_replace) to be "a" + nul + "b"
+    expect length(MarkdownEditor.find_matches(corrupt_state, "a")) to be 0
+    // Binary fixture reads fail with typed IO errors and never enter text paths.
+    set binary_status to MarkdownStore.read_status("tests/fixtures/invalid-utf8.bin")
+    expect binary_status.ok to be no
+    expect binary_status.code to be "invalid_utf8"
+end
+
+test "review followup: fresh tokens fail closed without OS CSPRNG material"
+    import MarkdownStore
+    expect MarkdownStore.valid_uuid_text("7db7099a-3d3e-42f5-af41-dbedb23a258c") to be yes
+    expect MarkdownStore.valid_uuid_text("") to be no
+    expect MarkdownStore.valid_uuid_text(nothing) to be no
+    expect MarkdownStore.valid_uuid_text("not-a-uuid") to be no
+    expect MarkdownStore.valid_uuid_text("7db7099a-3d3e-42f5-af41-dbedb23a258g") to be no
+    expect MarkdownStore.fresh_token_from_candidates("p", "bad", "") is nothing to be yes
+    expect MarkdownStore.fresh_token_from_candidates("p", "", "still-bad") is nothing to be yes
+    expect MarkdownStore.fresh_token_from_candidates("p", "bad", "bad") is nothing to be yes
+    set from_primary to MarkdownStore.fresh_token_from_candidates("p", "7db7099a-3d3e-42f5-af41-dbedb23a258c", "")
+    expect from_primary to be "p-7db7099a-3d3e-42f5-af41-dbedb23a258c"
+    set from_kernel to MarkdownStore.fresh_token_from_candidates("p", "", "8db7099a-3d3e-42f5-af41-dbedb23a258c")
+    expect from_kernel to be "p-8db7099a-3d3e-42f5-af41-dbedb23a258c"
+    set normal_token to MarkdownStore.fresh_token("review")
+    expect is_text(normal_token) to be yes
+    expect starts_with(normal_token, "review-") to be yes
+end
+
+test "review followup: slug suffix allocator terminates on hostile cached values"
+    import MarkdownParser
+    set harmless_next to collections.defaultdict(no)
+    set harmless_used to collections.defaultdict(no)
+    set fractional to MarkdownParser.unique_slug_counted("Hello", harmless_used, collections.put(harmless_next, "hello", 2.5))
+    expect fractional.slug to be "hello"
+    set huge_next to collections.put(collections.defaultdict(no), "hello", 9007199254740991)
+    set huge_used to collections.defaultdict(no)
+    set huge_used to collections.put(huge_used, "hello", yes)
+    set huge_used to collections.put(huge_used, "hello-9007199254740991", yes)
+    set huge_used to collections.put(huge_used, "hello-9007199254740992", yes)
+    set huge to MarkdownParser.unique_slug_counted("Hello", huge_used, huge_next)
+    expect huge.slug to be "hello-2"
+    set negative_next to collections.put(collections.defaultdict(no), "hello", -5)
+    set negative to MarkdownParser.unique_slug_counted("Hello", collections.defaultdict(no), negative_next)
+    expect negative.slug to be "hello"
+    // A saturated membership map must fail closed instead of reusing a slug.
+    set saturated to collections.defaultdict(yes)
+    set bounded to MarkdownParser.unique_slug_counted("Hello", saturated, collections.defaultdict(no))
+    expect bounded.slug is nothing to be yes
+end
+
+test "review followup: escaped table pipes honor backslash parity"
+    import MarkdownParser
+    set bs to "\\"
+    set escaped to MarkdownParser.table_split_row("a" + bs + "|b")
+    expect escaped.ok to be yes
+    expect length(escaped.cells) to be 1
+    expect escaped.cells[0] to be "a|b"
+    set double_bs to MarkdownParser.table_split_row("a" + bs + bs + "|b")
+    expect double_bs.ok to be yes
+    expect length(double_bs.cells) to be 2
+    expect double_bs.cells[0] to be "a" + bs
+    expect double_bs.cells[1] to be "b"
+    set triple_bs to MarkdownParser.table_split_row("a" + bs + bs + bs + "|b")
+    expect triple_bs.ok to be yes
+    expect length(triple_bs.cells) to be 1
+    expect triple_bs.cells[0] to be "a" + bs + "|b"
+    set bordered to MarkdownParser.table_split_row("|a" + bs + bs + "|b|")
+    expect bordered.ok to be yes
+    expect length(bordered.cells) to be 2
+    expect bordered.cells[0] to be "a" + bs
+    expect bordered.cells[1] to be "b"
+    set four_bs to MarkdownParser.table_split_row("a" + bs + bs + bs + bs + "|b")
+    expect four_bs.ok to be yes
+    expect length(four_bs.cells) to be 2
+    expect four_bs.cells[0] to be "a" + bs + bs
+    expect four_bs.cells[1] to be "b"
+end
+
+test "review followup: runtime error classification ignores paths and prefers fields"
+    import MarkdownStore
+    expect MarkdownStore.runtime_error_code({code: "nul", message: "cannot decode /tmp/x"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "cannot open /tmp/cannot decode.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open /tmp/decode error.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "failed /tmp/invalid utf-8.txt"}) to be "io"
+    expect MarkdownStore.runtime_error_code({path: "/tmp/cannot decode.md", message: "cannot open /tmp/cannot decode.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "cannot decode /tmp/cannot decode.md"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "invalid UTF-8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "NUL byte detected"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "file exceeds limit"}) to be "too_large"
+end

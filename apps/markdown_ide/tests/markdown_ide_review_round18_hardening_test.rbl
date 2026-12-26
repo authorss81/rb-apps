@@ -1,0 +1,112 @@
+test "review round18: HTML byte accounting fails closed on non-text values"
+    import MarkdownHtml
+    import MarkdownInline
+    expect MarkdownHtml.text_byte_size(nothing) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size(42) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size({a: 1}) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size(yes) > 16777216 to be yes
+    expect MarkdownInline.byte_size_fail_closed(nothing) > 16777216 to be yes
+    expect MarkdownInline.byte_size_fail_closed([1, 2]) > 16777216 to be yes
+    expect MarkdownInline.byte_size_fail_closed("é") to be 2
+    expect MarkdownHtml.text_byte_size("é") to be 2
+
+    set rejected_block to MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: "ok"}]})
+    expect rejected_block to be "<p>ok</p>"
+    set invalid_block to MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: nothing}]})
+    expect invalid_block to be "<p></p>"
+end
+
+test "review round18: inline render budget counts UTF-8 bytes and escaped bytes"
+    import MarkdownInline
+    import MarkdownHtml
+    set m1 to text.pad("", 1000000, "é")
+    set multibyte_over to m1 + m1 + m1 + m1 + m1 + m1 + m1 + m1 + text.pad("", 388609, "é")
+    expect length(multibyte_over) < 16777216 to be yes
+    expect length(bytes.from_text(multibyte_over)) > 16777216 to be yes
+    set over_result to MarkdownInline.render_result([{type: "text", text: multibyte_over}])
+    expect over_result.ok to be no
+    expect over_result.truncated to be yes
+    expect over_result.html to be ""
+
+    set multibyte_ok to m1 + m1 + m1 + m1 + text.pad("", 194305, "é")
+    set ok_result to MarkdownInline.render_result([{type: "text", text: multibyte_ok}])
+    expect ok_result.ok to be yes
+    expect length(bytes.from_text(ok_result.html)) to be 8388610
+
+    set a1 to text.pad("", 1000000, "&")
+    set amp_over to a1 + a1 + a1 + a1 + text.pad("", 194305, "&")
+    set escaped_over to MarkdownInline.render_result([{type: "text", text: amp_over}])
+    expect escaped_over.ok to be no
+    expect escaped_over.truncated to be yes
+
+    set html_over to MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: multibyte_over}]})
+    expect html_over to be ""
+    MarkdownHtml.html_begin(1000000, 100)
+    set html_over_framed to MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: multibyte_over}]})
+    expect html_over_framed to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+
+    set plain_over to MarkdownInline.plain([{type: "text", text: multibyte_over}])
+    expect plain_over to be ""
+end
+
+test "review round18: editor validation fails closed and stops early on oversized aliased lines"
+    import MarkdownEditor
+    expect MarkdownEditor.new_editor(nothing, nothing).ok to be no
+    expect MarkdownEditor.new_editor(nothing, nothing).error_code to be "invalid_text"
+    expect MarkdownEditor.new_editor(42, nothing).error_code to be "invalid_text"
+    expect MarkdownEditor.new_editor({lines: ["x"]}, nothing).error_code to be "invalid_text"
+    expect MarkdownEditor.new_editor(nothing, nothing).lines[0] to be ""
+
+    set bad_state to {lines: "not a list", cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    set prep to MarkdownEditor.prepare_edit_state(bad_state)
+    expect prep.ok to be no
+    expect prep.code to be "invalid_text"
+    set prep_nil to MarkdownEditor.prepare_edit_state(nothing)
+    expect prep_nil.ok to be no
+    expect prep_nil.code to be "invalid_text"
+    set prep_bad_lines to MarkdownEditor.prepare_edit_state({lines: ["ok", 7], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no})
+    expect prep_bad_lines.ok to be no
+    expect prep_bad_lines.code to be "invalid_text"
+    expect MarkdownEditor.insert_text(bad_state, "x").error_code to be "invalid_text"
+    expect MarkdownEditor.insert_text(nothing, "x").error_code to be "invalid_text"
+    expect MarkdownEditor.clamp_column(nothing).error_code to be "invalid_text"
+    expect MarkdownEditor.clamp_column(bad_state).error_code to be "invalid_text"
+    expect MarkdownEditor.replace_all_text(bad_state, "a", "b").error_code to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code(nothing) to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code(bad_state) to be "invalid_text"
+
+    set big_line to text.pad("", 1000000, "x") + text.pad("", 48576, "x")
+    set aliased_lines to []
+    set ai to 0
+    while ai < 64
+        append("aliased_lines", big_line)
+        set ai to ai + 1
+    end
+    set aliased_state to {lines: aliased_lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(aliased_state) to be "document is too large"
+
+    set many_lines to []
+    set mi to 0
+    while mi < 100001
+        append("many_lines", big_line)
+        set mi to mi + 1
+    end
+    set many_state to {lines: many_lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(many_state) to be "document has too many lines"
+end
+
+test "review round18: html_begin takes two arguments and enforces explicit row limits"
+    import MarkdownHtml
+    set table to {type: "table", header: ["h"], aligns: [], rows: [["a"], ["b"]]}
+    MarkdownHtml.html_begin(1000000, 2)
+    expect MarkdownHtml.render_block(table) is not "" to be yes
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 1)
+    expect MarkdownHtml.render_block(table) to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end

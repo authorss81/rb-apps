@@ -1,0 +1,168 @@
+test "review round4: replace_all_text failures preserve state and newline"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("x\n", "doc.md")
+    set replacement to text.pad("", 100001, "\n")
+    set failed to MarkdownEditor.replace_all_text(state, "x", replacement)
+    expect failed.ok to be no
+    expect failed.error_code to be "too_many_lines"
+    expect MarkdownEditor.text_of(failed) to be "x\n"
+    expect failed.ends_with_newline to be yes
+    expect failed.dirty to be no
+    set huge_state to MarkdownEditor.new_editor("q", "doc.md")
+    set chunk to text.pad("", 1000000, "z")
+    set huge to ""
+    set i to 0
+    while i < 17
+        set huge to huge + chunk
+        set i to i + 1
+    end
+    set oversized to MarkdownEditor.replace_all_text(huge_state, "q", huge)
+    expect oversized.ok to be no
+    expect oversized.error_code to be "too_large"
+    expect MarkdownEditor.text_of(oversized) to be "q"
+    expect oversized.ends_with_newline to be no
+end
+
+test "review round4: inline work budget fails closed outside a frame and recovers"
+    import MarkdownInline
+    expect MarkdownInline.work_charge(1) to be no
+    MarkdownInline.work_begin(3)
+    expect MarkdownInline.work_charge(2) to be yes
+    expect MarkdownInline.work_charge(2) to be no
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_charge(1) to be no
+    expect MarkdownInline.render(MarkdownInline.parse("**after**")) to be "<strong>after</strong>"
+    set many to "[x](https://example.test)"
+    set i to 0
+    while i < 8
+        set many to many + " " + many
+        set i to i + 1
+    end
+    expect MarkdownInline.render(MarkdownInline.parse(many)) is not "" to be yes
+    expect MarkdownInline.work_charge(1) to be no
+end
+
+test "review round4: proc mount parsing is per-mount and fails closed"
+    import MarkdownStore
+    set plain to "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /tmp tmpfs rw 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(plain) to be no
+    set restricted to "proc /proc proc rw,hidepid=2 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(restricted) to be yes
+    set unrelated to "proc /mnt/demo proc rw,hidepid=2 0 0\nproc /proc proc rw 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(unrelated) to be no
+    set zero to "proc /proc proc rw,hidepid=0 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(zero) to be no
+    set mixed to "proc /proc proc rw,hidepid=2 0 0\nproc /proc proc rw,hidepid=0 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(mixed) to be yes
+    set malformed to "proc /proc proc rw,hidepid=bogus 0 0\n"
+    expect MarkdownStore.proc_mounts_text_restricted(malformed) to be yes
+    expect MarkdownStore.proc_mounts_text_restricted("") to be yes
+    expect MarkdownStore.proc_mounts_text_restricted(42) to be yes
+end
+
+test "review round4: document hash and lock payload validation fail closed"
+    import MarkdownStore
+    expect MarkdownStore.document_hash("") is not "" to be yes
+    expect MarkdownStore.document_hash(42) to be ""
+    expect MarkdownStore.document_hash(nothing) to be ""
+    expect MarkdownStore.document_hash("ok") is not MarkdownStore.document_hash("") to be yes
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x"}) to be yes
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", app: "markdown_ide", version: "0.1.0", epoch: 1, start_time: 0}) to be yes
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", app: "other"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", version: 42}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", epoch: "NaN"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", epoch: 1.5}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", epoch: -1}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "x", start_time: "bad"}) to be no
+    expect MarkdownStore.lock_owner_valid({pid: 1, session: "bad" + bytes.text([0])}) to be no
+    set lock_path to "tests/.md_round4_bad_lock.lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    files.write(lock_path, json.stringify({app: "markdown_ide", pid: 999999, session: "dead", epoch: "NaN"}) + "\n")
+    set before to files.read(lock_path)
+    expect MarkdownStore.acquire_lock(lock_path, MarkdownStore.current_pid(), "new").ok to be no
+    expect files.read(lock_path) is before to be yes
+    expect MarkdownStore.release_lock_token(lock_path, 999999, "dead").ok to be no
+    expect files.read(lock_path) is before to be yes
+    files.delete(lock_path)
+end
+
+test "review round4: anchored cleanup, exact reads and safe mode copy"
+    import MarkdownStore
+    set anchor to MarkdownStore.anchor_directory_open("tests")
+    expect anchor.ok to be yes
+    if anchor.ok is yes then
+        set leaf to MarkdownStore.anchor_child_path(anchor, ".md_round4_anchor.txt")
+        if MarkdownStore.lstat_safe(leaf) is not nothing then
+            MarkdownStore.remove_quiet(leaf)
+        end
+        files.write(leaf, "a\r\nb")
+        expect MarkdownStore.lstat_safe(leaf) is not nothing to be yes
+        set exact to MarkdownStore.read_exact_bounded_text(leaf, 16, 4)
+        expect exact.ok to be yes
+        expect exact.text to be "a\r\nb"
+        MarkdownStore.remove_quiet(leaf)
+        expect MarkdownStore.lstat_safe(leaf) is nothing to be yes
+        MarkdownStore.anchor_directory_close(anchor)
+    end
+    set source to "tests/.md_round4_mode_src.txt"
+    set target to "tests/.md_round4_mode_dst.txt"
+    for each candidate in [source, target]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(source, "mode-bytes")
+    files.write(target, "")
+    expect MarkdownStore.copy_mode_bounded("tests/fixtures/symlink-doc.md", target) to be no
+    expect MarkdownStore.copy_mode_bounded(source, target) to be yes
+    expect files.read(target) to be "mode-bytes"
+    for each candidate in [source, target]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round4: parser text helpers stay linear and preserve semantics"
+    import MarkdownParser
+    expect MarkdownParser.compact(" a\t b ") to be "ab"
+    expect MarkdownParser.slugify("日本語 --- Café!") to be "caf"
+    expect MarkdownParser.slugify("  Héllo__World!! -- 2024  ") to be "hllo-world-2024"
+    expect MarkdownParser.slugify("!!!") to be "section"
+    set heading to MarkdownParser.heading_info("  ## Title ###  ")
+    expect heading.ok to be yes
+    expect heading.level to be 2
+    expect heading.text to be "Title"
+    expect MarkdownParser.heading_info("## Title###").text to be "Title###"
+    expect MarkdownParser.heading_info("## ###").text to be ""
+    expect MarkdownParser.heading_info("####### title").ok to be no
+    set big to "A " + text.pad("", 200000, " ") + "B!"
+    expect MarkdownParser.compact(big) is not "" to be yes
+    expect MarkdownParser.slugify(big) to be "a-b"
+    set long_heading to "## " + text.pad("", 100000, "x") + text.pad("", 100000, " ") + "###"
+    set big_heading to MarkdownParser.heading_info(long_heading)
+    expect big_heading.ok to be yes
+    expect length(big_heading.text) to be 100000
+end
+
+test "review round4: fresh tokens remain unique and path helper avoids time collisions"
+    import MarkdownStore
+    import MarkdownEditor
+    set seen to "|"
+    set i to 0
+    while i < 100
+        set token to MarkdownStore.fresh_token("round4")
+        expect starts_with(token, "round4-") to be yes
+        expect text.index_of(seen, "|" + token + "|") is nothing to be yes
+        set seen to seen + token + "|"
+        set i to i + 1
+    end
+    set candidate_one to MarkdownEditor.save_temporary_path("tests/.md_round4_tmp.md")
+    set candidate_two to MarkdownEditor.save_temporary_path("tests/.md_round4_tmp.md")
+    expect candidate_one is not nothing to be yes
+    expect candidate_two is not nothing to be yes
+    expect candidate_one is not candidate_two to be yes
+    expect starts_with(candidate_one, "tests/.md_round4_tmp.md.tmp.") to be yes
+end

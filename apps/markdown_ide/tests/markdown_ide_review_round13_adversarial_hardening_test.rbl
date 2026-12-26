@@ -1,0 +1,143 @@
+test "review round13: table columns, escaped pipes and extra cells stay exact"
+    import MarkdownParser
+
+    // Header and delimiter column counts must match.
+    expect MarkdownParser.table_info(["| a | b |", "| --- |"], 0).ok to be no
+    expect MarkdownParser.table_info(["| a |", "| --- | --- |"], 0).ok to be no
+    set mismatched_doc to MarkdownParser.parse("| a | b |\n| --- |\n| 1 | 2 |\n")
+    expect mismatched_doc.ok to be yes
+    expect mismatched_doc.blocks[0].type is not "table" to be yes
+
+    // Escaped pipes stay inside one cell and do not inflate column counts.
+    set escaped to MarkdownParser.table_info(["| a | b |", "| --- | --- |", "| x \\| y | z |"], 0)
+    expect escaped.ok to be yes
+    expect length(escaped.block.header) to be 2
+    expect length(escaped.block.rows) to be 1
+    expect length(escaped.block.rows[0]) to be 2
+    expect escaped.block.rows[0][0][0].text to be "x | y"
+    expect escaped.block.rows[0][1][0].text to be "z"
+
+    // Extra row cells are preserved, never silently truncated.
+    set extra to MarkdownParser.table_info(["| a | b |", "| --- | --- |", "| 1 | 2 | 3 |"], 0)
+    expect extra.ok to be yes
+    expect length(extra.block.rows[0]) to be 3
+    expect extra.block.rows[0][2][0].text to be "3"
+    set extra_doc to MarkdownParser.parse("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |\n")
+    expect extra_doc.blocks[0].type to be "table"
+    expect length(extra_doc.blocks[0].rows[0]) to be 3
+
+    // Short rows are still padded to the header width.
+    set short to MarkdownParser.table_info(["| a | b |", "| --- | --- |", "| 1 |"], 0)
+    expect short.ok to be yes
+    expect length(short.block.rows[0]) to be 2
+    expect length(short.block.rows[0][1]) to be 0
+end
+
+test "review round13: table preflight charges actual preserved row cells"
+    import MarkdownParser
+    set lines to ["| a | b |", "| --- | --- |"]
+    set row to "| 1 | 2 | 3 |"
+    set i to 0
+    while i < 16667
+        set lines to push(lines, row)
+        set i to i + 1
+    end
+    set capped to MarkdownParser.parse(join(lines, "\n") + "\n")
+    expect capped.ok to be no
+    expect capped.code to be "too_large"
+    expect length(capped.blocks) to be 0
+end
+
+test "review round13: ordered preview numbering never leaves exact integer range"
+    import MarkdownIde
+    set one_item to {type: "list", ordered: yes, start: 9007199254740991, items: [{text: "top"}]}
+    set one_preview to MarkdownIde.render_preview({blocks: [one_item]})
+    expect contains(one_preview, "9007199254740991. top") to be yes
+    expect contains(one_preview, "9007199254740992") to be no
+
+    set many_items to {type: "list", ordered: yes, start: 9007199254740991, items: [{text: "a"}, {text: "b"}, {text: "c"}]}
+    set many_preview to MarkdownIde.render_preview({blocks: [many_items]})
+    expect contains(many_preview, "9007199254740989. a") to be yes
+    expect contains(many_preview, "9007199254740990. b") to be yes
+    expect contains(many_preview, "9007199254740991. c") to be yes
+    expect contains(many_preview, "9007199254740992") to be no
+
+    set unordered to {type: "list", ordered: no, start: 9007199254740991, items: [{text: "x"}]}
+    expect contains(MarkdownIde.render_preview({blocks: [unordered]}), "- x") to be yes
+end
+
+test "review round13: URL schemes reject obfuscated whitespace and format controls"
+    import MarkdownInline
+    set zwsp to "\u200b"
+    set nbsp to "\u00a0"
+    set c1 to bytes.text([194, 133])
+    expect MarkdownInline.safe_url("java" + zwsp + "script:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("javascript" + zwsp + ":alert(1)") to be "#"
+    expect MarkdownInline.safe_url("java" + nbsp + "script:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("java\u000bscript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("java\u000cscript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("java" + c1 + "script:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("data:text/html,<b>") to be "#"
+    expect MarkdownInline.safe_url("blob:https://e.test/1") to be "#"
+    expect MarkdownInline.safe_url("file:///etc/passwd") to be "#"
+    expect MarkdownInline.safe_url("https://e.test/a" + zwsp + "b") to be "#"
+    expect MarkdownInline.safe_url("https://e.test/ok") to be "https://e.test/ok"
+    expect MarkdownInline.safe_url("mailto:a@e.test") to be "mailto:a@e.test"
+    expect MarkdownInline.safe_url("ftp://e.test/f") to be "ftp://e.test/f"
+    expect MarkdownInline.safe_url("tel:+123") to be "tel:+123"
+    expect MarkdownInline.url_scheme("java" + zwsp + "script:") to be ""
+    expect MarkdownInline.url_scheme("java" + nbsp + "script:") to be ""
+end
+
+test "review round13: session schema requires the complete exact field set"
+    import MarkdownStore
+    import MarkdownEditor
+    set core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe"}
+    set tag to MarkdownStore.session_integrity(core)
+    set valid to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe", integrity: tag}
+    expect MarkdownStore.session_shape(valid).ok to be yes
+
+    set extra to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe", integrity: tag, extra: yes}
+    set extra_shape to MarkdownStore.session_shape(extra)
+    expect extra_shape.ok to be no
+    expect extra_shape.kind to be "schema"
+
+    set missing_path to {format: "markdown-ide-session", version: 1, app: "markdown_ide", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe", integrity: tag}
+    expect MarkdownStore.session_shape(missing_path).ok to be no
+    expect MarkdownStore.session_shape(missing_path).kind to be "schema"
+
+    set missing_text to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, integrity: tag}
+    expect MarkdownStore.session_shape(missing_text).ok to be no
+    expect MarkdownStore.session_shape(missing_text).kind to be "schema"
+    expect MarkdownStore.session_field_allowed("format") to be yes
+    expect MarkdownStore.session_field_allowed("extra") to be no
+    expect MarkdownStore.session_field_allowed(nothing) to be no
+end
+
+test "review round13: nested budget frames share outer limits without leaking state"
+    import MarkdownHtml
+    import MarkdownInline
+    MarkdownInline.work_begin(10)
+    expect MarkdownInline.work_charge(4) to be yes
+    MarkdownInline.work_begin(100000)
+    expect MarkdownInline.work_charge(5) to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_charge(1) to be yes
+    expect MarkdownInline.work_charge(1) to be no
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_charge(1) to be no
+
+    set table to {type: "table", header: ["h"], aligns: [], rows: [["a"], ["b"]]}
+    MarkdownHtml.html_begin(1000000, 3)
+    MarkdownHtml.html_begin(1, 1)
+    set rendered to MarkdownHtml.render_block(table)
+    expect rendered is not "" to be yes
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_end()
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_begin(1000000, 1)
+    expect MarkdownHtml.render_block(table) to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end

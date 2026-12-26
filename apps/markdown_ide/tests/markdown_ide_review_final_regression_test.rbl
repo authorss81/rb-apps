@@ -1,0 +1,135 @@
+test "review final: URI scheme sanitization rejects obfuscated and disallowed schemes"
+    import MarkdownInline
+    import MarkdownParser
+    set ctrl to bytes.text([1])
+    expect MarkdownInline.safe_url("javascript:alert(1)") is "#" to be yes
+    expect MarkdownInline.safe_url("JaVaScRiPt:alert(1)") is "#" to be yes
+    expect MarkdownInline.safe_url("java\tscript:alert(1)") is "#" to be yes
+    expect MarkdownInline.safe_url("java" + ctrl + "script:alert(1)") is "#" to be yes
+    expect MarkdownInline.safe_url("  data:text/html,<script>") is "#" to be yes
+    expect MarkdownInline.safe_url("vbscript:msgbox(1)") is "#" to be yes
+    expect MarkdownInline.safe_url("file:///etc/passwd") is "#" to be yes
+    expect MarkdownInline.safe_url("https://example.test/a") is "https://example.test/a" to be yes
+    expect MarkdownInline.safe_url("HTTPS://example.test/a") is "HTTPS://example.test/a" to be yes
+    expect MarkdownInline.safe_url("/relative/path") is "/relative/path" to be yes
+    expect MarkdownInline.safe_url("") is "" to be yes
+    set parsed to MarkdownParser.parse("[x](JaVaScRiPt:alert(1)) ![y](vbscript:evil) [z](https://ok.test)")
+    expect parsed.ok to be yes
+    set html to MarkdownInline.render(parsed.blocks[0].inlines)
+    expect contains(html, "JaVaScRiPt:") to be no
+    expect contains(html, "vbscript:") to be no
+    expect contains(html, "href=\"#\"") to be yes
+    expect contains(html, "src=\"#\"") to be yes
+    expect contains(html, "href=\"https://ok.test\"") to be yes
+end
+
+test "review final: HTML block cap fails closed on escaped output growth"
+    import MarkdownHtml
+    set chunk to text.pad("", 1000000, "&")
+    set tail to text.pad("", 355443, "&")
+    // Escaped output reaches exactly MAX_HTML_OUTPUT_BYTES inside inline
+    // rendering; the paragraph wrapper pushes the block over the cap.
+    set block to {type: "paragraph", inlines: [{type: "text", text: chunk}, {type: "text", text: chunk}, {type: "text", text: chunk}, {type: "text", text: tail}, {type: "text", text: "a"}]}
+    set rendered to MarkdownHtml.render_block(block)
+    expect rendered is "" to be yes
+    set fragment to MarkdownHtml.render_fragment({blocks: [block], outline: []})
+    expect fragment is "" to be yes
+    set normal to MarkdownHtml.render_block({type: "paragraph", inlines: [{type: "text", text: "ok"}]})
+    expect normal is "<p>ok</p>" to be yes
+end
+
+test "review final: bounded reads reject oversized lines and special or swapped targets"
+    import MarkdownStore
+    set path to "tests/.md_review_final_bounded.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "0123456789")
+    set handle to files.open_lines(path)
+    set capped to MarkdownStore.read_handle_bounded(handle, 9, 10)
+    expect capped.ok to be no
+    expect capped.code is "too_large" to be yes
+    MarkdownStore.close_handle_quiet(handle)
+    set handle to files.open_lines(path)
+    set exact_ok to MarkdownStore.read_handle_bounded(handle, 10, 10)
+    expect exact_ok.ok to be yes
+    expect exact_ok.text is "0123456789" to be yes
+    MarkdownStore.close_handle_quiet(handle)
+    expect MarkdownStore.read_exact_bounded_text("tests", 1024, nothing).code is "not_regular" to be yes
+    expect MarkdownStore.read_status_limit("tests/fixtures/symlink-doc.md", 1024).code is "not_regular" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 10, 9).code is "changed" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 9, 10).code is "too_large" to be yes
+    expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code is "not_regular" to be yes
+    expect MarkdownStore.read_proc_text("/dev/zero").code is "not_regular" to be yes
+    files.write(path, text.pad("", 1000000, "x") + text.pad("", 48577, "x"))
+    expect MarkdownStore.read_proc_text(path).code is "too_large" to be yes
+    files.delete(path)
+end
+
+test "review final: changed flags track real mutations for remaining commands"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("abc", "doc.md")
+    set end_state to MarkdownEditor.move_line_end(state)
+    set append_noop to MarkdownIde.apply_command(end_state, ":append ")
+    expect append_noop.ok to be yes
+    expect append_noop.changed to be no
+    set append_yes to MarkdownIde.apply_command(end_state, ":append d")
+    expect append_yes.ok to be yes
+    expect append_yes.changed to be yes
+    expect MarkdownEditor.text_of(append_yes.state) is "abcd" to be yes
+    set insert_noop to MarkdownIde.apply_command(state, ":insert ")
+    expect insert_noop.ok to be yes
+    expect insert_noop.changed to be no
+    set set_noop to MarkdownIde.apply_command(state, ":set abc")
+    expect set_noop.ok to be yes
+    expect set_noop.changed to be no
+    set set_yes to MarkdownIde.apply_command(state, ":set abcd")
+    expect set_yes.ok to be yes
+    expect set_yes.changed to be yes
+    set open_yes to MarkdownIde.apply_command(state, ":open ")
+    expect open_yes.ok to be yes
+    expect open_yes.changed to be yes
+    set delete_yes to MarkdownIde.apply_command(state, ":delete")
+    expect delete_yes.ok to be yes
+    expect delete_yes.changed to be yes
+    set empty_state to MarkdownEditor.new_editor("", "doc.md")
+    set delete_empty to MarkdownIde.apply_command(empty_state, ":delete")
+    expect delete_empty.ok to be yes
+    expect delete_empty.changed to be no
+    set replace_noop to MarkdownIde.apply_command(state, ":replace abc abc")
+    expect replace_noop.ok to be yes
+    expect replace_noop.changed to be no
+    set clear_yes to MarkdownIde.apply_command(state, ":clear")
+    expect clear_yes.ok to be yes
+    expect clear_yes.changed to be yes
+    set clear_noop to MarkdownIde.apply_command(clear_yes.state, ":clear")
+    expect clear_noop.ok to be yes
+    expect clear_noop.changed to be no
+end
+
+test "review final: parser draws every block and cell from one aggregate inline budget"
+    import MarkdownParser
+    import MarkdownInline
+    set rows to []
+    set i to 0
+    while i < 120
+        append("rows", "| **a** | [b](https://example.test) |")
+        set i to i + 1
+    end
+    set doc to "| h | i |\n| --- | --- |\n" + join(rows, "\n") + "\n"
+    expect MarkdownInline.work_charge(1) to be no
+    MarkdownInline.work_begin(5)
+    set parsed to MarkdownParser.parse(doc)
+    expect parsed.ok to be no
+    expect parsed.code is "work_exhausted" to be yes
+    expect length(parsed.blocks) is 0 to be yes
+    expect MarkdownInline.work_charge(1) to be no
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_charge(1) to be no
+    set recovered to MarkdownParser.parse("# Heading\n\nParagraph [l](https://ok.test)\n")
+    expect recovered.ok to be yes
+    expect length(recovered.blocks) is 2 to be yes
+    expect MarkdownInline.work_charge(1) to be no
+    expect MarkdownInline.render(MarkdownInline.parse("**ok**")) is "<strong>ok</strong>" to be yes
+end

@@ -1,0 +1,159 @@
+test "review round16: path and token helpers validate type, UTF-8 and controls early"
+    import MarkdownStore
+    import MarkdownIde
+    set nul to bytes.text([0])
+    set esc to bytes.text([27])
+    set c1 to bytes.text([194, 133])
+    expect MarkdownStore.path_text_invalid(nothing) to be yes
+    expect MarkdownStore.path_text_invalid(42) to be yes
+    expect MarkdownStore.path_text_invalid("ok.md") to be no
+    expect MarkdownStore.path_text_invalid("bad" + nul + ".md") to be yes
+    expect MarkdownStore.path_text_invalid("bad\n.md") to be yes
+    expect MarkdownStore.path_text_invalid("bad" + esc + ".md") to be yes
+    expect MarkdownStore.path_text_invalid("bad" + c1 + ".md") to be yes
+    expect MarkdownStore.text_is_utf8("héllo") to be yes
+    expect MarkdownStore.text_is_utf8(nothing) to be no
+    expect MarkdownStore.valid_uuid_text(" 12345678-1234-1234-1234-1234567890ab ") to be yes
+    expect MarkdownStore.valid_uuid_text("12345678-1234-1234-1234-1234567890ab\n") to be no
+    expect MarkdownStore.valid_uuid_text(bytes.text([0]) + "12345678-1234-1234-1234-1234567890ab") to be no
+    expect MarkdownStore.valid_uuid_text(nothing) to be no
+    expect MarkdownIde.safe_slice("abcd", "NaN", 1) to be ""
+    expect MarkdownIde.safe_slice("abcd", 1, 9007199254740992) to be ""
+    expect MarkdownIde.safe_slice("abcd", 1, 2) to be "bc"
+end
+
+test "review round16: metadata helpers reject malformed types and non-finite sizes"
+    import MarkdownStore
+    expect MarkdownStore.metadata_regular_file(nothing) to be no
+    expect MarkdownStore.metadata_regular_file({kind: 7, is_symlink: no, size: 1}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: "1"}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: 1.5}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: no, size: "NaN"}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", is_symlink: yes, size: 1}) to be no
+    expect MarkdownStore.metadata_directory({kind: "file", is_symlink: no}) to be no
+    expect MarkdownStore.metadata_directory({kind: "directory", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special(nothing) to be no
+    expect MarkdownStore.metadata_is_special({kind: 42, is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "fifo", is_symlink: no}) to be yes
+    expect MarkdownStore.metadata_is_special({kind: "file", is_symlink: no}) to be no
+    expect MarkdownStore.finite_number_or_nothing("NaN") is nothing to be yes
+    expect MarkdownStore.whole_number_or_nothing("NaN") is nothing to be yes
+end
+
+test "review round16: special files and malformed paths fail closed before open"
+    import MarkdownStore
+    set nul to bytes.text([0])
+    expect MarkdownStore.pinned_open_handle("tests/fixtures/symlink-doc.md").ok to be no
+    expect MarkdownStore.pinned_open_handle("tests/fixtures/symlink-dir").ok to be no
+    expect MarkdownStore.pinned_open_handle("/dev/null").ok to be no
+    expect MarkdownStore.pinned_open_handle("/proc/self/stat").ok to be no
+    expect MarkdownStore.pinned_open_handle("bad" + nul + ".md").ok to be no
+    expect MarkdownStore.pinned_open_handle(nothing).ok to be no
+    expect MarkdownStore.read_status_limit_mode("tests/fixtures/symlink-doc.md", 64, yes).code to be "not_regular"
+    expect MarkdownStore.read_status_limit_mode("/dev/zero", 64, yes).code to be "not_regular"
+    expect MarkdownStore.read_status_limit_mode("bad" + nul + ".md", 64, yes).code to be "invalid_path"
+    expect MarkdownStore.read_status_limit_mode("tests/fixtures/symlink-doc.md", "NaN", yes).code to be "invalid_limit"
+    expect MarkdownStore.read_bounded("bad" + nul + ".md", 64).code to be "invalid_path"
+    expect MarkdownStore.read_bounded("tests/fixtures/symlink-doc.md", 64).code to be "not_regular"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/fixtures/symlink-doc.md", 64, 1.5, yes).code to be "line_endings"
+    expect MarkdownStore.anchor_child_path({ok: yes, fd_path: "bad" + nul}, "leaf.md") to be ""
+    expect MarkdownStore.anchor_child_path({ok: yes, fd_path: "/proc/self/fd/1"}, "bad\nleaf.md") to be ""
+end
+
+test "review round16: render and search outputs obey aggregate byte budgets"
+    import MarkdownIde
+    set chunk to text.pad("", 1000000, "x")
+    set huge to chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk + chunk
+    set budget to MarkdownIde.render_new_budget()
+    set budget to MarkdownIde.render_budget_add(budget, huge)
+    expect budget.truncated to be yes
+    set finished to MarkdownIde.render_budget_finish(budget)
+    expect contains(finished, "... (output truncated)") to be yes
+    expect length(finished) < 1000 to be yes
+
+    set tampered to {lines: ["first"], bytes: "NaN", truncated: no}
+    set tampered to MarkdownIde.render_budget_add(tampered, "second")
+    expect contains(MarkdownIde.render_budget_finish(tampered), "second") to be yes
+    set exhausted to {lines: ["first"], bytes: 9007199254740991, truncated: no}
+    set exhausted to MarkdownIde.render_budget_add(exhausted, "second")
+    expect exhausted.truncated to be yes
+    expect contains(MarkdownIde.render_budget_finish(exhausted), "output truncated") to be yes
+
+    set search to MarkdownIde.search_text_output("f.md", [{line: 0, column: 0, text: huge}, {line: 1, column: 0, text: "tail"}], "needle")
+    expect contains(search, "output truncated") to be yes
+    expect length(search) < 1000 to be yes
+    set no_match to MarkdownIde.search_text_output("f.md", [], "q")
+    expect no_match to be "f.md: no matches for q"
+    expect MarkdownIde.search_text_output("f.md", nothing, "q") to be "f.md: no matches for q"
+end
+
+test "review round16: inline cache keys fail closed and never cross sources"
+    import MarkdownInline
+    set source_a to text.pad("", 70000, "a")
+    set source_b to text.pad("", 70000, "a") + "b"
+    set key_a to MarkdownInline.inline_source_key(source_a)
+    set key_b to MarkdownInline.inline_source_key(source_b)
+    expect key_a is not key_b to be yes
+    expect MarkdownInline.inline_source_key(nothing) to be ""
+    set cache to collections.defaultdict(nothing)
+    set first to MarkdownInline.find_unescaped_cached("a*b*c", "*", 0, cache)
+    expect first.at to be 1
+    set key_ok to MarkdownInline.inline_source_key("a*b*c")
+    set valid to MarkdownInline.find_unescaped_cached_known("a*b*c", "*", 0, first.cache, key_ok)
+    expect valid.at to be 1
+    set wrong to MarkdownInline.find_unescaped_cached_known("axb*c", "*", 0, first.cache, key_b)
+    expect wrong.at to be 3
+    set empty to MarkdownInline.find_unescaped_cached_known("a*b*c", "*", 0, first.cache, "")
+    expect empty.at is nothing to be yes
+    expect empty.cache is nothing to be yes
+    set invalid_key to MarkdownInline.find_unescaped_cached_known("a*b*c", "*", 0, first.cache, "k" + bytes.text([0]))
+    expect invalid_key.at is nothing to be yes
+    expect invalid_key.cache is nothing to be yes
+    set link_cache to {source_key: key_ok, no_label: no, label_from: 0, label_at: 3, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
+    set missing_key to MarkdownInline.parse_link_cached_known("[ab](x)", 0, no, link_cache, "")
+    expect missing_key.ok to be no
+    set invalid_link_key to MarkdownInline.parse_link_cached_known("[ab](x)", 0, no, link_cache, "k" + bytes.text([0]))
+    expect invalid_link_key.ok to be no
+    set fresh to MarkdownInline.parse_link_cached("[ab](x)", 0, no, link_cache)
+    expect fresh.ok to be yes
+end
+
+test "review round16: CLI mutations validate state and never save rejected or unchanged writes"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.md_round16_cli.md"
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Title"]).ok to be yes
+    set original to MarkdownStore.load_document(path).text
+    set nul to bytes.text([0])
+    set rejected to MarkdownIde.run(["--set-line", path, "1", "bad" + nul + "text"])
+    expect rejected.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set rejected_append to MarkdownIde.run(["--append", path, "bad" + nul])
+    expect rejected_append.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set rejected_insert to MarkdownIde.run(["--insert", path, "1", "1", "bad" + nul])
+    expect rejected_insert.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set same to MarkdownIde.run(["--set-line", path, "1", "# Title"])
+    expect same.ok to be yes
+    expect same.changed to be no
+    expect contains(same.output, "No changes") to be yes
+    expect contains(same.output, "Updated") to be no
+    set missing_replace to MarkdownIde.run(["--replace", path, "not-there", "x"])
+    expect missing_replace.ok to be yes
+    expect contains(missing_replace.output, "no matches") to be yes
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set out_of_range to MarkdownIde.run(["--delete-line", path, "99"])
+    expect out_of_range.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

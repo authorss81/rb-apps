@@ -1,0 +1,115 @@
+test "slice2 review closeout: render_document enforces the output byte cap on oversized titles"
+    import MarkdownHtml
+    set fallback to "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Markdown</title></head><body><main></main></body></html>"
+    set chunk to text.pad("", 1000000, "t")
+    set huge_title to ""
+    set ti to 0
+    while ti < 17
+        set huge_title to huge_title + chunk
+        set ti to ti + 1
+    end
+    set page to MarkdownHtml.render_document({blocks: [], outline: []}, huge_title)
+    expect page to be fallback
+    expect MarkdownHtml.text_byte_size(page) <= 16777216 to be yes
+    set normal to MarkdownHtml.render_document({blocks: [], outline: []}, "Title")
+    expect contains(normal, "<title>Title</title>") to be yes
+    expect contains(normal, "</html>") to be yes
+end
+
+test "slice2 review closeout: rendered links and images sanitize unsafe URI schemes end to end"
+    import MarkdownParser
+    import MarkdownInline
+    set parsed to MarkdownParser.parse("[bad](javascript:alert(1)) and ![img](data:text/html,x)")
+    expect parsed.ok to be yes
+    set html to MarkdownInline.render(parsed.blocks[0].inlines)
+    expect contains(html, "javascript:") to be no
+    expect contains(html, "data:text/html") to be no
+    expect contains(html, "href=\"#\"") to be yes
+    expect contains(html, "src=\"#\"") to be yes
+    set obfuscated to MarkdownParser.parse("[bad](java\tscript:alert(1))")
+    set obfuscated_html to MarkdownInline.render(obfuscated.blocks[0].inlines)
+    expect contains(obfuscated_html, "script:") to be no
+    expect contains(obfuscated_html, "href=\"#\"") to be yes
+    set safe to MarkdownParser.parse("[ok](https://example.test/a)")
+    expect contains(MarkdownInline.render(safe.blocks[0].inlines), "href=\"https://example.test/a\"") to be yes
+end
+
+test "slice2 review closeout: editor commands report changed only for real mutations"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("same", "doc.md")
+    set same_set to MarkdownIde.apply_command(state, ":set same")
+    expect same_set.ok to be yes
+    expect same_set.changed to be no
+    set same_insert to MarkdownIde.apply_command(state, ":insert ")
+    expect same_insert.ok to be yes
+    expect same_insert.changed to be no
+    set same_replace to MarkdownIde.apply_command(state, ":replace same same")
+    expect same_replace.ok to be yes
+    expect same_replace.changed to be no
+    set real_replace to MarkdownIde.apply_command(state, ":replace same other")
+    expect real_replace.ok to be yes
+    expect real_replace.changed to be yes
+    set empty_state to MarkdownEditor.new_editor("", "doc.md")
+    set same_delete to MarkdownIde.apply_command(empty_state, ":delete")
+    expect same_delete.ok to be yes
+    expect same_delete.changed to be no
+    set same_clear to MarkdownIde.apply_command(empty_state, ":clear")
+    expect same_clear.ok to be yes
+    expect same_clear.changed to be no
+    set real_set to MarkdownIde.apply_command(state, ":set other")
+    expect real_set.ok to be yes
+    expect real_set.changed to be yes
+end
+
+test "slice2 review closeout: parser shares one bounded inline budget and cleans up work frames"
+    import MarkdownParser
+    import MarkdownInline
+    set lines to []
+    set i to 0
+    while i < 200
+        append("lines", "| [x](y) | **z** |")
+        set i to i + 1
+    end
+    set table_doc to "| a | b |\n| --- | --- |\n" + join(lines, "\n") + "\n"
+    set parsed to MarkdownParser.parse(table_doc)
+    expect parsed.ok to be yes
+    expect length(parsed.blocks) to be 1
+    set inline_after to MarkdownInline.parse_full("**still works**")
+    expect MarkdownInline.render(inline_after) to be "<strong>still works</strong>"
+    // Invalid parses must also release the document work frame.
+    expect MarkdownParser.parse(42).ok to be no
+    set recovered to MarkdownParser.parse("# Heading\n\nBody **bold**\n")
+    expect recovered.ok to be yes
+    expect length(recovered.blocks) to be 2
+    expect MarkdownInline.render(recovered.blocks[1].inlines) to be "Body <strong>bold</strong>"
+end
+
+test "slice2 review closeout: proc reads stream pinned descriptors with exact content"
+    import MarkdownStore
+    set path to "tests/.md_review_closeout_proc.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "first\nsecond\n")
+    set read to MarkdownStore.read_proc_text(path)
+    expect read.ok to be yes
+    expect read.text to be "first\nsecond"
+    expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("/proc/self/stat").ok to be yes
+    files.delete(path)
+end
+
+test "slice2 review closeout: exact reads reject stale size and preserve small mixed endings"
+    import MarkdownStore
+    set path to "tests/.md_review_closeout_exact.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\r\nb")
+    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 4)
+    expect exact.ok to be yes
+    expect exact.text to be "a\r\nb"
+    expect MarkdownStore.read_exact_bounded_text(path, 3, 4).code to be "too_large"
+    files.delete(path)
+end

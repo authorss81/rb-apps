@@ -1,0 +1,101 @@
+test "review round6: backtick close index is bounded and charged"
+    import MarkdownInline
+    set small to "a`x`b"
+    set small_index to MarkdownInline.backtick_close_index(small)
+    expect small_index.complete to be yes
+    expect MarkdownInline.find_code_close_indexed(small, 2, 1, small_index) to be 3
+    set huge to text.pad("", 70000, "`a")
+    set huge_index to MarkdownInline.backtick_close_index(huge)
+    expect huge_index.complete to be no
+    expect MarkdownInline.find_code_close_indexed(huge, 2, 1, huge_index) to be nothing
+    set parsed to MarkdownInline.parse_full(huge)
+    set simple_parsed to MarkdownInline.parse_simple_impl(huge)
+    expect length(parsed) > 0 to be yes
+    expect length(simple_parsed) > 0 to be yes
+    expect length(MarkdownInline.render(parsed)) > 0 to be yes
+end
+
+test "review round6: exhausted slug suffix window has deterministic fallback"
+    import MarkdownParser
+    set saturated to collections.defaultdict(yes)
+    set first to MarkdownParser.unique_slug_counted("Hello", saturated, collections.defaultdict(no))
+    expect first.slug is nothing to be yes
+    set second to MarkdownParser.unique_slug_counted("Hello", saturated, collections.defaultdict(no))
+    expect second.slug is first.slug to be yes
+    set map_result to MarkdownParser.unique_slug_map("Hello", collections.defaultdict(yes))
+    expect map_result is nothing to be yes
+end
+
+test "review round6: descriptor anchored deletion rejects symlinks and special paths"
+    import MarkdownEditor
+    import MarkdownStore
+    set path to "tests/.md_round6_delete.txt"
+    if MarkdownStore.lstat_safe(path) is not nothing then
+        files.delete(path)
+    end
+    files.write(path, "temp")
+    MarkdownEditor.delete_quiet(path)
+    expect MarkdownStore.lstat_safe(path) is nothing to be yes
+    set symlink_doc to "tests/fixtures/symlink-doc.md"
+    set symlink_target to "tests/fixtures/symlink-target.md"
+    set before to files.read(symlink_target)
+    MarkdownEditor.delete_quiet(symlink_doc)
+    expect MarkdownStore.lstat_safe(symlink_doc) is not nothing to be yes
+    expect files.read(symlink_target) is before to be yes
+    expect MarkdownStore.anchored_remove_path(symlink_doc) to be no
+    expect MarkdownStore.anchored_remove_path("/dev/null") to be no
+    expect MarkdownStore.anchored_remove_path(nothing) to be no
+    expect MarkdownStore.anchored_remove_path("") to be no
+    MarkdownEditor.delete_quiet("tests")
+    expect files.exists("tests") to be yes
+end
+
+test "review round6: mutation results report actual change delta"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("one  \ntwo\t", nothing)
+    set up_noop to MarkdownIde.apply_command(state, ":move-up")
+    expect up_noop.ok to be yes
+    expect up_noop.changed to be no
+    set down_noop to MarkdownIde.apply_command(MarkdownEditor.goto_position(state, 2, 1), ":move-down")
+    expect down_noop.ok to be yes
+    expect down_noop.changed to be no
+    set up_ok to MarkdownIde.apply_command(MarkdownEditor.goto_position(state, 2, 1), ":move-up")
+    expect up_ok.ok to be yes
+    expect up_ok.changed to be yes
+    set reordered to MarkdownEditor.move_line_up(MarkdownEditor.goto_position(state, 2, 1))
+    set trimmed to MarkdownIde.apply_command(MarkdownEditor.move_line_down(reordered), ":trim")
+    expect trimmed.ok to be yes
+    expect trimmed.changed to be yes
+    expect MarkdownEditor.text_of(trimmed.state) to be "one\ntwo"
+    set trimmed_again to MarkdownIde.apply_command(trimmed.state, ":trim")
+    expect trimmed_again.ok to be yes
+    expect trimmed_again.changed to be no
+    set dedent_noop to MarkdownIde.apply_command(MarkdownEditor.new_editor("plain", nothing), ":dedent 2")
+    expect dedent_noop.ok to be yes
+    expect dedent_noop.changed to be no
+end
+
+test "review round6: exact reads enforce pre and post size identity"
+    import MarkdownStore
+    set path to "tests/.md_round6_exact.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\r\nb")
+    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 4)
+    expect exact.ok to be yes
+    expect exact.text is "a\r\nb" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 5).code is "changed" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 3, 4).code is "too_large" to be yes
+    set anchor to MarkdownStore.anchor_directory_open("tests")
+    expect anchor.ok to be yes
+    if anchor.ok is yes then
+        set leaf to MarkdownStore.anchor_child_path(anchor, ".md_round6_exact.txt")
+        set anchored_exact to MarkdownStore.read_exact_bounded_text(leaf, 64, 4)
+        expect anchored_exact.ok to be yes
+        expect anchored_exact.text is "a\r\nb" to be yes
+        MarkdownStore.anchor_directory_close(anchor)
+    end
+    files.delete(path)
+end

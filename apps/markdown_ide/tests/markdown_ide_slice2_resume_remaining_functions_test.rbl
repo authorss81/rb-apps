@@ -1,0 +1,221 @@
+test "slice2 resume remaining: runtime error wrappers classify anchored UTF-8 and NUL failures"
+    import MarkdownStore
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/proc/self/fd/3': stream did not contain valid UTF-8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/proc/self/fd/3': stream did not contain valid UTF8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "failed to read: invalid byte sequence"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "failed to open: invalid UTF-8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/stream did not contain valid UTF-8.md': no such file"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "failed /tmp/invalid utf-8.txt"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open docs/normal.md: NUL byte"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "open /tmp/null byte.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "failed to read '/proc/self/fd/3': NUL byte detected"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "failed to open '/tmp/x.md': null byte"}) to be "nul"
+    set binary_path to "tests/fixtures/invalid-utf8.bin"
+    set binary_status to MarkdownStore.read_status(binary_path)
+    expect binary_status.ok to be no
+    expect binary_status.code to be "invalid_utf8"
+    expect MarkdownStore.load_document(binary_path).kind to be "corrupt"
+    set nul_path to "tests/.mdi_r10_nul.md"
+    if files.exists(nul_path) then
+        files.delete(nul_path)
+    end
+    files.write(nul_path, "a" + bytes.text([0]) + "b")
+    set nul_status to MarkdownStore.read_status(nul_path)
+    expect nul_status.ok to be no
+    expect nul_status.code to be "nul"
+    files.delete(nul_path)
+end
+
+test "slice2 resume remaining: document and session probe matching handles malformed and mismatched probes"
+    import MarkdownStore
+    expect MarkdownStore.document_probe_matches(nothing, {ok: yes, hash: "a"}) to be no
+    expect MarkdownStore.document_probe_matches({ok: yes, hash: "a"}, nothing) to be no
+    expect MarkdownStore.document_probe_matches({ok: yes, hash: "abc"}, {ok: yes, hash: "abc"}) to be yes
+    expect MarkdownStore.document_probe_matches({ok: yes, hash: "abc"}, {ok: yes, hash: "abd"}) to be no
+    expect MarkdownStore.document_probe_matches({ok: yes, hash: "abc"}, {ok: no, kind: "corrupt", code: "nul"}) to be no
+    expect MarkdownStore.document_probe_matches({ok: no, kind: "corrupt", code: "nul"}, {ok: yes, hash: "abc"}) to be no
+    expect MarkdownStore.document_probe_matches({ok: no, kind: "corrupt", code: "nul"}, {ok: no, kind: "corrupt", code: "nul"}) to be yes
+    expect MarkdownStore.document_probe_matches({ok: no, kind: "corrupt", code: "nul"}, {ok: no, kind: "missing", code: "nul"}) to be no
+    expect MarkdownStore.document_probe_matches({ok: no, kind: "corrupt", code: "nul"}, {ok: no, kind: "corrupt", code: "invalid_utf8"}) to be no
+    expect MarkdownStore.session_probe_matches(nothing, {ok: yes, integrity: "a"}) to be no
+    expect MarkdownStore.session_probe_matches({ok: yes, integrity: "a"}, nothing) to be no
+    expect MarkdownStore.session_probe_matches({ok: yes, integrity: "abc"}, {ok: yes, integrity: "abc"}) to be yes
+    expect MarkdownStore.session_probe_matches({ok: yes, integrity: "abc"}, {ok: yes, integrity: "abd"}) to be no
+    expect MarkdownStore.session_probe_matches({ok: yes, integrity: "abc"}, {ok: no, kind: "parse", code: "parse"}) to be no
+    expect MarkdownStore.session_probe_matches({ok: no, kind: "parse", code: "parse"}, {ok: yes, integrity: "abc"}) to be no
+    expect MarkdownStore.session_probe_matches({ok: no, kind: "parse", code: "parse"}, {ok: no, kind: "parse", code: "parse"}) to be yes
+    expect MarkdownStore.session_probe_matches({ok: no, kind: "parse", code: "parse"}, {ok: no, kind: "version", code: "parse"}) to be no
+    expect MarkdownStore.session_probe_matches({ok: no, kind: "parse", code: "parse"}, {ok: no, kind: "parse", code: "schema"}) to be no
+end
+
+test "slice2 resume remaining: JSON budget rejects malformed limits nesting and node blowups"
+    import MarkdownStore
+    expect MarkdownStore.json_within_budget(nothing, 2, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", "NaN", 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, "NaN") to be no
+    expect MarkdownStore.json_within_budget("{}", 0, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, 0) to be no
+    expect MarkdownStore.json_within_budget("{}", -1, 10) to be no
+    expect MarkdownStore.json_within_budget("{}", 2, -1) to be no
+    expect MarkdownStore.json_within_budget("{}", 1, 10) to be yes
+    expect MarkdownStore.json_within_budget("[[[]]]", 2, 10) to be no
+    expect MarkdownStore.json_within_budget("[[[]]]", 3, 10) to be yes
+    expect MarkdownStore.json_within_budget("}", 5, 20) to be no
+    expect MarkdownStore.json_within_budget("[[]", 5, 20) to be yes
+    expect MarkdownStore.json_within_budget("{\"a\":1,\"b\":2,\"c\":3}", 2, 3) to be no
+    expect MarkdownStore.json_within_budget("{\"a\":1,\"b\":2,\"c\":3}", 2, 20) to be yes
+end
+
+test "slice2 resume remaining: save_session_mode honors create-only and rejects invalid states"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.mdi_r10_session_mode.json"
+    set backup_path to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup_path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("hello", "tests/.mdi_r10_doc.md")
+    expect MarkdownStore.save_session_mode(nothing, session_path, yes).ok to be no
+    expect MarkdownStore.save_session_mode({lines: "bad", ok: yes, path: nothing}, session_path, yes).ok to be no
+    expect MarkdownStore.save_session_mode({lines: ["bad" + bytes.text([0])], ok: yes, path: nothing}, session_path, yes).ok to be no
+    expect MarkdownStore.save_session_mode(state, nothing, yes).ok to be no
+    expect MarkdownStore.save_session_mode(state, "tests/../escape.json", yes).ok to be no
+    set created to MarkdownStore.save_session_mode(state, session_path, yes)
+    expect created.ok to be yes
+    expect files.exists(session_path) to be yes
+    set duplicate to MarkdownStore.save_session_mode(state, session_path, yes)
+    expect duplicate.ok to be no
+    set overwritten to MarkdownStore.save_session_mode(state, session_path, no)
+    expect overwritten.ok to be yes
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect MarkdownEditor.text_of(loaded.state) to be "hello"
+    for each candidate in [session_path, backup_path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume remaining: recovery locks are exclusive and release cleanly"
+    import MarkdownStore
+    set doc_path to "tests/.mdi_r10_recovery_doc.md"
+    set lock_path to doc_path + ".lock"
+    for each candidate in [doc_path, lock_path, lock_path + ".retired"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set blank_lock to MarkdownStore.acquire_recovery_lock(nothing)
+    expect blank_lock.ok to be no
+    set first to MarkdownStore.acquire_recovery_lock(doc_path)
+    expect first.ok to be yes
+    expect first.lock_path to be lock_path
+    expect files.exists(lock_path) to be yes
+    set blocked to MarkdownStore.acquire_recovery_lock(doc_path)
+    expect blocked.ok to be no
+    expect MarkdownStore.release_lock_token(lock_path, first.pid, first.token).ok to be yes
+    set second to MarkdownStore.acquire_recovery_lock(doc_path)
+    expect second.ok to be yes
+    expect MarkdownStore.release_lock_token(lock_path, second.pid, second.token).ok to be yes
+    for each candidate in [doc_path, lock_path, lock_path + ".retired"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume remaining: editor invalid-line helper reports NUL and ignores non-list shapes"
+    import MarkdownEditor
+    expect MarkdownEditor.state_lines_invalid_code(nothing) to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code(42) to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code({lines: "not a list"}) to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code({lines: []}) to be ""
+    expect MarkdownEditor.state_lines_invalid_code({lines: ["ok", 42, nothing]}) to be "invalid_text"
+    expect MarkdownEditor.state_lines_invalid_code({lines: ["ok", "bad" + bytes.text([0]) + "line"]}) to be "nul"
+end
+
+test "slice2 resume remaining: inline buffer and input guards reject malformed values"
+    import MarkdownInline
+    set from_invalid to MarkdownInline.buffer_append(nothing, "a")
+    expect type_of(from_invalid) to be "list"
+    expect length(from_invalid) to be 1
+    expect from_invalid[0] to be "a"
+    set unchanged to MarkdownInline.buffer_append(from_invalid, "")
+    expect length(unchanged) to be 1
+    expect MarkdownInline.buffer_append(unchanged, nothing) is unchanged to be yes
+    expect MarkdownInline.buffer_append(unchanged, 42) is unchanged to be yes
+    expect MarkdownInline.inline_input_valid(nothing) to be no
+    expect MarkdownInline.inline_input_valid(42) to be no
+    expect MarkdownInline.inline_input_valid("") to be yes
+    expect MarkdownInline.inline_input_valid("plain text") to be yes
+    expect MarkdownInline.inline_input_valid("a" + bytes.text([0]) + "b") to be no
+    set direct_unframed to MarkdownInline.backtick_close_index_inner("a`x`b")
+    expect direct_unframed.complete to be no
+    set non_text_index to MarkdownInline.backtick_close_index_inner(nothing)
+    expect non_text_index.complete to be yes
+    MarkdownInline.work_begin(100)
+    set framed_empty to MarkdownInline.backtick_close_index_inner("plain")
+    expect framed_empty.complete to be yes
+    set framed to MarkdownInline.backtick_close_index_inner("a`x`b")
+    expect framed.complete to be yes
+    expect MarkdownInline.find_code_close_indexed("a`x`b", 2, 1, framed) to be 3
+    MarkdownInline.work_end()
+end
+
+test "slice2 resume remaining: HTML inner helpers handle malformed blocks tables and titles"
+    import MarkdownHtml
+    expect MarkdownHtml.text_byte_size(nothing) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size(42) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size({}) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size("") to be 0
+    expect MarkdownHtml.text_byte_size("é") to be 2
+    expect MarkdownHtml.block_table_cells(nothing, 10) to be 0
+    expect MarkdownHtml.block_table_cells({type: "paragraph"}, 10) to be 0
+    expect MarkdownHtml.block_table_cells({type: "table", header: "bad", rows: "bad"}, 10) to be 0
+    set table_block to {type: "table", header: ["a", "b"], rows: [["1", "2"], ["3", "4"]]}
+    expect MarkdownHtml.block_table_cells(table_block, 10) to be 6
+    expect MarkdownHtml.block_table_cells(table_block, 5) to be 6
+    expect MarkdownHtml.render_block_inner(nothing) to be ""
+    expect MarkdownHtml.render_block_inner(42) to be ""
+    expect MarkdownHtml.render_block_inner({}) to be ""
+    expect MarkdownHtml.render_block_inner({type: "hr"}) to be "<hr>"
+    expect MarkdownHtml.render_block_inner({type: "heading", level: 9, slug: "a\"b", inlines: []}) to be "<h1 id=\"a&quot;b\"></h1>"
+    expect MarkdownHtml.render_block_inner({type: "paragraph", inlines: []}) to be "<p></p>"
+    expect MarkdownHtml.render_fragment_inner(nothing) to be ""
+    expect MarkdownHtml.render_fragment_inner(42) to be ""
+    expect MarkdownHtml.render_fragment_inner({}) to be ""
+    expect MarkdownHtml.render_fragment_inner({blocks: [{type: "hr"}]}) to be "<hr>"
+    set fallback_doc to MarkdownHtml.render_document_inner(nothing, nothing)
+    expect contains(fallback_doc, "<title>Markdown</title>") to be yes
+    expect contains(fallback_doc, "<main>") to be yes
+    set heading_doc to MarkdownHtml.render_document_inner("# Hello", nothing)
+    expect contains(heading_doc, "<title>Hello</title>") to be yes
+    set explicit_doc to MarkdownHtml.render_document_inner(nothing, "<x>")
+    expect contains(explicit_doc, "<title>&lt;x&gt;</title>") to be yes
+    set malformed_doc to MarkdownHtml.render_document_inner(42, "   ")
+    expect contains(malformed_doc, "<title>Markdown</title>") to be yes
+end
+
+test "slice2 resume remaining: mutation snapshots distinguish state changes and tolerate malformed states"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("alpha\nbeta", "tests/doc.md")
+    set snapshot to MarkdownIde.mutation_snapshot(state)
+    expect snapshot.ok to be yes
+    expect snapshot.text to be "alpha\nbeta"
+    expect snapshot.path to be "tests/doc.md"
+    expect MarkdownIde.mutation_snapshot(nothing).ok to be no
+    expect MarkdownIde.mutation_snapshot(nothing).cursor_line to be -1
+    expect MarkdownIde.mutation_snapshot_changed(snapshot, state) to be no
+    expect MarkdownIde.mutation_snapshot_changed(nothing, state) to be no
+    expect MarkdownIde.mutation_snapshot_changed(snapshot, nothing) to be no
+    expect MarkdownIde.mutation_snapshot_changed(snapshot, MarkdownEditor.goto_position(state, 2, 1)) to be yes
+    expect MarkdownIde.mutation_snapshot_changed(snapshot, MarkdownEditor.new_editor("alpha\nbeta", "tests/other.md")) to be yes
+    expect MarkdownIde.mutation_snapshot_changed(snapshot, MarkdownEditor.new_editor("alpha\nbeta\n", "tests/doc.md")) to be yes
+    set bad_snapshot to {ok: no, text: "x", cursor_line: 0, cursor_col: 0, ends_with_newline: no, path: nothing}
+    expect MarkdownIde.mutation_snapshot_changed(bad_snapshot, {ok: yes, lines: ["x"], ends_with_newline: no, cursor_line: 0, cursor_col: 0, path: nothing}) to be yes
+end

@@ -1,0 +1,133 @@
+test "review closeout: unmatched nested emphasis restores outer opener without data loss"
+    import MarkdownInline
+    // flush_current must restore the still-open outermost frame delimiter.
+    expect MarkdownInline.render(MarkdownInline.flush_current("*", [], "hi", [])) to be "*hi"
+    expect MarkdownInline.render(MarkdownInline.flush_current("**", [], "hi", [])) to be "**hi"
+    expect MarkdownInline.render(MarkdownInline.flush_current("~~", [{type: "text", text: "a"}], "b", [])) to be "~~ab"
+    expect MarkdownInline.render(MarkdownInline.flush_current("", [{type: "text", text: "a"}], "b", [])) to be "ab"
+    // Nested parent frame opener is restored ahead of its accumulated children.
+    set nested to MarkdownInline.flush_current("*", [], "in", [{kind: "root", close: "**", nodes: [{type: "text", text: "pre "}], buffer: "buf "}])
+    expect MarkdownInline.render(nested) to be "**pre *inbuf "
+    expect MarkdownInline.plain(nested) to be "**pre *inbuf "
+
+    // Malformed/nested markup must preserve every source character when tags
+    // are stripped (no dropped opener markers).
+    set inputs to ["**a *b**", "~~a *b~~", "***a **b*", "**a ~~b**", "_a **b_", "**a *b _c**", "**a *b **c*"]
+    for each malformed in inputs
+        set full_plain to MarkdownInline.plain(MarkdownInline.parse_full(malformed))
+        set simple_plain to MarkdownInline.plain(MarkdownInline.parse_simple(malformed))
+        expect full_plain to be simple_plain
+        expect length(full_plain) >= length(malformed) - 4 to be yes
+        // All delimiters not consumed by matched emphasis must survive.
+        expect contains(full_plain, "a") to be yes
+        expect contains(full_plain, "b") to be yes
+    end
+    // Exact visible text for the reviewer regression case.
+    expect MarkdownInline.plain(MarkdownInline.parse_full("**a *b**")) to be "**a b*"
+    expect MarkdownInline.plain(MarkdownInline.parse_full("~~a *b~~")) to be "a *b"
+    expect starts_with(MarkdownInline.plain(MarkdownInline.parse_full("**a *b _c**")), "**a") to be yes
+end
+
+test "review closeout: inline run end handles multibyte text beyond the probe window"
+    import MarkdownInline
+    // Build multibyte prefixes longer than the 8-character probe window and
+    // place every special delimiter after them.
+    set prefix to ""
+    set i to 0
+    while i < 40
+        set prefix to prefix + "é"
+        set i to i + 1
+    end
+    set cases to [
+        {src: prefix + " **bold** tail", needle: "<strong>bold</strong>"},
+        {src: prefix + " [link](https://example.test/a) tail", needle: "<a href=\"https://example.test/a\">link</a>"},
+        {src: prefix + " `code` tail", needle: "<code>code</code>"},
+        {src: prefix + " ![alt](https://example.test/x.png) tail", needle: "<img src=\"https://example.test/x.png\" alt=\"alt\">"},
+        {src: prefix + " <https://example.test/x> tail", needle: "href=\"https://example.test/x\""},
+        {src: prefix + " tail <", needle: "tail &lt;"}
+    ]
+    for each c in cases
+        set full_html to MarkdownInline.render(MarkdownInline.parse_full(c.src))
+        expect contains(full_html, c.needle) to be yes
+        expect starts_with(full_html, prefix) to be yes
+        expect contains(full_html, "éééééééééé") to be yes
+        set simple_html to MarkdownInline.render(MarkdownInline.parse_simple(c.src))
+        expect starts_with(simple_html, prefix) to be yes
+        expect length(simple_html) > 40 to be yes
+    end
+    // parse_simple supports emphasis, code, autolinks and literal specials.
+    for each c in [cases[0], cases[2], cases[4], cases[5]]
+        set full_html to MarkdownInline.render(MarkdownInline.parse_full(c.src))
+        set simple_html to MarkdownInline.render(MarkdownInline.parse_simple(c.src))
+        expect full_html to be simple_html
+    end
+    // parse_simple keeps malformed links as literal text with full prefix.
+    set simple_link to MarkdownInline.render(MarkdownInline.parse_simple(prefix + " [link](https://example.test/a) tail"))
+    expect starts_with(simple_link, prefix) to be yes
+    expect contains(simple_link, "[link](https://example.test/a)") to be yes
+    // Directly exercise inline_run_end at cursor positions inside multibyte text.
+    set mixed to prefix + "*x" + prefix + "[y]"
+    set first_special to MarkdownInline.inline_run_end(mixed, 0, length(mixed))
+    expect first_special to be 40
+    set after_star to MarkdownInline.inline_run_end(mixed, 40, length(mixed))
+    expect after_star to be 82
+    // Unmatched brackets still preserve the entire multibyte prefix exactly.
+    set bracket_src to prefix + " [" + prefix + " end"
+    set bracket_full to MarkdownInline.plain(MarkdownInline.parse_full(bracket_src))
+    set bracket_simple to MarkdownInline.plain(MarkdownInline.parse_simple(bracket_src))
+    expect bracket_full to be bracket_src
+    expect bracket_simple to be bracket_src
+end
+
+test "review closeout: store tail save lock atomic cleanup remains safe"
+    import MarkdownStore
+    set base to "tests/.md_review_closeout_store"
+    set doc to base + ".md"
+    set lock to doc + ".lock"
+    set bak to doc + ".bak"
+    for each p in [doc, lock, bak]
+        if files.exists(p) then
+            files.delete(p)
+        end
+    end
+    // Locked save preserves content, creates backup when requested, releases lock.
+    set saved1 to MarkdownStore.save_document_locked(doc, "hello\n", {create_only: yes, backup: yes})
+    expect saved1.ok to be yes
+    expect saved1.released to be yes
+    expect files.exists(doc) to be yes
+    expect files.exists(lock) to be no
+    set saved2 to MarkdownStore.save_document_locked(doc, "world\n", {backup: yes})
+    expect saved2.ok to be yes
+    expect saved2.released to be yes
+    expect MarkdownStore.load_document(doc).text to be "world\n"
+    expect MarkdownStore.load_document(bak).text to be "hello\n"
+    // Stale lock cleanup removes only an invalid/dead lock and leaves document intact.
+    files.write(lock, "{\"app\":\"markdown_ide\",\"version\":\"1\",\"pid\":999999,\"session\":\"dead\",\"epoch\":1,\"start_time\":0}\n")
+    set status to MarkdownStore.lock_status(doc)
+    expect status.ok to be yes
+    expect status.present to be yes
+    set removed to MarkdownStore.remove_stale_lock(doc)
+    expect removed.ok to be yes
+    expect removed.removed to be yes
+    expect files.exists(lock) to be no
+    expect MarkdownStore.load_document(doc).text to be "world\n"
+    // Cleanup removes only temp files belonging to this target and preserves the doc/backup.
+    files.write(doc + ".tmp.orphan", "tmp")
+    files.write(base + ".other.tmp.keep", "keep")
+    set cleaned to MarkdownStore.cleanup_temporary_files(doc)
+    expect cleaned.ok to be yes
+    expect cleaned.removed >= 1 to be yes
+    expect files.exists(doc + ".tmp.orphan") to be no
+    expect files.exists(base + ".other.tmp.keep") to be yes
+    expect files.exists(doc) to be yes
+    expect files.exists(bak) to be yes
+    // Backup restore is atomic and verifies hash.
+    set restored to MarkdownStore.restore_backup(doc)
+    expect restored.ok to be yes
+    expect MarkdownStore.load_document(doc).text to be "hello\n"
+    for each p in [doc, lock, bak, base + ".other.tmp.keep", doc + ".corrupt"] 
+        if files.exists(p) then
+            files.delete(p)
+        end
+    end
+end

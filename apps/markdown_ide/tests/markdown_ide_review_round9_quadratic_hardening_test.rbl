@@ -1,0 +1,118 @@
+test "review round9: inline exported parsers validate hostile inputs and buffer large content"
+    import MarkdownInline
+    set nul to bytes.text([0])
+    expect MarkdownInline.parse_full("bad" + nul + "text") to be []
+    expect MarkdownInline.parse_simple("bad" + nul + "text") to be []
+    expect MarkdownInline.parse_full(42) to be []
+    expect MarkdownInline.parse_simple(nothing) to be []
+    set chunk to text.pad("", 1000000, "a")
+    set oversized to ""
+    set oi to 0
+    while oi < 17
+        set oversized to oversized + chunk
+        set oi to oi + 1
+    end
+    expect MarkdownInline.parse_full(oversized) to be []
+    expect MarkdownInline.parse_simple(oversized) to be []
+    set escaped to text.pad("", 4096, "\\*a ")
+    set escaped_nodes to MarkdownInline.parse_full(escaped)
+    expect length(escaped_nodes) > 0 to be yes
+    set escaped_html to MarkdownInline.render(escaped_nodes)
+    expect contains(escaped_html, "*a") to be yes
+    set spaces to text.pad("", 50000, "a b ")
+    expect MarkdownInline.url_scheme("h" + text.pad("", 50000, "t") + "tp:") to be "h" + text.pad("", 50000, "t") + "tp"
+    expect MarkdownInline.url_scheme("ht tp:") to be "http"
+    expect MarkdownInline.url_scheme("bad/path:") to be ""
+    expect length(MarkdownInline.parse_full(spaces)) > 0 to be yes
+end
+
+test "review round9: inline renderer rejects cyclic and shared-DAG amplification"
+    import MarkdownInline
+    set self_node to {type: "strong", children: []}
+    set self_children to [self_node]
+    set self_node.children to self_children
+    expect MarkdownInline.render([self_node]) to be "<strong><strong></strong></strong>"
+    expect MarkdownInline.plain([self_node]) to be ""
+    set big_leaf to {type: "text", text: text.pad("", 200000, "x")}
+    set node to big_leaf
+    set i to 0
+    while i < 12
+        set node to {type: "strong", children: [node, node]}
+        set i to i + 1
+    end
+    expect MarkdownInline.render([node]) to be ""
+    expect MarkdownInline.plain([node]) to be ""
+    expect MarkdownInline.render([{type: "text", text: "ok"}]) to be "ok"
+end
+
+test "review round9: html renderer bounds cyclic inline graphs"
+    import MarkdownHtml
+    set cyc to {type: "strong", children: []}
+    set cyc_list to [cyc]
+    set cyc.children to cyc_list
+    set block to {type: "paragraph", inlines: cyc_list}
+    set rendered to MarkdownHtml.render_block(block)
+    expect length(rendered) < 256 to be yes
+end
+
+test "review round9: large parser and editor text assembly remain linear"
+    import MarkdownParser
+    import MarkdownEditor
+    set heading_line to "# " + text.pad("", 30000, "# ")
+    set heading_doc to MarkdownParser.parse(heading_line + "\n")
+    expect heading_doc.ok to be yes
+    expect length(heading_doc.blocks) to be 1
+    set row to "|" + text.pad("", 12000, "a\\|") + "|\n"
+    set table_doc to MarkdownParser.parse("| a |\n| --- |\n" + row)
+    expect table_doc.ok to be yes
+    expect length(table_doc.blocks) >= 1 to be yes
+    set unescaped to MarkdownParser.table_unescape_cell(text.pad("", 20000, "a\\|b"))
+    expect contains(unescaped, "\\|") to be no
+    expect length(unescaped) > 10000 to be yes
+    set lines to text.split(text.pad("", 100000, "line\n"), "\n")
+    set state to {lines: lines, ends_with_newline: no, cursor_line: 0, cursor_col: 0, ok: yes, message: "", error_code: "", dirty: no}
+    set assembled to MarkdownEditor.text_of(state)
+    expect length(assembled) to be 100000
+    set matches to MarkdownEditor.find_matches(state, "line")
+    expect length(matches) to be 10000
+end
+
+test "review round9: command error paths propagate clean and goto failures"
+    import MarkdownIde
+    import MarkdownEditor
+    set nul to bytes.text([0])
+    set clean_bad to MarkdownEditor.new_editor("line", "tests/../outside.md")
+    set clean_failed to MarkdownIde.apply_command(clean_bad, ":clean")
+    expect clean_failed.ok to be no
+    expect clean_failed.message is not "" to be yes
+    set clean_nul to MarkdownEditor.new_editor("line", "tests/bad" + nul + ".md")
+    set clean_nul_failed to MarkdownIde.apply_command(clean_nul, ":clean")
+    expect clean_nul_failed.ok to be no
+    set clean_no_path to MarkdownEditor.new_editor("line", nothing)
+    expect MarkdownIde.apply_command(clean_no_path, ":clean").ok to be no
+    set goto_zero to MarkdownIde.apply_command(MarkdownEditor.new_editor("line", "doc.md"), ":goto 0")
+    expect goto_zero.ok to be no
+    set goto_col to MarkdownIde.apply_command(MarkdownEditor.new_editor("line", "doc.md"), ":goto 1 0")
+    expect goto_col.ok to be no
+    set goto_text to MarkdownIde.apply_command(MarkdownEditor.new_editor("line", "doc.md"), ":goto nope")
+    expect goto_text.ok to be no
+    set malformed to MarkdownEditor.new_editor("line", "doc.md")
+    set malformed.lines to ["bad" + nul]
+    set goto_nul to MarkdownIde.apply_command(malformed, ":goto 1")
+    expect goto_nul.ok to be no
+end
+
+test "review round9: runtime error classification resists adversarial filenames"
+    import MarkdownStore
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a': stream did not contain valid UTF-8", path: "/tmp/a"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a': invalid utf-8", path: "/tmp/a"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a': nul byte detected", path: "/tmp/a"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a': file exceeds limit", path: "/tmp/a"}) to be "too_large"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a: invalid utf-8': permission denied", path: "/tmp/a: invalid utf-8"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open /tmp/bad invalid utf-8.md", path: "/tmp/bad invalid utf-8.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open /tmp/': nul byte detected.md", path: "/tmp/': nul byte detected.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "cannot decode /tmp/notes.md", path: "/tmp/notes.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({code: "too_large", message: "open bad invalid utf"}) to be "too_large"
+    expect MarkdownStore.runtime_error_code({kind: "EncodingError", message: "open notes.md"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_message_path_free("open /tmp/a.md denied") to be "open   denied"
+end

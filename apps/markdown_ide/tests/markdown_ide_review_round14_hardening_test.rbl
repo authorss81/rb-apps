@@ -1,0 +1,112 @@
+test "review round14: terminal sanitizers fail closed on malformed text"
+    import MarkdownIde
+    set nul to bytes.text([0])
+    set esc to bytes.text([27])
+    expect MarkdownIde.terminal_line("ok" + nul + "tail") to be "oktail"
+    expect MarkdownIde.terminal_text("ok" + nul + "tail") to be "oktail"
+    expect MarkdownIde.terminal_line(nothing) to be ""
+    expect MarkdownIde.terminal_line("safe" + esc + "[31m") to be "safe[31m"
+    expect MarkdownIde.terminal_text("safe" + esc + "[31m") to be "safe[31m"
+    set state to {lines: ["safe line"], path: "doc.md", message: "ok" + esc + "[2J", cursor_line: 0, cursor_col: 0, dirty: no, ok: yes, error_code: ""}
+    set view to MarkdownIde.render_editor(state)
+    expect contains(view, nul) to be no
+    expect contains(view, esc) to be no
+    expect contains(view, "safe") to be yes
+end
+
+test "review round14: runtime suffix parser ignores embedded delimiters in reasons"
+    import MarkdownStore
+    expect MarkdownStore.runtime_quoted_message_suffix("Failed to read '/tmp/a.md': invalid utf-8 'fake': trailing") to be "invalid utf-8 'fake': trailing"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a.md': invalid utf-8 'fake': trailing"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "Failed to open '/tmp/a.md': NUL byte 'x': y"}) to be "nul"
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a.md': file exceeds limit 'x': y"}) to be "too_large"
+    // Paths containing delimiter-like text remain ordinary I/O errors.
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a: invalid utf-8': permission denied", path: "/tmp/a: invalid utf-8"}) to be "io"
+    // Missing or empty terminator and oversized suffix fail closed.
+    expect MarkdownStore.runtime_quoted_message_suffix("Failed to read '/tmp/a.md'") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix("Failed to read '/tmp/a.md': ") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix("Failed to read '/tmp/a.md': " + text.pad("", 5000, "x")) is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix("plain error") is nothing to be yes
+end
+
+test "review round14: large line-ending layouts use bounded exact fallback without cliff"
+    import MarkdownStore
+    set path to "tests/.md_r14_large_endings.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set big to text.pad("", 70000, "a") + "\r\n" + text.pad("", 100, "b")
+    files.write(path, big)
+    set loaded to MarkdownStore.load_document(path)
+    expect loaded.ok to be yes
+    expect loaded.text is big to be yes
+    set read to MarkdownStore.read_bounded(path, 200000)
+    expect read.ok to be yes
+    expect read.text is big to be yes
+
+    set three to text.pad("", 70000, "c") + "\r\n" + "mid\r\n" + text.pad("", 64, "d")
+    files.write(path, three)
+    set loaded_three to MarkdownStore.load_document(path)
+    expect loaded_three.ok to be yes
+    expect loaded_three.text is three to be yes
+    for each candidate in [path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round14: inline caches never reuse results across different sources"
+    import MarkdownInline
+    set cache to collections.defaultdict(nothing)
+    set first to MarkdownInline.find_unescaped_cached("a*b*c", "*", 0, cache)
+    expect first.at to be 1
+    set cache to first.cache
+    set cross to MarkdownInline.find_unescaped_cached("axb*c", "*", 1, cache)
+    expect cross.at to be 3
+    // Same source identity still reuses the cached span.
+    set cache to cross.cache
+    set reused to MarkdownInline.find_unescaped_cached("axb*c", "*", 2, cache)
+    expect reused.at to be 3
+
+    set link_cache to {source_key: "", no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
+    set link_one to MarkdownInline.parse_link_cached("[ab](x)", 0, no, link_cache)
+    expect link_one.ok to be yes
+    set link_two to MarkdownInline.parse_link_cached("[a]y(x)", 0, no, link_cache)
+    expect link_two.ok to be no
+    expect link_two.reason to be "no_paren"
+end
+
+test "review round14: embedded newlines cannot smuggle editor state into sessions"
+    import MarkdownStore
+    set session_path to "tests/.md_r14_smuggle.session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set lf_state to {lines: ["safe\nforged"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    set cr_state to {lines: ["safe\rforged"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    expect MarkdownStore.save_session(lf_state, session_path).ok to be no
+    expect MarkdownStore.save_session_mode(cr_state, session_path, yes).ok to be no
+    expect files.exists(session_path) to be no
+    expect MarkdownStore.session_core(lf_state).text is "safe\nforged" to be yes
+end
+
+test "review round14: aggregate session-state limits fail closed before parsing"
+    import MarkdownStore
+    set huge_lines to text.pad("", 100001, "\n")
+    set shape to MarkdownStore.session_shape({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: huge_lines, integrity: "sha256:" + text.pad("", 64, "A")})
+    expect shape.ok to be no
+    expect shape.kind to be "too_large"
+    set bad_depth to MarkdownStore.session_shape({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: "NaN", cursor_col: 0, dirty: no, text: "safe", integrity: "sha256:" + text.pad("", 64, "A")})
+    expect bad_depth.ok to be no
+    expect bad_depth.kind to be "schema"
+    set bad_text to MarkdownStore.session_shape({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "bad" + bytes.text([0]) + "text", integrity: "sha256:" + text.pad("", 64, "A")})
+    expect bad_text.ok to be no
+    expect bad_text.kind to be "schema"
+end

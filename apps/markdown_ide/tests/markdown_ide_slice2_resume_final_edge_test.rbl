@@ -23,7 +23,7 @@ test "slice2 resume final: terminal sanitization and editor byte helpers edge ca
     expect MarkdownEditor.editor_bytes(unicode) to be 6
     set mixed to MarkdownEditor.new_editor("ok", nothing)
     set mixed.lines to [42, "two"]
-    expect MarkdownEditor.editor_bytes(mixed) to be 6
+    expect MarkdownEditor.editor_bytes(mixed) > 16777216 to be yes
 end
 
 test "slice2 resume final: conditional save refuses corrupt directory and oversized files"

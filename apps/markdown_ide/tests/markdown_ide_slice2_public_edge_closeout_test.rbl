@@ -1,0 +1,55 @@
+test "slice2 public edge closeout: render helpers guard malformed and boundary inputs"
+    import MarkdownIde
+    import MarkdownHtml
+    set pushed to MarkdownIde.render_push([], "first")
+    expect length(pushed) to be 1
+    expect pushed[0] to be "first"
+    expect MarkdownIde.render_push("not-a-list", "x") to be ["x"]
+    expect MarkdownIde.render_push(nothing, nothing) to be [nothing]
+    set full to []
+    set i to 0
+    while i < 100000
+        set full to push(full, i)
+        set i to i + 1
+    end
+    set capped_push to MarkdownIde.render_push(full, "overflow")
+    expect length(capped_push) to be 100000
+    expect capped_push[99999] to be 99999
+    expect MarkdownIde.render_items([1, 2, 3], 2) to be [1, 2]
+    expect MarkdownIde.render_items([1, 2, 3], 0) to be []
+    expect MarkdownIde.render_items([1, 2, 3], -1) to be []
+    expect MarkdownIde.render_items([1, 2, 3], 2.9) to be [1, 2]
+    expect MarkdownIde.render_items([1, 2, 3], "NaN") to be []
+    expect MarkdownIde.render_items("not-a-list", 2) to be []
+    expect MarkdownIde.render_items([1, 2], 9007199254740991) to be [1, 2]
+    expect MarkdownIde.render_items([1, 2], 9007199254740992) to be []
+    expect MarkdownIde.render_block_lines("a\nb", 2) to be ["a", "b"]
+    expect MarkdownIde.render_block_lines("a\nb\nc", 2) to be ["... (content truncated)"]
+    expect MarkdownIde.render_block_lines("", 0) to be ["... (content truncated)"]
+    expect MarkdownIde.render_block_lines("", 1) to be [""]
+    expect MarkdownIde.render_block_lines("a\nb", -1) to be []
+    expect MarkdownIde.render_block_lines(42, 5) to be []
+    expect MarkdownIde.render_block_lines("a", nothing) to be []
+    expect MarkdownIde.render_block_lines("a", "NaN") to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], 2) to be [1, 2]
+    expect MarkdownHtml.cap_items([1, 2, 3], 2.8) to be [1, 2]
+    expect MarkdownHtml.cap_items([1, 2, 3], 0) to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], -2) to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], "NaN") to be []
+    expect MarkdownHtml.cap_items("not-a-list", 2) to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], 1000000) to be [1, 2, 3]
+end
+
+test "slice2 public edge closeout: lock identity comparison rejects malformed and mismatched owners"
+    import MarkdownStore
+    set owner to {pid: 123, session: "s1", epoch: 1000, start_time: "42"}
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", epoch: 1000, start_time: "42"}) to be yes
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 124, session: "s1", epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s2", epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", epoch: 1001, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", epoch: 1000, start_time: "43"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(nothing, owner) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, nothing) to be no
+    expect MarkdownStore.lock_owner_identity_matches("owner", "owner") to be no
+    expect MarkdownStore.lock_owner_identity_matches({}, {}) to be yes
+end

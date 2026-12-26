@@ -1,0 +1,258 @@
+test "review round7: parser table row cap fails closed"
+    import MarkdownParser
+    set header to "| a | b |\n| --- | --- |\n"
+    set row to "| x | y |\n"
+    set too_many_rows to header + text.pad("", 10001 * length(row), row)
+    set row_capped to MarkdownParser.parse(too_many_rows)
+    expect row_capped.ok to be no
+    expect row_capped.code to be "too_large"
+    expect length(row_capped.blocks) to be 0
+end
+
+test "review round7: parser table aggregate cell cap fails closed"
+    import MarkdownParser
+    set header3 to "| a | b | c |\n| --- | --- | --- |\n"
+    set row3 to "| x | y | z |\n"
+    set too_many_cells to header3 + text.pad("", 16668 * length(row3), row3)
+    set cell_capped to MarkdownParser.parse(too_many_cells)
+    expect cell_capped.ok to be no
+    expect cell_capped.code to be "too_large"
+    expect length(cell_capped.blocks) to be 0
+end
+
+test "review round7: renderer table caps enforce per-table and global cell budgets"
+    import MarkdownHtml
+    set cells to []
+    set i to 0
+    while i < 256
+        set cells to push(cells, [])
+        set i to i + 1
+    end
+    set rows to []
+    set r to 0
+    while r < 391
+        set rows to push(rows, cells)
+        set r to r + 1
+    end
+    set huge_table to {type: "table", header: cells, aligns: [], rows: rows}
+    expect MarkdownHtml.render_block(huge_table) to be ""
+    expect MarkdownHtml.render_fragment({blocks: [huge_table], outline: []}) to be ""
+
+    set cells2 to []
+    set i to 0
+    while i < 250
+        set cells2 to push(cells2, [])
+        set i to i + 1
+    end
+    set rows2 to []
+    set r to 0
+    while r < 200
+        set rows2 to push(rows2, cells2)
+        set r to r + 1
+    end
+    set table_two to {type: "table", header: cells2, aligns: [], rows: rows2}
+    set doc to {blocks: [table_two, table_two], outline: []}
+    expect MarkdownHtml.render_fragment(doc) to be ""
+end
+
+test "review round7: malformed editor lines return error states without throwing"
+    import MarkdownEditor
+    import MarkdownStore
+    set nul to bytes.text([0])
+    set base to MarkdownEditor.new_editor("safe", "doc.md")
+    set malformed to MarkdownEditor.new_editor("safe", "doc.md")
+    set malformed.lines to ["a" + nul + "b", "second"]
+    expect MarkdownEditor.text_invalid_code("a" + nul + "b") to be "nul"
+    set clamped to MarkdownEditor.clamp_column(malformed)
+    expect clamped.ok to be no
+    expect clamped.error_code to be "nul"
+    set inserted to MarkdownEditor.insert_text(malformed, "x")
+    expect inserted.ok to be no
+    expect inserted.error_code to be "nul"
+    set indented to MarkdownEditor.indent_line(malformed, "  ")
+    expect indented.ok to be no
+    expect indented.error_code to be "nul"
+    set below to MarkdownEditor.open_line_below(malformed, "x")
+    expect below.ok to be no
+    expect below.error_code to be "nul"
+    set above to MarkdownEditor.open_line_above(malformed, "x")
+    expect above.ok to be no
+    expect above.error_code to be "nul"
+    set replaced to MarkdownEditor.replace_text(malformed, "x")
+    expect replaced.ok to be no
+    expect replaced.error_code to be "nul"
+    set set_line to MarkdownEditor.set_current_line(malformed, "x")
+    expect set_line.ok to be no
+    expect set_line.error_code to be "nul"
+    set deleted to MarkdownEditor.delete_line(malformed)
+    expect deleted.ok to be no
+    expect deleted.error_code to be "nul"
+    set duplicated to MarkdownEditor.duplicate_line(malformed)
+    expect duplicated.ok to be no
+    expect duplicated.error_code to be "nul"
+    set moved_up to MarkdownEditor.move_line_up(malformed)
+    expect moved_up.ok to be no
+    expect moved_up.error_code to be "nul"
+    set moved_down to MarkdownEditor.move_line_down(malformed)
+    expect moved_down.ok to be no
+    expect moved_down.error_code to be "nul"
+    set dedented to MarkdownEditor.dedent_line(malformed, 2)
+    expect dedented.ok to be no
+    expect dedented.error_code to be "nul"
+    set trimmed to MarkdownEditor.trim_trailing_whitespace(malformed)
+    expect trimmed.ok to be no
+    expect trimmed.error_code to be "nul"
+    set backspaced to MarkdownEditor.backspace(malformed)
+    expect backspaced.ok to be no
+    expect backspaced.error_code to be "nul"
+    set forward to MarkdownEditor.delete_forward(malformed)
+    expect forward.ok to be no
+    expect forward.error_code to be "nul"
+    set bytes_count to MarkdownEditor.candidate_bytes(malformed.lines, no)
+    expect is_number(bytes_count) to be yes
+    expect bytes_count >= 3 to be yes
+    expect length(base.lines) to be 1
+end
+
+test "review round7: oversized backtick index still parses early inline formatting"
+    import MarkdownInline
+    set repeats to text.pad("", 1380 * 4, "`x` ")
+    set source to "**bold** [link](https://example.test) `code` " + repeats
+    set index to MarkdownInline.backtick_close_index(source)
+    expect index.complete to be no
+    set nodes to MarkdownInline.parse_full(source)
+    expect length(nodes) > 1 to be yes
+    set has_strong to no
+    set has_link to no
+    set has_code to no
+    for each node in nodes
+        if is_record(node) is yes then
+            if node.type is "strong" then
+                set has_strong to yes
+            end
+            if node.type is "link" then
+                set has_link to yes
+            end
+            if node.type is "code" then
+                set has_code to yes
+            end
+        end
+    end
+    expect has_strong to be yes
+    expect has_link to be yes
+    expect has_code to be yes
+    set rendered to MarkdownInline.render(nodes)
+    expect contains(rendered, "<strong>bold</strong>") to be yes
+    expect contains(rendered, "href=") to be yes
+    set after_source to repeats + " **after** [later](https://example.test)"
+    set after_nodes to MarkdownInline.parse_full(after_source)
+    set after_rendered to MarkdownInline.render(after_nodes)
+    expect contains(after_rendered, "<strong>after</strong>") to be yes
+    expect contains(after_rendered, "href=\"https://example.test\"") to be yes
+end
+
+test "review round7: session and lock JSON depth and node budgets fail closed"
+    import MarkdownStore
+    set session_path to "tests/.md_review_round7_depth.json"
+    set lock_path to "tests/.md_review_round7_depth.json.lock"
+    for each candidate in [session_path, session_path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set deep_session to text.pad("", 90, "[") + "0" + text.pad("", 90, "]")
+    files.write(session_path, deep_session)
+    set deep_result to MarkdownStore.load_session(session_path)
+    expect deep_result.ok to be no
+    expect deep_result.kind to be "parse"
+    expect deep_result.code to be "parse"
+    set deep_lock to text.pad("", 70, "{\"a\":") + "0" + text.pad("", 70, "}")
+    files.write(lock_path, deep_lock)
+    set lock_result to MarkdownStore.read_lock(lock_path)
+    expect lock_result.ok to be no
+    expect lock_result.code to be "parse"
+    set many_nodes to "{\"x\":[" + text.pad("", 300 * 2, "0,") + "0]}"
+    files.write(lock_path, many_nodes)
+    set node_result to MarkdownStore.read_lock(lock_path)
+    expect node_result.ok to be no
+    expect node_result.code to be "parse"
+    for each candidate in [session_path, session_path + ".bak", lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round7: recovery and restore refuse live locks and mismatched pins"
+    import MarkdownStore
+    import MarkdownEditor
+    set path to "tests/.md_review_round7_recovery.md"
+    set backup to path + ".bak"
+    set lock_path to path + ".lock"
+    set wrong_path to "tests/.md_review_round7_wrong.md"
+    for each candidate in [path, backup, lock_path, wrong_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    if pid <= 0 then
+        set pid to 12345
+    end
+    set corrupt to "corrupt" + bytes.text([0]) + "bytes"
+    expect MarkdownStore.save_document(path, "# Good\n").ok to be yes
+    expect MarkdownStore.backup_document(path).ok to be yes
+    files.write(path, corrupt)
+    set blocker to MarkdownStore.acquire_lock(lock_path, pid, "blocker")
+    expect blocker.ok to be yes
+    set blocked_recovery to MarkdownStore.load_document_with_recovery(path)
+    expect blocked_recovery.ok to be no
+    expect contains(blocked_recovery.error, "cannot acquire recovery lock") to be yes
+    expect files.read(path) is corrupt to be yes
+    expect MarkdownStore.load_document(backup).text to be "# Good\n"
+    expect files.exists(lock_path) to be yes
+
+    expect MarkdownStore.save_document(wrong_path, "other\n").ok to be yes
+    set wrong_pin to MarkdownStore.pinned_open_handle(wrong_path)
+    expect wrong_pin.ok to be yes
+    set quarantined to MarkdownStore.quarantine_file_pinned(path, ".corrupt", wrong_pin)
+    expect quarantined to be ""
+    expect files.exists(path) to be yes
+    MarkdownStore.close_pin_quiet(wrong_pin)
+    expect MarkdownStore.quarantine_file_pinned(path, ".corrupt", {ok: no}) to be ""
+    expect MarkdownStore.quarantine_file_pinned(path, ".corrupt", nothing) to be ""
+    expect files.exists(path) to be yes
+
+    set blocked_restore to MarkdownStore.restore_backup(path)
+    expect blocked_restore.ok to be no
+    expect files.read(path) is corrupt to be yes
+    expect MarkdownStore.release_lock_token(lock_path, pid, "blocker").ok to be yes
+    set recovered to MarkdownStore.load_document_with_recovery(path)
+    expect recovered.ok to be yes
+    expect recovered.recovered to be yes
+    expect files.read(path) to be "# Good\n"
+
+    set session_path to "tests/.md_review_round7_session.json"
+    set session_backup to session_path + ".bak"
+    set session_lock to session_path + ".lock"
+    for each candidate in [session_path, session_backup, session_lock]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set session_state to MarkdownEditor.new_editor("session text", path)
+    expect MarkdownStore.save_session_with_backup(session_state, session_path).ok to be yes
+    files.write(session_path, "bad" + bytes.text([0]) + "session")
+    set session_blocker to MarkdownStore.acquire_lock(session_lock, pid, "session-blocker")
+    expect session_blocker.ok to be yes
+    set blocked_session_restore to MarkdownStore.session_restore_backup(session_path)
+    expect blocked_session_restore.ok to be no
+    expect files.read(session_path) to be "bad" + bytes.text([0]) + "session"
+    expect MarkdownStore.release_lock_token(session_lock, pid, "session-blocker").ok to be yes
+
+    for each candidate in [path, backup, lock_path, wrong_path, recovered.quarantine, session_path, session_backup, session_lock]
+        if candidate is not "" and files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

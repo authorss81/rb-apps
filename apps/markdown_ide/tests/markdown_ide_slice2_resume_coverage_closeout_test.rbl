@@ -1,0 +1,145 @@
+test "slice2 resume closeout: store path sanitizing and uncovered helper guards"
+    import MarkdownStore
+    expect MarkdownStore.runtime_message_path_free(nothing) to be ""
+    expect MarkdownStore.runtime_message_path_free(42) to be ""
+    expect MarkdownStore.runtime_message_path_free("") to be ""
+    expect MarkdownStore.runtime_message_path_free("disk full") to be "disk full"
+    set stripped_abs to MarkdownStore.runtime_message_path_free("cannot open /tmp/cannot decode.md")
+    expect contains(stripped_abs, "/tmp") to be no
+    expect contains(stripped_abs, "cannot open") to be yes
+    set stripped_rel to MarkdownStore.runtime_message_path_free("cannot open docs/cannot decode.md")
+    expect contains(stripped_rel, "docs/cannot") to be no
+    expect contains(stripped_rel, "cannot open") to be yes
+    set stripped_win to MarkdownStore.runtime_message_path_free("open C:\\invalid utf-8.md denied")
+    expect contains(stripped_win, "invalid utf") to be no
+    expect contains(stripped_win, "open") to be yes
+    set stripped_tilde to MarkdownStore.runtime_message_path_free("failed ~/decode error.md")
+    expect contains(stripped_tilde, "decode error") to be no
+
+    expect MarkdownStore.runtime_error_code({message: "cannot open docs/cannot decode.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open ./invalid utf-8.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open ~/decode error.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open C:\\invalid utf-8.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "cannot decode docs/cannot decode.md"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "invalid UTF-8 in docs/x.md"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code({message: "open docs/normal.md: NUL byte"}) to be "nul"
+
+    expect MarkdownStore.pinned_fd_path_only(nothing) to be no
+    expect MarkdownStore.pinned_fd_path_only(42) to be no
+    expect MarkdownStore.pinned_fd_path_only("") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/0") to be yes
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/123") to be yes
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/12/3") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/-1") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/+1") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/1a") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/ 1") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/1 ") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/1\n") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/1/fd/1") to be no
+
+    expect MarkdownStore.close_pin_quiet(nothing) to be nothing
+    expect MarkdownStore.close_pin_quiet(42) to be nothing
+    expect MarkdownStore.close_pin_quiet({}) to be nothing
+    expect MarkdownStore.close_pin_quiet({handle: nothing}) to be nothing
+    expect MarkdownStore.close_pin_quiet({handle: 42}) to be nothing
+    set anchor to MarkdownStore.anchor_directory_open("tests")
+    expect anchor.ok to be yes
+    expect MarkdownStore.close_pin_quiet(anchor) to be nothing
+end
+
+test "slice2 resume closeout: parser table unescape and split row edge cases"
+    import MarkdownParser
+    expect MarkdownParser.table_unescape_cell(nothing) to be ""
+    expect MarkdownParser.table_unescape_cell(42) to be ""
+    expect MarkdownParser.table_unescape_cell("") to be ""
+    expect MarkdownParser.table_unescape_cell("plain") to be "plain"
+    expect MarkdownParser.table_unescape_cell("a\\|b") to be "a|b"
+    expect MarkdownParser.table_unescape_cell("a\\\\b") to be "a\\b"
+    expect MarkdownParser.table_unescape_cell("a\\xb") to be "a\\xb"
+    expect MarkdownParser.table_unescape_cell("trailing\\") to be "trailing\\"
+    expect MarkdownParser.table_unescape_cell("\\|\\|") to be "||"
+    expect MarkdownParser.table_split_row(nothing).ok to be no
+    expect MarkdownParser.table_split_row(42).ok to be no
+    expect MarkdownParser.table_split_row("").ok to be no
+    set escaped_split to MarkdownParser.table_split_row("| a\\|b | c\\\\|d |")
+    expect escaped_split.ok to be yes
+    expect escaped_split.cells[0] to be "a|b"
+    expect escaped_split.cells[1] to be "c\\"
+    expect escaped_split.cells[2] to be "d"
+    set leading_pipe to MarkdownParser.table_split_row("|")
+    expect leading_pipe.ok to be no
+    set double_pipe to MarkdownParser.table_split_row("||")
+    expect double_pipe.ok to be yes
+    expect length(double_pipe.cells) to be 1
+    expect double_pipe.cells[0] to be ""
+    set triple_pipe to MarkdownParser.table_split_row("|||")
+    expect triple_pipe.ok to be yes
+    expect length(triple_pipe.cells) to be 2
+    set huge_row to MarkdownParser.table_split_row(MarkdownParser.list_without_first([1]))
+    expect huge_row.ok to be no
+end
+
+test "slice2 resume closeout: ide, editor and store failure paths stay bounded"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    import MarkdownHtml
+    expect MarkdownIde.parse_int(nothing) to be nothing
+    expect MarkdownIde.parse_int(42) to be 42
+    expect MarkdownIde.parse_int("") to be nothing
+    expect MarkdownIde.parse_int("   ") to be nothing
+    expect MarkdownIde.parse_int("+") to be nothing
+    expect MarkdownIde.parse_int("-") to be nothing
+    expect MarkdownIde.parse_int("1.0") to be nothing
+    expect MarkdownIde.parse_int("1e2") to be nothing
+    expect MarkdownIde.parse_int("NaN") to be nothing
+    expect MarkdownIde.parse_int("Infinity") to be nothing
+    expect MarkdownIde.parse_int(" 42 ") to be 42
+    expect MarkdownIde.parse_int("-7") to be -7
+    expect MarkdownIde.parse_int("9007199254740991") to be 9007199254740991
+    expect MarkdownIde.parse_int("9007199254740992") to be nothing
+    expect MarkdownIde.parse_int("99999999999999999") to be nothing
+    expect MarkdownIde.repeat_text("", 100000) to be ""
+    expect MarkdownIde.repeat_text("abc", 2.9) to be "abcabc"
+    expect MarkdownIde.repeat_text("x", 9007199254740992) to be ""
+    set large_unit to MarkdownIde.repeat_text("a", 100000)
+    expect MarkdownIde.repeat_text(large_unit, 1000) to be ""
+    set outline_text to MarkdownIde.render_outline({outline: [{level: "bad", line: "bad", text: "T"}]})
+    expect contains(outline_text, "OUTLINE (1 headings)") to be yes
+    expect contains(MarkdownIde.render_preview({blocks: [42, {type: "unknown"}]}), "PREVIEW") to be yes
+
+    expect MarkdownIde.run("not-a-list").ok to be no
+    expect MarkdownIde.run([]).ok to be yes
+    expect MarkdownIde.run(["--unknown"]).ok to be no
+    expect MarkdownIde.run(["--"]).ok to be no
+    expect MarkdownIde.run(["--get-line"]).ok to be no
+    expect MarkdownIde.apply_command(nothing, "x").ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("a", nothing), 42).ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("a", nothing), ":goto 0").ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("a", nothing), ":goto 1 0").ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("a", nothing), ":dedent 0").ok to be no
+    expect MarkdownIde.apply_command(MarkdownEditor.new_editor("a", nothing), ":unknown").ok to be no
+    set dirty_state to MarkdownEditor.insert_text(MarkdownEditor.new_editor("a", nothing), "b")
+    set dirty_quit to MarkdownIde.apply_command(dirty_state, ":q")
+    expect dirty_quit.ok to be no
+    expect contains(dirty_quit.message, "Unsaved changes") to be yes
+
+    set invalid_insert to MarkdownEditor.insert_text(MarkdownEditor.new_editor("a", nothing), "x" + bytes.text([0]))
+    expect invalid_insert.ok to be no
+    expect invalid_insert.error_code to be "nul"
+    expect MarkdownEditor.text_of(invalid_insert) to be "a"
+    expect MarkdownEditor.single_line("a" + bytes.text([0]) + "b") to be ""
+    expect MarkdownEditor.single_line("a\r\nb\rc\nd") to be "a b c d"
+    set weird_goto to MarkdownEditor.goto_position(MarkdownEditor.new_editor("ab", nothing), "NaN", "Infinity")
+    expect weird_goto.cursor_line to be 0
+    expect weird_goto.cursor_col to be 0
+    set out_dir to "tests/fixtures/real-dir"
+    expect MarkdownStore.save_document(out_dir, "x").ok to be no
+    expect MarkdownStore.load_document(out_dir).ok to be no
+    expect MarkdownStore.load_document("tests/fixtures/invalid-utf8.bin").ok to be no
+    expect contains(MarkdownHtml.render_document(nothing, nothing), "<!DOCTYPE html>") to be yes
+    expect MarkdownIde.split_words("\t a\t\tb \t") to be ["a", "b"]
+    expect MarkdownStore.number_or_nothing(nothing) to be nothing
+end

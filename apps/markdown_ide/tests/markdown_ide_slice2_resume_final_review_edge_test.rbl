@@ -1,0 +1,182 @@
+test "resume final review: IDE result and command parsing failure edges"
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownIde.command_name(nothing) to be ""
+    expect MarkdownIde.command_name(42) to be ""
+    expect MarkdownIde.command_name("  Goto\t5  ") to be "goto"
+    expect MarkdownIde.command_argument(nothing) to be ""
+    expect MarkdownIde.command_argument(42) to be ""
+    expect MarkdownIde.command_argument("plain") to be ""
+    expect MarkdownIde.command_argument("  Goto\t5  ") to be "5"
+    set first_none to MarkdownIde.split_first(nothing)
+    expect first_none.first to be ""
+    expect first_none.rest to be ""
+    set first_tab to MarkdownIde.split_first("  alpha\tbeta gamma")
+    expect first_tab.first to be "alpha"
+    expect first_tab.rest to be "beta gamma"
+    expect MarkdownIde.split_first("only").rest to be ""
+    expect length(MarkdownIde.split_words(nothing)) to be 0
+    expect length(MarkdownIde.split_words(42)) to be 0
+    expect MarkdownIde.split_words("a\tb  c") to be ["a", "b", "c"]
+    expect MarkdownIde.parse_int(nothing) is nothing to be yes
+    expect MarkdownIde.parse_int("") is nothing to be yes
+    expect MarkdownIde.parse_int("+7") to be 7
+    expect MarkdownIde.parse_int("9007199254740991") to be 9007199254740991
+    expect MarkdownIde.parse_int("9007199254740992") is nothing to be yes
+    expect MarkdownIde.parse_int("12345678901234567") is nothing to be yes
+    expect MarkdownIde.parse_int("12.5") is nothing to be yes
+    set state to MarkdownEditor.new_editor("doc", nothing)
+    set interactive to MarkdownIde.interactive_result(state)
+    expect interactive.ok to be yes
+    expect interactive.interactive to be yes
+    expect interactive.state to be state
+    set info to MarkdownIde.info_result(nothing, "out", yes)
+    expect info.ok to be yes
+    expect info.changed to be yes
+    expect info.state is nothing to be yes
+    set failure_state to MarkdownEditor.editor_error_state(MarkdownEditor.new_editor("x", nothing), "bad", "invalid_text")
+    set mutation_result to MarkdownIde.editor_mutation_result(failure_state, "fallback", no)
+    expect mutation_result.ok to be no
+    expect mutation_result.message to be "bad"
+    set notice_state to MarkdownEditor.editor_notice_state(MarkdownEditor.new_editor("x", nothing), "nothing to do", "no_matches")
+    set notice_result to MarkdownIde.editor_mutation_result(notice_state, "fallback", no)
+    expect notice_result.ok to be yes
+    expect notice_result.output to be "fallback"
+end
+
+test "resume final review: IDE rendering handles malformed heading state and controls"
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownIde.editor_heading(nothing) to be "markdown_ide  (untitled)  line 1, col 1"
+    set bad to {path: 42, dirty: "yes", cursor_line: "NaN", cursor_col: -5}
+    set heading to MarkdownIde.editor_heading(bad)
+    expect contains(heading, "42") to be yes
+    expect contains(heading, "[modified]") to be no
+    expect ends_with(heading, "line 1, col 1") to be yes
+    set esc to bytes.text([27])
+    set dirty to {path: "a" + esc + "b.md", dirty: yes, cursor_line: 1, cursor_col: 2}
+    set dirty_heading to MarkdownIde.editor_heading(dirty)
+    expect contains(dirty_heading, esc) to be no
+    expect contains(dirty_heading, "line 2, col 3") to be yes
+    expect contains(dirty_heading, "[modified]") to be yes
+    expect length(MarkdownIde.render_items(nothing, 10)) to be 0
+    expect length(MarkdownIde.render_items([1, 2], "NaN")) to be 0
+    expect MarkdownIde.render_block_lines(nothing, 10) to be []
+    expect MarkdownIde.render_block_lines("a\nb", -1) to be []
+    expect MarkdownIde.repeat_text("ab", "NaN") to be ""
+    expect MarkdownIde.repeat_text(nothing, 3) to be ""
+    expect MarkdownIde.repeat_text("ab", 100001) to be ""
+end
+
+test "resume final review: editor helper edge inputs do not crash or leak invalid state"
+    import MarkdownEditor
+    expect MarkdownEditor.lines_from_text(nothing) to be [""]
+    expect MarkdownEditor.lines_from_text(42) to be [""]
+    expect MarkdownEditor.lines_from_text("a\r\nb\r\n") to be ["a", "b"]
+    expect MarkdownEditor.text_ends_with_newline(nothing) to be no
+    expect MarkdownEditor.text_ends_with_newline("") to be no
+    expect MarkdownEditor.text_ends_with_newline("a\r\n") to be yes
+    expect MarkdownEditor.is_not_empty(nothing) to be no
+    expect MarkdownEditor.is_not_empty(42) to be no
+    expect MarkdownEditor.is_not_empty("") to be no
+    expect MarkdownEditor.is_not_empty(" ") to be yes
+    expect MarkdownEditor.words_in(nothing) to be []
+    expect MarkdownEditor.words_in(42) to be []
+    expect MarkdownEditor.words_in("a" + bytes.text([0]) + "b") to be []
+    expect MarkdownEditor.words_in("a\tb  c") to be ["a", "b", "c"]
+    expect MarkdownEditor.character_count(nothing) to be 0
+    expect MarkdownEditor.character_count({lines: "bad"}) to be 0
+    expect MarkdownEditor.word_count(nothing) to be 0
+    expect MarkdownEditor.word_count({lines: "bad"}) to be 0
+    expect MarkdownEditor.editor_outline(nothing) to be []
+    set html to MarkdownEditor.editor_html(nothing, nothing)
+    expect contains(html, "<!DOCTYPE html>") to be yes
+end
+
+test "resume final review: parser helper edge inputs return empty safe defaults"
+    import MarkdownParser
+    expect MarkdownParser.outline_of(nothing) to be []
+    expect MarkdownParser.outline_of(42) to be []
+    expect MarkdownParser.outline_of({outline: "bad"}) to be []
+    expect MarkdownParser.blocks_of(nothing) to be []
+    expect MarkdownParser.blocks_of({blocks: {bad: yes}}) to be []
+    expect MarkdownParser.heading_count(nothing) to be 0
+    expect MarkdownParser.heading_count({outline: "bad"}) to be 0
+    expect MarkdownParser.normalize(nothing) to be ""
+    expect MarkdownParser.normalize(42) to be ""
+    expect MarkdownParser.trim_left(nothing) to be ""
+    expect MarkdownParser.trim_right(nothing) to be ""
+    expect MarkdownParser.is_blank(nothing) to be yes
+    expect MarkdownParser.starts_with_whitespace(nothing) to be no
+    expect MarkdownParser.starts_with_whitespace("") to be no
+    expect MarkdownParser.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownParser.safe_slice("abc", "NaN", 1) to be ""
+end
+
+test "resume final review: store helper validation and process env guards"
+    import MarkdownStore
+    expect MarkdownStore.path_text_invalid(nothing) to be yes
+    expect MarkdownStore.path_text_invalid(42) to be yes
+    expect MarkdownStore.path_text_invalid("") to be no
+    expect MarkdownStore.path_text_invalid(text.pad("", 4097, "a")) to be yes
+    expect MarkdownStore.path_text_invalid("a" + bytes.text([27]) + "b") to be yes
+    expect MarkdownStore.valid_uuid_text(nothing) to be no
+    expect MarkdownStore.valid_uuid_text(42) to be no
+    expect MarkdownStore.valid_uuid_text("not-a-uuid") to be no
+    expect MarkdownStore.valid_uuid_text("12345678-1234-1234-1234-1234567890ab") to be yes
+    expect MarkdownStore.valid_uuid_text("12345678-1234-1234-1234-1234567890a") to be no
+    expect MarkdownStore.fresh_token_from_candidates("marker", "bad", "also bad") is nothing to be yes
+    expect MarkdownStore.constant_time_equal(nothing, "a") to be no
+    expect MarkdownStore.constant_time_equal("a", nothing) to be no
+    expect MarkdownStore.constant_time_equal("abc", "abc") to be yes
+    expect MarkdownStore.constant_time_equal("abc", "abcd") to be no
+    expect MarkdownStore.constant_time_equal("abc", "abd") to be no
+    expect MarkdownStore.sanitize_message(nothing) to be ""
+    expect MarkdownStore.sanitize_message(42) to be "42"
+    expect MarkdownStore.sanitize_message("a" + bytes.text([27]) + "b") to be "ab"
+    expect MarkdownStore.process_env(nothing) to be ""
+    expect MarkdownStore.process_env(42) to be ""
+    expect MarkdownStore.process_env("") to be ""
+    expect MarkdownStore.process_env("A=B") to be ""
+    expect MarkdownStore.process_env("A" + bytes.text([0]) + "B") to be ""
+    expect MarkdownStore.process_env(text.pad("", 300, "A")) to be ""
+    expect MarkdownStore.process_env("MARKDOWN_IDE_UNSET_TEST_VAR") to be ""
+    expect MarkdownStore.close_handles_quiet(nothing, nothing) is nothing to be yes
+    expect is_text(MarkdownStore.session_integrity_key()) to be yes
+    expect MarkdownStore.document_kind_recoverable("missing") to be yes
+    expect MarkdownStore.document_kind_recoverable("corrupt") to be yes
+    expect MarkdownStore.document_kind_recoverable("io") to be no
+    expect MarkdownStore.document_kind_recoverable(nothing) to be no
+    expect MarkdownStore.session_kind_recoverable("integrity") to be yes
+    expect MarkdownStore.session_kind_recoverable("io") to be no
+    expect MarkdownStore.session_kind_recoverable(nothing) to be no
+end
+
+test "resume final review: store session_core and bounded read failure paths"
+    import MarkdownStore
+    set empty_core to MarkdownStore.session_core(nothing)
+    expect empty_core.path is nothing to be yes
+    expect empty_core.cursor_line to be 0
+    expect empty_core.cursor_col to be 0
+    expect empty_core.dirty to be no
+    expect empty_core.text to be ""
+    set bad_core to MarkdownStore.session_core({lines: "bad", path: 42, cursor_line: "NaN", cursor_col: 1.5, dirty: "yes"})
+    expect bad_core.path to be 42
+    expect bad_core.cursor_line to be 0
+    expect bad_core.cursor_col to be 0
+    expect bad_core.dirty to be no
+    expect MarkdownStore.default_session_path("") to be ""
+    expect MarkdownStore.default_session_path(nothing) to be ""
+    expect MarkdownStore.default_session_path("doc.md") to be "doc.md.session.json"
+    expect MarkdownStore.read_exact_bounded_text_mode(nothing, 10, 0, yes).code to be "invalid_path"
+    expect MarkdownStore.read_exact_bounded_text_mode("", 10, 0, yes).code to be "invalid_path"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/x", "NaN", 0, yes).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/x", -1, 0, yes).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/fixtures/symlink-doc.md", 10, 0, yes).code to be "too_large"
+    expect MarkdownStore.read_exact_bounded_text_mode("tests/.md_missing_review_file.txt", 10, 0, yes).code to be "io"
+    expect MarkdownStore.read_status_limit_mode(nothing, 10, yes).code to be "invalid_path"
+    expect MarkdownStore.read_status_limit_mode("", 10, yes).code to be "invalid_path"
+    expect MarkdownStore.read_status_limit_mode("tests/x", "NaN", yes).code to be "invalid_limit"
+    expect MarkdownStore.read_status_limit_mode("tests/fixtures/symlink-doc.md", 10, yes).code to be "not_regular"
+    expect MarkdownStore.read_status_limit_mode("tests/.md_missing_review_file.txt", 10, yes).code to be "missing"
+end

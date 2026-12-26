@@ -1,0 +1,163 @@
+test "slice2 final edge: commands parse tab and mixed whitespace separators"
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownIde.command_name(42) to be ""
+    expect MarkdownIde.command_name("set\thello") to be "set"
+    expect MarkdownIde.command_name("  GoTo\t2  ") to be "goto"
+    expect MarkdownIde.command_argument(42) to be ""
+    expect MarkdownIde.command_argument("set\thello world ") to be "hello world"
+    expect MarkdownIde.command_argument("set\t\thello\tworld") to be "hello\tworld"
+    expect MarkdownIde.command_argument("goto\t") to be ""
+    expect MarkdownIde.split_first("foo\tbar baz").first to be "foo"
+    expect MarkdownIde.split_first("foo\tbar baz").rest to be "bar baz"
+    expect MarkdownIde.split_first("foo \tbar baz").first to be "foo"
+    expect MarkdownIde.split_first("foo \tbar baz").rest to be "bar baz"
+    expect MarkdownIde.split_first("\talpha\tbeta").first to be "alpha"
+    expect MarkdownIde.split_first("\talpha\tbeta").rest to be "beta"
+    expect MarkdownIde.split_first("\t").first to be ""
+    expect MarkdownIde.split_first("\t").rest to be ""
+    set state to MarkdownEditor.new_editor("old", nothing)
+    set set_result to MarkdownIde.apply_command(state, ":set\thello\tworld")
+    expect set_result.ok to be yes
+    expect MarkdownEditor.text_of(set_result.state) to be "hello\tworld"
+    set state to MarkdownEditor.new_editor("a\nb", nothing)
+    set goto_result to MarkdownIde.apply_command(state, ":goto\t2\t2")
+    expect goto_result.ok to be yes
+    expect goto_result.state.cursor_line to be 1
+    expect goto_result.state.cursor_col to be 1
+    set bad_goto to MarkdownIde.apply_command(state, ":goto\tNaN")
+    expect bad_goto.ok to be no
+    expect bad_goto.message to be ":goto needs a whole line number."
+    set search_state to MarkdownEditor.new_editor("needle\nother", nothing)
+    set search_result to MarkdownIde.apply_command(search_state, ":search\tneedle")
+    expect search_result.ok to be yes
+    expect contains(search_result.output, "1 match(es) for needle") to be yes
+    expect MarkdownIde.apply_command(state, 42).ok to be no
+    expect MarkdownIde.apply_command(state, 42).message to be "command must be text."
+    expect MarkdownIde.apply_command(nothing, ":help").ok to be no
+    expect MarkdownIde.apply_command(nothing, ":help").message to be "invalid editor state."
+end
+
+test "slice2 final edge: malformed editor state fails closed without crashing"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set state_path to "tests/.final_edge_state.md"
+    for each candidate in [state_path, state_path + ".bak", state_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownEditor.editor_state_problem({}) to be "invalid editor state"
+    expect MarkdownEditor.editor_state_problem({lines: []}) to be "editor state is not valid"
+    expect MarkdownEditor.editor_state_problem({lines: [], ok: no, message: {}}) to be "editor state is not valid"
+    expect MarkdownEditor.editor_state_problem({lines: [], ok: no, message: "   "}) to be "editor state is not valid"
+    expect MarkdownEditor.editor_state_problem({lines: [42], ok: yes}) to be "editor state contains a non-text line"
+    set save_result to MarkdownEditor.save_file({lines: ["a"]}, state_path)
+    expect save_result.ok to be no
+    expect save_result.message to be "cannot save: editor state is not valid"
+    expect files.exists(state_path) to be no
+    set locked_result to MarkdownStore.save_editor_locked({lines: ["a"], path: state_path}, {})
+    expect locked_result.ok to be no
+    expect locked_result.error to be "cannot save: editor state is not valid"
+    expect files.exists(state_path) to be no
+    set command_result to MarkdownIde.apply_command({lines: ["a"]}, ":w " + state_path)
+    expect command_result.ok to be no
+    expect command_result.message to be "cannot save: editor state is not valid"
+    expect files.exists(state_path) to be no
+    for each candidate in [state_path, state_path + ".bak", state_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 final edge: parser helpers reject malformed containers and maps"
+    import MarkdownParser
+    expect length(MarkdownParser.list_set(42, 0, "x")) to be 0
+    expect length(MarkdownParser.list_set("abc", 0, "x")) to be 0
+    expect length(MarkdownParser.list_set(nothing, 0, "x")) to be 0
+    set copied_list to MarkdownParser.list_set(["a", "b"], "NaN", "x")
+    expect length(copied_list) to be 2
+    expect copied_list[1] to be "b"
+    set copied_huge to MarkdownParser.list_set(["a", "b"], 1e300, "x")
+    expect length(copied_huge) to be 2
+    expect copied_huge[0] to be "a"
+    set ready_map to MarkdownParser.slug_map_ready({})
+    expect collections.get(ready_map, "missing").value to be no
+    expect MarkdownParser.slug_map_ready(nothing) is not nothing to be yes
+    expect MarkdownParser.unique_slug_map("Hello", {}) to be "hello"
+    expect MarkdownParser.unique_slug_map("Hello", nothing) to be "hello"
+    set first_slug to MarkdownParser.unique_slug_counted("Hello", {}, {})
+    expect first_slug.slug to be "hello"
+    set used_map to collections.put(collections.defaultdict(no), "hello", yes)
+    set second_slug to MarkdownParser.unique_slug_counted("Hello", used_map, first_slug.next)
+    expect second_slug.slug to be "hello-2"
+    set mixed_blocks to [
+        42,
+        "bad block",
+        {type: "heading", line: 1, level: 2, text: "Title", inlines: []},
+        {type: "paragraph", line: 3}
+    ]
+    set outlined to MarkdownParser.assign_outline(mixed_blocks)
+    expect length(outlined.blocks) to be 4
+    expect outlined.blocks[0] to be 42
+    expect outlined.blocks[1] to be "bad block"
+    expect length(outlined.outline) to be 1
+    expect outlined.outline[0].slug to be "title"
+    set non_list_outline to MarkdownParser.assign_outline("not-a-list")
+    expect length(non_list_outline.blocks) to be 0
+    expect length(non_list_outline.outline) to be 0
+end
+
+test "slice2 final edge: CLI non-text commands and command aliases fail cleanly"
+    import MarkdownIde
+    import MarkdownEditor
+    set non_text to MarkdownIde.run([42])
+    expect non_text.ok to be no
+    expect non_text.message to be "Unknown option or file path must be text."
+    set nil_command to MarkdownIde.run([nothing])
+    expect nil_command.ok to be no
+    expect nil_command.message to be "Unknown option or file path must be text."
+    set alias_path to "tests/.final_edge_alias.md"
+    for each candidate in [alias_path, alias_path + ".bak", alias_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("alpha\nbeta", nothing)
+    set written to MarkdownIde.apply_command(state, ":write\t" + alias_path)
+    expect written.ok to be yes
+    expect written.quit to be no
+    expect written.state.path to be alias_path
+    expect files.exists(alias_path) to be yes
+    set saved to MarkdownIde.apply_command(written.state, ":save\t" + alias_path)
+    expect saved.ok to be yes
+    expect saved.state.path to be alias_path
+    set dirty_state to MarkdownEditor.new_editor("changed", alias_path)
+    set dirty_state.dirty to yes
+    set refused_quit to MarkdownIde.apply_command(dirty_state, ":quit")
+    expect refused_quit.ok to be no
+    expect refused_quit.message to be "Unsaved changes. Use :w or :q!."
+    set forced_quit to MarkdownIde.apply_command(dirty_state, ":q!")
+    expect forced_quit.ok to be yes
+    expect forced_quit.quit to be yes
+    set blank_state to MarkdownEditor.new_editor("", nothing)
+    set opened to MarkdownIde.apply_command(blank_state, ":open-file\t" + alias_path)
+    expect opened.ok to be yes
+    expect opened.state.path to be alias_path
+    expect MarkdownEditor.text_of(opened.state) to be "alpha\nbeta"
+    set blank_again to MarkdownEditor.new_editor("", nothing)
+    set reopened to MarkdownIde.apply_command(blank_again, ":e\t" + alias_path)
+    expect reopened.ok to be yes
+    expect reopened.state.path to be alias_path
+    expect MarkdownEditor.text_of(reopened.state) to be "alpha\nbeta"
+    set empty_open to MarkdownIde.apply_command(blank_again, ":o\t")
+    expect empty_open.ok to be no
+    expect empty_open.message to be ":o needs a file path."
+    for each candidate in [alias_path, alias_path + ".bak", alias_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

@@ -1,0 +1,190 @@
+test "review round17: inline work exhaustion is explicit and fail-closed"
+    import MarkdownInline
+    set bs to "\\"
+    set long_run to text.pad("", 40, bs) + "*"
+    MarkdownInline.work_begin(3)
+    expect MarkdownInline.is_escaped_at_inner(long_run, 40) to be yes
+    expect MarkdownInline.work_failed() to be yes
+    expect MarkdownInline.find_from_inner("a" + text.pad("", 300, "b") + "TARGET", "TARGET", 0) is "work_exhausted" to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+
+    MarkdownInline.work_begin(4)
+    expect MarkdownInline.find_unescaped_inner("a" + text.pad("", 1000, "b") + "*", "*", 0) is "work_exhausted" to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+
+    expect MarkdownInline.find_from("a" + text.pad("", 300, "b") + "TARGET", "TARGET", 0) to be 301
+    expect MarkdownInline.find_unescaped("a" + text.pad("", 300, "b") + "*", "*", 0) to be 301
+    expect MarkdownInline.work_failed() to be no
+
+    set cache_result to MarkdownInline.find_unescaped_cached_known("a" + text.pad("", 300, "b") + "*", "*", 0, {}, "round17-source")
+    expect cache_result.at to be 301
+    expect cache_result.exhausted is not yes to be yes
+
+    MarkdownInline.work_begin(2)
+    expect MarkdownInline.parse_full_inner("**bold**" + text.pad("", 200, "x")) to be []
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.render(MarkdownInline.parse("**after exhaustion**")) to be "<strong>after exhaustion</strong>"
+end
+
+test "review round17: saturated slug allocation stays unique and deterministic"
+    import MarkdownParser
+    import MarkdownInline
+
+    set saturated to collections.defaultdict(no)
+    set base to MarkdownParser.slugify("Title")
+    set n to 0
+    while n < 4
+        set saturated to collections.put(saturated, base + "-" + to_text(n + 2), yes)
+        set n to n + 1
+    end
+    set m to 0
+    while m < 4
+        set seed to base + "|6|" + to_text(m)
+        set digest to hash.sha256(bytes.from_text(seed))
+        set suffix_slug to base + "-u" + MarkdownInline.safe_slice(digest, 0, 12)
+        if m > 0 then
+            set suffix_slug to suffix_slug + "-" + to_text(m)
+        end
+        set saturated to collections.put(saturated, suffix_slug, yes)
+        set m to m + 1
+    end
+    set first_fallback to MarkdownParser.unique_slug_map_bounded("Title", saturated, 3, 3)
+    expect first_fallback is nothing to be no
+    expect collections.get(saturated, first_fallback).value is no to be yes
+    set saturated2 to collections.put(saturated, first_fallback, yes)
+    set second_fallback to MarkdownParser.unique_slug_map_bounded("Title", saturated2, 3, 3)
+    expect second_fallback is nothing to be no
+    expect second_fallback is not first_fallback to be yes
+    expect collections.get(saturated2, second_fallback).value is no to be yes
+
+    set used to collections.defaultdict(no)
+    set next_map to collections.defaultdict(no)
+    set i to 0
+    while i < 4
+        set used to collections.put(used, base + "-" + to_text(i + 2), yes)
+        set i to i + 1
+    end
+    set k to 0
+    while k < 4
+        set used to collections.put(used, base + "-" + to_text(6 + k), yes)
+        set k to k + 1
+    end
+    set x to 0
+    while x < 4
+        set x_seed to base + "|10|0|" + to_text(x)
+        set x_digest to hash.sha256(bytes.from_text(x_seed))
+        set used to collections.put(used, base + "-x" + MarkdownInline.safe_slice(x_digest, 0, 16), yes)
+        set x to x + 1
+    end
+    set counted_one to MarkdownParser.unique_slug_counted_bounded("Title", used, next_map, 3, 3)
+    expect counted_one.slug is nothing to be no
+    expect collections.get(used, counted_one.slug).value is no to be yes
+    set used_more to collections.put(used, counted_one.slug, yes)
+    set counted_two to MarkdownParser.unique_slug_counted_bounded("Title", used_more, counted_one.next, 3, 3)
+    expect counted_two.slug is nothing to be no
+    expect counted_two.slug is not counted_one.slug to be yes
+    expect collections.get(used_more, counted_two.slug).value is no to be yes
+
+    expect MarkdownParser.slug_attempt_cap(9007199254740991 * 10, 4096) to be 4096
+    expect MarkdownParser.slug_attempt_cap("bad", 4096) to be 4096
+
+    // Even an outline whose slug allocator returns nothing never emits
+    // duplicate empty ids for distinct headings.
+    set blocks to [
+        {type: "heading", line: 0, level: 1, text: "Title", inlines: []},
+        {type: "heading", line: 1, level: 1, text: "Title", inlines: []}
+    ]
+    set assigned to MarkdownParser.assign_outline(blocks)
+    expect length(assigned.outline) to be 2
+    expect assigned.outline[0].slug is not "" to be yes
+    expect assigned.outline[1].slug is not "" to be yes
+    expect assigned.outline[0].slug is not assigned.outline[1].slug to be yes
+end
+
+test "review round17: structured path extraction defeats quoted reason spoofing"
+    import MarkdownStore
+    set tricky_path to "/tmp/a: invalid utf-8': nul byte"
+    set spoofed_io to "Failed to read '" + tricky_path + "': permission denied"
+    expect MarkdownStore.runtime_quoted_message_suffix_known(spoofed_io, tricky_path) to be "permission denied"
+    expect MarkdownStore.runtime_error_code({path: tricky_path, message: spoofed_io}) to be "io"
+
+    set real_utf8 to "Failed to open '" + tricky_path + "': stream did not contain valid UTF-8"
+    expect MarkdownStore.runtime_quoted_message_suffix_known(real_utf8, tricky_path) to be "stream did not contain valid UTF-8"
+    expect MarkdownStore.runtime_error_code({path: tricky_path, message: real_utf8}) to be "invalid_utf8"
+
+    set real_nul to "Failed to read '" + tricky_path + "': NUL byte detected"
+    expect MarkdownStore.runtime_quoted_message_suffix_known(real_nul, tricky_path) to be "NUL byte detected"
+    expect MarkdownStore.runtime_error_code({path: tricky_path, message: real_nul}) to be "nul"
+
+    expect MarkdownStore.runtime_quoted_message_suffix_known("plain error", tricky_path) is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix_known(real_utf8, "wrong/path") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix_known(real_utf8, "") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix_known(real_utf8, nothing) is nothing to be yes
+    expect MarkdownStore.runtime_error_code({message: "Failed to read '/tmp/a.md': invalid utf-8 'fake': trailing"}) to be "invalid_utf8"
+end
+
+test "review round17: editor validation rejects non-text lines without mutating state"
+    import MarkdownEditor
+    set bad_state to {lines: ["ok", 42], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    expect MarkdownEditor.state_lines_invalid_code(bad_state) to be "invalid_text"
+    expect contains(MarkdownEditor.editor_state_problem(bad_state), "non-text") to be yes
+    expect MarkdownEditor.candidate_bytes(bad_state.lines, no) > 16777216 to be yes
+    expect MarkdownEditor.editor_bytes(bad_state) > 16777216 to be yes
+
+    set before_lines to ["alpha", "beta"]
+    set caller_state to {lines: before_lines, cursor_line: 1, cursor_col: 9, path: "doc.md", dirty: yes, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    set clamped to MarkdownEditor.clamp_column(caller_state)
+    expect clamped.ok to be yes
+    expect clamped.cursor_line to be 1
+    expect clamped.cursor_col to be 4
+    expect clamped.lines[0] to be "alpha"
+    expect clamped.lines[1] to be "beta"
+    expect caller_state.lines is before_lines to be yes
+    expect caller_state.cursor_line to be 1
+    expect caller_state.cursor_col to be 9
+    expect caller_state.dirty to be yes
+
+    set bad_clamp_state to {lines: ["alpha", 7], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", ends_with_newline: no}
+    set bad_clamped to MarkdownEditor.clamp_column(bad_clamp_state)
+    expect bad_clamped.ok to be no
+    expect bad_clamped.error_code to be "invalid_text"
+    expect bad_clamp_state.ok to be yes
+    expect bad_clamp_state.error_code to be ""
+    expect length(bad_clamp_state.lines) to be 2
+end
+
+test "review round17: oversized and NaN-free budget arguments stay bounded"
+    import MarkdownInline
+    import MarkdownHtml
+    set huge_limit to 9007199254740991 * 10
+    expect MarkdownInline.bounded_limit_value(huge_limit) to be 0
+    expect MarkdownInline.bounded_limit_value(0 - huge_limit) to be 0
+    expect MarkdownInline.bounded_limit_value("100") to be 0
+    expect MarkdownInline.bounded_limit_value(nothing) to be 0
+    expect MarkdownInline.bounded_limit_value(12.9) to be 12
+
+    MarkdownInline.work_begin(huge_limit)
+    expect MarkdownInline.work_charge(1) to be no
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    MarkdownInline.render_begin(huge_limit)
+    expect MarkdownInline.render_charge(1) to be no
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+
+    set table to {type: "table", header: ["h"], aligns: [], rows: [["a"], ["b"]]}
+    // html_begin takes exactly (work_limit, rows_limit); pass oversized rows
+    // as the documented second argument rather than an ignored third one.
+    MarkdownHtml.html_begin(1000000, huge_limit)
+    expect MarkdownHtml.html_failed() to be no
+    expect MarkdownHtml.render_block(table) is not "" to be yes
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 1)
+    expect MarkdownHtml.render_block(table) to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end

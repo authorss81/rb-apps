@@ -1,0 +1,137 @@
+test "review round12: table rows are charged exactly once per standalone render"
+    import MarkdownHtml
+    set rows to [["a"], ["b"], ["c"], ["d"]]
+    set table to {type: "table", header: ["h"], aligns: [], rows: rows}
+    MarkdownHtml.html_begin(100000, 4)
+    set rendered to MarkdownHtml.render_block(table)
+    expect rendered is not "" to be yes
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(100000, 3)
+    set rejected to MarkdownHtml.render_block(table)
+    expect rejected to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end
+
+test "review round12: cross-table exact row budget and multi-fragment preflight"
+    import MarkdownHtml
+    set rows to [["a"], ["b"], ["c"], ["d"]]
+    set table to {type: "table", header: ["h"], aligns: [], rows: rows}
+    set doc to {blocks: [table, table], outline: []}
+
+    // Two tables in one fragment: exact 8 rows fit, 7 rows fail closed.
+    MarkdownHtml.html_begin(100000, 8)
+    set exact_doc to MarkdownHtml.render_fragment(doc)
+    expect exact_doc is not "" to be yes
+    expect contains(exact_doc, "<table>") to be yes
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(100000, 7)
+    set over_doc to MarkdownHtml.render_fragment(doc)
+    expect over_doc to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+
+    // Separate fragment renders share one active row budget without preflight
+    // double-charging either table.
+    MarkdownHtml.html_begin(100000, 8)
+    set first_fragment to MarkdownHtml.render_fragment({blocks: [table], outline: []})
+    expect first_fragment is not "" to be yes
+    set second_fragment to MarkdownHtml.render_fragment({blocks: [table], outline: []})
+    expect second_fragment is not "" to be yes
+    expect MarkdownHtml.html_failed() to be no
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(100000, 7)
+    set first_under to MarkdownHtml.render_fragment({blocks: [table], outline: []})
+    expect first_under is not "" to be yes
+    set second_over to MarkdownHtml.render_fragment({blocks: [table], outline: []})
+    expect second_over to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+
+    // Preflight cell accounting must not consume the row budget the actual
+    // render will charge once.
+    MarkdownHtml.html_begin(1000000, 1)
+    set cells to MarkdownHtml.block_table_cells(table, 100)
+    expect cells to be 5
+    expect MarkdownHtml.html_failed() to be no
+    set row_limited to MarkdownHtml.render_block(table)
+    expect row_limited to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end
+
+test "review round12: url_scheme and safe_url reject oversized boundary inputs"
+    import MarkdownInline
+    set huge to text.pad("", 300000, "a")
+    expect MarkdownInline.url_scheme(huge + ":x") to be ""
+    expect MarkdownInline.safe_url("http://example.test/" + huge) to be "#"
+    expect MarkdownInline.url_scheme(":orphan") to be ""
+    expect MarkdownInline.url_scheme("bad/path:x") to be ""
+    expect MarkdownInline.url_scheme("http\n:x") to be "http"
+    expect MarkdownInline.safe_url("https://example.test/ok") to be "https://example.test/ok"
+    expect MarkdownInline.safe_url("relative/path.md") to be "relative/path.md"
+end
+
+test "review round12: apply_command session and restore paths stay confined and recover"
+    import MarkdownIde
+    import MarkdownEditor
+    import MarkdownStore
+    set doc_path to "tests/.md_r12_session_doc.md"
+    set session_path to "tests/.md_r12_session.json"
+    set escaped to "../.md_r12_escape.json"
+    for each candidate in [doc_path, doc_path + ".bak", doc_path + ".lock", session_path, session_path + ".bak", session_path + ".lock", session_path + ".corrupt", escaped, escaped + ".bak", escaped + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("v1\n", doc_path)
+    expect MarkdownIde.apply_command(state, ":session " + escaped).ok to be no
+    expect files.exists(escaped) to be no
+    set bad_state to MarkdownEditor.new_editor("ok", doc_path)
+    set bad_state.lines to ["bad" + bytes.text([0]) + "line"]
+    expect MarkdownIde.apply_command(bad_state, ":session " + session_path).ok to be no
+    expect files.exists(session_path) to be no
+
+    set saved to MarkdownIde.apply_command(state, ":session " + session_path)
+    expect saved.ok to be yes
+    expect files.exists(session_path) to be yes
+    set restored to MarkdownIde.apply_command(state, ":restore " + session_path)
+    expect restored.ok to be yes
+    expect MarkdownEditor.text_of(restored.state) to be "v1\n"
+    expect contains(restored.output, "Loaded session") to be yes
+
+    set state2 to MarkdownEditor.new_editor("v2\n", doc_path)
+    set saved2 to MarkdownIde.apply_command(state2, ":session " + session_path)
+    expect saved2.ok to be yes
+    expect files.exists(session_path + ".bak") to be yes
+    files.write(session_path, "{not valid json")
+    set recovered to MarkdownIde.apply_command(state, ":restore " + session_path)
+    expect recovered.ok to be yes
+    expect contains(recovered.output, "Recovered from backup") to be yes
+    expect MarkdownEditor.text_of(recovered.state) to be "v1\n"
+
+    set dirty to MarkdownEditor.insert_text(MarkdownEditor.new_editor("changed", doc_path), "!")
+    expect MarkdownIde.apply_command(dirty, ":restore " + session_path).ok to be no
+    expect MarkdownIde.apply_command(state, ":restore tests").ok to be no
+
+    set names to path.list("tests")
+    for each name in names
+        set name_text to to_text(name)
+        if starts_with(name_text, ".md_r12_session") then
+            set artifact to "tests/" + name_text
+            if files.exists(artifact) then
+                files.delete(artifact)
+            end
+        end
+    end
+    for each candidate in [doc_path, doc_path + ".bak", doc_path + ".lock", escaped, escaped + ".bak", escaped + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

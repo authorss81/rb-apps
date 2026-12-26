@@ -1,0 +1,83 @@
+test "review round8: exact reads stream with caps and handle large mixed endings"
+    import MarkdownStore
+    set path to "tests/.md_round8_exact_large.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set left to text.pad("", 33000, "a")
+    set right to text.pad("", 33000, "b")
+    files.write(path, left + "\r\n" + right)
+    set total to 66002
+    // Large ambiguous endings no longer hit a 64 KiB fallback cliff; the
+    // exact read remains bounded by its byte limit and size revalidation.
+    set large_exact to MarkdownStore.read_exact_bounded_text(path, 70000, total)
+    expect large_exact.ok to be yes
+    expect large_exact.text is left + "\r\n" + right to be yes
+    set large_status to MarkdownStore.read_status_limit(path, 70000)
+    expect large_status.ok to be yes
+    expect large_status.text is left + "\r\n" + right to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 100, total).code is "too_large" to be yes
+    // Small ambiguous endings still reconstruct exact bytes through the
+    // explicitly bounded fallback.
+    files.write(path, "x\r\ny\n")
+    set small_exact to MarkdownStore.read_exact_bounded_text(path, 64, 5)
+    expect small_exact.ok to be yes
+    expect small_exact.text is "x\r\ny\n" to be yes
+    files.delete(path)
+end
+
+test "review round8: public AST renderer rejects deep and cyclic node graphs"
+    import MarkdownInline
+    set node to {type: "text", text: "leaf"}
+    set i to 0
+    while i < 140
+        set node to {type: "strong", children: [node]}
+        set i to i + 1
+    end
+    expect MarkdownInline.render([node]) to be ""
+    expect MarkdownInline.plain([node]) to be ""
+    set self_node to {type: "strong", children: []}
+    set self_children to [self_node]
+    set self_node.children to self_children
+    // A cyclic record graph must terminate with an empty result rather than
+    // looping forever or exhausting the work budget.
+    set cyclic to MarkdownInline.render([self_node])
+    expect length(cyclic) < 256 to be yes
+    set cyclic_plain to MarkdownInline.plain([self_node])
+    expect length(cyclic_plain) < 256 to be yes
+    expect MarkdownInline.render([{type: "text", text: "ok"}]) is "ok" to be yes
+end
+
+test "review round8: large heading markup parses linearly and keeps trailing rules"
+    import MarkdownParser
+    set heading_line to "# " + text.pad("", 20000, "# ")
+    set info to MarkdownParser.heading_info(heading_line)
+    expect info.ok to be yes
+    expect info.level to be 1
+    expect MarkdownParser.heading_info("# title ###").text is "title" to be yes
+    expect MarkdownParser.heading_info("## ###").text is "" to be yes
+    expect MarkdownParser.heading_info("## hashes ### trailing").text is "hashes ### trailing" to be yes
+    set parsed to MarkdownParser.parse(heading_line + "\n")
+    expect length(parsed.blocks) to be 1
+end
+
+test "review round8: runtime error classification rejects spaced filename spoofing"
+    import MarkdownStore
+    expect MarkdownStore.runtime_error_code({message: "open bad invalid utf"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "failed to read 'bad invalid utf-8'", path: "bad invalid utf-8"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "open cannot decode notes.md"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "invalid UTF-8"}) to be "invalid_utf8"
+end
+
+test "review round8: CLI error paths propagate clean and goto failures"
+    import MarkdownIde
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("line", "../bad.md")
+    set clean_failed to MarkdownIde.apply_command(state, ":clean")
+    expect clean_failed.ok to be no
+    expect clean_failed.state is not nothing to be yes
+    set malformed to MarkdownEditor.new_editor("line", nothing)
+    set malformed.lines to ["bad" + bytes.text([0])]
+    set goto_failed to MarkdownIde.apply_command(malformed, ":goto 1")
+    expect goto_failed.ok to be no
+end

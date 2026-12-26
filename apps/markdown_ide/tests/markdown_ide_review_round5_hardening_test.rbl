@@ -1,0 +1,176 @@
+test "review round5: inline parsing above the old 8k work cap is not truncated"
+    import MarkdownInline
+    set unit to "**b** "
+    set source to ""
+    set i to 0
+    while i < 1650
+        set source to source + unit
+        set i to i + 1
+    end
+    expect length(source) > 8000 to be yes
+    set parsed to MarkdownInline.parse(source)
+    expect length(parsed) >= 1650 to be yes
+    set rendered to MarkdownInline.render(parsed)
+    expect text.count(rendered, "<strong>b</strong>") to be 1650
+    set simple_parsed to MarkdownInline.parse_simple_impl(source)
+    expect length(simple_parsed) >= 1650 to be yes
+    set simple_rendered to MarkdownInline.render(simple_parsed)
+    expect text.count(simple_rendered, "<strong>b</strong>") to be 1650
+    expect MarkdownInline.work_charge(1) to be no
+end
+
+test "review round5: oversized single-line search and replace are bounded"
+    import MarkdownEditor
+    set huge to text.pad("", 200000, "a")
+    set state to MarkdownEditor.new_editor(huge, "doc.md")
+    expect state.ok to be yes
+    set matches to MarkdownEditor.find_matches(state, "a")
+    expect length(matches) to be 10000
+    expect matches[0].column to be 0
+    expect matches[9999].column to be 9999
+    set replaced to MarkdownEditor.replace_all_text(state, "a", "b")
+    expect replaced.ok to be no
+    expect replaced.error_code to be "too_large"
+    expect length(MarkdownEditor.text_of(replaced)) is 200000 to be yes
+    set small to MarkdownEditor.new_editor("aaa\naba\n", "small.md")
+    set small_replaced to MarkdownEditor.replace_all_text(small, "a", "X")
+    expect small_replaced.ok to be yes
+    expect MarkdownEditor.text_of(small_replaced) is "XXX\nXbX\n" to be yes
+    expect length(MarkdownEditor.find_matches(small, "a")) to be 5
+    expect MarkdownEditor.find_matches(small, "a")[4].column to be 2
+end
+
+test "review round5: reads without proc anchoring fail closed and bad inputs stay typed"
+    import MarkdownStore
+    set path to "tests/.md_round5_proc.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\r\nb")
+    set no_proc_status to MarkdownStore.read_status_limit_mode(path, 16, no)
+    expect no_proc_status.ok to be no
+    expect no_proc_status.code is "not_regular" to be yes
+    set no_proc_direct to MarkdownStore.read_exact_bounded_text_mode(path, 16, 4, no)
+    expect no_proc_direct.ok to be no
+    expect no_proc_direct.code is "not_regular" to be yes
+    set exact_status to MarkdownStore.read_status_limit(path, 16)
+    expect exact_status.ok to be yes
+    expect exact_status.text is "a\r\nb" to be yes
+    set exact_direct to MarkdownStore.read_exact_bounded_text(path, 16, 4)
+    expect exact_direct.ok to be yes
+    expect exact_direct.text is "a\r\nb" to be yes
+    set too_small to MarkdownStore.read_status_limit(path, 2)
+    expect too_small.ok to be no
+    expect too_small.code is "too_large" to be yes
+    set binary to MarkdownStore.read_status_limit("tests/fixtures/invalid-utf8.bin", 4096)
+    expect binary.ok to be no
+    expect binary.code is "invalid_utf8" to be yes
+    set symlinked to MarkdownStore.read_status_limit("tests/fixtures/symlink-doc.md", 4096)
+    expect symlinked.ok to be no
+    expect symlinked.code is "not_regular" to be yes
+    files.delete(path)
+end
+
+test "review round5: pinned temp writes reject symlink destinations and finish cleanly"
+    import MarkdownStore
+    set source to "tests/.md_round5_mode_source.txt"
+    set destination to "tests/.md_round5_atomic.md"
+    set backup to destination + ".bak"
+    for each candidate in [source, destination, backup, destination + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(source, "mode-source")
+    set symlink_doc to "tests/fixtures/symlink-doc.md"
+    set symlink_target to "tests/fixtures/symlink-target.md"
+    set target_before to files.read(symlink_target)
+    expect MarkdownStore.copy_mode_bounded(source, symlink_doc) to be no
+    expect files.read(symlink_target) is target_before to be yes
+    expect MarkdownStore.write_atomic(symlink_doc, "overwrite").ok to be no
+    expect files.read(symlink_target) is target_before to be yes
+    files.write(destination, "old-content")
+    set written to MarkdownStore.write_atomic_template(destination, "new-content", no, source)
+    expect written.ok to be yes
+    expect files.read(destination) is "new-content" to be yes
+    expect MarkdownStore.read_document_hash(destination).ok to be yes
+    set leftovers to 0
+    for each entry in path.list("tests")
+        set name to to_text(entry)
+        if starts_with(name, ".md_round5_atomic.md.tmp.") then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+    for each candidate in [source, destination, backup, destination + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round5: invalid UTF-8 read paths return typed errors without escaping"
+    import MarkdownStore
+    set binary_path to "tests/fixtures/invalid-utf8.bin"
+    set handle to files.open_lines(binary_path)
+    set streamed to MarkdownStore.read_handle_bounded(handle, 4096, 1)
+    MarkdownStore.close_handle_quiet(handle)
+    expect streamed.ok to be no
+    expect streamed.code is "invalid_utf8" to be yes
+    set exact to MarkdownStore.read_exact_bounded_text(binary_path, 4096, 1)
+    expect exact.ok to be no
+    expect exact.code is "invalid_utf8" to be yes
+    set bounded to MarkdownStore.read_bounded(binary_path, 4096)
+    expect bounded.ok to be no
+    expect bounded.code is "invalid_utf8" to be yes
+    set loaded to MarkdownStore.load_document(binary_path)
+    expect loaded.ok to be no
+    expect loaded.kind is "corrupt" to be yes
+    expect loaded.code is "invalid_utf8" to be yes
+    set status to MarkdownStore.read_status(binary_path)
+    expect status.ok to be no
+    expect status.code is "invalid_utf8" to be yes
+end
+
+test "review round5: HTML output strips escape, C1 and bidi controls from text"
+    import MarkdownHtml
+    import MarkdownInline
+    set esc to bytes.text([27])
+    set bell to bytes.text([7])
+    set c1 to bytes.text([194, 155])
+    set rlo to bytes.text([226, 128, 174])
+    set pdf to bytes.text([226, 128, 173])
+    set document to "# Heading " + esc + "[31mred\n\nparagraph " + rlo + "safe" + pdf + " " + c1 + "2J\n\n```\ncode " + esc + bell + "ok\n```\n"
+    set html to MarkdownHtml.to_html(document, "Title " + esc + "[1m")
+    expect contains(html, esc) to be no
+    expect contains(html, bell) to be no
+    expect contains(html, c1) to be no
+    expect contains(html, rlo) to be no
+    expect contains(html, pdf) to be no
+    expect contains(html, "Heading") to be yes
+    expect contains(html, "safe") to be yes
+    expect contains(html, "code") to be yes
+    set escaped to MarkdownInline.escape_html("x" + esc + "[31my" + rlo)
+    expect contains(escaped, esc) to be no
+    expect contains(escaped, rlo) to be no
+    expect contains(escaped, "y") to be yes
+end
+
+test "review round5: tables above 4096 rows are preserved in AST and HTML"
+    import MarkdownParser
+    import MarkdownHtml
+    set lines to ["| id | name |", "| --- | --- |"]
+    set i to 1
+    while i <= 4200
+        set lines to push(lines, "| " + to_text(i) + " | row" + to_text(i) + " |")
+        set i to i + 1
+    end
+    set document to MarkdownParser.parse(join(lines, "\n") + "\n")
+    expect length(document.blocks) to be 1
+    expect document.blocks[0].type is "table" to be yes
+    expect length(document.blocks[0].rows) to be 4200
+    expect document.blocks[0].rows[4199][1][0].text is "row4200" to be yes
+    set html to MarkdownHtml.to_html(document, nothing)
+    expect text.count(html, "<tr>") to be 4201
+    expect contains(html, "row4200") to be yes
+end

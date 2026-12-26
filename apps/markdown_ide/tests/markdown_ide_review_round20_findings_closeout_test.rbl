@@ -1,0 +1,187 @@
+test "review round20: kernel UUID fallback strips only trailing line endings"
+    import MarkdownStore
+    set uuid to "8db7099a-3d3e-42f5-af41-dbedb23a258c"
+    expect MarkdownStore.valid_uuid_text(uuid) to be yes
+    expect MarkdownStore.valid_uuid_text(uuid + "\n") to be no
+    expect MarkdownStore.valid_uuid_text(uuid + "\r\n") to be no
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + "\n") to be uuid
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + "\r\n") to be uuid
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + "\r") to be uuid
+    expect MarkdownStore.valid_kernel_uuid_text(uuid) to be uuid
+    expect MarkdownStore.fresh_token_from_candidates("p", "", uuid + "\n") to be "p-" + uuid
+    expect MarkdownStore.fresh_token_from_candidates("p", "", uuid + "\r\n") to be "p-" + uuid
+    // Only one trailing line ending is trusted; internal, extra trailing,
+    // extra junk and non-UUID kernel material still fail closed.
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + "\n\n") to be ""
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + "\nextra") to be ""
+    expect MarkdownStore.valid_kernel_uuid_text(uuid + " \n") to be ""
+    expect MarkdownStore.valid_kernel_uuid_text("8db7099a-\n3d3e-42f5-af41-dbedb23a258c\n") to be ""
+    expect MarkdownStore.valid_kernel_uuid_text("8db7099a-3d3e-42f5-af41-dbedb23a258g\n") to be ""
+    expect MarkdownStore.valid_kernel_uuid_text(nothing) to be ""
+    expect MarkdownStore.valid_kernel_uuid_text(42) to be ""
+    expect MarkdownStore.fresh_token_from_candidates("p", "", uuid + "\n\n") is nothing to be yes
+    expect MarkdownStore.fresh_token_from_candidates("p", "", "8db7099a-\n3d3e-42f5-af41-dbedb23a258c\n") is nothing to be yes
+    // Generic candidate validation remains strict.
+    expect MarkdownStore.fresh_token_from_candidates("p", uuid + "\n", "") is nothing to be yes
+    expect MarkdownStore.fresh_token_from_candidates("p", uuid, "") to be "p-" + uuid
+    set normal_token to MarkdownStore.fresh_token("round20")
+    expect starts_with(normal_token, "round20-") to be yes
+end
+
+test "review round20: exhausted outline fallback stays unique without hashing attacker text"
+    import MarkdownParser
+    import MarkdownInline
+    set blocks to []
+    set huge_text to text.pad("", 20000, "A")
+    set i to 0
+    while i < 6
+        set heading_text to "Section"
+        if i >= 3 then
+            set heading_text to huge_text
+        end
+        // Deliberately repeat the same line value so any value-only hash
+        // fallback would collide on duplicate ids.
+        append("blocks", {type: "heading", line: 0, level: 1, text: heading_text, inlines: []})
+        set i to i + 1
+    end
+    append("blocks", {type: "heading", line: 7, level: 2, text: {odd: yes}, inlines: []})
+    MarkdownInline.work_begin(1)
+    set assigned to MarkdownParser.assign_outline(blocks)
+    expect MarkdownInline.work_failed() to be yes
+    expect length(assigned.outline) to be 7
+    expect length(assigned.blocks) to be 7
+    set seen to collections.defaultdict(no)
+    set idx to 0
+    while idx < length(assigned.outline)
+        set slug to assigned.outline[idx].slug
+        expect is_text(slug) to be yes
+        expect slug is not "" to be yes
+        expect collections.get(seen, slug).value is no to be yes
+        expect assigned.blocks[idx].slug is slug to be yes
+        set seen to collections.put(seen, slug, yes)
+        set idx to idx + 1
+    end
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    // With budget remaining, collision probes are still charged normally.
+    set normal_blocks to [
+        {type: "heading", line: 0, level: 1, text: "Repeat", inlines: []},
+        {type: "heading", line: 0, level: 1, text: "Repeat", inlines: []},
+        {type: "heading", line: 0, level: 1, text: "Repeat", inlines: []}
+    ]
+    set normal to MarkdownParser.assign_outline(normal_blocks)
+    expect normal.outline[0].slug to be "repeat"
+    expect normal.outline[1].slug to be "repeat-2"
+    expect normal.outline[2].slug to be "repeat-3"
+end
+
+test "review round20: adjusted_bytes rejects nonfinite fractional negative and oversized values"
+    import MarkdownEditor
+    set limit to 16777216
+    set rejected to limit + 1
+    expect MarkdownEditor.adjusted_bytes(10, 2, 2, 3, 4) to be 11
+    expect MarkdownEditor.adjusted_bytes(0, 0, 0, 0, 0) to be 0
+    expect MarkdownEditor.adjusted_bytes(limit, 1, 1, 0, 0) to be limit
+    expect MarkdownEditor.adjusted_bytes(limit, 1, 1, 1, 0) to be limit - 1
+    expect MarkdownEditor.adjusted_bytes(0, 1, 2, 0, 0) to be 1
+
+    // Type-confused NaN/Infinity and non-numbers fail closed.
+    expect MarkdownEditor.adjusted_bytes("NaN", 1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, "NaN", 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, "Infinity", 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1, "-Infinity", 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, nothing) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, yes) to be rejected
+
+    // If the runtime can ever materialize true NaN/Infinity values, reject them.
+    set maybe_nan to nothing
+    try
+        set maybe_nan to 0.0 / 0.0
+    catch error
+        set maybe_nan to nothing
+    end
+    if maybe_nan is not nothing then
+        expect MarkdownEditor.adjusted_bytes(maybe_nan, 1, 1, 0, 0) to be rejected
+        expect MarkdownEditor.adjusted_bytes(0, maybe_nan, 1, 0, 0) to be rejected
+        expect MarkdownEditor.adjusted_bytes(0, 1, maybe_nan, 0, 0) to be rejected
+        expect MarkdownEditor.adjusted_bytes(0, 1, 1, maybe_nan, 0) to be rejected
+        expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, maybe_nan) to be rejected
+    end
+    set maybe_inf to nothing
+    try
+        set maybe_inf to 1.0 / 0.0
+    catch error
+        set maybe_inf to nothing
+    end
+    if maybe_inf is not nothing then
+        expect MarkdownEditor.adjusted_bytes(maybe_inf, 1, 1, 0, 0) to be rejected
+        expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, maybe_inf) to be rejected
+    end
+    expect MarkdownEditor.valid_byte_count(1e300) to be no
+    expect MarkdownEditor.adjusted_bytes(1e300, 1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1e300, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1e300, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1, 1e300, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, 1e300) to be rejected
+
+    // Fractional values in every argument are rejected, not floored.
+    expect MarkdownEditor.valid_byte_count(0.0) to be yes
+    expect MarkdownEditor.valid_byte_count(1.5) to be no
+    expect MarkdownEditor.adjusted_bytes(1.5, 1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1.5, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, 2.5, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, 1, 1.5, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, 1, 0, 2.25) to be rejected
+
+    // Negative, oversized and out-of-range results fail closed.
+    expect MarkdownEditor.adjusted_bytes(-1, 1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, -1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, -1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, 1, -1, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(10, 1, 1, 0, -1) to be rejected
+    expect MarkdownEditor.valid_byte_count(limit + 1) to be no
+    expect MarkdownEditor.valid_byte_count(-1) to be no
+    expect MarkdownEditor.adjusted_bytes(limit + 1, 1, 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 1, limit + 1, 0, 0) to be rejected
+    expect MarkdownEditor.adjusted_bytes(limit, 1, 1, 0, 1) to be rejected
+    expect MarkdownEditor.adjusted_bytes(0, 2, 1, 0, 0) to be rejected
+end
+
+test "review round20: result-mode HTML rendering stays fail-closed on parse errors"
+    import MarkdownHtml
+    set valid to MarkdownHtml.render_fragment_result("# Title\n\nHello")
+    expect is_record(valid) to be yes
+    expect valid.ok to be yes
+    expect contains(valid.html, "<h1 id=\"title\">Title</h1>") to be yes
+
+    set invalid to MarkdownHtml.render_fragment_result(nothing)
+    expect is_record(invalid) to be yes
+    expect invalid.ok to be no
+    expect invalid.html to be ""
+    expect invalid.error to be "invalid document for rendering"
+    expect invalid.error_code to be "invalid_input"
+    expect invalid.truncated to be no
+
+    set rejected to MarkdownHtml.render_fragment_result({ok: no, code: "bad_parse"})
+    expect is_record(rejected) to be yes
+    expect rejected.ok to be no
+    expect rejected.html to be ""
+    expect rejected.error to be "cannot render invalid document"
+    expect rejected.error_code to be "bad_parse"
+
+    set malformed to MarkdownHtml.render_fragment_result({ok: yes, blocks: "not-a-list"})
+    expect is_record(malformed) to be yes
+    expect malformed.ok to be no
+    expect malformed.html to be ""
+    expect malformed.error_code to be "invalid_input"
+
+    // Even adversarial raw text must return a typed result record, never throw.
+    set nasty to bytes.text([0]) + "# Bad\n\n<script>x</script>"
+    set nasty_result to MarkdownHtml.render_fragment_result(nasty)
+    expect is_record(nasty_result) to be yes
+    if nasty_result.ok is no then
+        expect nasty_result.html to be ""
+        expect is_text(nasty_result.error_code) to be yes
+    end
+end

@@ -14,7 +14,7 @@ test "resume uncovered: editor, html and ide result helper edges"
     expect MarkdownEditor.candidate_bytes(["a", "b"], yes) to be 4
     expect MarkdownEditor.candidate_bytes(["é", "日"], no) to be 6
     expect MarkdownEditor.candidate_bytes(["é", "日"], yes) to be 7
-    expect MarkdownEditor.candidate_bytes([42, nothing], no) to be 3
+    expect MarkdownEditor.candidate_bytes([42, nothing], no) > 16777216 to be yes
 
     expect MarkdownEditor.text_ends_with_newline(nothing) to be no
     expect MarkdownEditor.text_ends_with_newline(42) to be no

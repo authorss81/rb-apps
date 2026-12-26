@@ -1,0 +1,118 @@
+test "public edge2: editor text validation helpers classify malformed input"
+    import MarkdownEditor
+    expect MarkdownEditor.text_invalid_code(nothing) to be "invalid_text"
+    expect MarkdownEditor.text_invalid_code(42) to be "invalid_text"
+    expect MarkdownEditor.text_invalid_code("a" + bytes.text([0]) + "b") to be "nul"
+    expect MarkdownEditor.text_invalid_code("ok") to be ""
+    expect MarkdownEditor.text_invalid_message("invalid_utf8") to be "content is not valid UTF-8 text"
+    expect MarkdownEditor.text_invalid_message("nul") to be "content contains NUL bytes"
+    expect MarkdownEditor.text_invalid_message(nothing) to be "content is not valid text"
+    expect MarkdownEditor.text_invalid_message("other") to be "content is not valid text"
+end
+
+test "public edge2: inline inner scanners handle invalid bounds and escaped delimiters"
+    import MarkdownInline
+    expect MarkdownInline.find_from_inner(nothing, "a", 0) is nothing to be yes
+    expect MarkdownInline.find_from_inner("abc", "", 0) is nothing to be yes
+    expect MarkdownInline.find_from_inner("abc", "b", "bad") is nothing to be yes
+    expect MarkdownInline.find_from_inner("abc", "b", 10) is nothing to be yes
+    set bs to bytes.text([92])
+    MarkdownInline.work_begin(1000)
+    expect MarkdownInline.find_from_inner("abcabc", "bc", -5) to be 1
+    expect MarkdownInline.find_from_inner("abc", "z", 0) is nothing to be yes
+    expect MarkdownInline.is_escaped_at_inner("abc", 0) to be no
+    expect MarkdownInline.is_escaped_at_inner(bs + "x", 1) to be yes
+    expect MarkdownInline.is_escaped_at_inner(bs + bs + "x", 2) to be no
+    expect MarkdownInline.find_unescaped_inner("a" + bs + "*b*", "*", 0) to be 4
+    expect MarkdownInline.find_unescaped_inner("a*", "*", 0) to be 1
+    expect MarkdownInline.find_unescaped_inner("a*", "*", 99) is nothing to be yes
+    set paren_limited to MarkdownInline.find_link_paren_limited_inner("ab)", 0, 10)
+    expect paren_limited.at to be 2
+    expect paren_limited.exhausted to be no
+    set escaped_paren to MarkdownInline.find_link_paren_limited_inner(bs + "))", 0, 10)
+    expect escaped_paren.at to be 2
+    set limited_paren to MarkdownInline.find_link_paren_limited_inner("abc)", 0, 2)
+    expect limited_paren.at is nothing to be yes
+    expect limited_paren.exhausted to be yes
+    set bad_paren to MarkdownInline.find_link_paren_limited_inner("abc", -1, 10)
+    expect bad_paren.at is nothing to be yes
+    expect bad_paren.exhausted to be no
+    expect MarkdownInline.find_link_paren_limited_inner("abc", 0, 0).exhausted to be yes
+    expect MarkdownInline.find_link_paren_limited_inner(nothing, 0, 10).at is nothing to be yes
+    MarkdownInline.work_end()
+end
+
+test "public edge2: cached unescaped search handles malformed cache and resumes"
+    import MarkdownInline
+    set bs to bytes.text([92])
+    set empty to MarkdownInline.find_unescaped_cached_inner(nothing, "*", 0, nothing)
+    expect empty.at is nothing to be yes
+    set empty_result to MarkdownInline.find_unescaped_cached_inner("a*b", "", 0, nothing)
+    expect empty_result.at is nothing to be yes
+    set bad_start to MarkdownInline.find_unescaped_cached_inner("a*b", "*", "bad", nothing)
+    expect bad_start.at is nothing to be yes
+    set first to MarkdownInline.find_unescaped_cached_inner("a" + bs + "*b*", "*", 0, nothing)
+    expect first.at to be 4
+    expect is_record(first.cache) to be yes
+    set cached to MarkdownInline.find_unescaped_cached_inner("a" + bs + "*b*", "*", 0, first.cache)
+    expect cached.at to be 4
+    set bounded to MarkdownInline.find_unescaped_cached_inner("a*b", "*", -3, {})
+    expect bounded.at to be 1
+    set missing to MarkdownInline.find_unescaped_cached_inner("abc", "*", 0, {})
+    expect missing.at is nothing to be yes
+end
+
+test "public edge2: raw inline parsers guard non-text and preserve simple structure"
+    import MarkdownInline
+    expect MarkdownInline.parse_full_inner(nothing) to be []
+    expect MarkdownInline.parse_full_inner(42) to be []
+    expect MarkdownInline.parse_simple_inner(nothing) to be []
+    expect MarkdownInline.parse_simple_inner(42) to be []
+    expect MarkdownInline.parse_full_inner("") to be []
+    expect MarkdownInline.parse_simple_inner("plain") to be [{type: "text", text: "plain"}]
+    MarkdownInline.work_begin(8000)
+    set full to MarkdownInline.parse_full_inner("**bold**")
+    expect MarkdownInline.render(full) to be "<strong>bold</strong>"
+    set simple to MarkdownInline.parse_simple_inner("**bold**")
+    expect MarkdownInline.render(simple) to be "<strong>bold</strong>"
+    MarkdownInline.work_end()
+end
+
+test "public edge2: anchored descriptor path validation rejects malformed paths"
+    import MarkdownStore
+    expect MarkdownStore.anchored_fd_child_path(nothing) to be no
+    expect MarkdownStore.anchored_fd_child_path(42) to be no
+    expect MarkdownStore.anchored_fd_child_path("") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1/a/b") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/abc/x") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1/..") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1/.") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1/x") to be yes
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/12/leaf.md") to be yes
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/1/" + bytes.text([0])) to be no
+end
+
+test "public edge2: pinned open handle fails closed for bad paths and releases handles"
+    import MarkdownStore
+    set missing to MarkdownStore.pinned_open_handle("tests/.md_public_edge2_missing.txt")
+    expect missing.ok to be no
+    expect missing.handle is nothing to be yes
+    expect missing.fd_path to be ""
+    set invalid to MarkdownStore.pinned_open_handle(42)
+    expect invalid.ok to be no
+    expect invalid.handle is nothing to be yes
+    expect invalid.fd_path to be ""
+    set path to "tests/.md_public_edge2_pinned.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "pinned\n")
+    set opened to MarkdownStore.pinned_open_handle(path)
+    if opened.ok is yes then
+        expect starts_with(opened.fd_path, "/proc/self/fd/") to be yes
+        MarkdownStore.close_handle_quiet(opened.handle)
+    end
+    files.delete(path)
+end

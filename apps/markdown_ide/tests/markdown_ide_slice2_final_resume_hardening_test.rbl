@@ -1,0 +1,45 @@
+test "slice2 final hardening: short and malformed runtime messages fail closed"
+    import MarkdownStore
+    // A message shorter than the structured prefix must not slice past end.
+    expect MarkdownStore.runtime_quoted_message_suffix_known("failed to read '", "a.md") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix_known("x", "") is nothing to be yes
+    expect MarkdownStore.runtime_quoted_message_suffix_known(nothing, "a.md") is nothing to be yes
+    expect MarkdownStore.runtime_error_code({message: "open cannot decode"}) to be "io"
+    expect MarkdownStore.runtime_error_code({message: "invalid UTF-8"}) to be "invalid_utf8"
+    expect MarkdownStore.runtime_error_code(nothing) to be "io"
+end
+
+test "slice2 final hardening: slug allocator tolerates hostile fallback cursors"
+    import MarkdownParser
+    import MarkdownInline
+    set digest to hash.sha256(bytes.from_text("hello|2|0"))
+    set hash_candidate to "hello-x" + MarkdownInline.safe_slice(digest, 0, 16)
+    set used to collections.defaultdict(no)
+    set used to collections.put(used, "hello", yes)
+    set used to collections.put(used, hash_candidate, yes)
+    set used to collections.put(used, "hello-f1", yes)
+    set hostile to collections.put(collections.defaultdict(no), "__fallback__", "not-a-number")
+    set first to MarkdownParser.unique_slug_counted_bounded("Hello", used, hostile, 0, 0)
+    expect first.slug to be "hello-f2"
+    set fractional_next to collections.put(collections.defaultdict(no), "__fallback__", 2.5)
+    set second to MarkdownParser.unique_slug_counted_bounded("Hello", used, fractional_next, 0, 0)
+    expect second.slug to be "hello-f2"
+    set huge_next to collections.put(collections.defaultdict(no), "__fallback__", 9007199254740992)
+    set third to MarkdownParser.unique_slug_counted_bounded("Hello", used, huge_next, 0, 0)
+    expect third.slug to be "hello-f2"
+end
+
+test "slice2 final hardening: byte validation helpers stay bounded and typed"
+    import MarkdownEditor
+    import MarkdownInline
+    expect MarkdownEditor.candidate_bytes([42], no) > 16777216 to be yes
+    expect MarkdownEditor.candidate_bytes(["ok", nothing], no) > 16777216 to be yes
+    expect MarkdownEditor.candidate_bytes(["é"], no) to be 2
+    expect MarkdownEditor.candidate_bytes(["é"], yes) to be 3
+    expect MarkdownInline.utf8_bounded_code("ok", 2) to be ""
+    expect MarkdownInline.utf8_bounded_code("ok", 1) to be "too_large"
+    expect MarkdownInline.utf8_bounded_code("ok", -1) to be "too_large"
+    expect MarkdownInline.utf8_bounded_code("ok", "NaN") to be "too_large"
+    expect MarkdownInline.utf8_bounded_code(nothing, 10) to be "invalid_utf8"
+    expect MarkdownInline.utf8_bounded_code("é", 2) to be ""
+end

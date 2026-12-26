@@ -1,0 +1,129 @@
+test "review round3: parser validates type, NUL and byte size before parsing"
+    import MarkdownParser
+    set not_text to MarkdownParser.parse(42)
+    expect not_text.ok to be no
+    expect not_text.code to be "invalid_text"
+    expect length(not_text.blocks) to be 0
+    set nul_doc to MarkdownParser.parse("a" + bytes.text([0]) + "b")
+    expect nul_doc.ok to be no
+    expect nul_doc.code to be "nul"
+    expect length(nul_doc.blocks) to be 0
+    set chunk to text.pad("", 1000000, "x")
+    set huge to ""
+    set i to 0
+    while i < 17
+        set huge to huge + chunk
+        set i to i + 1
+    end
+    set oversized to MarkdownParser.parse(huge)
+    expect oversized.ok to be no
+    expect oversized.code to be "too_large"
+    expect length(oversized.blocks) to be 0
+end
+
+test "review round3: editor line-count bounds apply to open and duplicate commands"
+    import MarkdownEditor
+    set source to text.pad("", 99999, "\n") + "a"
+    set state to MarkdownEditor.new_editor(source, "doc.md")
+    expect state.ok to be yes
+    expect length(state.lines) to be 100000
+    set duplicated to MarkdownEditor.duplicate_line(state)
+    expect duplicated.ok to be no
+    expect duplicated.error_code to be "too_many_lines"
+    expect length(duplicated.lines) to be 100000
+    set below to MarkdownEditor.open_line_below(state, "extra")
+    expect below.ok to be no
+    expect below.error_code to be "too_many_lines"
+    expect length(below.lines) to be 100000
+    set above to MarkdownEditor.open_line_above(state, "extra")
+    expect above.ok to be no
+    expect above.error_code to be "too_many_lines"
+    expect length(above.lines) to be 100000
+end
+
+test "review round3: editor mutations reject NUL bytes without changing content"
+    import MarkdownEditor
+    set bad to "a" + bytes.text([0]) + "b"
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set inserted to MarkdownEditor.insert_text(state, bad)
+    expect inserted.ok to be no
+    expect inserted.error_code to be "nul"
+    expect MarkdownEditor.text_of(inserted) to be "keep"
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set replaced to MarkdownEditor.set_current_line(state, bad)
+    expect replaced.ok to be no
+    expect replaced.error_code to be "nul"
+    expect MarkdownEditor.text_of(replaced) to be "keep"
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set indented to MarkdownEditor.indent_line(state, "  " + bytes.text([0]))
+    expect indented.ok to be no
+    expect indented.error_code to be "nul"
+    expect MarkdownEditor.text_of(indented) to be "keep"
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set opened to MarkdownEditor.open_line_below(state, bad)
+    expect opened.ok to be no
+    expect opened.error_code to be "nul"
+    expect MarkdownEditor.text_of(opened) to be "keep"
+    set state to MarkdownEditor.new_editor("keep", "doc.md")
+    set opened_above to MarkdownEditor.open_line_above(state, bad)
+    expect opened_above.ok to be no
+    expect opened_above.error_code to be "nul"
+    expect MarkdownEditor.text_of(opened_above) to be "keep"
+    expect MarkdownEditor.single_line(bad) to be ""
+    expect MarkdownEditor.replace_line(["keep"], 0, bad) to be ["keep"]
+end
+
+test "review round3: proc reads reject special files and enforce the stream byte cap"
+    import MarkdownStore
+    set zero to MarkdownStore.read_proc_text("/dev/zero")
+    expect zero.ok to be no
+    expect zero.code to be "not_regular"
+    set linked to MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md")
+    expect linked.ok to be no
+    expect linked.code to be "not_regular"
+    set path to "tests/.md_review_round3_proc.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set large to text.pad("", 1000000, "x") + text.pad("", 48577, "x")
+    files.write(path, large)
+    set too_large to MarkdownStore.read_proc_text(path)
+    expect too_large.ok to be no
+    expect too_large.code to be "too_large"
+    files.delete(path)
+end
+
+test "review round3: backup and atomic writes preserve content through template mode path"
+    import MarkdownStore
+    set path to "tests/.md_review_round3_atomic.md"
+    set backup to path + ".bak"
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "secret-v1\n")
+    expect MarkdownStore.backup_document(path).ok to be yes
+    expect files.read(backup) to be "secret-v1\n"
+    set templated to MarkdownStore.write_atomic_template(path, "secret-v2\n", no, backup)
+    expect templated.ok to be yes
+    expect files.read(path) to be "secret-v2\n"
+    expect MarkdownStore.read_document_hash(path).ok to be yes
+    for each candidate in [path, backup, path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round3: inline search is chunked and work-budgeted"
+    import MarkdownInline
+    set haystack to text.pad("", 4090, "a") + "NEEDLE"
+    expect MarkdownInline.find_from(haystack, "NEEDLE", 0) to be 4090
+    expect MarkdownInline.find_from(haystack, "NEEDLE", 4091) to be nothing
+    set boundary to text.pad("", 4094, "a") + "XYZ"
+    expect MarkdownInline.find_from(boundary, "XYZ", 0) to be 4094
+    set hostile to text.pad("", 20000, "* ")
+    set nodes to MarkdownInline.parse_full(hostile)
+    expect type_of(nodes) to be "list"
+end

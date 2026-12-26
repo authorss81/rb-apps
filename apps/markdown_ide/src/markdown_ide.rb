@@ -7,16 +7,123 @@ import MarkdownStore
 module MarkdownIde
 
     constant MI_MAX_REPEAT_BYTES to 16777216
-    constant MI_TERMINAL_LINE_PATTERN to "[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
-    constant MI_TERMINAL_TEXT_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    constant MI_TERMINAL_LINE_PATTERN to "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]"
+    constant MI_TERMINAL_TEXT_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]"
     constant MI_MAX_RENDER_LINES to 100000
+    constant MI_MAX_RENDER_TABLE_CELLS to 100000
+    constant MI_MAX_RENDER_BYTES to 16777216
+    constant MI_RENDER_MARKER to "... (output truncated)"
+
+    to render_text_bytes(rt_value)
+        if is_text(rt_value) is no then
+            give back 0
+        end
+        try
+            give back length(bytes.from_text(rt_value))
+        catch error
+            give back MI_MAX_RENDER_BYTES + 1
+        end
+    end
+
+    to render_new_budget()
+        give back {lines: [], bytes: 0, truncated: no}
+    end
+
+    to render_budget_add(rb_state, rb_line)
+        if is_record(rb_state) is no then
+            set rb_state to MarkdownIde.render_new_budget()
+        end
+        if type_of(rb_state.lines) is not "list" then
+            set rb_state.lines to []
+        end
+        if rb_state.truncated is yes then
+            give back rb_state
+        end
+        set rb_text to rb_line
+        if is_text(rb_text) is no then
+            if rb_text is nothing then
+                set rb_text to ""
+            else
+                try
+                    set rb_text to to_text(rb_text)
+                catch error
+                    set rb_text to ""
+                end
+            end
+        end
+        set rb_used to rb_state.bytes
+        set rb_used_checked to MarkdownIde.finite_or_nothing(rb_used)
+        if rb_used_checked is nothing then
+            set rb_used to 0
+        else if rb_used_checked < 0 then
+            set rb_used to 0
+        else
+            set rb_used to floor(rb_used_checked)
+        end
+        set rb_size to MarkdownIde.render_text_bytes(rb_text)
+        if rb_size < 0 or rb_size > MI_MAX_RENDER_BYTES then
+            set rb_state.truncated to yes
+            set rb_state.bytes to rb_used
+            give back rb_state
+        end
+        if length(rb_state.lines) >= MI_MAX_RENDER_LINES or rb_used + rb_size + 1 > MI_MAX_RENDER_BYTES - 64 then
+            set rb_state.truncated to yes
+            set rb_state.bytes to rb_used
+            give back rb_state
+        end
+        set rb_lines to rb_state.lines
+        append("rb_lines", rb_text)
+        set rb_state.lines to rb_lines
+        set rb_state.bytes to rb_used + rb_size + 1
+        give back rb_state
+    end
+
+    to render_budget_finish(rb_state)
+        if is_record(rb_state) is no then
+            give back ""
+        end
+        set rb_lines to []
+        if type_of(rb_state.lines) is "list" then
+            set rb_lines to rb_state.lines
+        end
+        if rb_state.truncated is yes then
+            set rb_tail to rb_lines
+            append("rb_tail", MI_RENDER_MARKER)
+            give back join(rb_tail, "\n")
+        end
+        give back join(rb_lines, "\n")
+    end
+
+    to render_bound_lines(rbl_lines)
+        import MarkdownEditor
+        set rbl_output to []
+        set rbl_used to 0
+        set rbl_truncated to no
+        if type_of(rbl_lines) is not "list" then
+            give back {lines: rbl_output, truncated: no}
+        end
+        if length(rbl_lines) > MI_MAX_RENDER_LINES then
+            set rbl_truncated to yes
+        end
+        for each rbl_line in MarkdownIde.render_items(rbl_lines, MI_MAX_RENDER_LINES)
+            set rbl_text to MarkdownEditor.safe_text(rbl_line)
+            set rbl_size to MarkdownIde.render_text_bytes(rbl_text)
+            if rbl_used + rbl_size + 1 > MI_MAX_RENDER_BYTES - 64 then
+                set rbl_truncated to yes
+                break
+            end
+            append("rbl_output", rbl_text)
+            set rbl_used to rbl_used + rbl_size + 1
+        end
+        give back {lines: rbl_output, truncated: rbl_truncated}
+    end
 
     to render_push(rp_lines, rp_line)
         if type_of(rp_lines) is not "list" then
             set rp_lines to []
         end
         if length(rp_lines) < MI_MAX_RENDER_LINES then
-            give back push(rp_lines, rp_line)
+            append("rp_lines", rp_line)
         end
         give back rp_lines
     end
@@ -36,7 +143,7 @@ module MarkdownIde
         set ri_limit_value to floor(ri_limit_value)
         set ri_index to 0
         while ri_index < length(ri_value) and ri_index < ri_limit_value
-            set ri_output to push(ri_output, ri_value[ri_index])
+            append("ri_output", ri_value[ri_index])
             set ri_index to ri_index + 1
         end
         give back ri_output
@@ -48,9 +155,13 @@ module MarkdownIde
             give back rbl_output
         end
         set rbl_limit_value to MarkdownIde.finite_or_nothing(rbl_limit)
-        if rbl_limit_value is nothing or rbl_limit_value < 0 then
+        if rbl_limit_value is nothing then
             give back rbl_output
         end
+        if rbl_limit_value < 0 then
+            give back rbl_output
+        end
+        set rbl_limit_value to floor(rbl_limit_value)
         set rbl_line_count to 0
         try
             set rbl_line_count to text.count(rbl_text, "\n") + 1
@@ -84,12 +195,16 @@ module MarkdownIde
         if is_text(f0_value) is no then
             give back ""
         end
-        if is_number(f0_start) is no or is_number(f0_count) is no then
+        set f0_start_value to MarkdownIde.finite_or_nothing(f0_start)
+        set f0_count_value to MarkdownIde.finite_or_nothing(f0_count)
+        if f0_start_value is nothing or f0_count_value is nothing then
             give back ""
         end
-        if f0_start is not f0_start or f0_count is not f0_count then
+        if MarkdownIde.terminal_text_valid(f0_value) is no then
             give back ""
         end
+        set f0_start to f0_start_value
+        set f0_count to f0_count_value
         set f0_total to length(f0_value)
         set f0_safe_start to 0
         if f0_start > f0_total then
@@ -158,6 +273,20 @@ module MarkdownIde
         give back f1_output
     end
 
+    to terminal_text_valid(tv_value)
+        if is_text(tv_value) is no then
+            give back no
+        end
+        try
+            if bytes.text(bytes.from_text(tv_value)) is not tv_value then
+                give back no
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+
     to terminal_line(tl_value)
         if is_text(tl_value) is no then
             if tl_value is nothing then
@@ -170,7 +299,14 @@ module MarkdownIde
                 end
             end
         end
-        give back regex.replace(tl_value, MI_TERMINAL_LINE_PATTERN, "")
+        if MarkdownIde.terminal_text_valid(tl_value) is no then
+            give back ""
+        end
+        try
+            give back regex.replace(tl_value, MI_TERMINAL_LINE_PATTERN, "")
+        catch error
+            give back ""
+        end
     end
 
     to terminal_text(tt_value)
@@ -185,7 +321,14 @@ module MarkdownIde
                 end
             end
         end
-        give back regex.replace(tt_value, MI_TERMINAL_TEXT_PATTERN, "")
+        if MarkdownIde.terminal_text_valid(tt_value) is no then
+            give back ""
+        end
+        try
+            give back regex.replace(tt_value, MI_TERMINAL_TEXT_PATTERN, "")
+        catch error
+            give back ""
+        end
     end
 
     to render_outline(f2_document)
@@ -193,7 +336,7 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        set f2_lines to []
+        set f2_out to MarkdownIde.render_new_budget()
         set f2_outline to []
         if is_record(f2_document) is yes then
             if type_of(f2_document.outline) is "list" then
@@ -201,11 +344,14 @@ module MarkdownIde
             end
         end
         set f2_heading_total to length(f2_outline)
-        set f2_lines to MarkdownIde.render_push(f2_lines, "OUTLINE (" + to_text(f2_heading_total) + " headings)")
+        set f2_out to MarkdownIde.render_budget_add(f2_out, "OUTLINE (" + to_text(f2_heading_total) + " headings)")
         if f2_heading_total is 0 then
-            set f2_lines to MarkdownIde.render_push(f2_lines, "  (no headings)")
+            set f2_out to MarkdownIde.render_budget_add(f2_out, "  (no headings)")
         else
             for each f2_heading in f2_outline
+                if f2_out.truncated is yes then
+                    break
+                end
                 if is_record(f2_heading) is yes then
                     set f2_level to 1
                     if is_number(f2_heading.level) is yes then
@@ -218,11 +364,11 @@ module MarkdownIde
                     if f2_line_text is "" then
                         set f2_line_text to "0"
                     end
-                    set f2_lines to MarkdownIde.render_push(f2_lines, f2_indent + "#" + to_text(f2_level) + " " + MarkdownIde.terminal_line(f2_heading.text) + "  (line " + f2_line_text + ")")
+                    set f2_out to MarkdownIde.render_budget_add(f2_out, f2_indent + "#" + to_text(f2_level) + " " + MarkdownIde.terminal_line(f2_heading.text) + "  (line " + f2_line_text + ")")
                 end
             end
         end
-        give back join(f2_lines, "\n")
+        give back MarkdownIde.render_budget_finish(f2_out)
     end
 
     to render_preview(f3_document)
@@ -230,20 +376,24 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        set f3_lines to ["PREVIEW"]
+        set f3_out to MarkdownIde.render_new_budget()
+        set f3_out to MarkdownIde.render_budget_add(f3_out, "PREVIEW")
         if is_record(f3_document) is no then
-            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
-            give back join(f3_lines, "\n")
+            set f3_out to MarkdownIde.render_budget_add(f3_out, "(empty document)")
+            give back MarkdownIde.render_budget_finish(f3_out)
         end
         if type_of(f3_document.blocks) is not "list" then
-            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
-            give back join(f3_lines, "\n")
+            set f3_out to MarkdownIde.render_budget_add(f3_out, "(empty document)")
+            give back MarkdownIde.render_budget_finish(f3_out)
         end
         if length(f3_document.blocks) is 0 then
-            set f3_lines to MarkdownIde.render_push(f3_lines, "(empty document)")
-            give back join(f3_lines, "\n")
+            set f3_out to MarkdownIde.render_budget_add(f3_out, "(empty document)")
+            give back MarkdownIde.render_budget_finish(f3_out)
         end
         for each f3_block in MarkdownIde.render_items(f3_document.blocks, MI_MAX_RENDER_LINES)
+                    if f3_out.truncated is yes then
+                        break
+                    end
             if is_record(f3_block) is no then
                 set f3_block to {type: "unknown"}
             end
@@ -254,26 +404,32 @@ module MarkdownIde
                         set f3_level to floor(f3_block.level)
                     end
                 end
-                set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.repeat_text("#", f3_level) + " " + MarkdownIde.terminal_line(f3_block.text))
+                set f3_out to MarkdownIde.render_budget_add(f3_out, MarkdownIde.repeat_text("#", f3_level) + " " + MarkdownIde.terminal_line(f3_block.text))
             else if f3_block.type is "paragraph" then
-                set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.terminal_line(f3_block.text))
+                set f3_out to MarkdownIde.render_budget_add(f3_out, MarkdownIde.terminal_line(f3_block.text))
             else if f3_block.type is "code" then
                 set f3_language to MarkdownIde.terminal_line(f3_block.language)
                 if f3_language is not "" then
-                    set f3_lines to MarkdownIde.render_push(f3_lines, "```" + f3_language)
+                    set f3_out to MarkdownIde.render_budget_add(f3_out, "```" + f3_language)
                 else
-                    set f3_lines to MarkdownIde.render_push(f3_lines, "```")
+                    set f3_out to MarkdownIde.render_budget_add(f3_out, "```")
                 end
                 if is_text(f3_block.text) is yes then
                     for each f3_code_line in MarkdownIde.render_block_lines(f3_block.text, MI_MAX_RENDER_LINES)
-                        set f3_lines to MarkdownIde.render_push(f3_lines, MarkdownIde.terminal_line(f3_code_line))
+                    if f3_out.truncated is yes then
+                        break
+                    end
+                        set f3_out to MarkdownIde.render_budget_add(f3_out, MarkdownIde.terminal_line(f3_code_line))
                     end
                 end
-                set f3_lines to MarkdownIde.render_push(f3_lines, "```")
+                set f3_out to MarkdownIde.render_budget_add(f3_out, "```")
             else if f3_block.type is "blockquote" then
                 if is_text(f3_block.text) is yes then
                     for each f3_quote_line in MarkdownIde.render_block_lines(f3_block.text, MI_MAX_RENDER_LINES)
-                        set f3_lines to MarkdownIde.render_push(f3_lines, "> " + MarkdownIde.terminal_line(f3_quote_line))
+                    if f3_out.truncated is yes then
+                        break
+                    end
+                        set f3_out to MarkdownIde.render_budget_add(f3_out, "> " + MarkdownIde.terminal_line(f3_quote_line))
                     end
                 end
             else if f3_block.type is "list" then
@@ -283,50 +439,121 @@ module MarkdownIde
                         set f3_number to floor(f3_block.start)
                     end
                 end
+                set f3_items to []
                 if type_of(f3_block.items) is "list" then
-                    for each f3_item in MarkdownIde.render_items(f3_block.items, MI_MAX_RENDER_LINES)
-                        if is_record(f3_item) is yes then
-                            if f3_block.ordered is yes then
-                                set f3_lines to MarkdownIde.render_push(f3_lines, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
+                    set f3_items to MarkdownIde.render_items(f3_block.items, MI_MAX_RENDER_LINES)
+                end
+                if f3_block.ordered is yes and length(f3_items) > 0 then
+                    // Keep every rendered ordered-list number inside the exact
+                    // integer range instead of incrementing past 2^53 - 1.
+                    set f3_max_start to 9007199254740991 - (length(f3_items) - 1)
+                    if f3_number > f3_max_start then
+                        set f3_number to f3_max_start
+                    end
+                end
+                for each f3_item in f3_items
+                    if f3_out.truncated is yes then
+                        break
+                    end
+                    if is_record(f3_item) is yes then
+                        if f3_block.ordered is yes then
+                            set f3_out to MarkdownIde.render_budget_add(f3_out, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
+                            if f3_number < 9007199254740991 then
                                 set f3_number to f3_number + 1
-                            else
-                                set f3_lines to MarkdownIde.render_push(f3_lines, "- " + MarkdownIde.terminal_line(f3_item.text))
                             end
+                        else
+                            set f3_out to MarkdownIde.render_budget_add(f3_out, "- " + MarkdownIde.terminal_line(f3_item.text))
                         end
                     end
                 end
             else if f3_block.type is "table" then
                 set f3_header_cells to []
+                set f3_cell_count to 0
+                set f3_cell_bytes to 0
+                set f3_table_truncated to no
                 if type_of(f3_block.header) is "list" then
                     for each f3_cell in MarkdownIde.render_items(f3_block.header, MI_MAX_RENDER_LINES)
-                        set f3_header_cells to push(f3_header_cells, MarkdownIde.terminal_line(MarkdownInline.plain(f3_cell)))
+                        if f3_out.truncated is yes then
+                            break
+                        end
+                        if f3_cell_count >= MI_MAX_RENDER_TABLE_CELLS then
+                            set f3_table_truncated to yes
+                            break
+                        end
+                        set f3_plain to MarkdownInline.plain(f3_cell)
+                        set f3_cell_size to MarkdownIde.render_text_bytes(f3_plain) + 3
+                        if f3_cell_bytes + f3_cell_size > MI_MAX_RENDER_BYTES - 64 then
+                            set f3_table_truncated to yes
+                            break
+                        end
+                        set f3_cell_bytes to f3_cell_bytes + f3_cell_size
+                        append("f3_header_cells", MarkdownIde.terminal_line(f3_plain))
+                        set f3_cell_count to f3_cell_count + 1
                     end
                 end
-                set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_header_cells, " | ") + " |")
+                set f3_out to MarkdownIde.render_budget_add(f3_out, "| " + join(f3_header_cells, " | ") + " |")
                 set f3_aligns to []
-                if type_of(f3_block.aligns) is "list" then
+                if type_of(f3_block.aligns) is "list" and f3_table_truncated is no then
                     for each f3_align in MarkdownIde.render_items(f3_block.aligns, MI_MAX_RENDER_LINES)
-                        set f3_aligns to push(f3_aligns, MarkdownIde.terminal_line(f3_align))
+                        if f3_out.truncated is yes then
+                            break
+                        end
+                        if f3_cell_count >= MI_MAX_RENDER_TABLE_CELLS then
+                            set f3_table_truncated to yes
+                            break
+                        end
+                        set f3_cell_size to MarkdownIde.render_text_bytes(f3_align) + 3
+                        if f3_cell_bytes + f3_cell_size > MI_MAX_RENDER_BYTES - 64 then
+                            set f3_table_truncated to yes
+                            break
+                        end
+                        set f3_cell_bytes to f3_cell_bytes + f3_cell_size
+                        append("f3_aligns", MarkdownIde.terminal_line(f3_align))
+                        set f3_cell_count to f3_cell_count + 1
                     end
                 end
-                set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_aligns, " | ") + " |")
-                if type_of(f3_block.rows) is "list" then
+                set f3_out to MarkdownIde.render_budget_add(f3_out, "| " + join(f3_aligns, " | ") + " |")
+                if type_of(f3_block.rows) is "list" and f3_table_truncated is no then
                     for each f3_row in MarkdownIde.render_items(f3_block.rows, MI_MAX_RENDER_LINES)
+                        if f3_out.truncated is yes then
+                            break
+                        end
                         set f3_row_cells to []
                         if type_of(f3_row) is "list" then
                             for each f3_cell in MarkdownIde.render_items(f3_row, MI_MAX_RENDER_LINES)
-                                set f3_row_cells to push(f3_row_cells, MarkdownIde.terminal_line(MarkdownInline.plain(f3_cell)))
+                                if f3_out.truncated is yes then
+                                    break
+                                end
+                                if f3_cell_count >= MI_MAX_RENDER_TABLE_CELLS then
+                                    set f3_table_truncated to yes
+                                    break
+                                end
+                                set f3_plain to MarkdownInline.plain(f3_cell)
+                                set f3_cell_size to MarkdownIde.render_text_bytes(f3_plain) + 3
+                                if f3_cell_bytes + f3_cell_size > MI_MAX_RENDER_BYTES - 64 then
+                                    set f3_table_truncated to yes
+                                    break
+                                end
+                                set f3_cell_bytes to f3_cell_bytes + f3_cell_size
+                                append("f3_row_cells", MarkdownIde.terminal_line(f3_plain))
+                                set f3_cell_count to f3_cell_count + 1
                             end
                         end
-                        set f3_lines to MarkdownIde.render_push(f3_lines, "| " + join(f3_row_cells, " | ") + " |")
+                        if f3_table_truncated is yes then
+                            break
+                        end
+                        set f3_out to MarkdownIde.render_budget_add(f3_out, "| " + join(f3_row_cells, " | ") + " |")
                     end
                 end
+                if f3_table_truncated is yes then
+                    set f3_out to MarkdownIde.render_budget_add(f3_out, "... (table truncated)")
+                end
             else if f3_block.type is "hr" then
-                set f3_lines to MarkdownIde.render_push(f3_lines, "---")
+                set f3_out to MarkdownIde.render_budget_add(f3_out, "---")
             end
-            set f3_lines to MarkdownIde.render_push(f3_lines, "")
+            set f3_out to MarkdownIde.render_budget_add(f3_out, "")
         end
-        give back join(f3_lines, "\n")
+        give back MarkdownIde.render_budget_finish(f3_out)
     end
 
     to editor_heading(f4_state)
@@ -373,25 +600,32 @@ module MarkdownIde
         if type_of(f5_state.lines) is not "list" then
             set f5_state to MarkdownEditor.new_editor("", nothing)
         end
-        // Render from a detached view: sanitizing lines and clamping the cursor
-        // must never rewrite the caller's editor state during a read-only render.
-        set f5_view to {lines: f5_state.lines, cursor_line: f5_state.cursor_line, cursor_col: f5_state.cursor_col, path: f5_state.path, dirty: f5_state.dirty, message: f5_state.message, baseline_kind: f5_state.baseline_kind, baseline_hash: f5_state.baseline_hash}
+        // Render from a detached bounded view: sanitizing lines and clamping
+        // the cursor must never rewrite the caller's editor state, and aliased
+        // oversized lines must not amplify parsing into unbounded memory.
+        set f5_bounded to MarkdownIde.render_bound_lines(f5_state.lines)
+        set f5_view to {lines: f5_bounded.lines, cursor_line: f5_state.cursor_line, cursor_col: f5_state.cursor_col, path: f5_state.path, dirty: f5_state.dirty, message: f5_state.message, baseline_kind: f5_state.baseline_kind, baseline_hash: f5_state.baseline_hash, ends_with_newline: f5_state.ends_with_newline}
         set f5_clean_lines to []
-        for each f5_line in MarkdownIde.render_items(f5_view.lines, MI_MAX_RENDER_LINES)
-            set f5_clean_lines to push(f5_clean_lines, MarkdownEditor.safe_text(f5_line))
+        for each f5_line in f5_view.lines
+            append("f5_clean_lines", MarkdownEditor.safe_text(f5_line))
         end
         set f5_view.lines to f5_clean_lines
         set f5_view to MarkdownEditor.clamp_column(f5_view)
         set f5_document to MarkdownEditor.editor_document(f5_view)
-        set f5_lines to [MarkdownIde.editor_heading(f5_view), "EDITOR"]
+        set f5_out to MarkdownIde.render_new_budget()
+        set f5_out to MarkdownIde.render_budget_add(f5_out, MarkdownIde.editor_heading(f5_view))
+        set f5_out to MarkdownIde.render_budget_add(f5_out, "EDITOR")
         set f5_index to 0
         while f5_index < length(f5_view.lines)
+            if f5_out.truncated is yes then
+                break
+            end
             set f5_marker to " "
             if f5_index is f5_view.cursor_line then
                 set f5_marker to ">"
             end
             set f5_number to text.pad(to_text(f5_index + 1), 4, " ")
-            set f5_lines to MarkdownIde.render_push(f5_lines, f5_marker + " " + f5_number + " | " + MarkdownIde.terminal_line(f5_view.lines[f5_index]))
+            set f5_out to MarkdownIde.render_budget_add(f5_out, f5_marker + " " + f5_number + " | " + MarkdownIde.terminal_line(f5_view.lines[f5_index]))
             set f5_index to f5_index + 1
         end
         set f5_message_text to ""
@@ -399,14 +633,20 @@ module MarkdownIde
             set f5_message_text to MarkdownIde.terminal_line(f5_view.message)
         end
         if f5_message_text is not "" then
-            set f5_lines to MarkdownIde.render_push(f5_lines, "STATUS: " + f5_message_text)
+            set f5_out to MarkdownIde.render_budget_add(f5_out, "STATUS: " + f5_message_text)
         end
-        set f5_lines to MarkdownIde.render_push(f5_lines, "")
+        set f5_out to MarkdownIde.render_budget_add(f5_out, "")
         set f5_outline_text to MarkdownIde.render_outline(f5_document)
         for each f5_outline_line in MarkdownIde.render_block_lines(f5_outline_text, MI_MAX_RENDER_LINES)
-            set f5_lines to MarkdownIde.render_push(f5_lines, f5_outline_line)
+            if f5_out.truncated is yes then
+                break
+            end
+            set f5_out to MarkdownIde.render_budget_add(f5_out, f5_outline_line)
         end
-        give back join(f5_lines, "\n")
+        if f5_bounded.truncated is yes then
+            set f5_out.truncated to yes
+        end
+        give back MarkdownIde.render_budget_finish(f5_out)
     end
 
     to render_screen(f6_state)
@@ -421,11 +661,25 @@ module MarkdownIde
             set f6_state to MarkdownEditor.new_editor("", nothing)
         end
         set f6_view to f6_state
-        set f6_state_lines to MarkdownIde.render_items(f6_state.lines, MI_MAX_RENDER_LINES)
+        set f6_bounded to MarkdownIde.render_bound_lines(f6_state.lines)
+        set f6_state_lines to f6_bounded.lines
         set f6_document to MarkdownEditor.editor_document({lines: f6_state_lines, cursor_line: f6_state.cursor_line, cursor_col: f6_state.cursor_col, ends_with_newline: f6_state.ends_with_newline})
-        set f6_html to MarkdownIde.terminal_text(MarkdownHtml.render_fragment(f6_document))
-        set f6_lines to [MarkdownIde.render_editor(f6_state), "", "HTML PREVIEW", f6_html]
-        give back join(f6_lines, "\n")
+        set f6_html_result to MarkdownHtml.render_fragment_result(f6_document)
+        set f6_html to ""
+        if f6_html_result.ok is yes then
+            set f6_html to MarkdownIde.terminal_text(f6_html_result.html)
+        else
+            set f6_html to "[HTML PREVIEW ERROR: " + MarkdownIde.terminal_text(f6_html_result.error) + "]"
+        end
+        set f6_out to MarkdownIde.render_new_budget()
+        set f6_out to MarkdownIde.render_budget_add(f6_out, MarkdownIde.render_editor(f6_state))
+        set f6_out to MarkdownIde.render_budget_add(f6_out, "")
+        set f6_out to MarkdownIde.render_budget_add(f6_out, "HTML PREVIEW")
+        set f6_out to MarkdownIde.render_budget_add(f6_out, f6_html)
+        if f6_bounded.truncated is yes then
+            set f6_out.truncated to yes
+        end
+        give back MarkdownIde.render_budget_finish(f6_out)
     end
 
     to usage()
@@ -434,75 +688,75 @@ module MarkdownIde
         import MarkdownHtml
         import MarkdownEditor
         set f7_lines to []
-        set f7_lines to push(f7_lines, "markdown_ide - live terminal markdown editor with an AST outline and HTML preview")
-        set f7_lines to push(f7_lines, "")
-        set f7_lines to push(f7_lines, "Usage:")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb [FILE]              open the live line editor")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --outline FILE      print the heading outline")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --html FILE         print a full HTML document")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --preview FILE      print the terminal preview")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --check FILE        parse and summarise FILE")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --init FILE [TITLE] create a new markdown file")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --set-line FILE N TEXT")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --delete-line FILE N")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --append FILE TEXT")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --insert FILE N COL TEXT")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --get-line FILE N    print line N")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --verify FILE        validate FILE and print a parse summary")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --hash FILE          print the SHA-256 content hash")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --backup FILE        copy FILE to FILE.bak atomically")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --recover FILE       restore FILE from FILE.bak when needed")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-save FILE [SESSION]")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-load SESSION")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-clear SESSION")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --session-restore SESSION")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --stats FILE        report lines, words, chars and blocks")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --search FILE TEXT  print matching lines with positions")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --replace FILE FROM TO")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --restore FILE      restore FILE from FILE.bak")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-status FILE  show the advisory lock state")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-acquire FILE [SESSION]  take the advisory lock")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-refresh FILE [SESSION]  renew the advisory lock")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-release FILE [SESSION]  release the advisory lock")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --lock-remove-stale FILE        remove only a stale lock")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --clean FILE        remove stale locks and temp files")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb -- FILE              open a file whose name starts with '-'")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --version            show the version")
-        set f7_lines to push(f7_lines, "  rb run src/main.rb --help              show this help")
-        set f7_lines to push(f7_lines, "")
-        set f7_lines to push(f7_lines, "Live editor commands:")
-        set f7_lines to push(f7_lines, "  text                  insert text and start a new line")
-        set f7_lines to push(f7_lines, "  :insert TEXT          insert TEXT at the cursor")
-        set f7_lines to push(f7_lines, "  :append TEXT          append TEXT to the current line")
-        set f7_lines to push(f7_lines, "  :set TEXT             replace the current line")
-        set f7_lines to push(f7_lines, "  :open TEXT            open a new line below")
-        set f7_lines to push(f7_lines, "  :delete               delete the current line")
-        set f7_lines to push(f7_lines, "  :goto N [COL]         move the cursor")
-        set f7_lines to push(f7_lines, "  :outline              print the AST outline")
-        set f7_lines to push(f7_lines, "  :preview              print the terminal preview")
-        set f7_lines to push(f7_lines, "  :html                 print the HTML preview")
-        set f7_lines to push(f7_lines, "  :w [FILE]             save the document atomically")
-        set f7_lines to push(f7_lines, "  :verify               validate the document and show its hash")
-        set f7_lines to push(f7_lines, "  :backup               copy the document to FILE.bak")
-        set f7_lines to push(f7_lines, "  :stats                show document line, word and block counts")
-        set f7_lines to push(f7_lines, "  :search TEXT          find TEXT in the document")
-        set f7_lines to push(f7_lines, "  :replace FROM TO      replace every FROM with TO")
-        set f7_lines to push(f7_lines, "  :duplicate            duplicate the current line")
-        set f7_lines to push(f7_lines, "  :move-up / :move-down reorder the current line")
-        set f7_lines to push(f7_lines, "  :indent [PREFIX]      prefix the current line (default two spaces)")
-        set f7_lines to push(f7_lines, "  :dedent [N]           remove up to N leading spaces")
-        set f7_lines to push(f7_lines, "  :trim                 strip trailing whitespace from every line")
-        set f7_lines to push(f7_lines, "  :lock                 show the advisory lock state")
-        set f7_lines to push(f7_lines, "  :clean                remove stale locks and temporary files")
-        set f7_lines to push(f7_lines, "  :recover              restore the document from FILE.bak when needed")
-        set f7_lines to push(f7_lines, "  :session [FILE]       persist the editor session")
-        set f7_lines to push(f7_lines, "  :restore FILE         load a persisted session")
-        set f7_lines to push(f7_lines, "  :o FILE               open FILE")
-        set f7_lines to push(f7_lines, "  :q / :q!              quit (refuses unsaved changes unless forced)")
-        set f7_lines to push(f7_lines, "  :wq                   save and quit")
-        set f7_lines to push(f7_lines, "")
-        set f7_lines to push(f7_lines, "The core exposes line-oriented input only, so each live command is entered")
-        set f7_lines to push(f7_lines, "followed by Enter instead of being handled as a raw keypress.")
+        append("f7_lines", "markdown_ide - live terminal markdown editor with an AST outline and HTML preview")
+        append("f7_lines", "")
+        append("f7_lines", "Usage:")
+        append("f7_lines", "  rb run src/main.rb [FILE]              open the live line editor")
+        append("f7_lines", "  rb run src/main.rb --outline FILE      print the heading outline")
+        append("f7_lines", "  rb run src/main.rb --html FILE         print a full HTML document")
+        append("f7_lines", "  rb run src/main.rb --preview FILE      print the terminal preview")
+        append("f7_lines", "  rb run src/main.rb --check FILE        parse and summarise FILE")
+        append("f7_lines", "  rb run src/main.rb --init FILE [TITLE] create a new markdown file")
+        append("f7_lines", "  rb run src/main.rb --set-line FILE N TEXT")
+        append("f7_lines", "  rb run src/main.rb --delete-line FILE N")
+        append("f7_lines", "  rb run src/main.rb --append FILE TEXT")
+        append("f7_lines", "  rb run src/main.rb --insert FILE N COL TEXT")
+        append("f7_lines", "  rb run src/main.rb --get-line FILE N    print line N")
+        append("f7_lines", "  rb run src/main.rb --verify FILE        validate FILE and print a parse summary")
+        append("f7_lines", "  rb run src/main.rb --hash FILE          print the SHA-256 content hash")
+        append("f7_lines", "  rb run src/main.rb --backup FILE        copy FILE to FILE.bak atomically")
+        append("f7_lines", "  rb run src/main.rb --recover FILE       restore FILE from FILE.bak when needed")
+        append("f7_lines", "  rb run src/main.rb --session-save FILE [SESSION]")
+        append("f7_lines", "  rb run src/main.rb --session-load SESSION")
+        append("f7_lines", "  rb run src/main.rb --session-clear SESSION")
+        append("f7_lines", "  rb run src/main.rb --session-restore SESSION")
+        append("f7_lines", "  rb run src/main.rb --stats FILE        report lines, words, chars and blocks")
+        append("f7_lines", "  rb run src/main.rb --search FILE TEXT  print matching lines with positions")
+        append("f7_lines", "  rb run src/main.rb --replace FILE FROM TO")
+        append("f7_lines", "  rb run src/main.rb --restore FILE      restore FILE from FILE.bak")
+        append("f7_lines", "  rb run src/main.rb --lock-status FILE  show the advisory lock state")
+        append("f7_lines", "  rb run src/main.rb --lock-acquire FILE [SESSION]  take the advisory lock")
+        append("f7_lines", "  rb run src/main.rb --lock-refresh FILE [SESSION]  renew the advisory lock")
+        append("f7_lines", "  rb run src/main.rb --lock-release FILE [SESSION]  release the advisory lock")
+        append("f7_lines", "  rb run src/main.rb --lock-remove-stale FILE        remove only a stale lock")
+        append("f7_lines", "  rb run src/main.rb --clean FILE        remove stale locks and temp files")
+        append("f7_lines", "  rb run src/main.rb -- FILE              open a file whose name starts with '-'")
+        append("f7_lines", "  rb run src/main.rb --version            show the version")
+        append("f7_lines", "  rb run src/main.rb --help              show this help")
+        append("f7_lines", "")
+        append("f7_lines", "Live editor commands:")
+        append("f7_lines", "  text                  insert text and start a new line")
+        append("f7_lines", "  :insert TEXT          insert TEXT at the cursor")
+        append("f7_lines", "  :append TEXT          append TEXT to the current line")
+        append("f7_lines", "  :set TEXT             replace the current line")
+        append("f7_lines", "  :open TEXT            open a new line below")
+        append("f7_lines", "  :delete               delete the current line")
+        append("f7_lines", "  :goto N [COL]         move the cursor")
+        append("f7_lines", "  :outline              print the AST outline")
+        append("f7_lines", "  :preview              print the terminal preview")
+        append("f7_lines", "  :html                 print the HTML preview")
+        append("f7_lines", "  :w [FILE]             save the document atomically")
+        append("f7_lines", "  :verify               validate the document and show its hash")
+        append("f7_lines", "  :backup               copy the document to FILE.bak")
+        append("f7_lines", "  :stats                show document line, word and block counts")
+        append("f7_lines", "  :search TEXT          find TEXT in the document")
+        append("f7_lines", "  :replace FROM TO      replace every FROM with TO")
+        append("f7_lines", "  :duplicate            duplicate the current line")
+        append("f7_lines", "  :move-up / :move-down reorder the current line")
+        append("f7_lines", "  :indent [PREFIX]      prefix the current line (default two spaces)")
+        append("f7_lines", "  :dedent [N]           remove up to N leading spaces")
+        append("f7_lines", "  :trim                 strip trailing whitespace from every line")
+        append("f7_lines", "  :lock                 show the advisory lock state")
+        append("f7_lines", "  :clean                remove stale locks and temporary files")
+        append("f7_lines", "  :recover              restore the document from FILE.bak when needed")
+        append("f7_lines", "  :session [FILE]       persist the editor session")
+        append("f7_lines", "  :restore FILE         load a persisted session")
+        append("f7_lines", "  :o FILE               open FILE")
+        append("f7_lines", "  :q / :q!              quit (refuses unsaved changes unless forced)")
+        append("f7_lines", "  :wq                   save and quit")
+        append("f7_lines", "")
+        append("f7_lines", "The core exposes line-oriented input only, so each live command is entered")
+        append("f7_lines", "followed by Enter instead of being handled as a raw keypress.")
         give back join(f7_lines, "\n")
     end
 
@@ -522,6 +776,50 @@ module MarkdownIde
         set ir_result to MarkdownIde.ok_result(ir_output, ir_changed)
         set ir_result.state to ir_state
         give back ir_result
+    end
+
+    to mutation_snapshot(ms_state)
+        import MarkdownInline
+        import MarkdownParser
+        import MarkdownHtml
+        import MarkdownEditor
+        if is_record(ms_state) is no then
+            give back {ok: no, text: "", cursor_line: -1, cursor_col: -1, ends_with_newline: no, path: nothing}
+        end
+        give back {
+            ok: ms_state.ok,
+            text: MarkdownEditor.text_of(ms_state),
+            cursor_line: ms_state.cursor_line,
+            cursor_col: ms_state.cursor_col,
+            ends_with_newline: ms_state.ends_with_newline,
+            path: ms_state.path
+        }
+    end
+
+    to mutation_snapshot_changed(ms_before, ms_after)
+        import MarkdownEditor
+        if is_record(ms_before) is no or is_record(ms_after) is no then
+            give back no
+        end
+        if ms_before.ok is not ms_after.ok then
+            give back yes
+        end
+        if ms_before.text is not MarkdownEditor.text_of(ms_after) then
+            give back yes
+        end
+        if ms_before.cursor_line is not ms_after.cursor_line then
+            give back yes
+        end
+        if ms_before.cursor_col is not ms_after.cursor_col then
+            give back yes
+        end
+        if ms_before.ends_with_newline is not ms_after.ends_with_newline then
+            give back yes
+        end
+        if ms_before.path is not ms_after.path then
+            give back yes
+        end
+        give back no
     end
 
     to editor_mutation_result(em_state, em_message, em_changed)
@@ -637,7 +935,7 @@ module MarkdownIde
         set f12_normalized to text.replace(f12_value, "\t", " ")
         for each f12_part in text.split(trim(f12_normalized), " ")
             if f12_part is not "" then
-                set f12_output to push(f12_output, f12_part)
+                append("f12_output", f12_part)
             end
         end
         give back f12_output
@@ -653,6 +951,14 @@ module MarkdownIde
         end
         set f13_trimmed to trim(f13_value)
         set f13_space_at to text.index_of(f13_trimmed, " ")
+        set f13_tab_at to text.index_of(f13_trimmed, "\t")
+        if f13_space_at is nothing then
+            set f13_space_at to f13_tab_at
+        else if f13_tab_at is not nothing then
+            if f13_tab_at < f13_space_at then
+                set f13_space_at to f13_tab_at
+            end
+        end
         if f13_space_at is nothing then
             give back lowercase(f13_trimmed)
         end
@@ -669,6 +975,14 @@ module MarkdownIde
         end
         set f14_trimmed to trim(f14_value)
         set f14_space_at to text.index_of(f14_trimmed, " ")
+        set f14_tab_at to text.index_of(f14_trimmed, "\t")
+        if f14_space_at is nothing then
+            set f14_space_at to f14_tab_at
+        else if f14_tab_at is not nothing then
+            if f14_tab_at < f14_space_at then
+                set f14_space_at to f14_tab_at
+            end
+        end
         if f14_space_at is nothing then
             give back ""
         end
@@ -702,7 +1016,17 @@ module MarkdownIde
                 give back MarkdownIde.info_result(f15_state, MarkdownIde.render_preview(MarkdownEditor.editor_document(f15_state)), no)
             end
             if f15_name is "html" then
-                give back MarkdownIde.info_result(f15_state, MarkdownEditor.editor_html(f15_state, nothing), no)
+                set f15_html_result to MarkdownEditor.editor_html_result(f15_state, nothing)
+                if is_record(f15_html_result) is no or f15_html_result.ok is no then
+                    set f15_html_error to "HTML rendering failed"
+                    if is_record(f15_html_result) is yes and is_text(f15_html_result.error) is yes and f15_html_result.error is not "" then
+                        set f15_html_error to f15_html_result.error
+                    end
+                    set f15_html_failed to MarkdownIde.error_result(f15_html_error)
+                    set f15_html_failed.state to f15_state
+                    give back f15_html_failed
+                end
+                give back MarkdownIde.info_result(f15_state, f15_html_result.html, no)
             end
             if f15_name is "status" then
                 give back MarkdownIde.info_result(f15_state, MarkdownIde.render_editor(f15_state), no)
@@ -719,44 +1043,58 @@ module MarkdownIde
                 if f15_argument is "" then
                     give back MarkdownIde.error_result(":search needs text.")
                 end
-                set f15_found to MarkdownEditor.find_matches(f15_state, f15_argument)
+                set f15_search_result to MarkdownEditor.find_matches_result(f15_state, f15_argument)
+                if f15_search_result.ok is no then
+                    give back MarkdownIde.error_result("Search failed: " + f15_search_result.error)
+                end
                 set f15_search_path to "(untitled)"
                 if f15_state.path is not nothing then
                     set f15_search_path to to_text(f15_state.path)
                 end
-                give back MarkdownIde.info_result(f15_state, MarkdownIde.search_text_output(f15_search_path, f15_found, f15_argument), no)
+                set f15_search_output to MarkdownIde.search_text_output(f15_search_path, f15_search_result.matches, f15_argument)
+                if f15_search_result.truncated is yes then
+                    set f15_search_output to f15_search_output + "\n... (search results truncated at 10000 matches)"
+                end
+                give back MarkdownIde.info_result(f15_state, f15_search_output, no)
             end
             if f15_name is "replace" then
                 if f15_argument is "" then
                     give back MarkdownIde.error_result(":replace needs text to find.")
                 end
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_replace_parts to MarkdownIde.split_first(f15_argument)
-                set f15_state to MarkdownEditor.replace_all_text(f15_state, f15_replace_parts.first, f15_replace_parts.rest)
-                set f15_replace_changed to yes
-                if f15_state.error_code is "no_matches" or f15_state.error_code is "nothing_to_replace" or f15_replace_parts.first is "" then
-                    set f15_replace_changed to no
+                set f15_replace_result to MarkdownEditor.replace_all_text_result(f15_state, f15_replace_parts.first, f15_replace_parts.rest)
+                if f15_replace_result.ok is no then
+                    set f15_replace_error to MarkdownIde.error_result(f15_replace_result.error)
+                    set f15_replace_error.state to f15_replace_result.state
+                    give back f15_replace_error
                 end
-                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, f15_replace_changed)
+                set f15_state to f15_replace_result.state
+                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "duplicate" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.duplicate_line(f15_state)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Duplicated line.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Duplicated line.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "move-up" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.move_line_up(f15_state)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line up.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line up.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "move-down" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.move_line_down(f15_state)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line down.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Moved line down.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "indent" then
                 set f15_indent_prefix to f15_argument
                 if f15_indent_prefix is "" then
                     set f15_indent_prefix to "  "
                 end
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.indent_line(f15_state, f15_indent_prefix)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Indented line.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Indented line.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "dedent" then
                 set f15_dedent_count to 1
@@ -770,12 +1108,14 @@ module MarkdownIde
                     end
                     set f15_dedent_count to f15_parsed_dedent
                 end
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.dedent_line(f15_state, f15_dedent_count)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Dedented line.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Dedented line.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "trim" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.trim_trailing_whitespace(f15_state)
-                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, f15_state.message, MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "lock" then
                 if f15_state.path is nothing then
@@ -799,6 +1139,11 @@ module MarkdownIde
                     give back MarkdownIde.error_result(":clean needs a saved document.")
                 end
                 set f15_clean to MarkdownIde.clean_file(f15_state.path)
+                if f15_clean.ok is no then
+                    set f15_clean_error to MarkdownIde.error_result(f15_clean.message)
+                    set f15_clean_error.state to f15_state
+                    give back f15_clean_error
+                end
                 set f15_result to MarkdownIde.ok_result(f15_clean.output, no)
                 set f15_result.state to f15_state
                 give back f15_result
@@ -843,36 +1188,52 @@ module MarkdownIde
                     end
                     set f15_column_number to f15_parsed_col
                 end
-                set f15_state to MarkdownEditor.goto_position(f15_state, f15_line_number, f15_column_number)
+                set f15_moved to MarkdownEditor.goto_position(f15_state, f15_line_number, f15_column_number)
+                if is_record(f15_moved) is yes and f15_moved.ok is no then
+                    set f15_goto_message to "Cannot move cursor."
+                    if is_text(f15_moved.message) is yes and f15_moved.message is not "" then
+                        set f15_goto_message to f15_moved.message
+                    end
+                    set f15_goto_error to MarkdownIde.error_result(f15_goto_message)
+                    set f15_goto_error.state to f15_moved
+                    give back f15_goto_error
+                end
+                set f15_state to f15_moved
                 set f15_state.message to "Moved cursor"
                 set f15_result to MarkdownIde.ok_result("", no)
                 set f15_result.state to f15_state
                 give back f15_result
             end
             if f15_name is "delete" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.delete_line(f15_state)
-                give back MarkdownIde.editor_mutation_result(f15_state, "Deleted line " + to_text(f15_state.cursor_line + 1) + ".", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Deleted line " + to_text(f15_state.cursor_line + 1) + ".", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "set" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.set_current_line(f15_state, f15_argument)
-                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "insert" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.insert_text(f15_state, f15_argument)
-                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "append" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.move_line_end(f15_state)
                 set f15_state to MarkdownEditor.insert_text(f15_state, f15_argument)
-                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "open" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.open_line_below(f15_state, f15_argument)
-                give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "clear" then
+                set f15_before to MarkdownIde.mutation_snapshot(f15_state)
                 set f15_state to MarkdownEditor.replace_text(f15_state, "")
-                give back MarkdownIde.editor_mutation_result(f15_state, "Cleared document.", yes)
+                give back MarkdownIde.editor_mutation_result(f15_state, "Cleared document.", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
             end
             if f15_name is "verify" then
                 if f15_state.path is nothing then
@@ -909,7 +1270,15 @@ module MarkdownIde
                 if f15_saved_session.ok is no then
                     give back MarkdownIde.error_result(f15_saved_session.error)
                 end
-                give back MarkdownIde.info_result(f15_state, "Saved session " + f15_target + ".", no)
+                set f15_session_message to "Saved session " + f15_target + "."
+                if f15_saved_session.released is no then
+                    set f15_session_warning to f15_saved_session.warning
+                    if is_text(f15_session_warning) is no or trim(f15_session_warning) is "" then
+                        set f15_session_warning to "session lock was not released"
+                    end
+                    set f15_session_message to f15_session_message + " Warning: " + f15_session_warning
+                end
+                give back MarkdownIde.info_result(f15_state, f15_session_message, no)
             end
             if f15_name is "restore" then
                 if f15_argument is "" then
@@ -922,7 +1291,17 @@ module MarkdownIde
                 if f15_loaded_session.ok is no then
                     give back MarkdownIde.error_result(f15_loaded_session.error)
                 end
-                set f15_result to MarkdownIde.ok_result("Loaded session " + f15_argument + ".", no)
+                if is_record(f15_loaded_session.state) is no then
+                    give back MarkdownIde.error_result("Loaded session has no editor state.")
+                end
+                if MarkdownEditor.editor_state_problem(f15_loaded_session.state) is not "" then
+                    give back MarkdownIde.error_result("Loaded session state is not valid.")
+                end
+                set f15_restore_message to "Loaded session " + f15_argument + "."
+                if f15_loaded_session.recovered is yes then
+                    set f15_restore_message to f15_restore_message + " Recovered from backup."
+                end
+                set f15_result to MarkdownIde.ok_result(f15_restore_message, no)
                 set f15_result.state to f15_loaded_session.state
                 give back f15_result
             end
@@ -991,13 +1370,14 @@ module MarkdownIde
             end
             give back MarkdownIde.error_result("Unknown command: :" + f15_name)
         end
+        set f15_before to MarkdownIde.mutation_snapshot(f15_state)
         if f15_command is "" then
             set f15_state to MarkdownEditor.insert_newline(f15_state)
         else
             set f15_state to MarkdownEditor.insert_text(f15_state, f15_command)
             set f15_state to MarkdownEditor.insert_newline(f15_state)
         end
-        give back MarkdownIde.editor_mutation_result(f15_state, "", yes)
+        give back MarkdownIde.editor_mutation_result(f15_state, "", MarkdownIde.mutation_snapshot_changed(f15_before, f15_state))
     end
 
     to load_for_display(f16_path)
@@ -1020,6 +1400,20 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
+        set f17_path_text to ""
+        if is_text(f17_path) is yes then
+            if MarkdownIde.terminal_text_valid(f17_path) is yes then
+                set f17_path_text to f17_path
+            end
+        else if f17_path is not nothing then
+            try
+                set f17_path_text to to_text(f17_path)
+            catch error
+                set f17_path_text to ""
+            end
+        else
+            set f17_path_text to "nothing"
+        end
         set f17_lines to 0
         set f17_blocks to 0
         set f17_headings to 0
@@ -1036,7 +1430,7 @@ module MarkdownIde
                 set f17_headings to length(f17_document.outline)
             end
         end
-        give back to_text(f17_path) + ": " + to_text(f17_lines) + " lines, " + to_text(f17_blocks) + " blocks, " + to_text(f17_headings) + " headings"
+        give back f17_path_text + ": " + to_text(f17_lines) + " lines, " + to_text(f17_blocks) + " blocks, " + to_text(f17_headings) + " headings"
     end
 
     to require_path(f18_arguments)
@@ -1081,13 +1475,27 @@ module MarkdownIde
         else
             give back MarkdownIde.error_result(f19_loaded.error)
         end
+        set f19_before to MarkdownEditor.text_of(f19_state)
         set f19_state.cursor_line to length(f19_state.lines) - 1
         set f19_state.cursor_col to length(f19_state.lines[f19_state.cursor_line])
-        if MarkdownEditor.text_of(f19_state) is not "" then
+        if f19_before is not "" then
             set f19_state to MarkdownEditor.insert_newline(f19_state)
+            if f19_state.ok is no or (is_text(f19_state.error_code) is yes and f19_state.error_code is not "") then
+                give back MarkdownIde.error_result(f19_state.message)
+            end
         end
         set f19_state to MarkdownEditor.insert_text(f19_state, f19_value)
-        set f19_saved to MarkdownStore.save_document_locked(f19_path, MarkdownEditor.text_of(f19_state), {expected_hash: f19_expected, create_only: f19_create_only})
+        if f19_state.ok is no then
+            give back MarkdownIde.error_result(f19_state.message)
+        end
+        if is_text(f19_state.error_code) is yes and f19_state.error_code is not "" then
+            give back MarkdownIde.error_result(f19_state.message)
+        end
+        set f19_text to MarkdownEditor.text_of(f19_state)
+        if f19_text is f19_before then
+            give back MarkdownIde.ok_result("No changes to " + f19_path + ".", no)
+        end
+        set f19_saved to MarkdownStore.save_document_locked(f19_path, f19_text, {expected_hash: f19_expected, create_only: f19_create_only})
         if f19_saved.ok is no then
             give back MarkdownIde.error_result(f19_saved.error)
         end
@@ -1150,6 +1558,14 @@ module MarkdownIde
         end
         set sf_trimmed to trim(sf_value)
         set sf_space_at to text.index_of(sf_trimmed, " ")
+        set sf_tab_at to text.index_of(sf_trimmed, "\t")
+        if sf_space_at is nothing then
+            set sf_space_at to sf_tab_at
+        else if sf_tab_at is not nothing then
+            if sf_tab_at < sf_space_at then
+                set sf_space_at to sf_tab_at
+            end
+        end
         if sf_space_at is nothing then
             give back {first: sf_trimmed, rest: ""}
         end
@@ -1178,11 +1594,19 @@ module MarkdownIde
         if type_of(se_matches) is not "list" then
             set se_matches to []
         end
+        set se_path_text to MarkdownIde.terminal_line(se_path)
+        set se_query_text to MarkdownIde.terminal_line(se_query)
         if length(se_matches) is 0 then
-            give back to_text(se_path) + ": no matches for " + to_text(se_query)
+            set se_empty to MarkdownIde.render_new_budget()
+            set se_empty to MarkdownIde.render_budget_add(se_empty, se_path_text + ": no matches for " + se_query_text)
+            give back MarkdownIde.render_budget_finish(se_empty)
         end
-        set se_lines to [to_text(se_path) + ": " + to_text(length(se_matches)) + " match(es) for " + to_text(se_query)]
-        for each se_match in se_matches
+        set se_out to MarkdownIde.render_new_budget()
+        set se_out to MarkdownIde.render_budget_add(se_out, se_path_text + ": " + to_text(length(se_matches)) + " match(es) for " + se_query_text)
+        for each se_match in MarkdownIde.render_items(se_matches, MI_MAX_RENDER_LINES)
+            if se_out.truncated is yes then
+                break
+            end
             if is_record(se_match) is no then
                 set se_match to {line: 0, column: 0, text: ""}
             end
@@ -1208,9 +1632,9 @@ module MarkdownIde
                     set se_match_text to ""
                 end
             end
-            set se_lines to push(se_lines, to_text(se_line + 1) + ":" + to_text(se_column + 1) + ": " + se_match_text)
+            set se_out to MarkdownIde.render_budget_add(se_out, to_text(se_line + 1) + ":" + to_text(se_column + 1) + ": " + se_match_text)
         end
-        give back join(se_lines, "\n")
+        give back MarkdownIde.render_budget_finish(se_out)
     end
 
     to search_file(sf3_path, sf3_query)
@@ -1224,8 +1648,22 @@ module MarkdownIde
             give back MarkdownIde.error_result(sf3_loaded.error)
         end
         set sf3_state to MarkdownEditor.new_editor(sf3_loaded.text, sf3_path)
-        set sf3_matches to MarkdownEditor.find_matches(sf3_state, to_text(sf3_query))
-        give back MarkdownIde.ok_result(MarkdownIde.search_text_output(sf3_path, sf3_matches, to_text(sf3_query)), no)
+        if sf3_state.ok is no then
+            set sf3_problem to "cannot search document"
+            if is_text(sf3_state.message) is yes and trim(sf3_state.message) is not "" then
+                set sf3_problem to sf3_state.message
+            end
+            give back MarkdownIde.error_result(sf3_problem)
+        end
+        set sf3_result to MarkdownEditor.find_matches_result(sf3_state, to_text(sf3_query))
+        if sf3_result.ok is no then
+            give back MarkdownIde.error_result("Search failed: " + sf3_result.error)
+        end
+        set sf3_output to MarkdownIde.search_text_output(sf3_path, sf3_result.matches, to_text(sf3_query))
+        if sf3_result.truncated is yes then
+            set sf3_output to sf3_output + "\n... (search results truncated at 10000 matches)"
+        end
+        give back MarkdownIde.ok_result(sf3_output, no)
     end
 
     to replace_file(rf2_path, rf2_from, rf2_to)
@@ -1251,6 +1689,9 @@ module MarkdownIde
         end
         if rf2_state.error_code is "no_matches" or rf2_state.error_code is "nothing_to_replace" then
             give back MarkdownIde.ok_result(rf2_path + ": no matches for " + rf2_from, no)
+        end
+        if is_text(rf2_state.error_code) is yes and rf2_state.error_code is not "" then
+            give back MarkdownIde.error_result(rf2_state.message)
         end
         set rf2_text to MarkdownEditor.text_of(rf2_state)
         if rf2_text is rf2_loaded.text then
@@ -1303,6 +1744,12 @@ module MarkdownIde
         end
         if la2_missing_token is yes then
             set la2_token to MarkdownStore.fresh_token("lock-" + to_text(la2_pid))
+        end
+        if is_text(la2_token) is no then
+            give back MarkdownIde.error_result("cannot acquire lock: secure lock token unavailable")
+        end
+        if trim(la2_token) is "" then
+            give back MarkdownIde.error_result("cannot acquire lock: secure lock token unavailable")
         end
         set la2_acquired to MarkdownStore.acquire_lock(la2_lock_path, la2_pid, la2_token)
         if la2_acquired.ok is no then
@@ -1462,6 +1909,9 @@ module MarkdownIde
             give back MarkdownIde.ok_result(MarkdownIde.usage(), no)
         end
         set f20_command to f20_arguments[0]
+        if is_text(f20_command) is no then
+            give back MarkdownIde.error_result("Unknown option or file path must be text.")
+        end
         if f20_command is "--help" or f20_command is "-h" or f20_command is "help" then
             give back MarkdownIde.ok_result(MarkdownIde.usage(), no)
         end
@@ -1512,7 +1962,15 @@ module MarkdownIde
                 give back MarkdownIde.ok_result(MarkdownIde.render_outline(f20_loaded.document), no)
             end
             if f20_command is "--html" then
-                give back MarkdownIde.ok_result(MarkdownHtml.render_document(f20_loaded.document, nothing), no)
+                set f20_html_result to MarkdownHtml.render_document_result(f20_loaded.document, nothing)
+                if is_record(f20_html_result) is no or f20_html_result.ok is no then
+                    set f20_html_error to "HTML rendering failed"
+                    if is_record(f20_html_result) is yes and is_text(f20_html_result.error) is yes and f20_html_result.error is not "" then
+                        set f20_html_error to f20_html_result.error
+                    end
+                    give back MarkdownIde.error_result(f20_html_error)
+                end
+                give back MarkdownIde.ok_result(f20_html_result.html, no)
             end
             if f20_command is "--preview" then
                 give back MarkdownIde.ok_result(MarkdownIde.render_preview(f20_loaded.document), no)
@@ -1543,13 +2001,23 @@ module MarkdownIde
                 give back MarkdownIde.error_result("Line " + to_text(f20_line_number) + " is out of range (file has " + to_text(length(f20_state.lines)) + " lines).")
             end
             set f20_state to MarkdownEditor.goto_line(f20_state, f20_line_number)
+            set f20_before to MarkdownIde.mutation_snapshot(f20_state)
             if f20_command is "--set-line" then
                 set f20_text_value to join(skip(f20_arguments, 3), " ")
                 set f20_state to MarkdownEditor.set_current_line(f20_state, f20_text_value)
             else
                 set f20_state to MarkdownEditor.delete_line(f20_state)
             end
-            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {expected_hash: f20_document.hash})
+            set f20_mutation to MarkdownIde.editor_mutation_result(f20_state, f20_state.message, MarkdownIde.mutation_snapshot_changed(f20_before, f20_state))
+            if f20_mutation.ok is no then
+                give back MarkdownIde.error_result(f20_mutation.message)
+            end
+            set f20_state to f20_mutation.state
+            set f20_text to MarkdownEditor.text_of(f20_state)
+            if f20_text is f20_document.text then
+                give back MarkdownIde.ok_result("No changes to " + f20_path + ".", no)
+            end
+            set f20_saved to MarkdownStore.save_document_locked(f20_path, f20_text, {expected_hash: f20_document.hash})
             if f20_saved.ok is no then
                 give back MarkdownIde.error_result(f20_saved.error)
             end
@@ -1587,8 +2055,18 @@ module MarkdownIde
                 give back MarkdownIde.error_result("Column " + to_text(f20_column_number) + " is out of range for line " + to_text(f20_line_number) + ".")
             end
             set f20_state to MarkdownEditor.goto_position(f20_state, f20_line_number, f20_column_number)
+            set f20_before to MarkdownIde.mutation_snapshot(f20_state)
             set f20_state to MarkdownEditor.insert_text(f20_state, join(skip(f20_arguments, 4), " "))
-            set f20_saved to MarkdownStore.save_document_locked(f20_path, MarkdownEditor.text_of(f20_state), {expected_hash: f20_document.hash})
+            set f20_mutation to MarkdownIde.editor_mutation_result(f20_state, f20_state.message, MarkdownIde.mutation_snapshot_changed(f20_before, f20_state))
+            if f20_mutation.ok is no then
+                give back MarkdownIde.error_result(f20_mutation.message)
+            end
+            set f20_state to f20_mutation.state
+            set f20_text to MarkdownEditor.text_of(f20_state)
+            if f20_text is f20_document.text then
+                give back MarkdownIde.ok_result("No changes to " + f20_path + ".", no)
+            end
+            set f20_saved to MarkdownStore.save_document_locked(f20_path, f20_text, {expected_hash: f20_document.hash})
             if f20_saved.ok is no then
                 give back MarkdownIde.error_result(f20_saved.error)
             end

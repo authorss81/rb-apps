@@ -1,0 +1,144 @@
+test "slice2 resumed: multiline text validator covers non-text, NUL and valid multiline input"
+    import MarkdownEditor
+    expect MarkdownEditor.text_invalid_code_multiline(nothing) to be "invalid_text"
+    expect MarkdownEditor.text_invalid_code_multiline(42) to be "invalid_text"
+    expect MarkdownEditor.text_invalid_code_multiline([]) to be "invalid_text"
+    expect MarkdownEditor.text_invalid_code_multiline("line one\nline two\r\nthree") to be ""
+    expect MarkdownEditor.text_invalid_code_multiline("a" + bytes.text([0]) + "b") to be "nul"
+    expect MarkdownEditor.text_invalid_code_multiline("") to be ""
+end
+
+test "slice2 resumed: cached inline known helpers validate arguments and source identity"
+    import MarkdownInline
+    set bad_cache to nothing
+    set bad_result to MarkdownInline.find_unescaped_cached_known(nothing, "*", 0, bad_cache, "k")
+    expect bad_result.at to be nothing
+    expect bad_result.cache is nothing to be yes
+    expect MarkdownInline.find_unescaped_cached_known("abc", "", 0, {}, "k").at to be nothing
+    expect MarkdownInline.find_unescaped_cached_known("abc", "*", "NaN", {}, "k").at to be nothing
+    set first to MarkdownInline.find_unescaped_cached_known("a*b*c", "*", 0, {}, "source-one")
+    expect first.at to be 1
+    set stale to MarkdownInline.find_unescaped_cached_known("axb*c", "*", 1, first.cache, "source-two")
+    expect stale.at to be 3
+    set reused to MarkdownInline.find_unescaped_cached_known("axb*c", "*", 2, stale.cache, "source-two")
+    expect reused.at to be 3
+
+    set link_bad to MarkdownInline.parse_link_cached_known(nothing, 0, no, {}, "k")
+    expect link_bad.ok to be no
+    expect MarkdownInline.parse_link_cached_known("[a](b)", "NaN", no, {}, "k").ok to be no
+    expect MarkdownInline.parse_link_cached_known("[a](b)", -1, no, {}, "k").ok to be no
+    set link_one to MarkdownInline.parse_link_cached_known("[ab](x)", 0, no, {}, "source-one")
+    expect link_one.ok to be yes
+    expect link_one.node.href to be "x"
+    set link_two to MarkdownInline.parse_link_cached_known("[a]y(x)", 0, no, link_one.cache, "source-two")
+    expect link_two.ok to be no
+    expect link_two.reason to be "no_paren"
+end
+
+test "slice2 resumed: large inline source keys hash every byte and reject malformed text"
+    import MarkdownInline
+    set long_a to text.pad("", 70000, "a")
+    set long_b to text.slice(long_a, 0, 500) + "b" + text.slice(long_a, 501, length(long_a) - 501)
+    expect long_b is not long_a to be yes
+    set key_a to MarkdownInline.inline_source_key(long_a)
+    set key_b to MarkdownInline.inline_source_key(long_b)
+    expect starts_with(key_a, "70000:") to be yes
+    expect starts_with(key_b, "70000:") to be yes
+    expect key_a is not key_b to be yes
+    expect MarkdownInline.inline_source_key(long_a) is key_a to be yes
+end
+
+test "slice2 resumed: token, path and message validators reject crafted characters without throwing"
+    import MarkdownStore
+    set nl_uuid to "1234567\n-1234-1234-1234-1234567890ab"
+    expect MarkdownStore.valid_uuid_text(nl_uuid) to be no
+    expect MarkdownStore.valid_uuid_text("12345678-1234-1234-1234-1234567890a\n") to be no
+    expect MarkdownStore.valid_uuid_text("12345678-1234-1234-1234-1234567890ab") to be yes
+    expect MarkdownStore.valid_uuid_text("1234567g-1234-1234-1234-1234567890ab") to be no
+    expect MarkdownStore.valid_uuid_text(" 12345678-1234-1234-1234-1234567890ab ") to be yes
+    expect MarkdownStore.valid_uuid_text(nothing) to be no
+    expect MarkdownStore.path_text_invalid("ok.md") to be no
+    expect MarkdownStore.path_text_invalid("bad\nname.md") to be yes
+    expect MarkdownStore.path_text_invalid(nothing) to be yes
+    expect MarkdownStore.path_text_invalid(42) to be yes
+    expect MarkdownStore.sanitize_message("ok") to be "ok"
+    expect MarkdownStore.sanitize_message("a" + bytes.text([27]) + "b") to be "ab"
+    expect MarkdownStore.sanitize_message(nothing) to be ""
+end
+
+test "slice2 resumed: terminal renderers enforce aggregate output byte budgets"
+    import MarkdownIde
+    import MarkdownEditor
+    set huge to text.pad("", 1000000, "x")
+    set headings to []
+    set i to 0
+    while i < 20
+        append("headings", {text: huge, line: 1, level: 1})
+        set i to i + 1
+    end
+    set outline to MarkdownIde.render_outline({outline: headings})
+    expect contains(outline, "output truncated") to be yes
+    expect length(bytes.from_text(outline)) <= 16777216 to be yes
+
+    set paragraphs to []
+    set j to 0
+    while j < 20
+        append("paragraphs", {type: "paragraph", text: huge})
+        set j to j + 1
+    end
+    set preview to MarkdownIde.render_preview({blocks: paragraphs})
+    expect contains(preview, "output truncated") to be yes
+    expect length(bytes.from_text(preview)) <= 16777216 to be yes
+
+    set lines to []
+    set k to 0
+    while k < 20
+        append("lines", huge)
+        set k to k + 1
+    end
+    set state to {lines: lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    set editor to MarkdownIde.render_editor(state)
+    expect contains(editor, "output truncated") to be yes
+    expect length(bytes.from_text(editor)) <= 16777216 to be yes
+    set screen to MarkdownIde.render_screen(state)
+    expect length(bytes.from_text(screen)) <= 16777216 to be yes
+end
+
+test "slice2 resumed: CLI mutations reject editor failures and no-op writes"
+    import MarkdownIde
+    import MarkdownStore
+    set path to "tests/.markdown_ide_s2resumed_cli.md"
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    expect MarkdownIde.run(["--init", path, "Title"]).ok to be yes
+    set original to MarkdownStore.load_document(path).text
+    expect original to be "# Title\n"
+    set nul_text to "bad" + bytes.text([0]) + "text"
+    set rejected_set to MarkdownIde.run(["--set-line", path, "1", nul_text])
+    expect rejected_set.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set rejected_insert to MarkdownIde.run(["--insert", path, "1", "1", nul_text])
+    expect rejected_insert.ok to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set no_change_set to MarkdownIde.run(["--set-line", path, "1", "# Title"])
+    expect no_change_set.ok to be yes
+    expect no_change_set.changed to be no
+    expect contains(no_change_set.output, "No changes") to be yes
+    expect contains(no_change_set.output, "Updated") to be no
+    expect MarkdownStore.load_document(path).text is original to be yes
+    set changed_set to MarkdownIde.run(["--set-line", path, "1", "# Changed"])
+    expect changed_set.ok to be yes
+    expect changed_set.changed to be yes
+    expect MarkdownStore.load_document(path).text to be "# Changed\n"
+    set deleted_twice to MarkdownIde.run(["--delete-line", path, "1"])
+    expect deleted_twice.ok to be yes
+    expect MarkdownStore.load_document(path).text to be ""
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end

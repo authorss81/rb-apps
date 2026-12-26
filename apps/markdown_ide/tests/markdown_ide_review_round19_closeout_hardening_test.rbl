@@ -1,0 +1,196 @@
+test "review round19: stored link and image targets sanitize adversarial schemes"
+    import MarkdownInline
+    set dangerous to [
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "  javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "  data:text/html,<b>",
+        "vbscript:msgbox(1)",
+        "jav&#97;script:alert(1)",
+        "jav&#x61;script:alert(1)"
+    ]
+    for each target in dangerous
+        set link_nodes to MarkdownInline.parse_full("[click](" + target + ")")
+        expect length(link_nodes) > 0 to be yes
+        expect link_nodes[0].href to be "#"
+        set link_html to MarkdownInline.render(link_nodes)
+        expect contains(link_html, "href=\"#\"") to be yes
+        expect contains(link_html, "javascript:") to be no
+        expect contains(link_html, "vbscript:") to be no
+
+        set image_nodes to MarkdownInline.parse_full("![pic](" + target + ")")
+        expect length(image_nodes) > 0 to be yes
+        expect image_nodes[0].src to be "#"
+        set image_html to MarkdownInline.render(image_nodes)
+        expect contains(image_html, "src=\"#\"") to be yes
+        expect contains(image_html, "data:text/html") to be no
+    end
+
+    set direct_link to MarkdownInline.parse_link("[x](javascript:alert(1))", 0, no)
+    expect direct_link.ok to be yes
+    expect direct_link.node.href to be "#"
+    set direct_image to MarkdownInline.parse_link("![x](data:text/html,<b>)", 1, yes)
+    expect direct_image.ok to be yes
+    expect direct_image.node.src to be "#"
+
+    set safe_nodes to MarkdownInline.parse_full("[ok](https://example.test/a?b=1&c=2)")
+    expect safe_nodes[0].href to be "https://example.test/a?b=1&c=2"
+    set anchor_nodes to MarkdownInline.parse_full("[ok](#section)")
+    expect anchor_nodes[0].href to be "#section"
+    set auto_nodes to MarkdownInline.parse_full("<javascript:alert(1)>")
+    expect MarkdownInline.plain(auto_nodes) to be "<javascript:alert(1)>"
+    expect contains(MarkdownInline.render(auto_nodes), "&lt;javascript:alert(1)&gt;") to be yes
+end
+
+test "review round19: inline find charges the full probe window including needle overlap"
+    import MarkdownInline
+    expect MarkdownInline.work_failed() to be no
+    set haystack to text.pad("", 400, "a") + "TARGET"
+    MarkdownInline.work_begin(64)
+    set result to MarkdownInline.find_from_inner(haystack, "TARGET", 0)
+    expect result is "work_exhausted" to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    set long_needle to text.pad("", 300, "n")
+    set long_haystack to text.pad("", 500, "a") + long_needle
+    MarkdownInline.work_begin(128)
+    expect MarkdownInline.find_from_inner(long_haystack, long_needle, 0) is "work_exhausted" to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.find_from(haystack, "TARGET", 0) to be 400
+    expect MarkdownInline.find_from(long_haystack, long_needle, 0) to be 500
+end
+
+test "review round19: backtick and code-close scans charge work and fail closed"
+    import MarkdownInline
+    set ticks to text.pad("", 20, "`")
+    MarkdownInline.work_begin(5)
+    expect MarkdownInline.backtick_run_inner(ticks, 0) to be 0
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+    expect MarkdownInline.backtick_run(ticks, 0) to be 20
+    expect MarkdownInline.work_failed() to be no
+
+    set scan to text.pad("", 40, "a") + "``x``"
+    MarkdownInline.work_begin(2)
+    expect MarkdownInline.find_code_close_inner(scan, 42, 2) is nothing to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.find_code_close(scan, 42, 2) to be 43
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(2)
+    expect MarkdownInline.find_code_close_indexed(scan, 42, 2, {}) is nothing to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    set index to MarkdownInline.backtick_close_index(scan)
+    expect MarkdownInline.find_code_close_indexed(scan, 42, 2, index) to be 43
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review round19: slug allocation loops share and honor the work budget"
+    import MarkdownParser
+    import MarkdownInline
+    set used to collections.defaultdict(no)
+    set used to collections.put(used, "title", yes)
+    set used to collections.put(used, "title-2", yes)
+    set used to collections.put(used, "title-3", yes)
+
+    MarkdownInline.work_begin(2)
+    set starved_map to MarkdownParser.unique_slug_map_bounded("Title", used, 100, 100)
+    expect starved_map is nothing to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+    expect MarkdownParser.unique_slug_map_bounded("Title", used, 100, 100) to be "title-4"
+
+    MarkdownInline.work_begin(2)
+    set starved_counted to MarkdownParser.unique_slug_counted_bounded("Title", used, collections.defaultdict(no), 100, 100)
+    expect starved_counted.slug is nothing to be yes
+    expect starved_counted.truncated to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+    set recovered_counted to MarkdownParser.unique_slug_counted_bounded("Title", used, collections.defaultdict(no), 100, 100)
+    expect recovered_counted.slug to be "title-4"
+    expect recovered_counted.truncated to be no
+
+    set blocks to [
+        {type: "heading", line: 0, level: 1, text: "Same", inlines: []},
+        {type: "heading", line: 1, level: 1, text: "Same", inlines: []},
+        {type: "heading", line: 2, level: 1, text: "Same", inlines: []}
+    ]
+    MarkdownInline.work_begin(1)
+    set assigned to MarkdownParser.assign_outline(blocks)
+    expect MarkdownInline.work_failed() to be yes
+    expect length(assigned.outline) to be 3
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+    set recovered to MarkdownParser.assign_outline(blocks)
+    expect recovered.outline[0].slug to be "same"
+    expect recovered.outline[1].slug to be "same-2"
+    expect recovered.outline[2].slug to be "same-3"
+end
+
+test "review round19: replace_all_text validates state dimensions and bytes before scanning"
+    import MarkdownEditor
+    set huge_lines to text.split(text.pad("", 100002, "\n"), "\n")
+    set many_state to {lines: huge_lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: yes}
+    set too_many to MarkdownEditor.replace_all_text(many_state, "x", "y")
+    expect too_many.ok to be no
+    expect too_many.error_code to be "too_many_lines"
+    expect many_state.lines is huge_lines to be yes
+    expect many_state.ok to be yes
+
+    set chunk to text.pad("", 1000000, "z")
+    set giant_lines to []
+    set i to 0
+    while i < 17
+        append("giant_lines", chunk)
+        set i to i + 1
+    end
+    set giant_state to {lines: giant_lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: yes}
+    set oversized to MarkdownEditor.replace_all_text(giant_state, "x", "y")
+    expect oversized.ok to be no
+    expect oversized.error_code to be "too_large"
+    expect oversized.ends_with_newline to be yes
+    expect giant_state.lines is giant_lines to be yes
+    expect length(giant_state.lines) to be 17
+end
+
+test "review round19: HTML budget charges fail closed outside frames and wrappers clean up"
+    import MarkdownHtml
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    expect MarkdownHtml.html_charge(1) to be no
+    expect MarkdownHtml.html_charge_rows(1) to be no
+    MarkdownHtml.html_mark_failed()
+    expect MarkdownHtml.html_failed() to be no
+
+    set table to {type: "table", header: ["h"], aligns: [], rows: [["a"], ["b"]]}
+    expect MarkdownHtml.block_table_cells(table, 100) to be 3
+    expect MarkdownHtml.html_active() to be no
+    set rendered_table to MarkdownHtml.render_block_checked(table)
+    expect contains(rendered_table, "<table>") to be yes
+    expect MarkdownHtml.html_active() to be no
+    set rendered_inner to MarkdownHtml.render_block_inner(table)
+    expect contains(rendered_inner, "<table>") to be yes
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.render_fragment_core("# Hi") to be "<h1 id=\"hi\">Hi</h1>"
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_charge(1) to be no
+
+    MarkdownHtml.html_begin(1, 10)
+    expect MarkdownHtml.html_active() to be yes
+    expect MarkdownHtml.html_charge(1) to be yes
+    expect MarkdownHtml.html_charge(1) to be no
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    expect MarkdownHtml.html_charge(1) to be no
+end

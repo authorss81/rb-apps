@@ -133,8 +133,9 @@ test "final review: malformed editor state and oversized edits are bounded safel
     expect is_record(goto_missing) to be yes
     expect goto_missing.cursor_line to be 0
     set goto_weird to MarkdownEditor.goto_line({lines: [1, 2], cursor_line: "NaN", cursor_col: nothing}, 2)
-    expect goto_weird.lines[0] to be "1"
-    expect goto_weird.cursor_line to be 1
+    expect goto_weird.ok to be no
+    expect goto_weird.error_code to be "invalid_text"
+    expect goto_weird.lines[0] to be 1
     set replaced_missing to MarkdownEditor.replace_text(nothing, "fallback")
     expect MarkdownEditor.text_of(replaced_missing) to be "fallback"
     set state to MarkdownEditor.new_editor("alpha", "doc.md")
