@@ -1,0 +1,160 @@
+test "slice2 hardening final: oversized editor inputs fail before UTF-8 conversion"
+    import MarkdownEditor
+    import MarkdownStore
+
+    set max_bytes to 16777216
+    set chunk to text.pad("", 1000000, "é")
+    set huge to ""
+    set piece to 0
+    while piece < 17
+        set huge to huge + chunk
+        set piece to piece + 1
+    end
+    expect length(huge) > max_bytes to be yes
+
+    set huge_state to MarkdownEditor.new_editor(huge, "doc.md")
+    expect huge_state.ok to be no
+    expect huge_state.error_code to be "too_large"
+    expect huge_state.message to be "Document is too large"
+    expect huge_state.lines to be [""]
+
+    expect MarkdownEditor.text_invalid_code(huge) to be "too_large"
+    expect MarkdownEditor.text_invalid_code_multiline(huge) to be "too_large"
+    expect MarkdownEditor.text_invalid_message("too_large") to be "Document is too large"
+    expect MarkdownEditor.single_line(huge) to be ""
+    expect MarkdownEditor.candidate_bytes([huge], no) > max_bytes to be yes
+    expect MarkdownEditor.line_bytes_or_limit(huge) > max_bytes to be yes
+
+    set bad_state to {lines: [huge], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(bad_state) to be "document is too large"
+    expect MarkdownEditor.prepare_edit_state(bad_state).code to be "too_large"
+    expect MarkdownEditor.prepare_edit_state(bad_state).message to be "Document is too large"
+
+    set base_state to MarkdownEditor.new_editor("safe\nline", "doc.md")
+    expect MarkdownEditor.find_matches_result(base_state, huge).error_code to be "too_large"
+    expect MarkdownEditor.replace_line(["a", "b"], 1, huge) to be ["a", "b"]
+    expect MarkdownEditor.replace_line(["a", "b"], 1, "ok") to be ["a", "ok"]
+
+    set line_break to "bad\nquery"
+    expect MarkdownEditor.find_matches_result(base_state, line_break).error_code to be "line_break"
+    expect MarkdownEditor.find_matches_result(base_state, "é").ok to be yes
+    expect MarkdownEditor.find_matches_result(base_state, "line").matches[0].line to be 1
+end
+
+test "slice2 hardening final: JSON budget rejects huge string literals and tracks escapes"
+    import MarkdownStore
+
+    set dq to "\""
+    set bs to "\\"
+    set big_string to "{" + dq + "s" + dq + ":" + dq + text.pad("", 20000, "x") + dq + "}"
+    expect MarkdownStore.json_within_budget(big_string, 2, 10) to be no
+
+    // Delimiters inside a string do not inflate depth or node counts, and an
+    // escaped quote does not terminate the string early.
+    set escaped_quote to "{" + dq + "k" + dq + ":" + dq + text.pad("", 100, "[") + bs + dq + "{[," + dq + "}"
+    expect MarkdownStore.json_within_budget(escaped_quote, 1, 4) to be yes
+    expect MarkdownStore.json_within_budget(escaped_quote, 0, 4) to be no
+    expect MarkdownStore.json_within_budget(escaped_quote, 1, 3) to be no
+
+    // A doubled backslash ends with a real closing quote, so the following
+    // bracket is outside the string and exceeds the depth budget.
+    set escaped_backslash to "{" + dq + "k" + dq + ":" + dq + "a" + bs + bs + dq + "[" + "}"
+    expect MarkdownStore.json_within_budget(escaped_backslash, 1, 10) to be no
+    expect MarkdownStore.json_within_budget(escaped_backslash, 2, 10) to be yes
+    expect MarkdownStore.json_within_budget(escaped_backslash, 2, 4) to be no
+
+    // Raw-length precheck applies even when the literal would compress to a
+    // single structural node after stripping string contents.
+    expect MarkdownStore.json_within_budget(dq + text.pad("", 5000, "a") + dq, 4, 1) to be no
+    expect MarkdownStore.json_within_budget(dq + dq, 4, 1) to be yes
+end
+
+test "slice2 hardening final: poisoned inline cache positions are reset and monotonic"
+    import MarkdownInline
+
+    set source to "[ab](x)"
+    set key to MarkdownInline.inline_source_key(source)
+    expect key is not "" to be yes
+
+    set poisoned_caches to [
+        {source_key: key, no_label: no, label_from: 4, label_at: 2, paren_from: 6, paren_at: 1, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: -5, label_at: 2, paren_from: -4, paren_at: 1, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: 1.5, label_at: 3, paren_from: 5.5, paren_at: 6, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: 1, label_at: 99, paren_from: 5, paren_at: 99, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: yes, label_from: 3, label_at: 1, paren_from: 4, paren_at: 2, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+    ]
+    for each poisoned in poisoned_caches
+        set healed to MarkdownInline.parse_link_cached_known(source, 0, no, poisoned, key)
+        expect healed.ok to be yes
+        expect healed.node.type to be "link"
+        expect healed.node.href to be "x"
+        expect healed.next to be 7
+        expect healed.next > 0 to be yes
+        expect healed.cache.label_from to be 1
+        expect healed.cache.label_at to be 3
+        expect healed.cache.paren_from to be 5
+        expect healed.cache.paren_at to be 6
+        expect healed.cache.no_label to be no
+    end
+
+    set source_two to "a*b*c"
+    set key_two to MarkdownInline.inline_source_key(source_two)
+    set bad_entries to [
+        {source_key: key_two, started_at: 5, at: 1},
+        {source_key: key_two, started_at: -1, at: 3},
+        {source_key: key_two, started_at: 0, at: 1.5},
+        {source_key: key_two, started_at: 0, at: 99}
+    ]
+    for each bad_entry in bad_entries
+        set cache to collections.defaultdict(nothing)
+        set cache to collections.put(cache, "*", bad_entry)
+        set found to MarkdownInline.find_unescaped_cached_known(source_two, "*", 0, cache, key_two)
+        expect found.at to be 1
+    end
+
+    set good_cache to collections.defaultdict(nothing)
+    set good_cache to collections.put(good_cache, "*", {source_key: key_two, started_at: 0, at: 1})
+    set later to MarkdownInline.find_unescaped_cached_known(source_two, "*", 2, good_cache, key_two)
+    expect later.at to be 3
+    expect later.at >= 2 to be yes
+    set missing_cache to collections.put(collections.defaultdict(nothing), "*", {source_key: key_two, started_at: 4, at: 1})
+    set fallback_found to MarkdownInline.find_unescaped_cached_known("ab*cd", "*", 0, missing_cache, MarkdownInline.inline_source_key("ab*cd"))
+    expect fallback_found.at to be 2
+end
+
+test "slice2 hardening final: exhausted outline allocation never emits empty or duplicate slugs"
+    import MarkdownParser
+    import MarkdownInline
+
+    set blocks to []
+    set i to 0
+    while i < 12
+        set heading_text to "Section"
+        if i % 3 is 0 then
+            set heading_text to text.pad("", 30000, "A")
+        end
+        append("blocks", {type: "heading", line: i, level: 1 + (i % 3), text: heading_text, inlines: []})
+        set i to i + 1
+    end
+    append("blocks", {type: "paragraph", line: 99, text: "body"})
+
+    MarkdownInline.work_begin(1)
+    set assigned to MarkdownParser.assign_outline(blocks)
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+
+    expect length(assigned.outline) to be 12
+    expect length(assigned.blocks) to be 13
+    set seen to collections.defaultdict(no)
+    set idx to 0
+    while idx < length(assigned.outline)
+        set slug to assigned.outline[idx].slug
+        expect is_text(slug) to be yes
+        expect slug is not "" to be yes
+        expect collections.get(seen, slug).value is no to be yes
+        expect assigned.blocks[idx].slug is slug to be yes
+        set seen to collections.put(seen, slug, yes)
+        set idx to idx + 1
+    end
+    expect assigned.blocks[12].type to be "paragraph"
+end

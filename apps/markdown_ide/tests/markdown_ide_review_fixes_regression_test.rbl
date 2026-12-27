@@ -1,0 +1,291 @@
+test "review fixes: inline source key charges work and link cache never aliases caller"
+    import MarkdownInline
+    set source to "[ab](x)"
+    set key to MarkdownInline.inline_source_key(source)
+    expect key is not "" to be yes
+    expect MarkdownInline.work_active() to be no
+
+    // Hashing a large source is charged to the active work frame and fails
+    // closed instead of hiding quadratic cache lookup work.
+    set large to text.pad("", 2000, "a")
+    MarkdownInline.work_begin(100)
+    expect MarkdownInline.inline_source_key(large) to be ""
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.inline_source_key("small") is not "" to be yes
+
+    // A cache with missing label/paren state must be recomputed on a fresh
+    // record; the caller's record must remain untouched.
+    set caller_cache to {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+    set parsed to MarkdownInline.parse_link_cached_known(source, 0, no, caller_cache, key)
+    expect parsed.ok to be yes
+    expect parsed.node.href to be "x"
+    expect parsed.cache is caller_cache to be no
+    expect caller_cache.label_from to be -1
+    expect caller_cache.label_at is nothing to be yes
+    expect caller_cache.paren_from to be -1
+    expect caller_cache.paren_at is nothing to be yes
+    expect caller_cache.paren_check to be no
+    expect caller_cache.work_spent to be 0
+    expect parsed.cache.label_from to be 1
+    expect parsed.cache.label_at to be 3
+    expect parsed.cache.paren_from to be 5
+    expect parsed.cache.paren_at to be 6
+
+    // Mutating the returned cache cannot leak back into the caller's record.
+    set returned_cache to parsed.cache
+    set returned_cache.label_from to 99
+    set returned_cache.no_label to yes
+    expect caller_cache.label_from to be -1
+    expect caller_cache.no_label to be no
+
+    // Unsafe, non-finite, out-of-range and over-spent budgets are sanitized.
+    set poisoned_budgets to [
+        {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: "NaN", work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -5, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 4096, work_spent: 999999, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 4096, work_spent: -1, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 12.5, work_spent: 1.5, work_exhausted: no}
+    ]
+    for each poisoned in poisoned_budgets
+        set healed to MarkdownInline.parse_link_cached_known(source, 0, no, poisoned, key)
+        expect healed.ok to be yes
+        expect healed.node.href to be "x"
+        expect healed.cache.work_budget >= 1 to be yes
+        expect healed.cache.work_spent >= 0 to be yes
+        expect healed.cache.work_spent <= healed.cache.work_budget to be yes
+    end
+
+    expect MarkdownInline.parse_link_cached_known(nothing, 0, no, caller_cache, key).ok to be no
+    expect MarkdownInline.parse_link_cached_known(source, 0, no, caller_cache, "").ok to be no
+    expect MarkdownInline.find_unescaped_cached_known(source, "q", 0, nothing, key).at is nothing to be yes
+end
+
+test "review fixes: editor state helpers copy malformed states and fail closed"
+    import MarkdownEditor
+    set malformed to {lines: ["x"], ok: yes}
+    set prep to MarkdownEditor.prepare_edit_state(malformed)
+    expect prep.ok to be yes
+    expect prep.state.lines[0] to be "x"
+    expect prep.state.ok to be yes
+    expect length(prep.state.lines) to be 1
+    set inserted to MarkdownEditor.insert_text(malformed, "Y")
+    expect inserted.ok to be yes
+    expect MarkdownEditor.text_of(inserted) to be "Yx"
+    expect malformed.lines[0] to be "x"
+
+    set bad_lines to {lines: "not a list", cursor_line: 0, cursor_col: 0, ok: yes}
+    set bad_prep to MarkdownEditor.prepare_edit_state(bad_lines)
+    expect bad_prep.ok to be no
+    expect bad_prep.code to be "invalid_text"
+    expect bad_prep.state.lines is bad_lines.lines to be no
+    expect bad_prep.state.ok to be yes
+
+    set mixed to {lines: ["ok", 7], cursor_line: 0, cursor_col: 0, ok: yes}
+    set mixed_prep to MarkdownEditor.prepare_edit_state(mixed)
+    expect mixed_prep.ok to be no
+    expect mixed_prep.code to be "invalid_text"
+    expect length(mixed_prep.state.lines) to be 2
+    expect mixed.lines[0] to be "ok"
+
+    set base to MarkdownEditor.new_editor("a\nb", "doc.md")
+    set base_lines to base.lines
+    set failed to MarkdownEditor.editor_error_state(base, "bad", "invalid_text")
+    expect base.ok to be yes
+    expect base.error_code to be ""
+    expect base.message to be ""
+    expect base.lines is base_lines to be yes
+    expect failed.ok to be no
+    expect failed.error_code to be "invalid_text"
+    expect failed.lines[0] to be "a"
+    expect base.lines[0] to be "a"
+
+    set noticed to MarkdownEditor.editor_notice_state(base, "notice", "no_matches")
+    expect base.ok to be yes
+    expect base.error_code to be ""
+    expect base.message to be ""
+    expect noticed.ok to be yes
+    expect noticed.error_code to be "no_matches"
+
+    set saved to MarkdownEditor.editor_success_state(base, "saved")
+    expect base.message to be ""
+    expect saved.ok to be yes
+    expect saved.message to be "saved"
+    expect saved.lines[0] to be "a"
+
+    set copied to MarkdownEditor.copy_state_fields(base, base.lines, base.cursor_line, base.cursor_col)
+    expect copied.lines[0] to be "a"
+    expect copied.path to be "doc.md"
+    expect base.lines[0] to be "a"
+
+    set minimal to MarkdownEditor.copy_state_fields({lines: ["z"], ok: yes}, ["q"], 0, 1)
+    expect minimal.ok to be yes
+    expect minimal.path is nothing to be yes
+    expect minimal.dirty is no to be yes
+    expect minimal.message to be ""
+    expect minimal.baseline_kind to be "none"
+    expect minimal.baseline_hash to be ""
+    expect minimal.ends_with_newline is no to be yes
+
+    set pe_bad to MarkdownEditor.prepared_error_state({lines: ["x"], ok: yes}, nothing)
+    expect pe_bad.ok to be no
+    expect pe_bad.error_code to be "invalid_text"
+    expect pe_bad.lines[0] to be "x"
+end
+
+test "review fixes: editor mutations maintain canonical ends_with_newline"
+    import MarkdownEditor
+
+    set eof to MarkdownEditor.move_line_end(MarkdownEditor.new_editor("tail", nothing))
+    expect eof.ends_with_newline is no to be yes
+    set eof to MarkdownEditor.insert_text(eof, "\n")
+    expect eof.ok to be yes
+    expect eof.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(eof) to be "tail\n"
+
+    set eof2 to MarkdownEditor.move_line_end(MarkdownEditor.new_editor("tail", nothing))
+    set eof2 to MarkdownEditor.insert_newline(eof2)
+    expect eof2.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(eof2) to be "tail\n"
+    set eof_edit to MarkdownEditor.insert_text(eof2, "next")
+    expect eof_edit.ok to be yes
+    expect eof_edit.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(eof_edit) to be "tail\nnext"
+    set eof_multi to MarkdownEditor.insert_text(MarkdownEditor.move_line_end(MarkdownEditor.new_editor("tail", nothing)), "\n\n")
+    expect eof_multi.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(eof_multi) to be "tail\n\n"
+    set eof_multi to MarkdownEditor.insert_text(eof_multi, "X")
+    expect eof_multi.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(eof_multi) to be "tail\n\nX"
+    set eof_back to MarkdownEditor.backspace(eof2)
+    expect eof_back.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(eof_back) to be "tail"
+
+    set middle to MarkdownEditor.goto_position(MarkdownEditor.new_editor("ab", nothing), 1, 2)
+    set middle to MarkdownEditor.insert_text(middle, "\n")
+    expect middle.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(middle) to be "a\nb"
+
+    set trail to MarkdownEditor.new_editor("a\nb\n", nothing)
+    expect trail.ends_with_newline is yes to be yes
+    set deleted to MarkdownEditor.delete_line(MarkdownEditor.goto_position(trail, 2, 1))
+    expect deleted.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(deleted) to be "a\n"
+
+    set no_trail to MarkdownEditor.new_editor("a\nb", nothing)
+    set deleted2 to MarkdownEditor.delete_line(MarkdownEditor.goto_position(no_trail, 2, 1))
+    expect deleted2.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(deleted2) to be "a"
+
+    set dup to MarkdownEditor.duplicate_line(MarkdownEditor.new_editor("a", nothing))
+    expect dup.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(dup) to be "a\na"
+
+    set opened to MarkdownEditor.open_line_below(MarkdownEditor.new_editor("a\n", nothing), "x")
+    expect opened.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(opened) to be "a\nx\n"
+
+    set opened_above to MarkdownEditor.open_line_above(MarkdownEditor.new_editor("a", nothing), "x")
+    expect opened_above.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(opened_above) to be "x\na"
+
+    set moved to MarkdownEditor.move_line_down(MarkdownEditor.new_editor("a\nb\n", nothing))
+    expect moved.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(moved) to be "b\na\n"
+    set moved_up to MarkdownEditor.move_line_up(MarkdownEditor.goto_position(MarkdownEditor.new_editor("a\nb\n", nothing), 2, 1))
+    expect moved_up.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(moved_up) to be "b\na\n"
+
+    set indented to MarkdownEditor.indent_line(MarkdownEditor.new_editor("a\n", nothing), "  ")
+    expect indented.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(indented) to be "  a\n"
+    set dedented to MarkdownEditor.dedent_line(MarkdownEditor.new_editor("  a\n", nothing), 2)
+    expect dedented.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(dedented) to be "a\n"
+
+    set replaced to MarkdownEditor.replace_text(MarkdownEditor.new_editor("old", nothing), "new\n")
+    expect replaced.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(replaced) to be "new\n"
+    set replaced_all to MarkdownEditor.replace_all_text(MarkdownEditor.new_editor("a a", nothing), "a", "b\n")
+    expect replaced_all.ok to be yes
+    expect replaced_all.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(replaced_all) to be "b\n b\n"
+
+    set set_line to MarkdownEditor.set_current_line(MarkdownEditor.new_editor("a\n", nothing), "z")
+    expect set_line.ends_with_newline is yes to be yes
+    expect MarkdownEditor.text_of(set_line) to be "z\n"
+
+    set back1 to MarkdownEditor.backspace(MarkdownEditor.goto_position(MarkdownEditor.new_editor("ab", nothing), 1, 3))
+    expect back1.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(back1) to be "a"
+    set del_fwd to MarkdownEditor.delete_forward(MarkdownEditor.goto_position(MarkdownEditor.new_editor("ab", nothing), 1, 2))
+    expect del_fwd.ends_with_newline is no to be yes
+    expect MarkdownEditor.text_of(del_fwd) to be "a"
+end
+
+test "review fixes: token prefixes reject unsafe values before trusting UUIDs"
+    import MarkdownStore
+    set uuid to "8db7099a-3d3e-42f5-af41-dbedb23a258c"
+    expect MarkdownStore.fresh_token_from_candidates("p", uuid, "") to be "p-" + uuid
+    expect MarkdownStore.fresh_token_from_candidates(42, uuid, "") to be "42-" + uuid
+    expect MarkdownStore.fresh_token_from_candidates(nothing, uuid, "") to be "nothing-" + uuid
+    expect MarkdownStore.fresh_token_from_candidates("doc-7", "", uuid + "\n") to be "doc-7-" + uuid
+
+    set nul to bytes.text([0])
+    set bs to "\\"
+    set bad_prefixes to [
+        "",
+        "a/b",
+        "a" + bs + "b",
+        "../x",
+        "bad" + nul + "x",
+        "bad\ntext",
+        "bad name",
+        "bad:name",
+        "bad\"quote",
+        text.pad("", 129, "x")
+    ]
+    for each bad_prefix in bad_prefixes
+        expect MarkdownStore.fresh_token_from_candidates(bad_prefix, uuid, "") is nothing to be yes
+        expect MarkdownStore.fresh_token_from_candidates(bad_prefix, "", uuid) is nothing to be yes
+        expect MarkdownStore.fresh_token_from_candidates(bad_prefix, uuid, uuid) is nothing to be yes
+    end
+
+    set text_token to MarkdownStore.fresh_token("doc-123")
+    expect starts_with(text_token, "doc-123-") to be yes
+    set num_token to MarkdownStore.fresh_token(42)
+    expect starts_with(num_token, "42-") to be yes
+    expect starts_with(MarkdownStore.fresh_token(nothing), "nothing-") to be yes
+    expect MarkdownStore.fresh_token("../bad") is nothing to be yes
+end
+
+test "review fixes: HTML titles reject control bytes in success and fallback paths"
+    import MarkdownHtml
+    set nul to bytes.text([0])
+    set bell to bytes.text([7])
+    set esc to bytes.text([27])
+
+    set bad_title to "Bad" + nul + "Title"
+    set direct to MarkdownHtml.render_document_result_inner("# Hi", bad_title)
+    expect direct.ok to be yes
+    expect contains(direct.html, "<title>Hi</title>") to be yes
+    expect contains(direct.html, "<title>Bad") to be no
+    expect contains(direct.html, nul) to be no
+
+    set fallback to MarkdownHtml.fallback_document_with_title("Bad" + bell + "Title", nothing)
+    expect contains(fallback, "<title>Markdown</title>") to be yes
+    expect contains(fallback, bell) to be no
+
+    set doc to {ok: yes, blocks: [], outline: [{level: 1, text: "Head" + esc + "ing"}]}
+    set heading_doc to MarkdownHtml.render_document_result_inner(doc, nothing)
+    expect heading_doc.ok to be yes
+    expect contains(heading_doc.html, "<title>Markdown</title>") to be yes
+    expect contains(heading_doc.html, esc) to be no
+
+    set good to MarkdownHtml.render_document_result_inner("# Hi", "<T>")
+    expect good.ok to be yes
+    expect contains(good.html, "<title>&lt;T&gt;</title>") to be yes
+    set bad_doc to MarkdownHtml.render_document_result(42, "T")
+    expect bad_doc.ok to be no
+    expect contains(bad_doc.html, "<title>T</title>") to be yes
+end

@@ -89,7 +89,7 @@ test "review round3: proc reads reject special files and enforce the stream byte
     files.write(path, large)
     set too_large to MarkdownStore.read_proc_text(path)
     expect too_large.ok to be no
-    expect too_large.code to be "too_large"
+    expect too_large.code to be "not_regular"
     files.delete(path)
 end
 

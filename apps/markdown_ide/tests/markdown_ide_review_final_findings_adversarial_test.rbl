@@ -1,0 +1,155 @@
+test "review final adversarial: ambiguous two-line snapshots fail closed without files.read"
+    import MarkdownStore
+
+    set path to "tests/.md_adv_snapshot.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\nb\n")
+    set canonical to MarkdownStore.realpath_text(path)
+    set snapshot to {lines: ["a", "b"], expected: 4}
+
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, snapshot) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot("/proc/self/fd/0", canonical, 64, snapshot) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: 262144}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: "bad"}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 0, snapshot) is nothing to be yes
+
+    expect MarkdownStore.read_bounded(path, 64).ok to be no
+    expect MarkdownStore.read_bounded(path, 64).code to be "line_endings"
+    expect MarkdownStore.read_status(path).code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 4).code to be "line_endings"
+    expect MarkdownStore.read_status_limit_mode(path, 64, no).code to be "not_regular"
+
+    // Unambiguous layouts still succeed without invoking the snapshot path.
+    files.write(path, "a\r\nb\r\n")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\r\n"
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 6).text to be "a\r\nb\r\n"
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+
+test "review final adversarial: poisoned inline cache fields are reset and next is monotonic"
+    import MarkdownInline
+
+    set source to "[ab](x)"
+    set key to MarkdownInline.inline_source_key(source)
+    set total to length(source)
+    set good to {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+
+    // Poisoned no_label flags without trustworthy cached ranges must not hide links.
+    set poisoned_caches to [
+        {source_key: key, no_label: yes, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: yes, label_from: 1, label_at: 3, paren_from: 5, paren_at: 6, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: 1, label_at: 3, paren_from: 5, paren_at: 2, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no},
+        {source_key: key, no_label: no, label_from: 99, label_at: 99, paren_from: 99, paren_at: 99, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+    ]
+    for each poisoned in poisoned_caches
+        set parsed to MarkdownInline.parse_link_cached_known(source, 0, no, poisoned, key)
+        expect parsed.ok to be yes
+        expect parsed.node.href to be "x"
+        expect parsed.next to be total
+        expect parsed.next > 0 to be yes
+        expect parsed.next <= total to be yes
+        expect parsed.cache.label_from to be 1
+        expect parsed.cache.label_at to be 3
+        expect parsed.cache.paren_from to be 5
+        expect parsed.cache.paren_at to be 6
+        expect parsed.cache.no_label to be no
+    end
+
+    // Half-populated paren state fails closed rather than slicing backwards.
+    set half_paren to {source_key: key, no_label: no, label_from: 1, label_at: 3, paren_from: 5, paren_at: nothing, paren_failed: no, paren_check: yes, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+    set half_result to MarkdownInline.parse_link_cached_known(source, 0, no, half_paren, key)
+    expect half_result.ok to be no
+    expect half_result.next > 0 to be yes
+    expect half_result.next <= total to be yes
+
+    // Out-of-range open indices cannot escape the monotonic next invariant.
+    set at_end to MarkdownInline.parse_link_cached_known(source, total, no, good, key)
+    expect at_end.ok to be no
+    expect at_end.reason to be "invalid"
+    expect at_end.next to be 0
+    set beyond to MarkdownInline.parse_link_cached_known(source, total + 100, no, good, key)
+    expect beyond.ok to be no
+    expect beyond.next to be 0
+
+    // Valid cache reuse remains monotonic across repeated probes.
+    set first to MarkdownInline.parse_link_cached_known(source, 0, no, good, key)
+    expect first.ok to be yes
+    set second to MarkdownInline.parse_link_cached_known(source, 0, no, first.cache, key)
+    expect second.ok to be yes
+    expect second.next to be first.next
+    expect second.cache.label_from <= second.cache.label_at to be yes
+    expect second.cache.paren_from <= second.cache.paren_at to be yes
+end
+
+test "review final adversarial: exhausted slug allocation stays reserved and HTML fails closed on empty ids"
+    import MarkdownParser
+    import MarkdownHtml
+    import MarkdownInline
+
+    // Starve the allocator work frame so every heading takes the fallback path;
+    // repeated fallback headings must still be non-empty and unique.
+    set blocks to []
+    set i to 0
+    while i < 5
+        append("blocks", {type: "heading", line: i, level: 1, text: "Title", inlines: []})
+        set i to i + 1
+    end
+    MarkdownInline.work_begin(1)
+    set assigned to MarkdownParser.assign_outline(blocks)
+    MarkdownInline.work_end()
+    expect length(assigned.outline) to be 5
+    expect length(assigned.blocks) to be 5
+    set seen to collections.defaultdict(no)
+    for each entry in assigned.outline
+        expect is_text(entry.slug) to be yes
+        expect entry.slug is not "" to be yes
+        expect collections.get(seen, entry.slug).value is no to be yes
+        set seen to collections.put(seen, entry.slug, yes)
+    end
+
+    // Deterministic across a repeated allocation.
+    MarkdownInline.work_begin(1)
+    set assigned_again to MarkdownParser.assign_outline(blocks)
+    MarkdownInline.work_end()
+    expect assigned_again.outline[0].slug is assigned.outline[0].slug to be yes
+    expect assigned_again.outline[4].slug is assigned.outline[4].slug to be yes
+
+    // A heading record with a missing/empty slug must fail closed, never id="".
+    set empty_heading to MarkdownHtml.render_fragment_result({ok: yes, blocks: [{type: "heading", level: 1, slug: "", text: "x", inlines: []}]})
+    expect empty_heading.ok to be no
+    expect empty_heading.error_code to be "invalid_block"
+    expect empty_heading.html to be ""
+    set nothing_heading to MarkdownHtml.render_fragment_result({ok: yes, blocks: [{type: "heading", level: 2, slug: nothing, text: "x", inlines: []}]})
+    expect nothing_heading.ok to be no
+    expect nothing_heading.html to be ""
+
+    // Parsed empty headings still receive the parser's non-empty fallback slug.
+    set parsed_doc to MarkdownHtml.render_fragment_result("# \n")
+    expect parsed_doc.ok to be yes
+    expect contains(parsed_doc.html, "id=\"section\"") to be yes
+end
+
+test "review final adversarial: JSON budget rejects raw-length bypass and malformed limits"
+    import MarkdownStore
+
+    set dq to "\""
+    set bs to "\\"
+    set literal to "{" + dq + "k" + dq + ":" + dq + text.pad("", 20000, "x") + bs + bs + dq + "[" + "}"
+    expect MarkdownStore.json_within_budget(literal, 1, 1) to be no
+    expect MarkdownStore.json_within_budget(literal, 4096, 1024) to be no
+    // Escaped quote at the raw-size boundary still cannot hide structural depth.
+    set escaped to "{" + dq + "k" + dq + ":" + dq + bs + dq + "[" + dq + "}"
+    expect MarkdownStore.json_within_budget(escaped, 1, 10) to be yes
+    expect MarkdownStore.json_within_budget(escaped, 1, 3) to be no
+    expect MarkdownStore.json_within_budget(escaped, 2, 10) to be yes
+    expect MarkdownStore.json_within_budget(escaped, 2, 3) to be no
+    expect MarkdownStore.json_within_budget(escaped, "NaN", 10) to be no
+    expect MarkdownStore.json_within_budget(escaped, 2, -1) to be no
+    expect MarkdownStore.json_within_budget(escaped, 2, 1.5) to be no
+    expect MarkdownStore.json_within_budget(nothing, 2, 10) to be no
+    expect MarkdownStore.json_within_budget(dq + dq, 4, 1) to be yes
+end

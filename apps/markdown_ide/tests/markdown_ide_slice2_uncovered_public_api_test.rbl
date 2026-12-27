@@ -1,0 +1,230 @@
+test "slice2 uncovered API: escaped_field_html handles escaping and byte preflight"
+    import MarkdownHtml
+
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.escaped_field_html(nothing) to be ""
+    expect MarkdownHtml.escaped_field_html(42) to be "42"
+    expect MarkdownHtml.escaped_field_html("<a href=\"x\">&'</a>") to be "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
+    expect MarkdownHtml.escaped_field_html("line\u0000break\u0007text") to be "linebreaktext"
+    expect MarkdownHtml.escaped_field_html("caf\u00e9 & <tag>") to be "caf\u00e9 &amp; &lt;tag&gt;"
+    expect MarkdownHtml.html_truncated() to be no
+
+    // Non-ASCII expansion is preflighted before allocation: 4.2M '>' expands
+    // to 21M '&gt;' bytes, above the 16MiB hard output cap.
+    set chunk to text.pad("", 1000000, ">")
+    set huge to ""
+    set i to 0
+    while i < 5
+        set huge to huge + chunk
+        set i to i + 1
+    end
+    expect MarkdownHtml.escaped_field_html(huge) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+
+    // ASCII fields already above the cap fail closed too, with truncation.
+    MarkdownHtml.html_begin(1000000, 100)
+    set ascii_chunk to text.pad("", 1000000, "z")
+    set huge_ascii to ""
+    set ai to 0
+    while ai < 17
+        set huge_ascii to huge_ascii + ascii_chunk
+        set ai to ai + 1
+    end
+    expect MarkdownHtml.escaped_field_html(huge_ascii) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+end
+
+test "slice2 uncovered API: block_inline_node_count bounds budgets and malformed blocks"
+    import MarkdownHtml
+
+    expect MarkdownHtml.block_inline_node_count(nothing, 100) to be 0
+    expect MarkdownHtml.block_inline_node_count(42, 100) to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "paragraph", inlines: [1, 2, 3]}, "NaN") to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "paragraph", inlines: [1, 2, 3]}, -1) to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "paragraph", inlines: "not-a-list"}, 10) to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "heading", inlines: [1, 2, 3]}, 10) to be 3
+    expect MarkdownHtml.block_inline_node_count({type: "blockquote", inlines: [1, 2, 3]}, 2) to be 3
+    expect MarkdownHtml.block_inline_node_count({type: "paragraph", inlines: [1, 2, 3]}, 0) to be 1
+
+    // Excessive remaining budgets clamp to MAX_SAFE_INTEGER rather than
+    // allowing float precision loss in budget arithmetic.
+    expect MarkdownHtml.block_inline_node_count({type: "paragraph", inlines: [1, 2]}, 9007199254740992) to be 2
+
+    expect MarkdownHtml.block_inline_node_count({type: "list", items: "bad"}, 100) to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "list", items: [42, nothing, {inlines: [1, 2]}, {inlines: [3, 4, 5]}]}, 100) to be 5
+    expect MarkdownHtml.block_inline_node_count({type: "list", items: [{inlines: [1, 2]}, {inlines: [3, 4, 5]}]}, 4) to be 5
+    expect MarkdownHtml.block_inline_node_count({type: "table"}, 100) to be 0
+    expect MarkdownHtml.block_inline_node_count({type: "code", text: "many words here"}, 100) to be 0
+
+    // A very large item list must stop at the item cap instead of looping
+    // through every alias; the reported count signals budget exhaustion.
+    set items to []
+    set ii to 0
+    while ii < 60000
+        append("items", {inlines: [1]})
+        set ii to ii + 1
+    end
+    expect MarkdownHtml.block_inline_node_count({type: "list", items: items}, 70000) <= 50001 to be yes
+end
+
+test "slice2 uncovered API: plain_limited flattens nodes and fails closed on byte/depth limits"
+    import MarkdownInline
+
+    expect MarkdownInline.plain_limited("not-a-list", 100) to be ""
+    expect MarkdownInline.plain_limited([{type: "text", text: "hello"}], "NaN") to be ""
+    expect MarkdownInline.plain_limited([{type: "text", text: "hello"}], -1) to be ""
+    expect MarkdownInline.plain_limited([{type: "text", text: "hello"}], 16777217) to be ""
+    expect MarkdownInline.plain_limited([], 0) to be ""
+    expect MarkdownInline.plain_limited([{type: "text", text: "a"}], 0) to be ""
+
+    set nodes to [
+        {type: "text", text: "A"},
+        {type: "strong", children: [{type: "em", children: [{type: "text", text: "B"}]}]},
+        {type: "del", children: [{type: "code", text: "C"}]},
+        {type: "link", children: [{type: "text", text: "D"}]},
+        {type: "image", alt: "E"},
+        42,
+        nothing,
+        {type: "html", text: "ignored"},
+        {type: "text", text: "F"}
+    ]
+    expect MarkdownInline.plain_limited(nodes, 64) to be "ABCDEF"
+    expect MarkdownInline.plain_limited(nodes, 6) to be "ABCDEF"
+    expect MarkdownInline.plain_limited(nodes, 5) to be ""
+
+    // Byte limits count UTF-8 bytes, not codepoints.
+    expect MarkdownInline.plain_limited([{type: "text", text: "\u00e9\u00e9"}], 4) to be "\u00e9\u00e9"
+    expect MarkdownInline.plain_limited([{type: "text", text: "\u00e9\u00e9"}], 3) to be ""
+
+    // Deeply nested children fail closed under a bounded render budget.
+    set nested to [{type: "text", text: "deep"}]
+    set di to 0
+    while di < 135
+        set nested to [{type: "strong", children: nested}]
+        set di to di + 1
+    end
+    MarkdownInline.render_begin(MarkdownInline.render_default_limit())
+    expect MarkdownInline.plain_limited(nested, 64) to be ""
+    MarkdownInline.render_end()
+end
+
+test "slice2 uncovered API: anchored_open_read_handle validates paths limits and identity"
+    import MarkdownStore
+
+    expect MarkdownStore.anchored_open_read_handle(nothing, 64).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle(42, 64).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle("", 64).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle("tests/../README.md", 64).code to be "too_large"
+    expect MarkdownStore.anchored_open_read_handle("tests/../README.md", 100000).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle("/dev/zero", 64).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle("tests/fixtures/symlink-target.md", 64).code to be "not_regular"
+    expect MarkdownStore.anchored_open_read_handle("tests/missing_anchor_probe.md", 64).code to be "not_regular"
+
+    set path to "tests/.md_anchor_open_probe.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "anchor\nline\n")
+    set canonical to MarkdownStore.realpath_text(path)
+    expect MarkdownStore.anchored_open_read_handle(canonical, nothing).code to be "invalid_limit"
+    expect MarkdownStore.anchored_open_read_handle(canonical, -1).code to be "invalid_limit"
+    expect MarkdownStore.anchored_open_read_handle(canonical, "NaN").code to be "invalid_limit"
+    expect MarkdownStore.anchored_open_read_handle(canonical, 4).code to be "too_large"
+
+    set opened to MarkdownStore.anchored_open_read_handle(canonical, 64)
+    expect opened.ok to be yes
+    expect opened.code to be ""
+    expect opened.fd_path is "/proc/self/fd/" + to_text(MarkdownStore.number_or_nothing(text.slice(opened.fd_path, 14, length(opened.fd_path) - 14))) to be yes
+    set read_back to MarkdownStore.read_handle_bounded(opened.handle, 64, 12)
+    expect read_back.code to be "line_endings"
+    expect read_back.lines to be ["anchor", "line"]
+    set exact_back to MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, read_back)
+    MarkdownStore.close_handle_quiet(opened.handle)
+    expect exact_back is nothing to be yes
+    files.delete(path)
+end
+
+test "slice2 uncovered API: confirm_two_line_lf_snapshot refuses fabricated bytes"
+    import MarkdownStore
+
+    set path to "tests/.md_two_line_confirm_probe.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\nb\n")
+    set canonical to MarkdownStore.realpath_text(path)
+
+    expect MarkdownStore.confirm_two_line_lf_snapshot(nothing, canonical, 64, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, "", 64, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, "NaN", {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, -1, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, nothing) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: 42, expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b", "c"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", 42], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: "NaN"}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: 262145}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 3, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: 7}) is nothing to be yes
+
+    // [BLOCKED_BY_CORE] Core exposes no bounded raw-byte read, so even a
+    // canonical LF-with-trailing-LF two-line snapshot must fail closed rather
+    // than invoke an unbounded files.read on a racing path.
+    set confirmed to MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: 4})
+    expect confirmed is nothing to be yes
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, "tests/fixtures/symlink-target.md", 64, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+
+    // A file with the same two streamed lines but CRLF bytes must not be
+    // rewritten or canonicalised.
+    files.write(path, "a\r\nb")
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a", "b"], expected: 4}) is nothing to be yes
+    set nul to bytes.text([0])
+    files.write(path, "a" + nul + "\nb\n")
+    expect MarkdownStore.confirm_two_line_lf_snapshot(path, canonical, 64, {lines: ["a" + nul, "b"], expected: 5}) is nothing to be yes
+    files.delete(path)
+end
+
+test "slice2 uncovered API: non-short-circuit guards never crash on invalid inputs"
+    import MarkdownIde
+    import MarkdownStore
+
+    // Redblue evaluates both operands of 'or'/'and' eagerly; malformed
+    // records and non-numeric limits must still fail closed, not raise.
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: 42, expected: 4}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: "abc", expected: 4}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: [1, 2], expected: "NaN"}, 16) is nothing to be yes
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", "NaN") to be yes
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", nothing) to be yes
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", -1) to be yes
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", 2) to be no
+    expect MarkdownIde.render_text_exceeds_lines("a\nb\nc", 2) to be yes
+    expect MarkdownStore.anchored_open_read_handle("tests/fixtures/invalid-utf8.bin", "NaN").code to be "invalid_limit"
+    expect MarkdownStore.confirm_two_line_lf_snapshot("x", "y", "NaN", {lines: ["a", "b"], expected: 4}) is nothing to be yes
+end
+
+test "slice2 uncovered API: proc identity pids and self environ allowlist"
+    import MarkdownStore
+
+    set pids to MarkdownStore.proc_identity_pids_low()
+    expect pids.ok to be yes
+    expect pids.pid > 0 to be yes
+    expect pids.ppid >= 0 to be yes
+    expect pids.pid is MarkdownStore.current_pid() to be yes
+    expect MarkdownStore.proc_identity_pids_low().pid is pids.pid to be yes
+
+    expect MarkdownStore.proc_self_environ_real_allowed(nothing) to be no
+    expect MarkdownStore.proc_self_environ_real_allowed(42) to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/self/environ") to be yes
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/" + to_text(pids.pid) + "/environ") to be yes
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/" + to_text(pids.pid + 1000) + "/environ") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/001/environ") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/" + to_text(pids.ppid) + "/environ") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/self/stat") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/self/fd/0") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/proc/self/environ/../environ") to be no
+    expect MarkdownStore.proc_self_environ_real_allowed("/dev/zero") to be no
+end

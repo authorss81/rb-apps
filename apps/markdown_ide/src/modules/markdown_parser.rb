@@ -9,6 +9,8 @@ module MarkdownParser
     constant MAX_SLUG_SUFFIX to 100000
     constant MAX_SLUG_WORK to 16384
     constant MAX_SLUG_FALLBACK_ATTEMPTS to 4096
+    constant MAX_SLUG_USED_ENTRIES to 4096
+    constant MAX_SLUG_KEY_CHARS to 4096
 
     to safe_slice(f0_value, f0_start, f0_count)
         import MarkdownInline
@@ -56,6 +58,20 @@ module MarkdownParser
         set f1_normalized to text.replace(f1_value, "\r\n", "\n")
         set f1_normalized to text.replace(f1_normalized, "\r", "\n")
         give back f1_normalized
+    end
+
+    to line_count(f1b_value)
+        if is_text(f1b_value) is no then
+            give back 0
+        end
+        if f1b_value is "" then
+            give back 1
+        end
+        set f1b_count to text.count(f1b_value, "\n") + 1
+        if ends_with(f1b_value, "\n") then
+            set f1b_count to f1b_count - 1
+        end
+        give back f1b_count
     end
 
     to trim_left(f2_value)
@@ -237,6 +253,9 @@ module MarkdownParser
 
     to is_fence_close(f11_value, f11_marker)
         import MarkdownInline
+        if is_text(f11_marker) is no then
+            give back no
+        end
         set f11_clean to MarkdownParser.trim_left(f11_value)
         if length(f11_clean) is 0 or length(f11_marker) is 0 then
             give back no
@@ -745,10 +764,21 @@ module MarkdownParser
         if is_text(f17_value) is no then
             give back "section"
         end
-        set f17_lowered to lowercase(f17_value)
-        set f17_clean to regex.replace(f17_lowered, "[^a-z0-9 _-]", "")
-        set f17_clean to regex.replace(f17_clean, "[ _-]+", "-")
-        set f17_clean to regex.replace(f17_clean, "^[ _-]+|[ _-]+$", "")
+        if MarkdownInline.utf8_bounded_code(f17_value, MAX_PARSE_BYTES) is not "" then
+            give back "section"
+        end
+        if MarkdownInline.has_control_char(f17_value) is yes then
+            give back "section"
+        end
+        set f17_clean to "section"
+        try
+            set f17_lowered to lowercase(f17_value)
+            set f17_clean to regex.replace(f17_lowered, "[^a-z0-9 _-]", "")
+            set f17_clean to regex.replace(f17_clean, "[ _-]+", "-")
+            set f17_clean to regex.replace(f17_clean, "^[ _-]+|[ _-]+$", "")
+        catch error
+            give back "section"
+        end
         if f17_clean is "" then
             give back "section"
         end
@@ -999,15 +1029,61 @@ module MarkdownParser
         give back {slug: usc_candidate, next: usc_next, truncated: no}
     end
 
+    to slug_used_key(suk_item)
+        import MarkdownInline
+        if is_text(suk_item) is no then
+            give back nothing
+        end
+        if length(suk_item) > MAX_SLUG_KEY_CHARS then
+            give back nothing
+        end
+        if MarkdownInline.has_control_char(suk_item) is yes then
+            give back nothing
+        end
+        if MarkdownInline.utf8_bounded_code(suk_item, MAX_SLUG_KEY_CHARS) is not "" then
+            give back nothing
+        end
+        give back suk_item
+    end
+
     to unique_slug(f18_value, f18_used)
+        import MarkdownInline
+        if MarkdownInline.work_active() is yes then
+            give back MarkdownParser.unique_slug_inner(f18_value, f18_used)
+        end
+        MarkdownInline.work_begin(MAX_SLUG_WORK)
+        set f18_outer_result to nothing
+        try
+            set f18_outer_result to MarkdownParser.unique_slug_inner(f18_value, f18_used)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back f18_outer_result
+    end
+
+    to unique_slug_inner(f18_value, f18_used)
         import MarkdownInline
         set f18_map to collections.defaultdict(no)
         if type_of(f18_used) is "list" then
+            set f18_len to length(f18_used)
+            if f18_len > MAX_SLUG_USED_ENTRIES then
+                give back nothing
+            end
+            if MarkdownParser.slug_charge(f18_len) is no then
+                give back nothing
+            end
             for each f18_item in f18_used
-                set f18_map to collections.put(f18_map, to_text(f18_item), yes)
+                set f18_key to MarkdownParser.slug_used_key(f18_item)
+                if f18_key is nothing then
+                    give back nothing
+                end
+                if MarkdownParser.slug_charge(length(f18_key) + 1) is no then
+                    give back nothing
+                end
+                set f18_map to collections.put(f18_map, f18_key, yes)
             end
         end
-        give back MarkdownParser.unique_slug_map(f18_value, f18_map)
+        give back MarkdownParser.unique_slug_map_bounded(f18_value, f18_map, MAX_SLUG_SUFFIX, 4096)
     end
 
     to assign_outline(f19_blocks)
@@ -1077,18 +1153,32 @@ module MarkdownParser
                         set f19_slug to "section-" + to_text(f19_fallback_idx)
                     end
                     if collections.get(f19_used, f19_slug).value is yes then
-                        // Constant-time reserved candidate; recheck membership
-                        // and fail closed instead of hashing after exhaustion.
-                        set f19_slug to "section--" + to_text(f19_section_index)
+                        // Reserved double-hyphen namespace: slugify() collapses
+                        // repeated hyphens and ordinary suffix allocators add
+                        // single hyphens, so these names cannot collide with
+                        // parser-generated slugs. Advance the reserved counter
+                        // until unused instead of ever emitting an empty or
+                        // duplicate heading id.
                         set f19_section_index to f19_section_index + 1
+                        set f19_slug to "section--" + to_text(f19_section_index)
+                        set f19_reserved_attempts to 0
+                        while collections.get(f19_used, f19_slug).value is yes and f19_reserved_attempts < MAX_SLUG_FALLBACK_ATTEMPTS
+                            if MarkdownParser.slug_charge(1) is no then
+                                break
+                            end
+                            set f19_reserved_attempts to f19_reserved_attempts + 1
+                            set f19_section_index to f19_section_index + 1
+                            set f19_slug to "section--" + to_text(f19_section_index)
+                        end
                         if collections.get(f19_used, f19_slug).value is yes then
-                            set f19_slug to nothing
+                            // Budget exhaustion during a (theoretically impossible
+                            // with an internal map) collision fails the whole
+                            // allocation closed rather than emitting a bad slug.
+                            give back {blocks: [], outline: [], failed: yes}
                         end
                     end
                 end
-                if f19_slug is not nothing then
-                    set f19_used to collections.put(f19_used, f19_slug, yes)
-                end
+                set f19_used to collections.put(f19_used, f19_slug, yes)
                 set f19_updated to {type: "heading", line: f19_block.line, level: f19_block.level, text: f19_heading_text, inlines: f19_block.inlines, slug: f19_slug}
                 append("f19_output", f19_updated)
                 append("f19_outline", {level: f19_block.level, text: f19_heading_text, line: f19_block.line, slug: f19_slug})
@@ -1135,7 +1225,7 @@ module MarkdownParser
             give back {blocks: [], outline: [], ok: no, code: "nul", error: "document contains NUL bytes"}
         end
         set f20_normalized to MarkdownParser.normalize(f20_value)
-        if text.count(f20_normalized, "\n") + 1 > MAX_PARSE_LINES then
+        if MarkdownParser.line_count(f20_normalized) > MAX_PARSE_LINES then
             give back {blocks: [], outline: [], ok: no, code: "too_many_lines", error: "document has too many lines"}
         end
         set f20_lines to text.split(f20_normalized, "\n")
@@ -1267,6 +1357,12 @@ module MarkdownParser
         set f20_assigned to MarkdownParser.assign_outline(f20_blocks)
         if MarkdownInline.work_failed() is yes then
             give back {blocks: [], outline: [], line_count: 0, ok: no, code: "work_exhausted", error: "document inline parsing exceeded its work budget"}
+        end
+        if is_record(f20_assigned) is no then
+            give back {blocks: [], outline: [], line_count: 0, ok: no, code: "invalid_result", error: "document outline allocation failed"}
+        end
+        if f20_assigned.failed is yes then
+            give back {blocks: [], outline: [], line_count: 0, ok: no, code: "too_large", error: "document outline slug allocation failed"}
         end
         set f20_line_count to 0
         if f20_normalized is not "" then

@@ -136,12 +136,13 @@ test "cli file operations and apply_command"
     expect init.ok to be yes
     set outline to MarkdownIde.run(["--outline", path])
     expect contains(outline.output, "#1 Demo") to be yes
-    set appended to MarkdownIde.run(["--append", path, "tail"])
-    expect appended.ok to be yes
     set replaced to MarkdownIde.run(["--set-line", path, "1", "# Title"])
     expect replaced.ok to be yes
     set html to MarkdownIde.run(["--html", path])
     expect contains(html.output, "<h1 id=\"title\">Title</h1>") to be yes
+    set appended to MarkdownIde.run(["--append", path, "tail"])
+    expect appended.ok to be yes
+    expect files.read(path) is "# Title\ntail\n" to be yes
     set state to MarkdownEditor.new_editor("# Start\n", nothing)
     set r1 to MarkdownIde.apply_command(state, "Hello")
     expect r1.ok to be yes

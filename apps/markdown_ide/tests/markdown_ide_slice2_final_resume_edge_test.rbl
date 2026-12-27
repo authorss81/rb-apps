@@ -135,7 +135,7 @@ test "slice2 final resume: restore_backup and anchored creation failure paths"
     end
 end
 
-test "slice2 final resume: read_bounded reconstructs two-line ambiguous newline files"
+test "slice2 final resume: read_bounded fails closed on two-line ambiguous newline files"
     import MarkdownStore
     set path to "tests/.md_final_resume_newlines.md"
     if files.exists(path) then
@@ -143,18 +143,18 @@ test "slice2 final resume: read_bounded reconstructs two-line ambiguous newline 
     end
     files.write(path, "a\nb\n")
     set lf to MarkdownStore.read_bounded(path, 16)
-    expect lf.ok to be yes
-    expect lf.text to be "a\nb\n"
+    expect lf.ok to be no
+    expect lf.code to be "line_endings"
     files.write(path, "a\r\nb\n")
     set crlf to MarkdownStore.read_bounded(path, 16)
     expect crlf.ok to be no
     expect crlf.code to be "line_endings"
-    // Ambiguous two-line layouts canonicalize to LF with a final newline
-    // instead of invoking an unbounded raw read.
+    // Ambiguous two-line layouts fail closed instead of fabricating bytes
+    // that would alter hashes or content.
     files.write(path, "a\r\nb")
     set crlf_no_final to MarkdownStore.read_bounded(path, 16)
-    expect crlf_no_final.ok to be yes
-    expect crlf_no_final.text to be "a\nb\n"
+    expect crlf_no_final.ok to be no
+    expect crlf_no_final.code to be "line_endings"
     files.write(path, "a\nb\r\n")
     set mixed_reverse to MarkdownStore.read_bounded(path, 16)
     expect mixed_reverse.ok to be no

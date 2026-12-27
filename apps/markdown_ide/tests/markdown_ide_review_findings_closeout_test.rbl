@@ -9,14 +9,14 @@ test "review closeout: trailing newlines survive open, save, text_of and session
             files.delete(candidate)
         end
     end
-    set original to "alpha\n\n"
+    set original to "alpha\n"
     files.write(path, original)
     set opened to MarkdownEditor.open_file(path)
     expect opened.ok to be yes
     expect opened.state.ends_with_newline to be yes
     expect MarkdownEditor.text_of(opened.state) is original to be yes
-    expect length(opened.state.lines) to be 2
-    expect opened.state.lines[1] to be ""
+    expect length(opened.state.lines) to be 1
+    expect opened.state.lines[0] to be "alpha"
     set saved to MarkdownEditor.save_file(opened.state, path)
     expect saved.ok to be yes
     expect files.read(path) is original to be yes

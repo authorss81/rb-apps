@@ -8,6 +8,8 @@ module MarkdownHtml
     constant MAX_HTML_OUTPUT_BYTES to 16777216
     constant MAX_HTML_WORK to 2000000
     constant MAX_HTML_TABLE_ROWS_TOTAL to 300000
+    constant MAX_TITLE_HEADINGS to 256
+    constant MAX_TITLE_BYTES to 4096
 
     set hb_depth to 0
     set hb_work_used to 0
@@ -196,8 +198,18 @@ module MarkdownHtml
                 give back ""
             end
         end
+        // Valid UTF-8 bytes are never fewer than the character count, so an
+        // oversized character count is rejected before any byte conversion.
+        if length(ft_text) > MAX_HTML_OUTPUT_BYTES then
+            MarkdownHtml.html_mark_truncated()
+            give back ""
+        end
         try
             if regex.is_match(ft_text, "[^\u0000-\u007f]") is no then
+                if length(ft_text) > MAX_HTML_OUTPUT_BYTES then
+                    MarkdownHtml.html_mark_truncated()
+                    give back ""
+                end
                 give back ft_text
             end
         catch error
@@ -207,14 +219,39 @@ module MarkdownHtml
             if bytes.text(ft_encoded) is not ft_text then
                 give back ""
             end
+            if length(ft_encoded) > MAX_HTML_OUTPUT_BYTES then
+                MarkdownHtml.html_mark_truncated()
+                give back ""
+            end
         catch error
             give back ""
         end
         give back ft_text
     end
 
+    to escape_bounded_text(ebt_value)
+        import MarkdownInline
+        if is_text(ebt_value) is no then
+            give back ""
+        end
+        set ebt_bound to MarkdownInline.escaped_byte_upper_bound(ebt_value)
+        if ebt_bound > MAX_HTML_OUTPUT_BYTES then
+            MarkdownHtml.html_mark_truncated()
+            give back ""
+        end
+        give back MarkdownInline.escape_html(ebt_value)
+    end
+
+    to escaped_field_html(efh_value)
+        set efh_text to MarkdownHtml.field_text(efh_value)
+        give back MarkdownHtml.escape_bounded_text(efh_text)
+    end
+
     to text_byte_size(tb_value)
         if is_text(tb_value) is no then
+            give back MAX_HTML_OUTPUT_BYTES + 1
+        end
+        if length(tb_value) > MAX_HTML_OUTPUT_BYTES then
             give back MAX_HTML_OUTPUT_BYTES + 1
         end
         try
@@ -364,8 +401,16 @@ module MarkdownHtml
                 end
             end
             set f0_tag to "h" + to_text(f0_level)
-            set f0_slug to MarkdownHtml.field_text(f0_block.slug)
-            give back "<" + f0_tag + " id=\"" + MarkdownInline.escape_html(f0_slug) + "\">" + MarkdownHtml.safe_render(f0_block.inlines) + "</" + f0_tag + ">"
+            set f0_slug to MarkdownHtml.escaped_field_html(f0_block.slug)
+            if f0_slug is "" then
+                // Never emit an empty id. A missing/escaped-away slug fails
+                // closed unless escaping already marked the render truncated.
+                if MarkdownHtml.html_failed() is no and MarkdownHtml.html_truncated() is no then
+                    MarkdownHtml.html_mark_failed_with("invalid_block", no)
+                end
+                give back ""
+            end
+            give back "<" + f0_tag + " id=\"" + f0_slug + "\">" + MarkdownHtml.safe_render(f0_block.inlines) + "</" + f0_tag + ">"
         end
         if f0_block.type is "paragraph" then
             give back "<p>" + MarkdownHtml.safe_render(f0_block.inlines) + "</p>"
@@ -374,9 +419,12 @@ module MarkdownHtml
             set f0_class_attr to ""
             set f0_language to MarkdownHtml.field_text(f0_block.language)
             if f0_language is not "" then
-                set f0_class_attr to " class=\"language-" + MarkdownInline.escape_html(f0_language) + "\""
+                set f0_language_html to MarkdownHtml.escape_bounded_text(f0_language)
+                set f0_class_attr to " class=\"language-" + f0_language_html + "\""
             end
-            give back "<pre><code" + f0_class_attr + ">" + MarkdownInline.escape_html(MarkdownHtml.field_text(f0_block.text)) + "</code></pre>"
+            set f0_code_text to MarkdownHtml.field_text(f0_block.text)
+            set f0_code_html to MarkdownHtml.escape_bounded_text(f0_code_text)
+            give back "<pre><code" + f0_class_attr + ">" + f0_code_html + "</code></pre>"
         end
         if f0_block.type is "blockquote" then
             give back "<blockquote><p>" + MarkdownHtml.safe_render(f0_block.inlines) + "</p></blockquote>"
@@ -404,6 +452,11 @@ module MarkdownHtml
                     give back ""
                 end
                 if MarkdownHtml.html_charge(f0_items_len) is no then
+                    give back ""
+                end
+                set f0_inline_limit to MarkdownInline.render_default_limit()
+                if MarkdownHtml.block_inline_node_count(f0_block, f0_inline_limit) > f0_inline_limit then
+                    MarkdownHtml.html_mark_truncated()
                     give back ""
                 end
                 for each f0_item in MarkdownHtml.cap_items(f0_block.items, MAX_HTML_ITEMS)
@@ -528,7 +581,94 @@ module MarkdownHtml
         give back ""
     end
 
+    to block_inline_node_count(bic_block, bic_remaining)
+        if MarkdownHtml.html_active() is no then
+            MarkdownHtml.html_begin(MAX_HTML_WORK, MAX_HTML_TABLE_ROWS_TOTAL)
+            set bic_outer_result to 0
+            try
+                set bic_outer_result to MarkdownHtml.block_inline_node_count(bic_block, bic_remaining)
+            finally
+                MarkdownHtml.html_end()
+            end
+            give back bic_outer_result
+        end
+        if bic_block is nothing or is_record(bic_block) is no then
+            give back 0
+        end
+        if is_number(bic_remaining) is no then
+            give back 0
+        end
+        if bic_remaining is not bic_remaining or bic_remaining < 0 then
+            give back 0
+        end
+        if bic_remaining > 9007199254740991 then
+            set bic_remaining to 9007199254740991
+        end
+        set bic_remaining to floor(bic_remaining)
+        set bic_type to ""
+        if is_text(bic_block.type) is yes then
+            set bic_type to bic_block.type
+        end
+        if bic_type is "heading" or bic_type is "paragraph" or bic_type is "blockquote" then
+            if type_of(bic_block.inlines) is not "list" then
+                give back 0
+            end
+            if length(bic_block.inlines) > bic_remaining then
+                give back bic_remaining + 1
+            end
+            give back length(bic_block.inlines)
+        end
+        if bic_type is "list" then
+            if type_of(bic_block.items) is not "list" then
+                give back 0
+            end
+            set bic_total to 0
+            set bic_i to 0
+            set bic_items_len to length(bic_block.items)
+            if bic_items_len > MAX_HTML_ITEMS then
+                set bic_items_len to MAX_HTML_ITEMS
+            end
+            // Charge item inspection before the loop so aliased list records
+            // cannot force repeated uncharged scans across many blocks.
+            if MarkdownHtml.html_charge(bic_items_len) is no then
+                give back bic_remaining + 1
+            end
+            while bic_i < bic_items_len
+                set bic_item to bic_block.items[bic_i]
+                if is_record(bic_item) is yes then
+                    if type_of(bic_item.inlines) is "list" then
+                        set bic_len to length(bic_item.inlines)
+                        if bic_len > bic_remaining - bic_total then
+                            give back bic_remaining + 1
+                        end
+                        set bic_total to bic_total + bic_len
+                    end
+                end
+                set bic_i to bic_i + 1
+            end
+            give back bic_total
+        end
+        // Table cells are already bounded by the aggregate cell preflight;
+        // leave their inline-node accounting to the shared render budget.
+        give back 0
+    end
+
     to block_table_cells(btc_block, btc_limit)
+        // Validate the caller-supplied limit before any comparison or +1
+        // arithmetic; invalid limits fail closed above every legal total.
+        if is_number(btc_limit) is no then
+            give back MAX_HTML_TABLE_CELLS_TOTAL + 1
+        end
+        if btc_limit is not btc_limit then
+            give back MAX_HTML_TABLE_CELLS_TOTAL + 1
+        end
+        if btc_limit < 0 or btc_limit > 9007199254740991 then
+            give back MAX_HTML_TABLE_CELLS_TOTAL + 1
+        end
+        if floor(btc_limit) is not btc_limit then
+            give back MAX_HTML_TABLE_CELLS_TOTAL + 1
+        end
+        set btc_limit to floor(btc_limit)
         if MarkdownHtml.html_active() is yes then
             give back MarkdownHtml.block_table_cells_inner(btc_block, btc_limit)
         end
@@ -642,25 +782,30 @@ module MarkdownHtml
         end
         set fr_output to ""
         set fr_caught to no
-        try
-            set fr_output to MarkdownHtml.render_fragment_core(fr_document)
-        catch error
-            set fr_caught to yes
-        end
         set fr_failed to no
-        if MarkdownHtml.html_failed() is yes or MarkdownInline.render_failed() is yes or fr_caught is yes then
-            set fr_failed to yes
-        end
-        set fr_code to MarkdownHtml.html_error_code()
-        set fr_truncated to MarkdownHtml.html_truncated()
-        if fr_caught is yes and fr_code is "" then
-            set fr_code to "render_failed"
-        end
-        if fr_outer_inline is yes then
-            MarkdownInline.render_end()
-        end
-        if fr_outer_html is yes then
-            MarkdownHtml.html_end()
+        set fr_code to ""
+        set fr_truncated to no
+        try
+            try
+                set fr_output to MarkdownHtml.render_fragment_core(fr_document)
+            catch error
+                set fr_caught to yes
+            end
+            if MarkdownHtml.html_failed() is yes or MarkdownInline.render_failed() is yes or fr_caught is yes then
+                set fr_failed to yes
+            end
+            set fr_code to MarkdownHtml.html_error_code()
+            set fr_truncated to MarkdownHtml.html_truncated()
+            if fr_caught is yes and fr_code is "" then
+                set fr_code to "render_failed"
+            end
+        finally
+            if fr_outer_inline is yes then
+                MarkdownInline.render_end()
+            end
+            if fr_outer_html is yes then
+                MarkdownHtml.html_end()
+            end
         end
         if fr_failed is yes then
             if fr_code is "" then
@@ -758,12 +903,18 @@ module MarkdownHtml
         // aggregate rows up front as well; a fragment cannot exceed the
         // cross-table row budget even when every block aliases one table.
         set f1_preflight_rows to 0
+        set f1_inline_used to 0
+        set f1_inline_limit to MarkdownInline.render_default_limit()
         for each f1_block in f1_blocks
-            if is_record(f1_block) is yes and f1_block.type is "table" and type_of(f1_block.rows) is "list" then
-                set f1_preflight_rows to f1_preflight_rows + length(f1_block.rows)
-                if f1_preflight_rows > MAX_HTML_TABLE_ROWS_TOTAL then
-                    MarkdownHtml.html_mark_truncated()
-                    give back ""
+            if is_record(f1_block) is yes then
+                if f1_block.type is "table" then
+                    if type_of(f1_block.rows) is "list" then
+                        set f1_preflight_rows to f1_preflight_rows + length(f1_block.rows)
+                        if f1_preflight_rows > MAX_HTML_TABLE_ROWS_TOTAL then
+                            MarkdownHtml.html_mark_truncated()
+                            give back ""
+                        end
+                    end
                 end
             end
             set f1_block_cells to MarkdownHtml.block_table_cells(f1_block, MAX_HTML_TABLE_CELLS_TOTAL - f1_total_cells)
@@ -775,6 +926,15 @@ module MarkdownHtml
                 give back ""
             end
             set f1_total_cells to f1_total_cells + f1_block_cells
+            // Bound aliased inline node lists across blocks up front so many
+            // blocks sharing one inline list cannot force repeated rendering
+            // before the shared inline render budget finally trips.
+            set f1_block_inline to MarkdownHtml.block_inline_node_count(f1_block, f1_inline_limit - f1_inline_used)
+            if f1_block_inline > f1_inline_limit - f1_inline_used then
+                MarkdownHtml.html_mark_truncated()
+                give back ""
+            end
+            set f1_inline_used to f1_inline_used + f1_block_inline
         end
         for each f1_block in f1_blocks
             if is_record(f1_block) is no then
@@ -809,6 +969,53 @@ module MarkdownHtml
         give back f1_output
     end
 
+    to explicit_title_text(et_value)
+        import MarkdownInline
+        set et_text to MarkdownHtml.field_text(et_value)
+        if et_text is "" then
+            give back ""
+        end
+        if MarkdownInline.has_control_char(et_text) is yes then
+            give back ""
+        end
+        give back et_text
+    end
+
+    to title_field_text(tf_value)
+        import MarkdownInline
+        set tf_text to ""
+        if is_text(tf_value) is yes then
+            set tf_text to tf_value
+        else if tf_value is nothing then
+            give back ""
+        else
+            try
+                set tf_text to to_text(tf_value)
+            catch error
+                give back ""
+            end
+        end
+        if length(tf_text) > MAX_TITLE_BYTES then
+            MarkdownHtml.html_mark_truncated()
+            give back ""
+        end
+        set tf_checked to MarkdownHtml.field_text(tf_text)
+        if tf_checked is "" then
+            give back ""
+        end
+        if MarkdownInline.has_control_char(tf_checked) is yes then
+            give back ""
+        end
+        if text.index_of(tf_checked, bytes.text([0])) is not nothing then
+            give back ""
+        end
+        if MarkdownHtml.text_byte_size(tf_checked) > MAX_TITLE_BYTES then
+            MarkdownHtml.html_mark_truncated()
+            give back ""
+        end
+        give back tf_checked
+    end
+
     to document_title(f2_document)
         import MarkdownInline
         import MarkdownParser
@@ -818,21 +1025,36 @@ module MarkdownHtml
         if type_of(f2_document.outline) is not "list" then
             give back "Markdown"
         end
-        for each f2_heading in MarkdownHtml.cap_items(f2_document.outline, MAX_HTML_BLOCKS)
-            if is_record(f2_heading) is yes then
-                set f2_text to MarkdownHtml.field_text(f2_heading.text)
-                if trim(f2_text) is not "" and f2_heading.level is 1 then
-                    give back f2_text
-                end
-            end
+        // Scan at most MAX_TITLE_HEADINGS entries in one pass and cap each
+        // candidate title's size, charging the shared HTML budget when active.
+        set f2_fallback to ""
+        set f2_count to length(f2_document.outline)
+        if f2_count > MAX_TITLE_HEADINGS then
+            set f2_count to MAX_TITLE_HEADINGS
         end
-        for each f2_heading in MarkdownHtml.cap_items(f2_document.outline, MAX_HTML_BLOCKS)
-            if is_record(f2_heading) is yes then
-                set f2_text to MarkdownHtml.field_text(f2_heading.text)
-                if trim(f2_text) is not "" then
-                    give back f2_text
+        set f2_index to 0
+        while f2_index < f2_count
+            if MarkdownHtml.html_active() is yes then
+                if MarkdownHtml.html_charge(1) is no then
+                    break
                 end
             end
+            set f2_heading to f2_document.outline[f2_index]
+            if is_record(f2_heading) is yes then
+                set f2_text to MarkdownHtml.title_field_text(f2_heading.text)
+                if trim(f2_text) is not "" then
+                    if f2_heading.level is 1 then
+                        give back f2_text
+                    end
+                    if f2_fallback is "" then
+                        set f2_fallback to f2_text
+                    end
+                end
+            end
+            set f2_index to f2_index + 1
+        end
+        if f2_fallback is not "" then
+            give back f2_fallback
         end
         give back "Markdown"
     end
@@ -843,9 +1065,17 @@ module MarkdownHtml
 
     to fallback_document_with_title(fbt_title, fbt_document)
         import MarkdownInline
-        set fbt_page_title to MarkdownHtml.field_text(fbt_title)
+        if is_text(fbt_title) is yes then
+            if MarkdownHtml.text_byte_size(fbt_title) > MAX_HTML_OUTPUT_BYTES then
+                give back MarkdownHtml.fallback_document_html()
+            end
+        end
+        set fbt_page_title to MarkdownHtml.explicit_title_text(fbt_title)
         if trim(fbt_page_title) is "" then
             set fbt_page_title to MarkdownHtml.document_title(fbt_document)
+        end
+        if MarkdownInline.escaped_byte_upper_bound(fbt_page_title) > MAX_HTML_OUTPUT_BYTES then
+            give back MarkdownHtml.fallback_document_html()
         end
         set fbt_escaped_title to MarkdownInline.escape_html(fbt_page_title)
         if fbt_escaped_title is "" then
@@ -882,6 +1112,11 @@ module MarkdownHtml
     to render_document_result_inner(f3_value, f3_title)
         import MarkdownInline
         import MarkdownParser
+        if is_text(f3_title) is yes then
+            if MarkdownHtml.text_byte_size(f3_title) > MAX_HTML_OUTPUT_BYTES then
+                give back {ok: no, html: MarkdownHtml.fallback_document_html(), error: "rendered HTML document is too large", error_code: "too_large", truncated: yes}
+            end
+        end
         set rd_document to f3_value
         if is_text(f3_value) is yes then
             set rd_parsed to MarkdownParser.parse(f3_value)
@@ -914,9 +1149,12 @@ module MarkdownHtml
         if type_of(rd_document.blocks) is not "list" then
             give back {ok: no, html: MarkdownHtml.fallback_document_with_title(f3_title, nothing), error: "invalid document for rendering", error_code: "invalid_input", truncated: no}
         end
-        set rd_page_title to MarkdownHtml.field_text(f3_title)
+        set rd_page_title to MarkdownHtml.explicit_title_text(f3_title)
         if trim(rd_page_title) is "" then
             set rd_page_title to MarkdownHtml.document_title(rd_document)
+        end
+        if MarkdownInline.escaped_byte_upper_bound(rd_page_title) > MAX_HTML_OUTPUT_BYTES then
+            give back {ok: no, html: MarkdownHtml.fallback_document_html(), error: "rendered HTML document is too large", error_code: "too_large", truncated: yes}
         end
         set rd_fragment_result to MarkdownHtml.render_fragment_result(rd_document)
         if rd_fragment_result.ok is no then
@@ -970,5 +1208,5 @@ module MarkdownHtml
         give back MarkdownHtml.render_document(f4_value, f4_title)
     end
 
-    export html_active, html_failed, html_error_code, html_truncated, cap_items, field_text, text_byte_size, alignment_attr, safe_render, render_block, known_block_type, render_block_checked, render_block_inner, block_table_cells, render_fragment_result, render_fragment, render_fragment_inner, render_fragment_core, document_title, fallback_document_html, fallback_document_with_title, render_document_result, render_document_result_inner, render_document, render_document_inner, to_html
+    export html_active, html_failed, html_error_code, html_truncated, cap_items, field_text, escape_bounded_text, escaped_field_html, text_byte_size, alignment_attr, safe_render, render_block, known_block_type, render_block_checked, render_block_inner, block_table_cells, render_fragment_result, render_fragment, render_fragment_inner, render_fragment_core, document_title, fallback_document_html, fallback_document_with_title, render_document_result, render_document_result_inner, render_document, render_document_inner, to_html
 end

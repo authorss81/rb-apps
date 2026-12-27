@@ -1,0 +1,142 @@
+test "review hardening: proc reader strictly allowlists internal kernel files"
+    import MarkdownStore
+    // Malformed and non-proc paths are rejected before any filesystem access.
+    expect MarkdownStore.read_proc_text(nothing).code to be "invalid_path"
+    expect MarkdownStore.read_proc_text(42).code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("").code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("   ").code to be "invalid_path"
+    expect MarkdownStore.read_proc_text("bad\npath").code to be "invalid_path"
+    set temp_path to "tests/.md_proc_allowlist_probe.txt"
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    files.write(temp_path, "secret document bytes\n")
+    set non_proc to MarkdownStore.read_proc_text(temp_path)
+    expect non_proc.ok to be no
+    expect non_proc.code to be "not_regular"
+    expect non_proc.text to be ""
+    files.delete(temp_path)
+
+    // Only self/parent numeric stat and mounts plus fixed kernel files are
+    // accepted; environ, arbitrary PIDs, and non-canonical spellings are not.
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/stat") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/mounts") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/pid_max") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/random/uuid") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/environ") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/123/stat") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/001/stat") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/fd/0") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/version") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/dev/zero") to be no
+    expect MarkdownStore.proc_internal_path_allowed("README.md") to be no
+    expect MarkdownStore.proc_pid_segment_ok("123") to be yes
+    expect MarkdownStore.proc_pid_segment_ok("00123") to be no
+    expect MarkdownStore.proc_pid_segment_ok("0") to be no
+
+    set self_pid to MarkdownStore.current_pid()
+    expect MarkdownStore.proc_internal_path_allowed("/proc/" + to_text(self_pid) + "/stat") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/" + to_text(self_pid + 1000) + "/stat") to be no
+
+    set environ_read to MarkdownStore.read_proc_text("/proc/self/environ")
+    expect environ_read.ok to be no
+    expect environ_read.code to be "not_regular"
+    expect environ_read.text to be ""
+    set other_environ to MarkdownStore.read_proc_text("/proc/" + to_text(self_pid + 1000) + "/environ")
+    expect other_environ.ok to be no
+    expect other_environ.text to be ""
+    expect MarkdownStore.read_proc_text("/proc/self/environ").ok to be no
+    expect MarkdownStore.read_proc_text("/proc/self/fd/0").ok to be no
+    expect MarkdownStore.read_proc_text("/proc/version").ok to be no
+    expect MarkdownStore.read_proc_text("/dev/zero").ok to be no
+
+    // Allowed kernel reads succeed on one bounded descriptor and contain no NUL.
+    set stat_read to MarkdownStore.read_proc_text("/proc/self/stat")
+    expect stat_read.ok to be yes
+    expect MarkdownStore.text_has_nul(stat_read.text) to be no
+    expect contains(stat_read.text, "(") to be yes
+    set numeric_stat to MarkdownStore.read_proc_text("/proc/" + to_text(self_pid) + "/stat")
+    expect numeric_stat.ok to be yes
+    expect MarkdownStore.text_has_nul(numeric_stat.text) to be no
+    expect MarkdownStore.read_proc_text("/proc/sys/kernel/pid_max").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/sys/kernel/random/uuid").ok to be yes
+
+    // Environment lookup still works through the dedicated self-only reader,
+    // and entries are separated without exposing raw NUL-containing text.
+    set env_read to MarkdownStore.read_self_environ_entries()
+    expect env_read.ok to be yes
+    expect type_of(env_read.entries) is "list" to be yes
+    expect length(env_read.entries) > 0 to be yes
+    for each entry in env_read.entries
+        if is_text(entry) is yes then
+            expect MarkdownStore.text_has_nul(entry) to be no
+        end
+    end
+    expect MarkdownStore.process_env("PATH") is not "" to be yes
+    expect MarkdownStore.process_env("MARKDOWN_IDE_MISSING_HARDENING_VAR") to be ""
+    expect MarkdownStore.process_env("A=B") to be ""
+    expect MarkdownStore.process_env("A" + bytes.text([0])) to be ""
+end
+
+test "review hardening: inline frame flattening and stack pops are charged to work"
+    import MarkdownInline
+    // Dropping a deep parent stack inside a frame charges the copied stack.
+    MarkdownInline.work_begin(8)
+    set many to [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    set dropped to MarkdownInline.drop_last(many)
+    expect dropped to be []
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    // Flattening nested frames charges every transferred node and parent copy.
+    set parents to []
+    set i to 0
+    while i < 64
+        append("parents", {kind: "em", close: "*", nodes: [{type: "text", text: "x"}], buffer: []})
+        set i to i + 1
+    end
+    set child_nodes to []
+    set j to 0
+    while j < 100
+        append("child_nodes", {type: "text", text: "y"})
+        set j to j + 1
+    end
+    MarkdownInline.work_begin(500)
+    set flattened to MarkdownInline.flush_current("**", child_nodes, "tail", parents)
+    expect flattened to be []
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    // Normal direct flush outside an explicit frame remains usable, and a
+    // bounded parse still produces the expected nested AST.
+    set ok_flat to MarkdownInline.flush_current("*", [{type: "text", text: "a"}], "b", [])
+    expect MarkdownInline.render(ok_flat) to be "*ab"
+    set parsed to MarkdownInline.parse_full_result("**bold *em*** and `code`")
+    expect parsed.ok to be yes
+    expect contains(MarkdownInline.render(parsed.nodes), "<strong>bold <em>em</em></strong>") to be yes
+    expect contains(MarkdownInline.render(parsed.nodes), "<code>code</code>") to be yes
+end
+
+test "review hardening: simple parser treats link and image markers as literal text"
+    import MarkdownInline
+    set source to ""
+    set si to 0
+    while si < 12
+        set source to source + "é"
+        set si to si + 1
+    end
+    set link_src to source + " [link](https://example.test/a) and ![img](https://example.test/x.png) tail"
+    set simple_nodes to MarkdownInline.parse_simple(link_src)
+    expect MarkdownInline.plain(simple_nodes) to be link_src
+    set full_nodes to MarkdownInline.parse_full(link_src)
+    set full_html to MarkdownInline.render(full_nodes)
+    expect contains(full_html, "<a href=\"https://example.test/a\">link</a>") to be yes
+    expect contains(full_html, "<img src=\"https://example.test/x.png\" alt=\"img\">") to be yes
+    // Malformed link/image syntax stays literal in both parsers without
+    // touching the removed dead marker branches.
+    for each malformed in ["[a](", "![a](", "[a](no-close", "![a]()", "[]()"]
+        expect MarkdownInline.plain(MarkdownInline.parse_simple(malformed)) to be malformed
+    end
+end

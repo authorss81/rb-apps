@@ -222,7 +222,7 @@ test "review blockers closeout: file reads fail closed on FIFO/device metadata a
     end
     files.write(large_path, text.pad("", 1000000, "a") + text.pad("", 48577, "a"))
     expect MarkdownStore.read_proc_text(large_path).ok to be no
-    expect MarkdownStore.read_proc_text(large_path).code to be "too_large"
+    expect MarkdownStore.read_proc_text(large_path).code to be "not_regular"
     set large_status to MarkdownStore.read_status_limit(large_path, 1048576)
     expect large_status.ok to be no
     expect large_status.code to be "too_large"
@@ -266,7 +266,8 @@ test "review blockers closeout: bounded readers reject special leaves and oversi
         files.delete(line_path)
     end
     files.write(line_path, text.pad("", 4096, "s"))
-    expect MarkdownStore.read_proc_text(line_path).ok to be yes
+    expect MarkdownStore.read_proc_text(line_path).ok to be no
+    expect MarkdownStore.read_proc_text(line_path).code to be "not_regular"
     set line_status to MarkdownStore.read_status_limit(line_path, 1024)
     expect line_status.ok to be no
     expect line_status.code to be "too_large"

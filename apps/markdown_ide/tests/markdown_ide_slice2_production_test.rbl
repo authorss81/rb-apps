@@ -137,7 +137,8 @@ test "slice2 production: CLI mutations refuse an active lock without changing by
     expect MarkdownStore.release_lock_token(lock_path, pid, "held-by-test").ok to be yes
     expect files.exists(lock_path) to be no
     expect MarkdownIde.run(["--append", path, "tail"]).ok to be yes
-    expect contains(MarkdownStore.load_document(path).text, "tail") to be yes
+    expect files.read(path) is "# Locked\ntail\n" to be yes
+    expect MarkdownStore.load_document(path).code to be "line_endings"
     for each candidate in [path, backup, lock_path]
         if files.exists(candidate) then
             files.delete(candidate)

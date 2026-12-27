@@ -1,0 +1,99 @@
+test "review round25: inline search validation is not repeated per scan on non-ASCII source"
+    import MarkdownInline
+    set unit to "*é* "
+    set source to ""
+    set i to 0
+    while i < 1500
+        set source to source + unit
+        set i to i + 1
+    end
+    set nodes to MarkdownInline.parse_full(source)
+    expect length(nodes) > 0 to be yes
+    expect MarkdownInline.work_failed() to be no
+    expect contains(MarkdownInline.plain(nodes), "é") to be yes
+    expect contains(MarkdownInline.render(nodes), "<em>é</em>") to be yes
+
+    // Direct exported scanners still reject malformed text and charge validation work.
+    set nul to bytes.text([0])
+    expect MarkdownInline.find_from_inner("a" + nul + "b", "b", 0) is nothing to be yes
+    expect MarkdownInline.find_unescaped_inner("a" + nul + "*", "*", 0) is nothing to be yes
+    expect MarkdownInline.find_from("a" + nul + "b", "b", 0) is nothing to be yes
+    expect MarkdownInline.find_unescaped("a" + nul + "*", "*", 0) is nothing to be yes
+    MarkdownInline.work_begin(8)
+    expect MarkdownInline.find_from_inner(text.pad("", 1000, "a") + "z", "z", 0) is "work_exhausted" to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+end
+
+test "review round25: aliased list record blocks share the HTML work budget"
+    import MarkdownHtml
+    set item to {inlines: []}
+    set items to []
+    set ii to 0
+    while ii < 50000
+        append("items", item)
+        set ii to ii + 1
+    end
+    set list_block to {type: "list", ordered: no, start: 1, items: items}
+    set blocks to []
+    set bi to 0
+    while bi < 100
+        append("blocks", list_block)
+        set bi to bi + 1
+    end
+    set result to MarkdownHtml.render_fragment_result({blocks: blocks, outline: []})
+    expect result.ok to be no
+    expect result.error_code to be "truncated"
+    expect result.truncated to be yes
+    expect result.html to be ""
+end
+
+test "review round25: terminal and block render helpers fail closed on oversized text"
+    import MarkdownIde
+    set chunk to text.pad("", 1000000, "a")
+    set huge to ""
+    set hi to 0
+    while hi < 17
+        set huge to huge + chunk
+        set hi to hi + 1
+    end
+    expect MarkdownIde.terminal_line(huge) to be ""
+    expect MarkdownIde.terminal_text(huge) to be ""
+    expect MarkdownIde.render_block_lines(huge, 10) to be ["... (content truncated)"]
+    expect MarkdownIde.render_text_exceeds_lines(huge, 5) to be yes
+    set huge_state to {lines: [huge], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: huge, ends_with_newline: no}
+    set rendered_editor to MarkdownIde.render_editor(huge_state)
+    expect length(rendered_editor) < 100000 to be yes
+    set outline_view to MarkdownIde.render_outline({outline: [{level: 1, line: 0, text: huge}]})
+    expect length(outline_view) < 100000 to be yes
+end
+
+test "review round25: render_push does not mutate its input list"
+    import MarkdownIde
+    set original to [1, 2]
+    set pushed to MarkdownIde.render_push(original, 3)
+    expect original to be [1, 2]
+    expect pushed to be [1, 2, 3]
+    set full to []
+    set i to 0
+    while i < 100000
+        append("full", i)
+        set i to i + 1
+    end
+    set capped to MarkdownIde.render_push(full, 100000)
+    expect length(capped) to be 100000
+    expect length(full) to be 100000
+    expect full[99999] to be 99999
+end
+
+test "review round25: lock identity comparison requires valid complete owners"
+    import MarkdownStore
+    set valid to {pid: 123, session: "s1", epoch: 1000, start_time: "42"}
+    expect MarkdownStore.lock_owner_identity_matches(valid, valid) to be yes
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123}, {pid: 123}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: "s1", epoch: 1000, start_time: nothing}, valid) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: -1, session: "s1", epoch: 1000, start_time: "42"}, {pid: -1, session: "s1", epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: 42, epoch: 1000, start_time: "42"}, {pid: 123, session: 42, epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: "s1", epoch: -1, start_time: "42"}, {pid: 123, session: "s1", epoch: -1, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: "s1", epoch: 1000, start_time: "bad"}, {pid: 123, session: "s1", epoch: 1000, start_time: "bad"}) to be no
+end

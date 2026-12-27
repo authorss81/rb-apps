@@ -1,0 +1,90 @@
+test "review round23: ambiguous two-line line endings fail closed without rewriting bytes"
+    import MarkdownStore
+    set path to "tests/.md_round23_newlines.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a\r\nb")
+    expect MarkdownStore.read_bounded(path, 32).ok to be no
+    expect MarkdownStore.read_bounded(path, 32).code to be "line_endings"
+    expect MarkdownStore.read_status(path).code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 32, 4).code to be "line_endings"
+    files.write(path, "a\nb\n")
+    expect MarkdownStore.read_bounded(path, 32).ok to be no
+    expect MarkdownStore.read_bounded(path, 32).code to be "line_endings"
+    expect MarkdownStore.read_status(path).code to be "line_endings"
+    expect MarkdownStore.read_exact_bounded_text(path, 32, 4).code to be "line_endings"
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, 32) is nothing to be yes
+    expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 4).ok to be no
+    // Unambiguous layouts still round-trip exactly.
+    files.write(path, "a\r\nb\r\n")
+    expect MarkdownStore.read_bounded(path, 32).text to be "a\r\nb\r\n"
+    expect MarkdownStore.read_exact_bounded_text(path, 32, 6).text to be "a\r\nb\r\n"
+    files.delete(path)
+end
+
+test "review round23: NUL bytes fail closed on bounded, streamed and exact reads"
+    import MarkdownStore
+    set nul to bytes.text([0])
+    set path to "tests/.md_round23_nul.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "a" + nul + "b")
+    set handle to files.open_lines(path)
+    set streamed to MarkdownStore.read_handle_bounded(handle, 32, 3)
+    MarkdownStore.close_handle_quiet(handle)
+    expect streamed.ok to be no
+    expect streamed.code to be "nul"
+    expect MarkdownStore.read_exact_bounded_text(path, 32, 3).code to be "nul"
+    expect MarkdownStore.read_status(path).code to be "nul"
+    expect MarkdownStore.read_bounded(path, 32).code to be "nul"
+    files.delete(path)
+    expect MarkdownStore.read_exact_bounded_text("tests/fixtures/invalid-utf8.bin", 4096, 1).code to be "invalid_utf8"
+end
+
+test "review round23: caller proc fd paths require canonical numeric descriptors"
+    import MarkdownStore
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/01") to be no
+    expect MarkdownStore.pinned_fd_path_only("/proc/self/fd/0") to be yes
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/01/leaf.md") to be no
+    expect MarkdownStore.anchored_fd_child_path("/proc/self/fd/12/../leaf.md") to be no
+    expect MarkdownStore.read_exact_bounded_text_mode("/proc/self/fd/1/../../etc/passwd", 64, nothing, yes).ok to be no
+    expect MarkdownStore.read_exact_bounded_text_mode("/proc/self/fd/01", 64, nothing, yes).ok to be no
+    expect MarkdownStore.read_exact_bounded_text_mode("/proc/self/fd/1/..", 64, nothing, yes).ok to be no
+    set path to "tests/.md_round23_regular.txt"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    files.write(path, "regular\r\nlines\r\n")
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 16).text to be "regular\r\nlines\r\n"
+    set anchor to MarkdownStore.anchor_directory_open("tests")
+    expect anchor.ok to be yes
+    if anchor.ok is yes then
+        set leaf to MarkdownStore.anchor_child_path(anchor, ".md_round23_regular.txt")
+        set anchored to MarkdownStore.read_exact_bounded_text(leaf, 64, 16)
+        expect anchored.ok to be yes
+        expect anchored.text to be "regular\r\nlines\r\n"
+        MarkdownStore.anchor_directory_close(anchor)
+    end
+    files.delete(path)
+end
+
+test "review round23: atomic save verifies the renamed inode while pinned"
+    import MarkdownStore
+    set path to "tests/.md_round23_atomic.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownStore.write_atomic(path, "first\n").ok to be yes
+    expect MarkdownStore.write_atomic(path, "second\ntext").ok to be yes
+    expect MarkdownStore.read_bounded(path, 64).text to be "second\ntext"
+    set leftovers to 0
+    for each name in path.list("tests")
+        if starts_with(name, ".md_round23_atomic.md.tmp.") then
+            set leftovers to leftovers + 1
+        end
+    end
+    expect leftovers to be 0
+    files.delete(path)
+end

@@ -1,0 +1,119 @@
+test "slice2 resume final: inline work-limit and validation helpers reject bad inputs"
+    import MarkdownInline
+
+    expect MarkdownInline.inline_default_work_limit(nothing) to be 8000
+    expect MarkdownInline.inline_default_work_limit(42) to be 8000
+    expect MarkdownInline.inline_default_work_limit("") to be 8000
+    expect MarkdownInline.inline_default_work_limit("abcd") to be 8016
+    expect MarkdownInline.inline_default_work_limit("abcdefgh") > 8016 to be yes
+
+    expect MarkdownInline.inline_validation_held() to be no
+    MarkdownInline.inline_validation_leave()
+    expect MarkdownInline.inline_validation_held() to be no
+    MarkdownInline.inline_validation_enter()
+    try
+        expect MarkdownInline.inline_validation_held() to be yes
+        MarkdownInline.inline_validation_enter()
+        try
+            expect MarkdownInline.inline_validation_held() to be yes
+        finally
+            MarkdownInline.inline_validation_leave()
+        end
+        expect MarkdownInline.inline_validation_held() to be yes
+    finally
+        MarkdownInline.inline_validation_leave()
+    end
+    expect MarkdownInline.inline_validation_held() to be no
+
+    expect MarkdownInline.inline_search_precheck("haystack", "stack") to be ""
+    expect MarkdownInline.inline_search_precheck("haystack", nothing) to be "invalid"
+    expect MarkdownInline.inline_search_precheck(nothing, "x") to be "invalid"
+    MarkdownInline.inline_validation_enter()
+    try
+        expect MarkdownInline.inline_search_precheck("haystack", "bad" + bytes.text([0])) to be "invalid"
+    finally
+        MarkdownInline.inline_validation_leave()
+    end
+    MarkdownInline.work_begin(1)
+    try
+        expect MarkdownInline.inline_search_precheck("abcdef", "z") to be "work_exhausted"
+    finally
+        MarkdownInline.work_end()
+    end
+
+    expect MarkdownInline.inline_validate_source_charged(nothing) to be no
+    expect MarkdownInline.inline_validate_source_charged("ok") to be yes
+    expect MarkdownInline.inline_validate_source_charged("bad" + bytes.text([0])) to be no
+    MarkdownInline.work_begin(1)
+    try
+        expect MarkdownInline.inline_validate_source_charged("abcd") to be no
+    finally
+        MarkdownInline.work_end()
+    end
+end
+
+test "slice2 resume final: slug key, inner slug allocation and title fields fail closed"
+    import MarkdownParser
+    import MarkdownHtml
+    import MarkdownInline
+
+    expect MarkdownParser.slug_used_key(nothing) to be nothing
+    expect MarkdownParser.slug_used_key(42) to be nothing
+    expect MarkdownParser.slug_used_key("valid slug") to be "valid slug"
+    expect MarkdownParser.slug_used_key("bad\nkey") to be nothing
+    expect MarkdownParser.slug_used_key(text.pad("", 4097, "a")) to be nothing
+    expect MarkdownParser.slug_used_key("tab\tkey") to be nothing
+
+    set too_many to []
+    set i to 0
+    while i < 4097
+        append("too_many", "slug-" + to_text(i))
+        set i to i + 1
+    end
+    MarkdownInline.work_begin(8000)
+    try
+        expect MarkdownParser.unique_slug_inner("Hello", []) to be "hello"
+        expect MarkdownParser.unique_slug_inner("Hello", ["hello"]) to be "hello-2"
+        expect MarkdownParser.unique_slug_inner("Hello", 42) to be "hello"
+        expect MarkdownParser.unique_slug_inner("Hello", ["bad\nkey"]) to be nothing
+        expect MarkdownParser.unique_slug_inner("Hello", too_many) to be nothing
+    finally
+        MarkdownInline.work_end()
+    end
+
+    expect MarkdownHtml.title_field_text(nothing) to be ""
+    expect MarkdownHtml.title_field_text("Plain Title") to be "Plain Title"
+    expect MarkdownHtml.title_field_text(text.pad("", 4097, "t")) to be ""
+    expect MarkdownHtml.title_field_text("bad" + bytes.text([0]) + "title") to be ""
+end
+
+test "slice2 resume final: lock owner identity and cleanup comparators reject malformed owners"
+    import MarkdownStore
+
+    set valid_owner to {pid: 123, session: "token", epoch: 10, start_time: "42"}
+    expect MarkdownStore.lock_owner_identity_valid(valid_owner) to be yes
+    expect MarkdownStore.lock_owner_identity_valid(nothing) to be no
+    expect MarkdownStore.lock_owner_identity_valid(42) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 123, session: "ok", epoch: 1}) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 0, session: "ok", epoch: 1, start_time: 1}) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 123, session: 42, epoch: 1, start_time: 1}) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 123, session: "ok", epoch: -1, start_time: 1}) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 123, session: "ok", epoch: 1, start_time: -1}) to be no
+    expect MarkdownStore.lock_owner_identity_valid({pid: 123, session: "ok", epoch: 1, start_time: "bad"}) to be no
+
+    expect MarkdownStore.lock_owner_optional_identity_number(nothing) to be "none"
+    expect MarkdownStore.lock_owner_optional_identity_number("bad") to be "none"
+    expect MarkdownStore.lock_owner_optional_identity_number("42.9") to be "none"
+    expect MarkdownStore.lock_owner_optional_identity_number(42) to be "42"
+    expect MarkdownStore.lock_owner_optional_identity_number(0) to be "0"
+
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, valid_owner) to be yes
+    set legacy_owner to {pid: 123, session: "token", epoch: 10, start_time: nothing}
+    expect MarkdownStore.lock_owner_cleanup_matches(legacy_owner, legacy_owner) to be yes
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, {pid: 124, session: "token", epoch: 10, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, {pid: 123, session: "other", epoch: 10, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, {pid: 123, session: "token", epoch: 11, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, {pid: 123, session: "token", epoch: 10, start_time: "43"}) to be no
+    expect MarkdownStore.lock_owner_cleanup_matches(valid_owner, nothing) to be no
+    expect MarkdownStore.lock_owner_cleanup_matches(nothing, valid_owner) to be no
+end

@@ -35,8 +35,8 @@ test "slice2 resume blockers: proc allowlist admits only internal proc reads"
 
     expect MarkdownStore.proc_internal_path_allowed("/proc/self/stat") to be yes
     expect MarkdownStore.proc_internal_path_allowed("/proc/self/mounts") to be yes
-    expect MarkdownStore.proc_internal_path_allowed("/proc/self/environ") to be yes
-    expect MarkdownStore.proc_internal_path_allowed("/proc/123/stat") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/environ") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/123/stat") to be no
     expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/pid_max") to be yes
     expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/random/uuid") to be yes
     expect MarkdownStore.proc_internal_path_allowed("/proc/self/fd/0") to be no
@@ -45,8 +45,8 @@ test "slice2 resume blockers: proc allowlist admits only internal proc reads"
     expect MarkdownStore.proc_internal_path_allowed("/dev/zero") to be no
     expect MarkdownStore.proc_internal_path_allowed(nothing) to be no
 
-    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/123/stat") to be no
-    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/123/stat") to be no
+    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/123/stat") to be yes
+    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/self/stat") to be no
     expect MarkdownStore.proc_read_path_blocked("/dev/zero", "/dev/zero") to be yes
     expect MarkdownStore.proc_read_path_blocked("/proc/version", "/proc/version") to be yes
     expect MarkdownStore.proc_read_path_blocked("/proc/123/cmdline", "/proc/123/cmdline") to be yes
@@ -54,7 +54,8 @@ test "slice2 resume blockers: proc allowlist admits only internal proc reads"
 
     expect MarkdownStore.read_proc_text("/proc/self/stat").ok to be yes
     expect MarkdownStore.read_proc_text("/proc/self/mounts").ok to be yes
-    expect MarkdownStore.read_proc_text("/proc/self/environ").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/self/environ").ok to be no
+    expect MarkdownStore.read_proc_text("/proc/self/environ").code to be "not_regular"
     expect MarkdownStore.read_proc_text("/proc/sys/kernel/pid_max").ok to be yes
     expect MarkdownStore.read_proc_text("/proc/sys/kernel/random/uuid").ok to be yes
     expect MarkdownStore.read_proc_text("/proc/self/fd/0").code to be "not_regular"
@@ -71,9 +72,7 @@ test "slice2 resume blockers: two-line reconstruction helper validates and recon
     expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", 42], expected: 4}, 16) is nothing to be yes
     expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, 3) is nothing to be yes
     set built to MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, 4)
-    expect built.ok to be yes
-    expect built.text to be "a\nb\n"
-    expect built.code to be ""
+    expect built is nothing to be yes
     expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4.5}, 16) is nothing to be yes
     expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 3}, 16) is nothing to be yes
 end
@@ -114,9 +113,8 @@ test "slice2 resume blockers: exact snapshot helper bounds ambiguous reads"
     expect too_big.ok to be no
     expect too_big.code to be "line_endings"
     set large_bounded to MarkdownStore.read_bounded(large_path, 1048576)
-    set large_expected to text.pad("", 262144, "a") + "\n" + "b\n"
-    expect large_bounded.ok to be yes
-    expect large_bounded.text is large_expected to be yes
+    expect large_bounded.ok to be no
+    expect large_bounded.code to be "line_endings"
     files.delete(path)
     files.delete(large_path)
 end

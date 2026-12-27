@@ -1,0 +1,94 @@
+test "review round26: block_table_cells validates limits and fails closed"
+    import MarkdownHtml
+    set table to {type: "table", header: ["h"], aligns: [], rows: [["a"], ["b"]]}
+    expect MarkdownHtml.block_table_cells(table, 100) to be 3
+    expect MarkdownHtml.block_table_cells(table, 2) to be 3
+    expect MarkdownHtml.block_table_cells(table, 1) to be 2
+    expect MarkdownHtml.block_table_cells(nothing, 10) to be 0
+
+    set sentinel to 100001
+    expect MarkdownHtml.block_table_cells(table, nothing) to be sentinel
+    expect MarkdownHtml.block_table_cells(table, "10") to be sentinel
+    expect MarkdownHtml.block_table_cells(table, "NaN") to be sentinel
+    expect MarkdownHtml.block_table_cells(table, -1) to be sentinel
+    expect MarkdownHtml.block_table_cells(table, 1.5) to be sentinel
+    expect MarkdownHtml.block_table_cells(table, yes) to be sentinel
+    expect MarkdownHtml.block_table_cells(table, []) to be sentinel
+
+    set maybe_nan to nothing
+    try
+        set maybe_nan to 0.0 / 0.0
+    catch error
+        set maybe_nan to nothing
+    end
+    if maybe_nan is not nothing then
+        expect MarkdownHtml.block_table_cells(table, maybe_nan) to be sentinel
+    end
+    set maybe_inf to nothing
+    try
+        set maybe_inf to 1.0 / 0.0
+    catch error
+        set maybe_inf to nothing
+    end
+    if maybe_inf is not nothing then
+        expect MarkdownHtml.block_table_cells(table, maybe_inf) to be sentinel
+        expect MarkdownHtml.block_table_cells(table, 0.0 - maybe_inf) to be sentinel
+    end
+
+    // Active-frame direct calls take the same validation path.
+    MarkdownHtml.html_begin(100000, 100)
+    expect MarkdownHtml.block_table_cells(table, nothing) to be sentinel
+    expect MarkdownHtml.block_table_cells(table, 100) to be 3
+    MarkdownHtml.html_end()
+end
+
+test "review round26: unique_slug bounds and validates used keys before scanning"
+    import MarkdownParser
+    import MarkdownInline
+    expect MarkdownParser.unique_slug("a", nothing) to be "a"
+    expect MarkdownParser.unique_slug("a", ["a", "a-2"]) to be "a-3"
+    expect MarkdownParser.unique_slug("a", [42]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", [nothing]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", [yes]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", [{a: 1}]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", [["a"]]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", ["a" + bytes.text([0])]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", ["a\nb"]) is nothing to be yes
+    expect MarkdownParser.unique_slug("a", [text.pad("", 5000, "x")]) is nothing to be yes
+
+    set huge_used to []
+    set i to 0
+    while i < 4100
+        append("huge_used", "k" + to_text(i))
+        set i to i + 1
+    end
+    expect MarkdownParser.unique_slug("a", huge_used) is nothing to be yes
+
+    MarkdownInline.work_begin(1)
+    expect MarkdownParser.unique_slug("a", ["a", "a-2"]) is nothing to be yes
+    MarkdownInline.work_end()
+
+    expect MarkdownParser.slugify(nothing) to be "section"
+    expect MarkdownParser.slugify("Hello, World!") to be "hello-world"
+    expect MarkdownParser.slugify("bad" + bytes.text([0])) to be "section"
+    expect starts_with(MarkdownParser.slugify(text.pad("", 5000, "a")), "aaa") to be yes
+end
+
+test "review round26: parse_int rejects malformed and oversized input safely"
+    import MarkdownIde
+    expect MarkdownIde.parse_int(" 42 ") to be 42
+    expect MarkdownIde.parse_int("  +42 ") to be 42
+    expect MarkdownIde.parse_int("  -42 ") to be -42
+    expect MarkdownIde.parse_int(42) to be 42
+    expect MarkdownIde.parse_int(nothing) to be nothing
+    expect MarkdownIde.parse_int("") to be nothing
+    expect MarkdownIde.parse_int("   ") to be nothing
+    expect MarkdownIde.parse_int("4 2") to be nothing
+    expect MarkdownIde.parse_int("+") to be nothing
+    expect MarkdownIde.parse_int("-") to be nothing
+    expect MarkdownIde.parse_int("é") to be nothing
+    expect MarkdownIde.parse_int("4" + bytes.text([0]) + "2") is nothing to be yes
+    expect MarkdownIde.parse_int(text.pad("", 5000, " ")) is nothing to be yes
+    expect MarkdownIde.parse_int(text.pad("", 5000, "9")) is nothing to be yes
+    expect MarkdownIde.parse_int(text.pad("", 5000, "é")) is nothing to be yes
+end

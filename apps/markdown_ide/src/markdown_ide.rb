@@ -18,6 +18,10 @@ module MarkdownIde
         if is_text(rt_value) is no then
             give back 0
         end
+        // Reject oversized character counts before UTF-8 byte conversion.
+        if length(rt_value) > MI_MAX_RENDER_BYTES then
+            give back MI_MAX_RENDER_BYTES + 1
+        end
         try
             if regex.is_match(rt_value, "[^\u0000-\u007f]") is no then
                 give back length(rt_value)
@@ -93,7 +97,10 @@ module MarkdownIde
             set rb_lines to rb_state.lines
         end
         if rb_state.truncated is yes then
-            set rb_tail to rb_lines
+            // Reserve one line slot for the truncation marker so the finished
+            // render never exceeds MI_MAX_RENDER_LINES lines.
+            set rb_content to MarkdownIde.render_items(rb_lines, MI_MAX_RENDER_LINES - 1)
+            set rb_tail to rb_content
             append("rb_tail", MI_RENDER_MARKER)
             give back join(rb_tail, "\n")
         end
@@ -125,13 +132,14 @@ module MarkdownIde
     end
 
     to render_push(rp_lines, rp_line)
-        if type_of(rp_lines) is not "list" then
-            set rp_lines to []
+        set rp_copy to []
+        if type_of(rp_lines) is "list" then
+            set rp_copy to MarkdownIde.render_items(rp_lines, MI_MAX_RENDER_LINES)
         end
-        if length(rp_lines) < MI_MAX_RENDER_LINES then
-            append("rp_lines", rp_line)
+        if length(rp_copy) < MI_MAX_RENDER_LINES then
+            append("rp_copy", rp_line)
         end
-        give back rp_lines
+        give back rp_copy
     end
 
     to render_items(ri_value, ri_limit)
@@ -187,6 +195,10 @@ module MarkdownIde
             give back rbl_output
         end
         set rbl_limit_value to floor(rbl_limit_value)
+        set rbl_size to MarkdownIde.render_text_bytes(rbl_text)
+        if rbl_size < 0 or rbl_size > MI_MAX_RENDER_BYTES then
+            give back ["... (content truncated)"]
+        end
         set rbl_line_count to 0
         try
             set rbl_line_count to text.count(rbl_text, "\n") + 1
@@ -208,7 +220,14 @@ module MarkdownIde
             give back no
         end
         set rtl_limit_value to MarkdownIde.finite_or_nothing(rtl_limit)
-        if rtl_limit_value is nothing or rtl_limit_value < 0 then
+        if rtl_limit_value is nothing then
+            give back yes
+        end
+        if rtl_limit_value < 0 then
+            give back yes
+        end
+        set rtl_size to MarkdownIde.render_text_bytes(rtl_text)
+        if rtl_size < 0 or rtl_size > MI_MAX_RENDER_BYTES then
             give back yes
         end
         try
@@ -245,9 +264,6 @@ module MarkdownIde
         if f0_start_value is nothing or f0_count_value is nothing then
             give back ""
         end
-        if MarkdownIde.terminal_text_valid(f0_value) is no then
-            give back ""
-        end
         set f0_start to f0_start_value
         set f0_count to f0_count_value
         set f0_total to length(f0_value)
@@ -268,7 +284,18 @@ module MarkdownIde
         if f0_safe_start + f0_safe_count > f0_total then
             set f0_safe_count to f0_total - f0_safe_start
         end
-        give back text.slice(f0_value, f0_safe_start, f0_safe_count)
+        set f0_sliced to ""
+        try
+            set f0_sliced to text.slice(f0_value, f0_safe_start, f0_safe_count)
+        catch error
+            give back ""
+        end
+        // Validate only the bounded slice instead of round-tripping the whole
+        // source text through UTF-8 byte conversion.
+        if MarkdownIde.terminal_text_valid(f0_sliced) is no then
+            give back ""
+        end
+        give back f0_sliced
     end
 
     to repeat_text(f1_value, f1_count)
@@ -322,6 +349,9 @@ module MarkdownIde
         if is_text(tv_value) is no then
             give back no
         end
+        if MarkdownIde.render_text_bytes(tv_value) > MI_MAX_RENDER_BYTES then
+            give back no
+        end
         try
             if regex.is_match(tv_value, "[^\u0000-\u007f]") is no then
                 give back yes
@@ -350,6 +380,9 @@ module MarkdownIde
                 end
             end
         end
+        if MarkdownIde.render_text_bytes(tl_value) > MI_MAX_RENDER_BYTES then
+            give back ""
+        end
         if MarkdownIde.terminal_text_valid(tl_value) is no then
             give back ""
         end
@@ -374,6 +407,9 @@ module MarkdownIde
                     set tt_value to ""
                 end
             end
+        end
+        if MarkdownIde.render_text_bytes(tt_value) > MI_MAX_RENDER_BYTES then
+            give back ""
         end
         if MarkdownIde.terminal_text_valid(tt_value) is no then
             give back ""
@@ -445,8 +481,9 @@ module MarkdownIde
             set f3_preview_result to MarkdownIde.render_preview_inner(f3_document)
         catch error
             set f3_preview_result to "PREVIEW\n(render error)"
+        finally
+            MarkdownInline.work_end()
         end
-        MarkdownInline.work_end()
         give back f3_preview_result
     end
 
@@ -474,6 +511,7 @@ module MarkdownIde
         if f3_blocks_result.truncated is yes then
             set f3_source_truncated to yes
         end
+        set f3_aggregate_items to 0
         for each f3_block in f3_blocks_result.items
                     if f3_out.truncated is yes then
                         break
@@ -532,10 +570,18 @@ module MarkdownIde
                 set f3_items to []
                 set f3_items_truncated to no
                 if type_of(f3_block.items) is "list" then
-                    if length(f3_block.items) > MI_MAX_RENDER_LINES then
+                    set f3_item_room to MI_MAX_RENDER_TABLE_CELLS - f3_aggregate_items
+                    if f3_item_room < 0 then
+                        set f3_item_room to 0
+                    end
+                    set f3_item_limit to MI_MAX_RENDER_LINES
+                    if f3_item_room < f3_item_limit then
+                        set f3_item_limit to f3_item_room
+                    end
+                    if length(f3_block.items) > f3_item_limit then
                         set f3_items_truncated to yes
                     end
-                    set f3_items to MarkdownIde.render_items(f3_block.items, MI_MAX_RENDER_LINES)
+                    set f3_items to MarkdownIde.render_items(f3_block.items, f3_item_limit)
                 end
                 if f3_block.ordered is yes and length(f3_items) > 0 then
                     // Keep every rendered ordered-list number inside the exact
@@ -549,15 +595,26 @@ module MarkdownIde
                     if f3_out.truncated is yes then
                         break
                     end
-                    if is_record(f3_item) is yes then
-                        if f3_block.ordered is yes then
-                            set f3_out to MarkdownIde.render_budget_add(f3_out, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
-                            if f3_number < 9007199254740991 then
-                                set f3_number to f3_number + 1
-                            end
-                        else
-                            set f3_out to MarkdownIde.render_budget_add(f3_out, "- " + MarkdownIde.terminal_line(f3_item.text))
+                    if f3_aggregate_items >= MI_MAX_RENDER_TABLE_CELLS then
+                        set f3_items_truncated to yes
+                        break
+                    end
+                    if MarkdownInline.work_charge(1) is no or MarkdownInline.work_failed() is yes then
+                        set f3_items_truncated to yes
+                        break
+                    end
+                    set f3_aggregate_items to f3_aggregate_items + 1
+                    if is_record(f3_item) is no then
+                        set f3_items_truncated to yes
+                        break
+                    end
+                    if f3_block.ordered is yes then
+                        set f3_out to MarkdownIde.render_budget_add(f3_out, to_text(f3_number) + ". " + MarkdownIde.terminal_line(f3_item.text))
+                        if f3_number < 9007199254740991 then
+                            set f3_number to f3_number + 1
                         end
+                    else
+                        set f3_out to MarkdownIde.render_budget_add(f3_out, "- " + MarkdownIde.terminal_line(f3_item.text))
                     end
                 end
                 if f3_items_truncated is yes then
@@ -626,7 +683,18 @@ module MarkdownIde
                                 set f3_table_truncated to yes
                                 break
                             end
+                            if is_text(f3_align) is yes then
+                                set f3_align_bytes to MarkdownIde.render_text_bytes(f3_align)
+                                if f3_align_bytes < 0 or f3_align_bytes > MI_MAX_RENDER_BYTES then
+                                    set f3_table_truncated to yes
+                                    break
+                                end
+                            end
                             set f3_align_text to MarkdownIde.terminal_line(f3_align)
+                            if is_text(f3_align) is no and f3_align is not nothing and f3_align_text is "" then
+                                set f3_table_truncated to yes
+                                break
+                            end
                             set f3_cell_size to MarkdownIde.render_text_bytes(f3_align_text)
                             if f3_cell_size < 0 or f3_cell_size > MI_MAX_RENDER_BYTES then
                                 set f3_table_truncated to yes
@@ -1040,18 +1108,38 @@ module MarkdownIde
         import MarkdownParser
         import MarkdownHtml
         import MarkdownEditor
-        if is_text(f11_value) is yes then
-            set f11_text to trim(f11_value)
-        else if f11_value is nothing then
+        if f11_value is nothing then
             give back nothing
-        else
+        end
+        set f11_source to f11_value
+        if is_text(f11_value) is no then
             try
-                set f11_text to trim(to_text(f11_value))
+                set f11_source to to_text(f11_value)
             catch error
                 give back nothing
             end
         end
+        if is_text(f11_source) is no then
+            give back nothing
+        end
+        if length(f11_source) > 4096 then
+            give back nothing
+        end
+        if MarkdownIde.terminal_text_valid(f11_source) is no then
+            give back nothing
+        end
+        set f11_text to ""
+        try
+            set f11_text to trim(f11_source)
+        catch error
+            give back nothing
+        end
         if f11_text is "" then
+            give back nothing
+        end
+        // Reject length before per-character slicing/validation so hostile
+        // huge non-ASCII inputs never trigger a full UTF-8 round-trip.
+        if length(f11_text) > 17 then
             give back nothing
         end
         set f11_start to 0
@@ -1068,6 +1156,9 @@ module MarkdownIde
         set f11_i to f11_start
         while f11_i < length(f11_text)
             set f11_ch to MarkdownIde.safe_slice(f11_text, f11_i, 1)
+            if f11_ch is "" then
+                give back nothing
+            end
             if text.index_of("0123456789", f11_ch) is nothing then
                 give back nothing
             end
@@ -1503,7 +1594,9 @@ module MarkdownIde
                 set f15_session_message to "Saved session " + f15_target + "."
                 if f15_saved_session.released is no then
                     set f15_session_warning to f15_saved_session.warning
-                    if is_text(f15_session_warning) is no or trim(f15_session_warning) is "" then
+                    if is_text(f15_session_warning) is no then
+                        set f15_session_warning to "session lock was not released"
+                    else if trim(f15_session_warning) is "" then
                         set f15_session_warning to "session lock was not released"
                     end
                     set f15_session_message to f15_session_message + " Warning: " + f15_session_warning
@@ -1880,8 +1973,10 @@ module MarkdownIde
         set sf3_state to MarkdownEditor.new_editor(sf3_loaded.text, sf3_path)
         if sf3_state.ok is no then
             set sf3_problem to "cannot search document"
-            if is_text(sf3_state.message) is yes and trim(sf3_state.message) is not "" then
-                set sf3_problem to sf3_state.message
+            if is_text(sf3_state.message) is yes then
+                if trim(sf3_state.message) is not "" then
+                    set sf3_problem to sf3_state.message
+                end
             end
             give back MarkdownIde.error_result(sf3_problem)
         end

@@ -1,1 +1,0 @@
-../src/modules/bore_text.rb

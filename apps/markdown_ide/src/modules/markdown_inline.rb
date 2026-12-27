@@ -20,6 +20,7 @@ module MarkdownInline
     set mi_work_used to 0
     set mi_work_limit to 0
     set mi_work_failed to no
+    set mi_validated_source_depth to 0
 
     to work_failed()
         give back mi_work_failed
@@ -277,6 +278,54 @@ module MarkdownInline
         give back MarkdownInline.inline_input_code(iv_value) is ""
     end
 
+    to inline_validation_held()
+        give back mi_validated_source_depth > 0
+    end
+
+    to inline_validation_enter()
+        set mi_validated_source_depth to mi_validated_source_depth + 1
+    end
+
+    to inline_validation_leave()
+        if mi_validated_source_depth > 0 then
+            set mi_validated_source_depth to mi_validated_source_depth - 1
+        end
+    end
+
+    to inline_validate_source_charged(iv_source)
+        if is_text(iv_source) is no then
+            give back no
+        end
+        if MarkdownInline.work_active() is yes then
+            if MarkdownInline.work_charge(length(iv_source)) is no then
+                give back no
+            end
+        end
+        give back MarkdownInline.inline_input_valid(iv_source)
+    end
+
+    // Hot-path scanners run many times on the same already-validated source.
+    // Avoid re-validating/re-encoding the whole source on every scan; charge
+    // validation work for direct exported calls that have no parse context.
+    to inline_search_precheck(spt_haystack, spt_needle)
+        if mi_validated_source_depth > 0 then
+            if MarkdownInline.search_text_code(spt_needle) is not "" then
+                give back "invalid"
+            end
+            give back ""
+        end
+        if MarkdownInline.work_active() is yes then
+            set spt_cost to length(spt_haystack) + length(spt_needle)
+            if MarkdownInline.work_charge(spt_cost) is no then
+                give back WORK_EXHAUSTED
+            end
+        end
+        if MarkdownInline.search_text_code(spt_haystack) is not "" or MarkdownInline.search_text_code(spt_needle) is not "" then
+            give back "invalid"
+        end
+        give back ""
+    end
+
     to inline_run_end(ir_source, ir_start, ir_total)
         if is_text(ir_source) is no then
             give back ir_start
@@ -340,6 +389,10 @@ module MarkdownInline
 
     to byte_size_fail_closed(bs_value)
         if is_text(bs_value) is no then
+            give back MAX_RENDER_CHARS + 1
+        end
+        // Reject oversized character counts before UTF-8 byte conversion.
+        if length(bs_value) > MAX_RENDER_CHARS then
             give back MAX_RENDER_CHARS + 1
         end
         try
@@ -431,8 +484,23 @@ module MarkdownInline
         give back ""
     end
 
+    to inline_default_work_limit(il_value)
+        set il_limit to MAX_INLINE_WORK
+        if is_text(il_value) is yes then
+            set il_len to length(il_value)
+            if il_len > 67108864 then
+                give back 268435456
+            end
+            set il_limit to il_len * 4 + MAX_INLINE_WORK
+            if il_limit > 268435456 then
+                set il_limit to 268435456
+            end
+        end
+        give back il_limit
+    end
+
     to find_from(f1_haystack, f1_needle, f1_start)
-        MarkdownInline.work_begin(MAX_INLINE_WORK)
+        MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(f1_haystack))
         set f1_result to nothing
         try
             set f1_result to MarkdownInline.find_from_inner(f1_haystack, f1_needle, f1_start)
@@ -449,7 +517,21 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
-        if MarkdownInline.search_text_code(f1_haystack) is not "" or MarkdownInline.search_text_code(f1_needle) is not "" then
+        if MarkdownInline.work_active() is no then
+            MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(f1_haystack))
+            set f1_inner_result to nothing
+            try
+                set f1_inner_result to MarkdownInline.find_from_inner(f1_haystack, f1_needle, f1_start)
+            finally
+                MarkdownInline.work_end()
+            end
+            give back f1_inner_result
+        end
+        set f1_precheck to MarkdownInline.inline_search_precheck(f1_haystack, f1_needle)
+        if f1_precheck is WORK_EXHAUSTED then
+            give back WORK_EXHAUSTED
+        end
+        if f1_precheck is not "" then
             give back nothing
         end
         if is_number(f1_start) is no then
@@ -584,7 +666,7 @@ module MarkdownInline
     end
 
     to find_unescaped(f1_haystack, f1_needle, f1_start)
-        MarkdownInline.work_begin(MAX_INLINE_WORK)
+        MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(f1_haystack))
         set f1_result to nothing
         try
             set f1_result to MarkdownInline.find_unescaped_inner(f1_haystack, f1_needle, f1_start)
@@ -601,7 +683,21 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
-        if MarkdownInline.search_text_code(f1_haystack) is not "" or MarkdownInline.search_text_code(f1_needle) is not "" then
+        if MarkdownInline.work_active() is no then
+            MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(f1_haystack))
+            set fu_direct to nothing
+            try
+                set fu_direct to MarkdownInline.find_unescaped_inner(f1_haystack, f1_needle, f1_start)
+            finally
+                MarkdownInline.work_end()
+            end
+            give back fu_direct
+        end
+        set fu_precheck to MarkdownInline.inline_search_precheck(f1_haystack, f1_needle)
+        if fu_precheck is WORK_EXHAUSTED then
+            give back WORK_EXHAUSTED
+        end
+        if fu_precheck is not "" then
             give back nothing
         end
         if is_number(f1_start) is no then
@@ -612,16 +708,6 @@ module MarkdownInline
         end
         if f1_start > 9007199254740991 or f1_start < -9007199254740991 then
             give back nothing
-        end
-        if MarkdownInline.work_active() is no then
-            MarkdownInline.work_begin(MAX_INLINE_WORK)
-            set fu_direct to nothing
-            try
-                set fu_direct to MarkdownInline.find_unescaped_inner(f1_haystack, f1_needle, f1_start)
-            finally
-                MarkdownInline.work_end()
-            end
-            give back fu_direct
         end
         set fu_i to floor(f1_start)
         if fu_i < 0 then
@@ -678,13 +764,26 @@ module MarkdownInline
             give back ""
         end
         set sk_len to length(sk_source)
+        if sk_len > MAX_INLINE_BYTES then
+            give back ""
+        end
+        // Hashing the entire source is linear work. Charge it whenever a work
+        // frame is active so repeated cached lookups cannot rescan a large
+        // source without bound; standalone direct calls still work (the frame
+        // is managed by exported parse/search entry points).
+        if MarkdownInline.work_active() is yes then
+            if MarkdownInline.work_charge(sk_len + 1) is no then
+                give back ""
+            end
+        end
         try
             // Full-source digest: sampled windows can collide on large inputs
             // and would let reused lookup caches return stale positions.
-            if bytes.text(bytes.from_text(sk_source)) is not sk_source then
+            set sk_encoded to bytes.from_text(sk_source)
+            if bytes.text(sk_encoded) is not sk_source then
                 give back ""
             end
-            give back to_text(sk_len) + ":" + hash.sha256(bytes.from_text(sk_source))
+            give back to_text(sk_len) + ":" + hash.sha256(sk_encoded)
         catch error
             give back ""
         end
@@ -740,16 +839,37 @@ module MarkdownInline
         if fuc_lookup_ok is no then
             set fuc_cache to collections.defaultdict(nothing)
         end
+        set fuc_total to length(fuc_haystack)
         if is_record(fuc_entry) is yes then
             if is_text(fuc_entry.source_key) is yes then
                 if fuc_entry.source_key is fuc_source_key then
-                    if is_number(fuc_entry.started_at) is yes and is_number(fuc_entry.at) is yes then
-                        if fuc_from >= fuc_entry.started_at and fuc_from <= fuc_entry.at then
-                            give back {at: floor(fuc_entry.at), cache: fuc_cache}
+                    set fuc_entry_valid to no
+                    if is_number(fuc_entry.started_at) is yes then
+                        if fuc_entry.started_at is fuc_entry.started_at then
+                            if floor(fuc_entry.started_at) is fuc_entry.started_at then
+                                if fuc_entry.started_at >= 0 and fuc_entry.started_at <= fuc_total then
+                                    if fuc_entry.at is nothing then
+                                        set fuc_entry_valid to yes
+                                    else if is_number(fuc_entry.at) is yes then
+                                        if fuc_entry.at is fuc_entry.at then
+                                            if floor(fuc_entry.at) is fuc_entry.at then
+                                                if fuc_entry.at >= fuc_entry.started_at and fuc_entry.at < fuc_total then
+                                                    set fuc_entry_valid to yes
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                         end
-                    else if is_number(fuc_entry.started_at) is yes and fuc_entry.at is nothing then
-                        if fuc_from >= fuc_entry.started_at then
-                            give back {at: nothing, cache: fuc_cache}
+                    end
+                    if fuc_entry_valid is yes then
+                        if fuc_entry.at is nothing then
+                            if fuc_from >= fuc_entry.started_at then
+                                give back {at: nothing, cache: fuc_cache}
+                            end
+                        else if fuc_from >= fuc_entry.started_at and fuc_from <= fuc_entry.at then
+                            give back {at: floor(fuc_entry.at), cache: fuc_cache}
                         end
                     end
                 end
@@ -1096,100 +1216,161 @@ module MarkdownInline
     end
 
     to parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_cache, f3_source_key)
-        if is_text(f3_source) is no then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        set f3_source_valid to is_text(f3_source)
+        set f3_key_valid to MarkdownInline.cache_source_key_valid(f3_source_key)
+        // Never mutate or alias the caller's cache record, even on error paths:
+        // build and sanitize a fresh record before any early return.
+        set f3_default_budget to 4096
+        if f3_source_valid is yes then
+            set f3_default_budget to length(f3_source) + 4096
         end
-        if MarkdownInline.cache_source_key_valid(f3_source_key) is no then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        if f3_default_budget < 1 then
+            set f3_default_budget to 1
         end
-        if is_record(f3_cache) is no then
-            set f3_cache to {source_key: f3_source_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
-        else if is_text(f3_cache.source_key) is no or f3_cache.source_key is not f3_source_key then
-            set f3_cache to {source_key: f3_source_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
+        if f3_default_budget > 9007199254740991 then
+            set f3_default_budget to 9007199254740991
         end
-        if type_of(f3_cache.no_label) is not "yes/no" then
-            set f3_cache.no_label to no
+        set f3_clean_key to ""
+        if is_text(f3_source_key) is yes then
+            set f3_clean_key to f3_source_key
         end
-        if is_number(f3_cache.label_from) is no then
-            set f3_cache.label_from to -1
-        else if f3_cache.label_from is not f3_cache.label_from then
-            set f3_cache.label_from to -1
-        else if f3_cache.label_from > 9007199254740991 then
-            set f3_cache.label_from to -1
-        else if f3_cache.label_from < -9007199254740991 then
-            set f3_cache.label_from to -1
+        set f3_clean to {source_key: f3_clean_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: f3_default_budget, work_spent: 0, work_exhausted: no}
+        if f3_source_valid is yes and f3_key_valid is yes and is_record(f3_cache) is yes then
+            if is_text(f3_cache.source_key) is yes and f3_cache.source_key is f3_source_key then
+                if type_of(f3_cache.no_label) is "yes/no" then
+                    set f3_clean.no_label to f3_cache.no_label
+                end
+                if is_number(f3_cache.label_from) is yes then
+                    if f3_cache.label_from is f3_cache.label_from and f3_cache.label_from >= -9007199254740991 and f3_cache.label_from <= 9007199254740991 then
+                        set f3_clean.label_from to f3_cache.label_from
+                    end
+                end
+                if f3_cache.label_at is not nothing then
+                    if is_number(f3_cache.label_at) is yes then
+                        if f3_cache.label_at is f3_cache.label_at and f3_cache.label_at >= -9007199254740991 and f3_cache.label_at <= 9007199254740991 then
+                            set f3_clean.label_at to f3_cache.label_at
+                        end
+                    end
+                end
+                if is_number(f3_cache.paren_from) is yes then
+                    if f3_cache.paren_from is f3_cache.paren_from and f3_cache.paren_from >= -9007199254740991 and f3_cache.paren_from <= 9007199254740991 then
+                        set f3_clean.paren_from to f3_cache.paren_from
+                    end
+                end
+                if f3_cache.paren_at is not nothing then
+                    if is_number(f3_cache.paren_at) is yes then
+                        if f3_cache.paren_at is f3_cache.paren_at and f3_cache.paren_at >= -9007199254740991 and f3_cache.paren_at <= 9007199254740991 then
+                            set f3_clean.paren_at to f3_cache.paren_at
+                        end
+                    end
+                end
+                if type_of(f3_cache.paren_failed) is "yes/no" then
+                    set f3_clean.paren_failed to f3_cache.paren_failed
+                end
+                if type_of(f3_cache.paren_check) is "yes/no" then
+                    set f3_clean.paren_check to f3_cache.paren_check
+                end
+                if type_of(f3_cache.no_close_paren) is "yes/no" then
+                    set f3_clean.no_close_paren to f3_cache.no_close_paren
+                end
+                if is_number(f3_cache.work_budget) is yes then
+                    if f3_cache.work_budget is f3_cache.work_budget and f3_cache.work_budget >= 1 and f3_cache.work_budget <= 9007199254740991 and floor(f3_cache.work_budget) is f3_cache.work_budget then
+                        set f3_clean.work_budget to f3_cache.work_budget
+                    end
+                end
+                if is_number(f3_cache.work_spent) is yes then
+                    if f3_cache.work_spent is f3_cache.work_spent and f3_cache.work_spent >= 0 and f3_cache.work_spent <= 9007199254740991 and floor(f3_cache.work_spent) is f3_cache.work_spent and f3_cache.work_spent <= f3_clean.work_budget then
+                        set f3_clean.work_spent to f3_cache.work_spent
+                    end
+                end
+                if type_of(f3_cache.work_exhausted) is "yes/no" then
+                    set f3_clean.work_exhausted to f3_cache.work_exhausted
+                end
+            end
+        end
+        set f3_cache to f3_clean
+        if f3_source_valid is no then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
+        end
+        if f3_key_valid is no then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
+        end
+        // Caller-supplied cache positions must be finite whole indices inside
+        // the source and monotonically ordered (from <= at). Reset any
+        // poisoned pair rather than slicing negative/backward spans.
+        set f3_total to length(f3_source)
+        if f3_cache.label_from is not -1 then
+            if floor(f3_cache.label_from) is not f3_cache.label_from then
+                set f3_cache.label_from to -1
+                set f3_cache.label_at to nothing
+                set f3_cache.no_label to no
+            else if f3_cache.label_from < 0 or f3_cache.label_from > f3_total then
+                set f3_cache.label_from to -1
+                set f3_cache.label_at to nothing
+                set f3_cache.no_label to no
+            end
         end
         if f3_cache.label_at is not nothing then
-            if is_number(f3_cache.label_at) is no then
+            if f3_cache.label_from is -1 then
                 set f3_cache.label_at to nothing
-            else if f3_cache.label_at is not f3_cache.label_at then
+                set f3_cache.no_label to no
+            else if floor(f3_cache.label_at) is not f3_cache.label_at then
+                set f3_cache.label_from to -1
                 set f3_cache.label_at to nothing
-            else if f3_cache.label_at > 9007199254740991 then
+                set f3_cache.no_label to no
+            else if f3_cache.label_at < f3_cache.label_from or f3_cache.label_at >= f3_total then
+                set f3_cache.label_from to -1
                 set f3_cache.label_at to nothing
-            else if f3_cache.label_at < -9007199254740991 then
-                set f3_cache.label_at to nothing
+                set f3_cache.no_label to no
             end
         end
-        if is_number(f3_cache.paren_from) is no then
-            set f3_cache.paren_from to -1
-        else if f3_cache.paren_from is not f3_cache.paren_from then
-            set f3_cache.paren_from to -1
-        else if f3_cache.paren_from > 9007199254740991 then
-            set f3_cache.paren_from to -1
-        else if f3_cache.paren_from < -9007199254740991 then
-            set f3_cache.paren_from to -1
+        if f3_cache.paren_from is not -1 then
+            if floor(f3_cache.paren_from) is not f3_cache.paren_from then
+                set f3_cache.paren_from to -1
+                set f3_cache.paren_at to nothing
+            else if f3_cache.paren_from < 0 or f3_cache.paren_from > f3_total then
+                set f3_cache.paren_from to -1
+                set f3_cache.paren_at to nothing
+            end
         end
         if f3_cache.paren_at is not nothing then
-            if is_number(f3_cache.paren_at) is no then
+            if f3_cache.paren_from is -1 then
                 set f3_cache.paren_at to nothing
-            else if f3_cache.paren_at is not f3_cache.paren_at then
+            else if floor(f3_cache.paren_at) is not f3_cache.paren_at then
+                set f3_cache.paren_from to -1
                 set f3_cache.paren_at to nothing
-            else if f3_cache.paren_at > 9007199254740991 then
-                set f3_cache.paren_at to nothing
-            else if f3_cache.paren_at < -9007199254740991 then
+            else if f3_cache.paren_at < f3_cache.paren_from or f3_cache.paren_at >= f3_total then
+                set f3_cache.paren_from to -1
                 set f3_cache.paren_at to nothing
             end
         end
-        if type_of(f3_cache.paren_failed) is not "yes/no" then
-            set f3_cache.paren_failed to no
+        // A poisoned no_label flag is only trustworthy with a valid cached
+        // start position and no cached label index; otherwise it could hide
+        // real links or contradict cached indices.
+        if f3_cache.no_label is yes then
+            if f3_cache.label_from < 0 or f3_cache.label_at is not nothing then
+                set f3_cache.no_label to no
+            end
         end
-        if type_of(f3_cache.paren_check) is not "yes/no" then
-            set f3_cache.paren_check to no
-        end
-        if type_of(f3_cache.no_close_paren) is not "yes/no" then
-            set f3_cache.no_close_paren to no
-        end
-        if is_number(f3_cache.work_budget) is no then
-            set f3_cache.work_budget to length(f3_source) + 4096
-        else if f3_cache.work_budget is not f3_cache.work_budget then
-            set f3_cache.work_budget to length(f3_source) + 4096
-        else if f3_cache.work_budget <= 0 then
-            set f3_cache.work_budget to length(f3_source) + 4096
-        end
-        if is_number(f3_cache.work_spent) is no then
-            set f3_cache.work_spent to 0
-        else if f3_cache.work_spent is not f3_cache.work_spent or f3_cache.work_spent < 0 then
-            set f3_cache.work_spent to 0
-        end
-        if type_of(f3_cache.work_exhausted) is not "yes/no" then
-            set f3_cache.work_exhausted to no
+        if f3_cache.label_at is not nothing then
+            set f3_cache.no_label to no
         end
         if is_number(f3_open_index) is no then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
         end
         if f3_open_index is not f3_open_index then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
         end
         if f3_open_index > 9007199254740991 or f3_open_index < -9007199254740991 then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
         end
         set f3_open_index to floor(f3_open_index)
-        if f3_open_index < 0 then
-            give back {ok: no, node: nothing, next: 0, reason: "invalid"}
+        if f3_open_index < 0 or f3_open_index >= f3_total then
+            give back {ok: no, node: nothing, next: 0, reason: "invalid", cache: f3_cache}
         end
         if MarkdownInline.work_failed() is yes then
             set f3_cache.work_exhausted to yes
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
         end
         if f3_cache.paren_check is no then
             set f3_cache.paren_check to yes
@@ -1205,12 +1386,14 @@ module MarkdownInline
             set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_label_start)
             if f3_label_end is WORK_EXHAUSTED or MarkdownInline.work_failed() is yes then
                 set f3_cache.work_exhausted to yes
-                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing}
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
             end
             set f3_cache.label_from to f3_label_start
             set f3_cache.label_at to f3_label_end
             if f3_label_end is nothing then
                 set f3_cache.no_label to yes
+            else
+                set f3_cache.no_label to no
             end
         else if f3_label_start >= f3_cache.label_from and f3_label_start <= f3_cache.label_at then
             set f3_label_end to f3_cache.label_at
@@ -1218,30 +1401,38 @@ module MarkdownInline
             set f3_label_end to MarkdownInline.find_unescaped(f3_source, "]", f3_label_start)
             if f3_label_end is WORK_EXHAUSTED or MarkdownInline.work_failed() is yes then
                 set f3_cache.work_exhausted to yes
-                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing}
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
             end
             set f3_cache.label_from to f3_label_start
             set f3_cache.label_at to f3_label_end
             if f3_label_end is nothing then
                 set f3_cache.no_label to yes
+            else
+                set f3_cache.no_label to no
             end
         end
         if f3_label_end is nothing then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_label", at: nothing}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_label", at: nothing, cache: f3_cache}
         end
-        if f3_label_end + 1 >= length(f3_source) then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end}
+        if floor(f3_label_end) is not f3_label_end or f3_label_end < f3_open_index + 1 or f3_label_end >= f3_total then
+            set f3_cache.label_from to -1
+            set f3_cache.label_at to nothing
+            set f3_cache.no_label to no
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_label", at: nothing, cache: f3_cache}
+        end
+        if f3_label_end + 1 >= f3_total then
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end, cache: f3_cache}
         end
         if MarkdownInline.safe_slice(f3_source, f3_label_end + 1, 1) is not "(" then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "no_paren", at: f3_label_end, cache: f3_cache}
         end
         set f3_paren_start to f3_label_end + 2
         set f3_url_end to nothing
         if f3_cache.no_close_paren is yes then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
         end
         if f3_cache.work_exhausted is yes then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
         end
         if f3_cache.paren_from is f3_paren_start then
             set f3_url_end to f3_cache.paren_at
@@ -1249,7 +1440,7 @@ module MarkdownInline
             set f3_remaining to f3_cache.work_budget - f3_cache.work_spent
             if f3_remaining <= 0 then
                 set f3_cache.work_exhausted to yes
-                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
             end
             set f3_limited to MarkdownInline.find_link_paren_limited(f3_source, f3_paren_start, f3_remaining)
             set f3_cache.work_spent to f3_cache.work_spent + f3_limited.scanned
@@ -1257,7 +1448,7 @@ module MarkdownInline
                 set f3_cache.work_exhausted to yes
                 set f3_url_end to f3_limited.at
                 if f3_url_end is nothing then
-                    give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+                    give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
                 end
                 set f3_cache.paren_from to f3_paren_start
                 set f3_cache.paren_at to f3_url_end
@@ -1268,7 +1459,15 @@ module MarkdownInline
             end
         end
         if f3_url_end is nothing then
-            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end}
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
+        end
+        if is_number(f3_url_end) is no or f3_url_end is not f3_url_end or floor(f3_url_end) is not f3_url_end or f3_url_end < f3_label_end + 2 or f3_url_end >= f3_total then
+            set f3_cache.paren_from to -1
+            set f3_cache.paren_at to nothing
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
+        end
+        if f3_url_end + 1 <= f3_open_index or f3_url_end + 1 > f3_total then
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
         end
         set f3_label to MarkdownInline.safe_slice(f3_source, f3_open_index + 1, f3_label_end - f3_open_index - 1)
         set f3_target to trim(MarkdownInline.safe_slice(f3_source, f3_label_end + 2, f3_url_end - f3_label_end - 2))
@@ -1315,7 +1514,7 @@ module MarkdownInline
         else
             set f3_node to {type: "link", text: f3_label, href: f3_location, title: f3_title, children: MarkdownInline.parse_simple(f3_label)}
         end
-        give back {ok: yes, node: f3_node, next: f3_url_end + 1, reason: "", at: f3_label_end}
+        give back {ok: yes, node: f3_node, next: f3_url_end + 1, reason: "", at: f3_label_end, cache: f3_cache}
     end
 
     to parse_link(f3_source, f3_open_index, f3_image)
@@ -1479,27 +1678,55 @@ module MarkdownInline
         if type_of(fc_current_nodes) is not "list" then
             set fc_current_nodes to []
         end
+        if MarkdownInline.work_active() is yes then
+            if MarkdownInline.work_charge(1) is no then
+                give back []
+            end
+        end
         set fc_buffer_text to MarkdownInline.buffer_text(fc_buffer)
         if fc_buffer_text is not "" then
             append("fc_current_nodes", {type: "text", text: fc_buffer_text})
         end
         set fc_current_close to fc_close
         while length(fc_parents) > 0
+            if MarkdownInline.work_active() is yes then
+                if MarkdownInline.work_charge(1) is no then
+                    give back []
+                end
+            end
             set fc_last_index to length(fc_parents) - 1
             set fc_parent to fc_parents[fc_last_index]
             set fc_parents to MarkdownInline.drop_last(fc_parents)
+            if MarkdownInline.work_failed() is yes then
+                give back []
+            end
             set fc_parent_nodes to fc_parent.nodes
             if type_of(fc_parent_nodes) is not "list" then
                 set fc_parent_nodes to []
             end
             if fc_current_close is not "" then
+                if MarkdownInline.work_active() is yes then
+                    if MarkdownInline.work_charge(1) is no then
+                        give back []
+                    end
+                end
                 append("fc_parent_nodes", {type: "text", text: fc_current_close})
             end
             for each fc_child in fc_current_nodes
+                if MarkdownInline.work_active() is yes then
+                    if MarkdownInline.work_charge(1) is no then
+                        give back []
+                    end
+                end
                 append("fc_parent_nodes", fc_child)
             end
             set fc_parent_buffer_text to MarkdownInline.buffer_text(fc_parent.buffer)
             if fc_parent_buffer_text is not "" then
+                if MarkdownInline.work_active() is yes then
+                    if MarkdownInline.work_charge(1) is no then
+                        give back []
+                    end
+                end
                 append("fc_parent_nodes", {type: "text", text: fc_parent_buffer_text})
             end
             set fc_current_nodes to fc_parent_nodes
@@ -1510,6 +1737,11 @@ module MarkdownInline
             // restore its opening marker instead of silently dropping it.
             set fc_prefixed_nodes to [{type: "text", text: fc_current_close}]
             for each fc_child in fc_current_nodes
+                if MarkdownInline.work_active() is yes then
+                    if MarkdownInline.work_charge(1) is no then
+                        give back []
+                    end
+                end
                 append("fc_prefixed_nodes", fc_child)
             end
             set fc_current_nodes to fc_prefixed_nodes
@@ -1529,6 +1761,7 @@ module MarkdownInline
         MarkdownInline.work_begin(ip_work_limit)
         set ip_nodes to []
         set ip_failed to no
+        MarkdownInline.inline_validation_enter()
         try
             set ip_nodes to MarkdownInline.parse_full_inner(ip_source)
             if MarkdownInline.work_failed() is yes then
@@ -1536,6 +1769,8 @@ module MarkdownInline
             end
         catch error
             set ip_failed to yes
+        finally
+            MarkdownInline.inline_validation_leave()
         end
         if MarkdownInline.work_failed() is yes then
             set ip_failed to yes
@@ -1568,8 +1803,10 @@ module MarkdownInline
         if MarkdownInline.work_failed() is yes then
             give back []
         end
-        if MarkdownInline.inline_input_valid(ip_source) is no then
-            give back []
+        if MarkdownInline.inline_validation_held() is no then
+            if MarkdownInline.inline_validate_source_charged(ip_source) is no then
+                give back []
+            end
         end
         if regex.is_match(ip_source, MI_INLINE_SPECIAL_PATTERN) is no then
             if ip_source is "" then
@@ -1682,7 +1919,24 @@ module MarkdownInline
                     end
                 else if ip_ch is "!" and yes and ip_no_links is no and ip_i + 1 < ip_total and MarkdownInline.safe_slice(ip_source, ip_i + 1, 1) is "[" and ip_i + 1 >= ip_skip_until then
                     set ip_parsed to MarkdownInline.parse_link_cached_known(ip_source, ip_i + 1, yes, ip_link_cache, ip_source_key)
-                    if ip_parsed.ok is yes then
+                    if is_record(ip_parsed) is yes and is_record(ip_parsed.cache) is yes then
+                        set ip_link_cache to ip_parsed.cache
+                    end
+                    set ip_link_advance_ok to no
+                    if is_record(ip_parsed) is yes then
+                        if ip_parsed.ok is yes then
+                            if is_number(ip_parsed.next) is yes then
+                                if ip_parsed.next is ip_parsed.next then
+                                    if floor(ip_parsed.next) is ip_parsed.next then
+                                        if ip_parsed.next > ip_i and ip_parsed.next <= ip_total then
+                                            set ip_link_advance_ok to yes
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if ip_link_advance_ok is yes then
                         set ip_node_pending_text to MarkdownInline.buffer_text(ip_buffer)
                         if ip_node_pending_text is not "" then
                             append("ip_nodes", {type: "text", text: ip_node_pending_text})
@@ -1711,7 +1965,24 @@ module MarkdownInline
                     end
                 else if ip_ch is "[" and yes and ip_no_links is no and ip_i >= ip_skip_until then
                     set ip_parsed to MarkdownInline.parse_link_cached_known(ip_source, ip_i, no, ip_link_cache, ip_source_key)
-                    if ip_parsed.ok is yes then
+                    if is_record(ip_parsed) is yes and is_record(ip_parsed.cache) is yes then
+                        set ip_link_cache to ip_parsed.cache
+                    end
+                    set ip_link_advance_ok to no
+                    if is_record(ip_parsed) is yes then
+                        if ip_parsed.ok is yes then
+                            if is_number(ip_parsed.next) is yes then
+                                if ip_parsed.next is ip_parsed.next then
+                                    if floor(ip_parsed.next) is ip_parsed.next then
+                                        if ip_parsed.next > ip_i and ip_parsed.next <= ip_total then
+                                            set ip_link_advance_ok to yes
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if ip_link_advance_ok is yes then
                         set ip_node_pending_text to MarkdownInline.buffer_text(ip_buffer)
                         if ip_node_pending_text is not "" then
                             append("ip_nodes", {type: "text", text: ip_node_pending_text})
@@ -1870,6 +2141,7 @@ module MarkdownInline
         MarkdownInline.work_begin(is_work_limit)
         set is_nodes to []
         set is_failed to no
+        MarkdownInline.inline_validation_enter()
         try
             set is_nodes to MarkdownInline.parse_simple_inner(is_source)
             if MarkdownInline.work_failed() is yes then
@@ -1877,6 +2149,8 @@ module MarkdownInline
             end
         catch error
             set is_failed to yes
+        finally
+            MarkdownInline.inline_validation_leave()
         end
         if MarkdownInline.work_failed() is yes then
             set is_failed to yes
@@ -1906,11 +2180,16 @@ module MarkdownInline
     end
 
     to parse_simple_inner(is_source)
+        // The simple parser intentionally supports emphasis, strike, code and
+        // autolinks only; link and image markers are kept as literal text.
+        // Full link/image parsing is provided exclusively by parse_full_inner.
         if MarkdownInline.work_failed() is yes then
             give back []
         end
-        if MarkdownInline.inline_input_valid(is_source) is no then
-            give back []
+        if MarkdownInline.inline_validation_held() is no then
+            if MarkdownInline.inline_validate_source_charged(is_source) is no then
+                give back []
+            end
         end
         if regex.is_match(is_source, MI_INLINE_SPECIAL_PATTERN) is no then
             if is_source is "" then
@@ -2020,64 +2299,6 @@ module MarkdownInline
                         set is_buffer to []
                         append("is_nodes", {type: "code", text: MarkdownInline.code_span_text(is_code_text)})
                         set is_i to is_close_at + is_run
-                    end
-                else if is_ch is "!" and no and is_no_links is no and is_i + 1 < is_total and MarkdownInline.safe_slice(is_source, is_i + 1, 1) is "[" and is_i + 1 >= is_skip_until then
-                    set is_parsed to MarkdownInline.parse_link_cached_known(is_source, is_i + 1, yes, is_link_cache, is_source_key)
-                    if is_parsed.ok is yes then
-                        set is_node_pending_text to MarkdownInline.buffer_text(is_buffer)
-                        if is_node_pending_text is not "" then
-                            append("is_nodes", {type: "text", text: is_node_pending_text})
-                        end
-                        set is_buffer to []
-                        append("is_nodes", is_parsed.node)
-                        set is_i to is_parsed.next
-                    else
-                        if is_parsed.reason is "no_label" then
-                            set is_skip_until to is_i + 1
-                        else if is_parsed.reason is "no_paren" then
-                            if is_parsed.at is not nothing then
-                                set is_skip_until to is_parsed.at + 1
-                            end
-                        else if is_parsed.reason is "unclosed_paren" then
-                            set is_link_budget to is_link_budget - 1
-                            if is_link_budget <= 0 then
-                                set is_no_links to yes
-                            end
-                            if is_parsed.at is not nothing then
-                                set is_skip_until to is_parsed.at + 1
-                            end
-                        end
-                        append("is_buffer", is_ch)
-                        set is_i to is_i + 1
-                    end
-                else if is_ch is "[" and no and is_no_links is no and is_i >= is_skip_until then
-                    set is_parsed to MarkdownInline.parse_link_cached_known(is_source, is_i, no, is_link_cache, is_source_key)
-                    if is_parsed.ok is yes then
-                        set is_node_pending_text to MarkdownInline.buffer_text(is_buffer)
-                        if is_node_pending_text is not "" then
-                            append("is_nodes", {type: "text", text: is_node_pending_text})
-                        end
-                        set is_buffer to []
-                        append("is_nodes", is_parsed.node)
-                        set is_i to is_parsed.next
-                    else
-                        if is_parsed.reason is "no_label" then
-                            set is_skip_until to is_i + 1
-                        else if is_parsed.reason is "no_paren" then
-                            if is_parsed.at is not nothing then
-                                set is_skip_until to is_parsed.at + 1
-                            end
-                        else if is_parsed.reason is "unclosed_paren" then
-                            set is_link_budget to is_link_budget - 1
-                            if is_link_budget <= 0 then
-                                set is_no_links to yes
-                            end
-                            if is_parsed.at is not nothing then
-                                set is_skip_until to is_parsed.at + 1
-                            end
-                        end
-                        append("is_buffer", is_ch)
-                        set is_i to is_i + 1
                     end
                 else if is_ch is "~" and MarkdownInline.safe_slice(is_source, is_i, 2) is "~~" then
                     set is_strike_close to nothing
@@ -2304,6 +2525,11 @@ module MarkdownInline
     to drop_last(items)
         if type_of(items) is not "list" then
             give back []
+        end
+        if MarkdownInline.work_active() is yes then
+            if MarkdownInline.work_charge(length(items)) is no then
+                give back []
+            end
         end
         set id_output to []
         set id_i to 0

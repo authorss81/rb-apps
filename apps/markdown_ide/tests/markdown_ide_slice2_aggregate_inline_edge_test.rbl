@@ -1,0 +1,55 @@
+test "aggregate inline edge: aliased lists fail fast while bounded aliases still render"
+    import MarkdownHtml
+    import MarkdownInline
+    set nodes to []
+    set i to 0
+    while i < 500
+        append("nodes", {type: "text", text: "x"})
+        set i to i + 1
+    end
+    set small_blocks to []
+    set small_i to 0
+    while small_i < 10
+        append("small_blocks", {type: "paragraph", inlines: nodes})
+        set small_i to small_i + 1
+    end
+    set small_html to MarkdownHtml.render_fragment({blocks: small_blocks, outline: []})
+    expect contains(small_html, "<p>") to be yes
+    expect MarkdownInline.render_failed() to be no
+    // A shared inline list repeated across 401 blocks exceeds the 200000-node
+    // aggregate render budget and must fail before rendering every alias.
+    set large_blocks to []
+    set large_i to 0
+    while large_i < 401
+        append("large_blocks", {type: "paragraph", inlines: nodes})
+        set large_i to large_i + 1
+    end
+    expect MarkdownHtml.render_fragment({blocks: large_blocks, outline: []}) to be ""
+    // A single list block with the same aggregate alias amplification fails
+    // closed and reports truncation instead of timing out.
+    set items to []
+    set item_i to 0
+    while item_i < 1000
+        append("items", {inlines: nodes})
+        set item_i to item_i + 1
+    end
+    MarkdownHtml.html_begin(2000000, 300000)
+    MarkdownInline.render_begin(MarkdownInline.render_default_limit())
+    expect MarkdownHtml.render_block({type: "list", ordered: no, items: items}) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownInline.render_end()
+    MarkdownHtml.html_end()
+end
+
+test "aggregate inline edge: malformed items and fragments do not trigger property errors"
+    import MarkdownHtml
+    import MarkdownInline
+    expect MarkdownHtml.render_block({type: "list", ordered: yes, start: "bad", items: [42, nothing]}) to be "<ol></ol>"
+    expect MarkdownHtml.render_block({type: "list", ordered: yes, start: "bad", items: [42, nothing, {inlines: "not-a-list"}]}) to be "<ol><li></li></ol>"
+    expect MarkdownHtml.render_block({type: "paragraph", inlines: "not-a-list"}) to be "<p></p>"
+    expect MarkdownHtml.render_fragment({blocks: [42, nothing], outline: []}) to be ""
+    expect MarkdownHtml.render_block({type: "list", ordered: no, items: []}) to be "<ul></ul>"
+    // Malformed records with missing optional fields stay count-safe.
+    expect MarkdownHtml.render_block({type: "paragraph"}) to be "<p></p>"
+    expect MarkdownInline.render_failed() to be no
+end

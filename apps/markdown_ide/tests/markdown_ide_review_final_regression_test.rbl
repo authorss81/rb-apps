@@ -62,7 +62,7 @@ test "review final: bounded reads reject oversized lines and special or swapped 
     expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code is "not_regular" to be yes
     expect MarkdownStore.read_proc_text("/dev/zero").code is "not_regular" to be yes
     files.write(path, text.pad("", 1000000, "x") + text.pad("", 48577, "x"))
-    expect MarkdownStore.read_proc_text(path).code is "too_large" to be yes
+    expect MarkdownStore.read_proc_text(path).code is "not_regular" to be yes
     files.delete(path)
 end
 

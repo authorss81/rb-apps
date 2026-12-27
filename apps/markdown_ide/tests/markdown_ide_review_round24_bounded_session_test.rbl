@@ -1,0 +1,135 @@
+test "review round24: oversized non-ASCII inputs fail closed before byte conversion"
+    import MarkdownStore
+    import MarkdownHtml
+    import MarkdownInline
+    import MarkdownIde
+
+    set huge_chars to text.pad("", 5000, "é")
+    expect length(huge_chars) > 4096 to be yes
+    expect MarkdownStore.valid_uuid_text(huge_chars) to be no
+    expect MarkdownStore.valid_kernel_uuid_text(huge_chars) to be ""
+    expect MarkdownStore.path_text_invalid(huge_chars) to be yes
+    expect MarkdownIde.parse_int(huge_chars) is nothing to be yes
+    expect MarkdownIde.safe_slice(huge_chars, 0, 1) is "é" to be yes
+    expect MarkdownIde.safe_slice(huge_chars, 1, 2) is "éé" to be yes
+
+    set chunk to text.pad("", 1000000, "é")
+    set huge_multibyte to ""
+    set piece to 0
+    while piece < 17
+        set huge_multibyte to huge_multibyte + chunk
+        set piece to piece + 1
+    end
+    expect length(huge_multibyte) > 16777216 to be yes
+    expect MarkdownHtml.text_byte_size(huge_multibyte) > 16777216 to be yes
+    expect MarkdownInline.byte_size_fail_closed(huge_multibyte) > 16777216 to be yes
+    expect MarkdownIde.render_text_bytes(huge_multibyte) > 16777216 to be yes
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.field_text(huge_multibyte) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+end
+
+test "review round24: document title scan and candidate size stay explicitly bounded"
+    import MarkdownHtml
+
+    set huge_heading to text.pad("", 5000, "x")
+    set skipped_outline to [
+        {level: 1, text: huge_heading},
+        {level: 1, text: "Found"},
+        {level: 2, text: "Later"}
+    ]
+    expect MarkdownHtml.document_title({outline: skipped_outline}) to be "Found"
+
+    set long_outline to []
+    set i to 0
+    while i < 300
+        append("long_outline", {level: 2, text: ""})
+        set i to i + 1
+    end
+    append("long_outline", {level: 1, text: "TooLate"})
+    expect MarkdownHtml.document_title({outline: long_outline}) to be "Markdown"
+
+    set charged_outline to []
+    set j to 0
+    while j < 20
+        append("charged_outline", {level: 2, text: ""})
+        set j to j + 1
+    end
+    MarkdownHtml.html_begin(10, 100)
+    expect MarkdownHtml.document_title({outline: charged_outline}) to be "Markdown"
+    expect MarkdownHtml.html_failed() to be yes
+    MarkdownHtml.html_end()
+end
+
+test "review round24: editor validation rejects malformed path and baseline metadata"
+    import MarkdownEditor
+    import MarkdownStore
+    import MarkdownIde
+
+    set esc to bytes.text([27])
+    set base to MarkdownEditor.new_editor("safe", "doc.md")
+    expect MarkdownEditor.editor_state_problem(base) to be ""
+
+    set path_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: 42, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(path_state) to be "editor path is not text"
+    set control_path_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: "bad" + esc + ".md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(control_path_state) to be "editor path is invalid"
+    set dirty_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: "no", message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(dirty_state) to be "editor dirty flag is not a boolean"
+    set newline_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "missing", baseline_hash: "", ends_with_newline: "no"}
+    expect MarkdownEditor.editor_state_problem(newline_state) to be "editor newline flag is not a boolean"
+    set kind_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: 7, baseline_hash: "", ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(kind_state) to be "editor baseline kind is not text"
+    set hash_state to {lines: ["safe"], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "file", baseline_hash: 7, ends_with_newline: no}
+    expect MarkdownEditor.editor_state_problem(hash_state) to be "editor baseline hash is not text"
+
+    set path to "tests/.md_round24_malformed_save.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownEditor.save_file(control_path_state, path).ok to be no
+    expect files.exists(path) to be no
+    expect MarkdownStore.save_editor_locked(control_path_state, {}).ok to be no
+    expect files.exists(path) to be no
+end
+
+test "review round24: malicious session JSON fails closed on restore"
+    import MarkdownStore
+    import MarkdownEditor
+    import MarkdownIde
+
+    set session_path to "tests/.md_round24_malicious.json"
+    set names to path.list("tests")
+    for each name in names
+        set name_text to to_text(name)
+        if starts_with(name_text, ".md_round24_malicious") then
+            set artifact to "tests/" + name_text
+            if files.exists(artifact) then
+                files.delete(artifact)
+            end
+        end
+    end
+
+    set bad_path to "bad" + bytes.text([27]) + ".md"
+    set core to {path: bad_path, cursor_line: 0, cursor_col: 0, dirty: no, text: "safe"}
+    set checksum to MarkdownStore.session_integrity(core)
+    expect starts_with(checksum, "sha256:") to be yes
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: bad_path, cursor_line: 0, cursor_col: 0, dirty: no, text: "safe", integrity: checksum}
+    files.write(session_path, json.stringify(payload))
+    expect MarkdownStore.load_session(session_path).ok to be no
+    set state to MarkdownEditor.new_editor("current", "tests/.md_round24_doc.md")
+    set restored to MarkdownIde.apply_command(state, ":restore " + session_path)
+    expect restored.ok to be no
+
+    set names to path.list("tests")
+    for each name in names
+        set name_text to to_text(name)
+        if starts_with(name_text, ".md_round24_malicious") then
+            set artifact to "tests/" + name_text
+            if files.exists(artifact) then
+                files.delete(artifact)
+            end
+        end
+    end
+end

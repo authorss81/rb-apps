@@ -35,15 +35,17 @@ module MarkdownStore
         if is_text(pv_value) is no then
             give back yes
         end
-        // Validate UTF-8 and NUL before any length or regex arithmetic so
-        // malformed text cannot influence comparison or pattern matching.
+        // Reject oversized character counts before any UTF-8 byte round-trip:
+        // valid UTF-8 bytes are always at least the character count.
+        if length(pv_value) > MAX_PATH_CHARS then
+            give back yes
+        end
+        // Validate UTF-8 and NUL before any regex arithmetic so malformed
+        // text cannot influence pattern matching.
         if MarkdownStore.text_is_utf8(pv_value) is no then
             give back yes
         end
         if MarkdownStore.text_has_nul(pv_value) is yes then
-            give back yes
-        end
-        if length(pv_value) > MAX_PATH_CHARS then
             give back yes
         end
         try
@@ -69,6 +71,10 @@ module MarkdownStore
 
     to valid_uuid_text(vu_value)
         if is_text(vu_value) is no then
+            give back no
+        end
+        // Reject huge character counts before converting to UTF-8 bytes.
+        if length(vu_value) > MAX_PATH_CHARS then
             give back no
         end
         if MarkdownStore.text_is_utf8(vu_value) is no then
@@ -124,6 +130,10 @@ module MarkdownStore
         if is_text(vk_value) is no then
             give back ""
         end
+        // Reject huge character counts before converting to UTF-8 bytes.
+        if length(vk_value) > MAX_PATH_CHARS then
+            give back ""
+        end
         if MarkdownStore.text_is_utf8(vk_value) is no then
             give back ""
         end
@@ -164,12 +174,49 @@ module MarkdownStore
         give back vk_clean
     end
 
-    to fresh_token_from_candidates(ft_value, ft_primary, ft_kernel)
-        set ft_prefix_text to "token"
+    to token_prefix_valid(tp_value)
+        if is_text(tp_value) is no then
+            give back no
+        end
+        if length(tp_value) < 1 or length(tp_value) > 128 then
+            give back no
+        end
+        if MarkdownStore.text_is_utf8(tp_value) is no then
+            give back no
+        end
+        if MarkdownStore.text_has_nul(tp_value) is yes then
+            give back no
+        end
         try
-            set ft_prefix_text to to_text(ft_value)
+            if regex.is_match(tp_value, PATH_CONTROL_PATTERN) then
+                give back no
+            end
+            // Restrict prefixes to a conservative filename/token alphabet:
+            // no path separators, dots, whitespace, or control characters.
+            if regex.is_match(tp_value, "[^A-Za-z0-9_-]") then
+                give back no
+            end
         catch error
-            set ft_prefix_text to "token"
+            give back no
+        end
+        give back yes
+    end
+
+    to fresh_token_from_candidates(ft_value, ft_primary, ft_kernel)
+        set ft_prefix_text to nothing
+        if is_text(ft_value) is yes then
+            set ft_prefix_text to ft_value
+        else if ft_value is nothing then
+            set ft_prefix_text to "nothing"
+        else
+            try
+                set ft_prefix_text to to_text(ft_value)
+            catch error
+                set ft_prefix_text to nothing
+            end
+        end
+        if MarkdownStore.token_prefix_valid(ft_prefix_text) is no then
+            give back nothing
         end
         set ft_prefix to ft_prefix_text + "-"
         if MarkdownStore.valid_uuid_text(ft_primary) is yes then
@@ -637,6 +684,81 @@ module MarkdownStore
         give back MarkdownStore.whole_number_or_nothing(m1_parsed)
     end
 
+    set proc_self_pid_cache to -1
+    set proc_parent_pid_cache to -1
+
+    to proc_identity_pids_low()
+        // Fixed kernel path only: used to decide whether a numeric /proc/<pid>
+        // path refers to this process or its direct parent. No user input is
+        // ever passed through this helper, and it does not call read_proc_text.
+        if proc_self_pid_cache > 0 then
+            give back {ok: yes, pid: proc_self_pid_cache, ppid: proc_parent_pid_cache}
+        end
+        set pip_handle to nothing
+        try
+            set pip_handle to files.open_lines("/proc/self/stat")
+        catch error
+            set pip_handle to nothing
+        end
+        if pip_handle is nothing then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        set pip_line to nothing
+        try
+            set pip_line to files.next_line(pip_handle)
+        catch error
+            set pip_line to nothing
+        end
+        MarkdownStore.close_handle_quiet(pip_handle)
+        if is_text(pip_line) is no or pip_line is "" then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        if MarkdownStore.text_is_utf8(pip_line) is no or MarkdownStore.text_has_nul(pip_line) is yes then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        if length(pip_line) > MAX_PROCENV_BYTES then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        set pip_close to text.last_index_of(pip_line, ")")
+        if pip_close is nothing then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        set pip_left to text.slice(pip_line, 0, pip_close)
+        set pip_pid_word to ""
+        for each pip_word in text.split(pip_left, " ")
+            if pip_word is not "" then
+                set pip_pid_word to pip_word
+                break
+            end
+        end
+        set pip_pid_num to MarkdownStore.number_or_nothing(pip_pid_word)
+        if pip_pid_num is nothing then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        if pip_pid_num <= 0 then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        set pip_right to text.slice(pip_line, pip_close + 1, length(pip_line) - pip_close - 1)
+        set pip_words to []
+        for each pip_part in text.split(pip_right, " ")
+            if pip_part is not "" then
+                append("pip_words", pip_part)
+            end
+        end
+        if length(pip_words) < 2 then
+            give back {ok: no, pid: 0, ppid: 0}
+        end
+        set pip_ppid_num to MarkdownStore.number_or_nothing(pip_words[1])
+        if pip_ppid_num is nothing then
+            set pip_ppid_num to 0
+        else if pip_ppid_num < 0 then
+            set pip_ppid_num to 0
+        end
+        set proc_self_pid_cache to floor(pip_pid_num)
+        set proc_parent_pid_cache to floor(pip_ppid_num)
+        give back {ok: yes, pid: proc_self_pid_cache, ppid: proc_parent_pid_cache}
+    end
+
     to proc_pid_segment_ok(pps_segment)
         if is_text(pps_segment) is no or pps_segment is "" then
             give back no
@@ -658,14 +780,26 @@ module MarkdownStore
         if pps_num <= 0 then
             give back no
         end
+        // Reject leading-zero aliases so each numeric PID has one canonical
+        // spelling and cannot be confused with another proc path.
+        if to_text(floor(pps_num)) is not pps_segment then
+            give back no
+        end
         give back yes
     end
 
     to proc_internal_path_allowed(pip_file_path)
+        // Strict internal allowlist: only the fixed kernel files this module
+        // genuinely needs, plus stat/mounts for self or the direct parent PID.
+        // Environ, cmdline, fd, arbitrary PIDs and non-proc paths are refused
+        // before any filesystem operation is attempted.
         if is_text(pip_file_path) is no then
             give back no
         end
-        if pip_file_path is "/proc/self/stat" or pip_file_path is "/proc/self/mounts" or pip_file_path is "/proc/self/environ" or pip_file_path is "/proc/sys/kernel/pid_max" or pip_file_path is "/proc/sys/kernel/random/uuid" then
+        if MarkdownStore.path_text_invalid(pip_file_path) is yes then
+            give back no
+        end
+        if pip_file_path is "/proc/self/stat" or pip_file_path is "/proc/self/mounts" or pip_file_path is "/proc/sys/kernel/pid_max" or pip_file_path is "/proc/sys/kernel/random/uuid" then
             give back yes
         end
         if starts_with(pip_file_path, "/proc/") is no then
@@ -681,10 +815,24 @@ module MarkdownStore
         end
         set pip_pid to text.slice(pip_rest, 0, pip_slash)
         set pip_leaf to text.slice(pip_rest, pip_slash + 1, length(pip_rest) - pip_slash - 1)
+        if pip_leaf is not "stat" and pip_leaf is not "mounts" then
+            give back no
+        end
         if MarkdownStore.proc_pid_segment_ok(pip_pid) is no then
             give back no
         end
-        if pip_leaf is "stat" or pip_leaf is "mounts" or pip_leaf is "environ" then
+        set pip_num to MarkdownStore.number_or_nothing(pip_pid)
+        if pip_num is nothing then
+            give back no
+        end
+        set pip_pids to MarkdownStore.proc_identity_pids_low()
+        if pip_pids.ok is no then
+            give back no
+        end
+        if floor(pip_num) is pip_pids.pid then
+            give back yes
+        end
+        if pip_pids.ppid > 0 and floor(pip_num) is pip_pids.ppid then
             give back yes
         end
         give back no
@@ -704,6 +852,40 @@ module MarkdownStore
         give back yes
     end
 
+    to proc_self_environ_real_allowed(psea_path)
+        if is_text(psea_path) is no then
+            give back no
+        end
+        if psea_path is "/proc/self/environ" then
+            give back yes
+        end
+        if starts_with(psea_path, "/proc/") is no then
+            give back no
+        end
+        set psea_rest to text.slice(psea_path, 6, length(psea_path) - 6)
+        set psea_slash to text.index_of(psea_rest, "/")
+        if psea_slash is nothing then
+            give back no
+        end
+        set psea_pid to text.slice(psea_rest, 0, psea_slash)
+        set psea_leaf to text.slice(psea_rest, psea_slash + 1, length(psea_rest) - psea_slash - 1)
+        if psea_leaf is not "environ" then
+            give back no
+        end
+        if MarkdownStore.proc_pid_segment_ok(psea_pid) is no then
+            give back no
+        end
+        set psea_num to MarkdownStore.number_or_nothing(psea_pid)
+        if psea_num is nothing then
+            give back no
+        end
+        set psea_pids to MarkdownStore.proc_identity_pids_low()
+        if psea_pids.ok is no then
+            give back no
+        end
+        give back floor(psea_num) is psea_pids.pid
+    end
+
     to read_proc_text(rp_file_path)
         if is_text(rp_file_path) is no then
             give back {ok: no, text: "", error: "invalid internal proc path", code: "invalid_path"}
@@ -714,9 +896,10 @@ module MarkdownStore
         if trim(rp_file_path) is "" then
             give back {ok: no, text: "", error: "invalid internal proc path", code: "invalid_path"}
         end
-        // Refuse special files (for example /dev/zero) and symlinks before
-        // opening, then enforce the byte cap while streaming lines instead of
-        // allocating an unbounded whole-file string up front.
+        // Enforce the strict internal allowlist before touching the filesystem.
+        if MarkdownStore.proc_internal_path_allowed(rp_file_path) is no then
+            give back {ok: no, text: "", error: "internal proc path is not allowed", code: "not_regular"}
+        end
         set rp_meta to MarkdownStore.lstat_safe(rp_file_path)
         if rp_meta is nothing then
             if MarkdownStore.path_exists_safe(rp_file_path) is no then
@@ -732,10 +915,11 @@ module MarkdownStore
                 give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_PROCENV_BYTES) + " bytes)", code: "too_large"}
             end
         end
-        // Pin the opened descriptor and revalidate identity before reading so
-        // a path swapped to a special file between lstat and open fails closed.
         set rp_real to MarkdownStore.realpath_text(rp_file_path)
         if rp_real is "" then
+            give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
+        end
+        if MarkdownStore.proc_internal_path_allowed(rp_real) is no then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
         set rp_real_meta to MarkdownStore.lstat_safe(rp_real)
@@ -757,9 +941,9 @@ module MarkdownStore
         catch error
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
-        // Revalidate the regular-file leaf immediately before the path-based
-        // open so a swap to a FIFO/device or symlink is rejected as narrowly
-        // as the core path-only files API allows.
+        // Revalidate immediately before the single open. Core exposes no
+        // O_NOFOLLOW|O_NONBLOCK open flags, so minimize the pre-open window
+        // and then bind the opened descriptor identity before reading.
         set rp_pre_open_meta to MarkdownStore.lstat_safe(rp_real)
         if MarkdownStore.metadata_regular_file(rp_pre_open_meta) is no then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
@@ -773,42 +957,50 @@ module MarkdownStore
         if MarkdownStore.realpath_text(rp_file_path) is not rp_real or MarkdownStore.same_file_safe(rp_file_path, rp_real) is no then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
-        set rp_token to nothing
+        set rp_handle to nothing
         try
-            set rp_token to files.open_lines(rp_real)
+            set rp_handle to files.open_lines(rp_real)
         catch error
-            set rp_token to nothing
+            set rp_handle to nothing
         end
-        if rp_token is nothing then
+        if rp_handle is nothing then
             give back {ok: no, text: "", error: "cannot read file", code: "io"}
         end
         set rp_after_fds to []
         try
             set rp_after_fds to path.list("/proc/self/fd")
         catch error
-            MarkdownStore.close_handle_quiet(rp_token)
+            MarkdownStore.close_handle_quiet(rp_handle)
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
         set rp_fd to MarkdownStore.new_fd_for_target(rp_before_fds, rp_after_fds, rp_real)
         if rp_fd is "" then
-            MarkdownStore.close_handle_quiet(rp_token)
+            MarkdownStore.close_handle_quiet(rp_handle)
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
         set rp_fd_path to "/proc/self/fd/" + rp_fd
         if MarkdownStore.realpath_text(rp_file_path) is not rp_real or MarkdownStore.same_file_safe(rp_file_path, rp_real) is no or MarkdownStore.realpath_text(rp_fd_path) is not rp_real or MarkdownStore.same_file_safe(rp_fd_path, rp_real) is no then
-            MarkdownStore.close_handle_quiet(rp_token)
+            MarkdownStore.close_handle_quiet(rp_handle)
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
-        set rp_handle to nothing
-        try
-            set rp_handle to files.open_lines(rp_fd_path)
-        catch error
-            set rp_handle to nothing
+        // Post-open metadata verification fails closed if the leaf was swapped
+        // to a FIFO/symlink/device between the pre-open check and the open,
+        // which core cannot exclude without O_NOFOLLOW|O_NONBLOCK.
+        set rp_post_open_meta to MarkdownStore.lstat_safe(rp_real)
+        if MarkdownStore.metadata_regular_file(rp_post_open_meta) is no then
+            MarkdownStore.close_handle_quiet(rp_handle)
+            give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
-        if rp_handle is nothing then
-            MarkdownStore.close_handle_quiet(rp_token)
-            give back {ok: no, text: "", error: "cannot read file", code: "io"}
+        if MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe(rp_file_path)) is no then
+            MarkdownStore.close_handle_quiet(rp_handle)
+            give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
+        if rp_post_open_meta.size > MAX_PROCENV_BYTES then
+            MarkdownStore.close_handle_quiet(rp_handle)
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_PROCENV_BYTES) + " bytes)", code: "too_large"}
+        end
+        // Read directly from the single validated handle: never reopen the
+        // path or /proc/self/fd/N a second time.
         set rp_lines to []
         set rp_content_bytes to 0
         set rp_failed to ""
@@ -824,6 +1016,8 @@ module MarkdownStore
                 try
                     if MarkdownStore.runtime_error_code(rp_err) is "invalid_utf8" then
                         set rp_failed to "invalid_utf8"
+                    else if MarkdownStore.runtime_error_code(rp_err) is "nul" then
+                        set rp_failed to "nul"
                     end
                 catch error
                     set rp_failed to "read"
@@ -835,6 +1029,9 @@ module MarkdownStore
                     set rp_keep_going to no
                 else if is_text(rp_line) is no then
                     set rp_failed to "read"
+                    set rp_keep_going to no
+                else if MarkdownStore.text_has_nul(rp_line) is yes then
+                    set rp_failed to "nul"
                     set rp_keep_going to no
                 else
                     set rp_line_bytes to nothing
@@ -865,9 +1062,6 @@ module MarkdownStore
         if MarkdownStore.realpath_text(rp_file_path) is not rp_real or MarkdownStore.same_file_safe(rp_file_path, rp_real) is no then
             set rp_identity_ok to no
         end
-        if MarkdownStore.realpath_text(rp_fd_path) is not rp_real or MarkdownStore.same_file_safe(rp_fd_path, rp_real) is no then
-            set rp_identity_ok to no
-        end
         set rp_post_meta to MarkdownStore.lstat_safe(rp_real)
         if MarkdownStore.metadata_regular_file(rp_post_meta) is no then
             set rp_identity_ok to no
@@ -885,7 +1079,6 @@ module MarkdownStore
             end
         end
         MarkdownStore.close_handle_quiet(rp_handle)
-        MarkdownStore.close_handle_quiet(rp_token)
         if rp_identity_ok is no then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
@@ -894,6 +1087,9 @@ module MarkdownStore
         end
         if rp_failed is "invalid_utf8" then
             give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+        end
+        if rp_failed is "nul" then
+            give back {ok: no, text: "", error: "file contains NUL bytes", code: "nul"}
         end
         if rp_failed is "read" then
             set rp_message to "cannot read file"
@@ -911,6 +1107,9 @@ module MarkdownStore
         if MarkdownStore.text_is_utf8(rp_text) is no then
             give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
         end
+        if MarkdownStore.text_has_nul(rp_text) is yes then
+            give back {ok: no, text: "", error: "file contains NUL bytes", code: "nul"}
+        end
         set rp_bytes to nothing
         try
             set rp_bytes to length(bytes.from_text(rp_text))
@@ -926,6 +1125,145 @@ module MarkdownStore
         give back {ok: yes, text: rp_text, error: "", code: ""}
     end
 
+    to read_self_environ_entries()
+        // Fixed self-only internal reader for process_env. It never accepts a
+        // caller path and never returns the raw NUL-delimited buffer; entries
+        // are bounded and split so NUL bytes cannot leak into returned text.
+        set rse_path to "/proc/self/environ"
+        set rse_meta to MarkdownStore.lstat_safe(rse_path)
+        if MarkdownStore.metadata_regular_file(rse_meta) is no then
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        if is_number(rse_meta.size) is yes then
+            if rse_meta.size > MAX_PROCENV_BYTES then
+                give back {ok: no, entries: [], code: "too_large"}
+            end
+        end
+        set rse_real to MarkdownStore.realpath_text(rse_path)
+        if MarkdownStore.proc_self_environ_real_allowed(rse_real) is no then
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_real_meta to MarkdownStore.lstat_safe(rse_real)
+        if MarkdownStore.metadata_regular_file(rse_real_meta) is no then
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        if is_number(rse_real_meta.size) is yes then
+            if rse_real_meta.size > MAX_PROCENV_BYTES then
+                give back {ok: no, entries: [], code: "too_large"}
+            end
+        end
+        set rse_before_fds to []
+        try
+            set rse_before_fds to path.list("/proc/self/fd")
+            set rse_before_fds to MarkdownStore.live_fd_names(rse_before_fds)
+        catch error
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_pre_meta to MarkdownStore.lstat_safe(rse_real)
+        if MarkdownStore.metadata_regular_file(rse_pre_meta) is no then
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        if MarkdownStore.realpath_text(rse_path) is not rse_real or MarkdownStore.same_file_safe(rse_path, rse_real) is no then
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_handle to nothing
+        try
+            set rse_handle to files.open_lines(rse_real)
+        catch error
+            set rse_handle to nothing
+        end
+        if rse_handle is nothing then
+            give back {ok: no, entries: [], code: "io"}
+        end
+        set rse_after_fds to []
+        try
+            set rse_after_fds to path.list("/proc/self/fd")
+        catch error
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_fd to MarkdownStore.new_fd_for_target(rse_before_fds, rse_after_fds, rse_real)
+        if rse_fd is "" then
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_fd_path to "/proc/self/fd/" + rse_fd
+        if MarkdownStore.realpath_text(rse_fd_path) is not rse_real or MarkdownStore.same_file_safe(rse_fd_path, rse_real) is no then
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        set rse_post_open_meta to MarkdownStore.lstat_safe(rse_real)
+        if MarkdownStore.metadata_regular_file(rse_post_open_meta) is no then
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        if MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe(rse_path)) is no then
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "not_regular"}
+        end
+        if is_number(rse_post_open_meta.size) is yes and rse_post_open_meta.size > MAX_PROCENV_BYTES then
+            MarkdownStore.close_handle_quiet(rse_handle)
+            give back {ok: no, entries: [], code: "too_large"}
+        end
+        set rse_lines to []
+        set rse_bytes to 0
+        set rse_failed to ""
+        set rse_keep to yes
+        while rse_keep is yes
+            set rse_line to nothing
+            try
+                set rse_line to files.next_line(rse_handle)
+            catch error
+                set rse_failed to "read"
+                set rse_keep to no
+            end
+            if rse_failed is "" then
+                if rse_line is nothing then
+                    set rse_keep to no
+                else if is_text(rse_line) is no then
+                    set rse_failed to "read"
+                    set rse_keep to no
+                else
+                    set rse_line_len to nothing
+                    try
+                        set rse_line_len to length(bytes.from_text(rse_line))
+                    catch error
+                        set rse_line_len to nothing
+                    end
+                    if rse_line_len is nothing then
+                        set rse_failed to "invalid_utf8"
+                        set rse_keep to no
+                    else
+                        set rse_next_len to rse_bytes + rse_line_len
+                        if rse_next_len > MAX_PROCENV_BYTES or length(rse_lines) + 1 > MAX_LINE_COUNT then
+                            set rse_failed to "too_large"
+                            set rse_keep to no
+                        else
+                            set rse_bytes to rse_next_len
+                            append("rse_lines", rse_line)
+                        end
+                    end
+                end
+            end
+        end
+        MarkdownStore.close_handle_quiet(rse_handle)
+        if rse_failed is not "" then
+            give back {ok: no, entries: [], code: rse_failed}
+        end
+        set rse_text to join(rse_lines, "\n")
+        if MarkdownStore.text_is_utf8(rse_text) is no then
+            give back {ok: no, entries: [], code: "invalid_utf8"}
+        end
+        set rse_entries to text.split(rse_text, "\u0000")
+        if type_of(rse_entries) is not "list" then
+            give back {ok: no, entries: [], code: "invalid_content"}
+        end
+        if length(rse_entries) > MAX_PROCENV_ENTRIES then
+            give back {ok: no, entries: [], code: "too_large"}
+        end
+        give back {ok: yes, entries: rse_entries, code: ""}
+    end
+
     to json_within_budget(jb_text, jb_max_depth, jb_max_nodes)
         if is_text(jb_text) is no then
             give back no
@@ -938,41 +1276,59 @@ module MarkdownStore
         if jb_depth_limit <= 0 or jb_nodes_limit <= 0 then
             give back no
         end
-        set jb_stripped to ""
-        try
-            set jb_stripped to regex.replace(jb_text, "\"(?:\\\\.|[^\"\\\\])*\"", "\"\"")
-        catch error
+        // Raw precheck before any scan/regex/copy: the structural budget also
+        // bounds total input size, including large string literal contents that
+        // a strip-strings-first pass would otherwise hide.
+        set jb_budget to jb_nodes_limit * 8 + 1024
+        if length(jb_text) > jb_budget then
             give back no
         end
-        set jb_nodes to floor(text.count(jb_stripped, "\"") / 2)
-        set jb_nodes to jb_nodes + text.count(jb_stripped, "{") + text.count(jb_stripped, "[")
-        set jb_nodes to jb_nodes + text.count(jb_stripped, ",") + text.count(jb_stripped, ":")
-        if jb_nodes > jb_nodes_limit then
-            give back no
-        end
-        set jb_compact to ""
-        try
-            set jb_compact to regex.replace(jb_stripped, "[ \t\r\n]+", "")
-        catch error
-            give back no
-        end
-        if length(jb_compact) > jb_nodes_limit * 8 + 1024 then
-            give back no
-        end
-        set jb_depth to 0
+        // Bounded string-aware scanner: counts each string literal as one
+        // node without allocating stripped/compacted copies, tracks escapes so
+        // delimiters inside strings do not affect depth or node counts, and
+        // fails as soon as either budget is exceeded.
+        set jb_total to length(jb_text)
         set jb_i to 0
-        set jb_total to length(jb_compact)
+        set jb_depth to 0
+        set jb_nodes to 0
+        set jb_in_string to no
+        set jb_escaped to no
         while jb_i < jb_total
-            set jb_ch to MarkdownStore.safe_char(jb_compact, jb_i)
-            if jb_ch is "{" or jb_ch is "[" then
-                set jb_depth to jb_depth + 1
-                if jb_depth > jb_depth_limit then
-                    give back no
+            set jb_ch to MarkdownStore.safe_char(jb_text, jb_i)
+            if jb_in_string is yes then
+                if jb_escaped is yes then
+                    set jb_escaped to no
+                else if jb_ch is "\\" then
+                    set jb_escaped to yes
+                else if jb_ch is "\"" then
+                    set jb_in_string to no
                 end
-            else if jb_ch is "}" or jb_ch is "]" then
-                set jb_depth to jb_depth - 1
-                if jb_depth < 0 then
-                    give back no
+            else
+                if jb_ch is "\"" then
+                    set jb_in_string to yes
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
+                else if jb_ch is "{" or jb_ch is "[" then
+                    set jb_depth to jb_depth + 1
+                    if jb_depth > jb_depth_limit then
+                        give back no
+                    end
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
+                else if jb_ch is "}" or jb_ch is "]" then
+                    set jb_depth to jb_depth - 1
+                    if jb_depth < 0 then
+                        give back no
+                    end
+                else if jb_ch is "," or jb_ch is ":" then
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
                 end
             end
             set jb_i to jb_i + 1
@@ -1304,6 +1660,16 @@ module MarkdownStore
             MarkdownStore.close_handle_quiet(ado_handle)
             give back {ok: no, handle: nothing, fd_path: "", dir: "", anchored: no}
         end
+        // Fail closed if the directory leaf was swapped to a file/special
+        // between pre-check and open (core lacks O_NOFOLLOW/O_DIRECTORY).
+        if MarkdownStore.metadata_directory(MarkdownStore.lstat_safe(ado_real)) is no then
+            MarkdownStore.close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", anchored: no}
+        end
+        if MarkdownStore.realpath_text(ado_dir) is not ado_real or MarkdownStore.same_file_safe(ado_dir, ado_real) is no then
+            MarkdownStore.close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", anchored: no}
+        end
         give back {ok: yes, handle: ado_handle, fd_path: ado_fd_path, dir: ado_real, anchored: yes}
     end
 
@@ -1313,6 +1679,125 @@ module MarkdownStore
         end
         MarkdownStore.close_handle_quiet(adc_anchor.handle)
         give back nothing
+    end
+
+    // Open a regular file through its pinned parent directory descriptor and
+    // bind the opened descriptor to the validated canonical target. Ancestor
+    // swaps cannot redirect the open; core still lacks O_NOFOLLOW|O_NONBLOCK,
+    // so the leaf check-to-open window remains narrowed and verified after.
+    to anchored_open_read_handle(aor_real, aor_limit)
+        if is_text(aor_real) is no or aor_real is "" or MarkdownStore.path_text_invalid(aor_real) is yes then
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        if MarkdownStore.finite_number_or_nothing(aor_limit) is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", code: "invalid_limit"}
+        end
+        if aor_limit < 0 then
+            give back {ok: no, handle: nothing, fd_path: "", code: "invalid_limit"}
+        end
+        if MarkdownStore.path_is_special(aor_real) is yes then
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_split to MarkdownStore.path_split_parent_leaf(aor_real)
+        if aor_split.ok is no then
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_anchor to MarkdownStore.anchor_directory_open(aor_split.parent)
+        if aor_anchor.ok is no then
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_child to MarkdownStore.anchor_child_path(aor_anchor, aor_split.leaf)
+        if aor_child is "" then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_meta to MarkdownStore.lstat_safe(aor_child)
+        if MarkdownStore.metadata_regular_file(aor_meta) is no then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        if aor_meta.size > aor_limit then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "too_large"}
+        end
+        if MarkdownStore.realpath_text(aor_child) is not aor_real or MarkdownStore.same_file_safe(aor_child, aor_real) is no then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_before to []
+        try
+            set aor_before to path.list("/proc/self/fd")
+            set aor_before to MarkdownStore.live_fd_names(aor_before)
+        catch error
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_pre_open to MarkdownStore.lstat_safe(aor_child)
+        if MarkdownStore.metadata_regular_file(aor_pre_open) is no or aor_pre_open.size > aor_limit then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            if MarkdownStore.metadata_regular_file(aor_pre_open) is yes then
+                give back {ok: no, handle: nothing, fd_path: "", code: "too_large"}
+            end
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        if MarkdownStore.realpath_text(aor_child) is not aor_real or MarkdownStore.same_file_safe(aor_child, aor_real) is no then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_handle to nothing
+        try
+            set aor_handle to files.open_lines(aor_child)
+        catch error
+            set aor_handle to nothing
+        end
+        if aor_handle is nothing then
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "io"}
+        end
+        // Post-open metadata verification fails closed if the leaf was swapped
+        // to a FIFO/symlink/special file between the pre-open check and open;
+        // core exposes no O_NOFOLLOW|O_NONBLOCK open flags.
+        set aor_post_open_meta to MarkdownStore.lstat_safe(aor_child)
+        if MarkdownStore.metadata_regular_file(aor_post_open_meta) is no then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        if MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe(aor_real)) is no then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        if aor_post_open_meta.size > aor_limit then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "too_large"}
+        end
+        if MarkdownStore.realpath_text(aor_child) is not aor_real or MarkdownStore.same_file_safe(aor_child, aor_real) is no then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            MarkdownStore.anchor_directory_close(aor_anchor)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        MarkdownStore.anchor_directory_close(aor_anchor)
+        set aor_after to []
+        try
+            set aor_after to path.list("/proc/self/fd")
+            set aor_after to MarkdownStore.live_fd_names(aor_after)
+        catch error
+            MarkdownStore.close_handle_quiet(aor_handle)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_fd to MarkdownStore.new_fd_for_target(aor_before, aor_after, aor_real)
+        if aor_fd is "" then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        set aor_fd_path to "/proc/self/fd/" + aor_fd
+        if MarkdownStore.pinned_fd_path_only(aor_fd_path) is no or MarkdownStore.realpath_text(aor_fd_path) is not aor_real or MarkdownStore.same_file_safe(aor_fd_path, aor_real) is no then
+            MarkdownStore.close_handle_quiet(aor_handle)
+            give back {ok: no, handle: nothing, fd_path: "", code: "not_regular"}
+        end
+        give back {ok: yes, handle: aor_handle, fd_path: aor_fd_path, code: ""}
     end
 
     to read_handle_bounded(rhb_handle, rhb_limit, rhb_expected)
@@ -1352,14 +1837,21 @@ module MarkdownStore
                 else if is_text(rhb_line) is no then
                     set rhb_failed to "io"
                     set rhb_keep_going to no
+                else if MarkdownStore.text_has_nul(rhb_line) is yes then
+                    set rhb_failed to "nul"
+                    set rhb_keep_going to no
                 else
                     set rhb_line_bytes to nothing
+                    set rhb_line_roundtrip to no
                     try
                         set rhb_line_bytes to length(bytes.from_text(rhb_line))
+                        if bytes.text(bytes.from_text(rhb_line)) is rhb_line then
+                            set rhb_line_roundtrip to yes
+                        end
                     catch error
                         set rhb_line_bytes to nothing
                     end
-                    if rhb_line_bytes is nothing then
+                    if rhb_line_bytes is nothing or rhb_line_roundtrip is no then
                         set rhb_failed to "invalid_utf8"
                         set rhb_keep_going to no
                     else
@@ -1388,6 +1880,9 @@ module MarkdownStore
         end
         if rhb_failed is "invalid_utf8" then
             give back {ok: no, text: "", code: "invalid_utf8", error_problem: nothing}
+        end
+        if rhb_failed is "nul" then
+            give back {ok: no, text: "", code: "nul", error_problem: nothing}
         end
         if rhb_failed is not "" then
             give back {ok: no, text: "", code: "read", error_problem: rhb_problem}
@@ -1441,6 +1936,19 @@ module MarkdownStore
         if rhb_page_bytes is nothing then
             give back {ok: no, text: "", code: "invalid_utf8", error_problem: nothing, needs_exact_read: no}
         end
+        if MarkdownStore.text_has_nul(rhb_page_text) is yes then
+            give back {ok: no, text: "", code: "nul", error_problem: nothing, needs_exact_read: no}
+        end
+        set rhb_page_roundtrip to no
+        try
+            if bytes.text(bytes.from_text(rhb_page_text)) is rhb_page_text then
+                set rhb_page_roundtrip to yes
+            end
+        catch error
+        end
+        if rhb_page_roundtrip is no then
+            give back {ok: no, text: "", code: "invalid_utf8", error_problem: nothing, needs_exact_read: no}
+        end
         if rhb_page_bytes > rhb_limit then
             give back {ok: no, text: "", code: "too_large", error_problem: nothing, needs_exact_read: no}
         end
@@ -1481,7 +1989,10 @@ module MarkdownStore
         if is_record(rts_result) is no then
             give back nothing
         end
-        if is_list(rts_result.lines) is no or length(rts_result.lines) is not 2 then
+        if is_list(rts_result.lines) is no then
+            give back nothing
+        end
+        if length(rts_result.lines) is not 2 then
             give back nothing
         end
         if is_number(rts_result.expected) is no or is_number(rts_limit) is no then
@@ -1501,19 +2012,14 @@ module MarkdownStore
         catch error
             give back nothing
         end
-        // Two-line streams strip separators, so LF-internal+trailing-LF and
-        // CRLF-internal-without-trailing share size content+2. Default to the
-        // ubiquitous POSIX trailing-newline layout; every other ambiguous
-        // layout fails closed.
         if rts_result.expected is not rts_content + 2 then
             give back nothing
         end
-        set rts_text to rts_left + "\n" + rts_right + "\n"
-        set rts_bytes to length(bytes.from_text(rts_text))
-        if rts_bytes > rts_limit then
-            give back nothing
-        end
-        give back {ok: yes, text: rts_text, code: "", error: "", error_problem: nothing}
+        // Two-line streams strip separators, so LF-internal+trailing-LF and
+        // CRLF-internal-without-trailing share size content+2. Core exposes no
+        // bounded raw-byte reader, so never fabricate LF bytes here: fail
+        // closed and let callers report line_endings.
+        give back nothing
     end
 
     to read_exact_snapshot_copy(res_source, res_limit, res_expected)
@@ -1555,7 +2061,10 @@ module MarkdownStore
             give back {ok: no, text: "", code: "not_regular"}
         end
         set res_size to MarkdownStore.whole_number_or_nothing(res_meta.size)
-        if res_size is nothing or res_size < 0 then
+        if res_size is nothing then
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        if res_size < 0 then
             give back {ok: no, text: "", code: "not_regular"}
         end
         if res_size > res_limit_value then
@@ -1623,17 +2132,16 @@ module MarkdownStore
         set rex_fd_path to ""
         set rex_anchored to no
         if starts_with(rex_file_path, "/proc/self/fd/") then
+            if MarkdownStore.pinned_fd_path_only(rex_file_path) is no and MarkdownStore.anchored_fd_child_path(rex_file_path) is no then
+                give back {ok: no, text: "", code: "not_regular"}
+            end
             set rex_fd_path to rex_file_path
+            if MarkdownStore.realpath_text(rex_fd_path) is not rex_real or MarkdownStore.same_file_safe(rex_fd_path, rex_real) is no then
+                give back {ok: no, text: "", code: "not_regular"}
+            end
             set rex_anchored to yes
         else
             if rex_use_proc is no then
-                give back {ok: no, text: "", code: "not_regular"}
-            end
-            set rex_before_fds to []
-            try
-                set rex_before_fds to path.list("/proc/self/fd")
-                set rex_before_fds to MarkdownStore.live_fd_names(rex_before_fds)
-            catch error
                 give back {ok: no, text: "", code: "not_regular"}
             end
             // Revalidate the regular leaf immediately before opening so a
@@ -1651,27 +2159,18 @@ module MarkdownStore
             if MarkdownStore.realpath_text(rex_file_path) is not rex_real or MarkdownStore.same_file_safe(rex_file_path, rex_real) is no then
                 give back {ok: no, text: "", code: "not_regular"}
             end
-            try
-                set rex_handle to files.open_lines(rex_real)
-            catch error
-                set rex_handle to nothing
-            end
-            if rex_handle is nothing then
-                give back {ok: no, text: "", code: "io"}
-            end
-            set rex_after_fds to []
-            try
-                set rex_after_fds to path.list("/proc/self/fd")
-            catch error
-                MarkdownStore.close_handle_quiet(rex_handle)
+            set rex_open_result to MarkdownStore.anchored_open_read_handle(rex_real, rex_limit)
+            if rex_open_result.ok is no then
+                if rex_open_result.code is "too_large" then
+                    give back {ok: no, text: "", code: "too_large"}
+                end
+                if rex_open_result.code is "io" then
+                    give back {ok: no, text: "", code: "io"}
+                end
                 give back {ok: no, text: "", code: "not_regular"}
             end
-            set rex_fd to MarkdownStore.new_fd_for_target(rex_before_fds, rex_after_fds, rex_real)
-            if rex_fd is "" then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "not_regular"}
-            end
-            set rex_fd_path to "/proc/self/fd/" + rex_fd
+            set rex_handle to rex_open_result.handle
+            set rex_fd_path to rex_open_result.fd_path
             set rex_anchored to yes
         end
         // Revalidate both the caller-visible path (so a swapped or retargeted
@@ -1776,6 +2275,9 @@ module MarkdownStore
             else if rex_stream_result.code is "invalid_utf8" then
                 MarkdownStore.close_handle_quiet(rex_handle)
                 give back {ok: no, text: "", code: "invalid_utf8"}
+            else if rex_stream_result.code is "nul" then
+                MarkdownStore.close_handle_quiet(rex_handle)
+                give back {ok: no, text: "", code: "nul"}
             else if rex_stream_result.code is "invalid_limit" then
                 MarkdownStore.close_handle_quiet(rex_handle)
                 give back {ok: no, text: "", code: "invalid_limit"}
@@ -1785,11 +2287,19 @@ module MarkdownStore
             end
         end
         if rex_need_exact is yes then
-            // Core exposes no bounded raw-byte reader. Exact callers that
-            // require byte-for-byte line-ending identity must fail closed
-            // rather than invoke an unbounded whole-file read.
-            MarkdownStore.close_handle_quiet(rex_handle)
-            give back {ok: no, text: "", code: "line_endings"}
+            // Resolve the two-line ambiguity from a pinned, size-checked raw
+            // snapshot only when the bytes exactly match canonical LF+trailing
+            // LF; all other mixed/CRLF layouts fail closed.
+            set rex_snap_path to rex_real
+            if rex_anchored is yes then
+                set rex_snap_path to rex_fd_path
+            end
+            set rex_confirmed to MarkdownStore.confirm_two_line_lf_snapshot(rex_snap_path, rex_real, rex_limit, rex_stream_result)
+            if rex_confirmed is nothing then
+                MarkdownStore.close_handle_quiet(rex_handle)
+                give back {ok: no, text: "", code: "line_endings"}
+            end
+            set rex_text to rex_confirmed.text
         end
         set rex_post_meta to MarkdownStore.lstat_safe(rex_real)
         set rex_identity_ok to yes
@@ -1821,6 +2331,19 @@ module MarkdownStore
         if MarkdownStore.text_is_utf8(rex_text) is no then
             give back {ok: no, text: "", code: "invalid_utf8"}
         end
+        if MarkdownStore.text_has_nul(rex_text) is yes then
+            give back {ok: no, text: "", code: "nul"}
+        end
+        set rex_roundtrip_ok to no
+        try
+            if bytes.text(bytes.from_text(rex_text)) is rex_text then
+                set rex_roundtrip_ok to yes
+            end
+        catch error
+        end
+        if rex_roundtrip_ok is no then
+            give back {ok: no, text: "", code: "invalid_utf8"}
+        end
         set rex_bytes to length(bytes.from_text(rex_text))
         if rex_bytes > rex_limit then
             give back {ok: no, text: "", code: "too_large"}
@@ -1837,6 +2360,31 @@ module MarkdownStore
             end
         end
         give back {ok: yes, text: rex_text, code: ""}
+    end
+
+    // [BLOCKED_BY_CORE] Core exposes no descriptor-bound bounded raw-byte
+    // read, handle-based fstat, or O_NOFOLLOW|O_NONBLOCK open flags. The line
+    // reader strips CR/LF and allocates each line before the app byte cap can
+    // inspect it, so an ambiguous two-line layout cannot be proven canonical
+    // without an unbounded files.read on a racing path. Fail closed for every
+    // ambiguous two-line layout instead of reading or fabricating bytes.
+    to confirm_two_line_lf_snapshot(cs_path, cs_real, cs_limit, cs_result)
+        if is_text(cs_path) is no or cs_path is "" or is_text(cs_real) is no or cs_real is "" then
+            give back nothing
+        end
+        if MarkdownStore.pinned_fd_path_only(cs_path) is no then
+            give back nothing
+        end
+        if is_record(cs_result) is no or is_list(cs_result.lines) is no then
+            give back nothing
+        end
+        if length(cs_result.lines) is not 2 then
+            give back nothing
+        end
+        if MarkdownStore.finite_number_or_nothing(cs_limit) is nothing or cs_limit < 0 then
+            give back nothing
+        end
+        give back nothing
     end
 
     to read_status_limit(m2_file_path, m2_limit)
@@ -1893,17 +2441,6 @@ module MarkdownStore
         if m2_use_proc is no then
             give back {ok: no, text: "", error: "cannot verify opened file", code: "not_regular"}
         end
-        set m2_before_fds to []
-        try
-            set m2_before_fds to path.list("/proc/self/fd")
-            set m2_before_fds to MarkdownStore.live_fd_names(m2_before_fds)
-        catch error
-            give back {ok: no, text: "", error: "cannot verify opened file", code: "not_regular"}
-        end
-        set m2_proc_available to yes
-        // Revalidate the canonical leaf immediately before the path-based
-        // open so a swap to a blocking FIFO/device or symlink fails as early
-        // as core's path-only files API permits.
         set m2_pre_open_meta to MarkdownStore.lstat_safe(m2_real)
         if MarkdownStore.metadata_regular_file(m2_pre_open_meta) is no then
             give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
@@ -1914,39 +2451,19 @@ module MarkdownStore
         if MarkdownStore.realpath_text(m2_file_path) is not m2_real or MarkdownStore.same_file_safe(m2_file_path, m2_real) is no then
             give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
         end
-        set m2_handle to nothing
-        try
-            set m2_handle to files.open_lines(m2_real)
-        catch error
-            give back {ok: no, text: "", error: "cannot read file", code: "io"}
-        end
-        if m2_handle is nothing then
-            give back {ok: no, text: "", error: "cannot read file", code: "io"}
-        end
-        set m2_fd_path to ""
-        set m2_anchored to no
-        if m2_proc_available is yes then
-            set m2_after_fds to []
-            try
-                set m2_after_fds to path.list("/proc/self/fd")
-            catch error
-                MarkdownStore.close_handle_quiet(m2_handle)
-                give back {ok: no, text: "", error: "cannot verify opened file", code: "not_regular"}
+        set m2_open_result to MarkdownStore.anchored_open_read_handle(m2_real, m2_limit)
+        if m2_open_result.ok is no then
+            if m2_open_result.code is "too_large" then
+                give back {ok: no, text: "", error: "file is too large (limit " + to_text(m2_limit) + " bytes)", code: "too_large"}
             end
-            set m2_fd to MarkdownStore.new_fd_for_target(m2_before_fds, m2_after_fds, m2_real)
-            if m2_fd is not "" then
-                set m2_fd_path to "/proc/self/fd/" + m2_fd
-                set m2_anchored to yes
-                if MarkdownStore.realpath_text(m2_fd_path) is not m2_real or MarkdownStore.same_file_safe(m2_fd_path, m2_real) is no then
-                    MarkdownStore.close_handle_quiet(m2_handle)
-                    give back {ok: no, text: "", error: "path changed while opening", code: "not_regular"}
-                end
+            if m2_open_result.code is "io" then
+                give back {ok: no, text: "", error: "cannot read file", code: "io"}
             end
-        end
-        if m2_proc_available is yes and m2_anchored is no then
-            MarkdownStore.close_handle_quiet(m2_handle)
             give back {ok: no, text: "", error: "cannot verify opened file", code: "not_regular"}
         end
+        set m2_handle to m2_open_result.handle
+        set m2_fd_path to m2_open_result.fd_path
+        set m2_anchored to yes
         if MarkdownStore.parent_chain_unsafe(m2_file_path) is yes then
             MarkdownStore.close_handle_quiet(m2_handle)
             give back {ok: no, text: "", error: "path is not a regular file", code: "not_regular"}
@@ -2021,7 +2538,12 @@ module MarkdownStore
                 // layouts the bounded line reader can prove unambiguous.
                 set m2_read_result to {ok: yes, text: m2_read_result.text, code: "", error_problem: nothing, needs_exact_read: no}
             else
-                set m2_reconstructed to MarkdownStore.reconstruct_two_line_lf_status(m2_read_result, m2_limit)
+                set m2_reconstructed to nothing
+                set m2_snap_path to m2_file_path
+                if m2_anchored is yes then
+                    set m2_snap_path to m2_fd_path
+                end
+                set m2_reconstructed to MarkdownStore.confirm_two_line_lf_snapshot(m2_snap_path, m2_real, m2_limit, m2_read_result)
                 if m2_reconstructed is not nothing then
                     set m2_read_result to m2_reconstructed
                 else
@@ -2052,6 +2574,9 @@ module MarkdownStore
             end
             if m2_read_result.code is "invalid_utf8" then
                 give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+            end
+            if m2_read_result.code is "nul" then
+                give back {ok: no, text: "", error: "file is not text (contains NUL bytes)", code: "nul"}
             end
             if m2_read_result.code is "read" then
                 set m2_read_error to m2_read_result.error_problem
@@ -2085,6 +2610,16 @@ module MarkdownStore
             give back {ok: no, text: "", error: "path changed while reading", code: "not_regular"}
         end
         if MarkdownStore.text_is_utf8(m2_text) is no then
+            give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
+        end
+        set m2_roundtrip_ok to no
+        try
+            if bytes.text(bytes.from_text(m2_text)) is m2_text then
+                set m2_roundtrip_ok to yes
+            end
+        catch error
+        end
+        if m2_roundtrip_ok is no then
             give back {ok: no, text: "", error: "file is not valid UTF-8 text", code: "invalid_utf8"}
         end
         if length(bytes.from_text(m2_text)) > m2_limit then
@@ -2671,6 +3206,14 @@ module MarkdownStore
             MarkdownStore.close_handle_quiet(po_handle)
             give back {ok: no, handle: nothing, fd_path: ""}
         end
+        if MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe(po_real)) is no or MarkdownStore.realpath_text(po_path) is not po_real or MarkdownStore.same_file_safe(po_path, po_real) is no then
+            MarkdownStore.close_handle_quiet(po_handle)
+            give back {ok: no, handle: nothing, fd_path: ""}
+        end
+        if po_pre_open_meta.size is not po_post_meta.size then
+            MarkdownStore.close_handle_quiet(po_handle)
+            give back {ok: no, handle: nothing, fd_path: ""}
+        end
         give back {ok: yes, handle: po_handle, fd_path: po_matches[0]}
     end
 
@@ -2811,7 +3354,11 @@ module MarkdownStore
             give back nothing
         end
         set m10_token to MarkdownStore.fresh_token(MarkdownStore.current_pid())
-        if is_text(m10_token) is no or trim(m10_token) is "" then
+        if is_text(m10_token) is no then
+            MarkdownStore.anchor_directory_close(m10_anchor)
+            give back nothing
+        end
+        if trim(m10_token) is "" then
             MarkdownStore.anchor_directory_close(m10_anchor)
             give back nothing
         end
@@ -2879,6 +3426,9 @@ module MarkdownStore
                 give back no
             end
             set afc_i to afc_i + 1
+        end
+        if length(afc_fd) > 1 and starts_with(afc_fd, "0") is yes then
+            give back no
         end
         give back yes
     end
@@ -3053,6 +3603,9 @@ module MarkdownStore
                 give back no
             end
             set pf_i to pf_i + 1
+        end
+        if length(pf_rest) > 1 and starts_with(pf_rest, "0") is yes then
+            give back no
         end
         give back yes
     end
@@ -3322,7 +3875,11 @@ module MarkdownStore
             end
         end
         set m12_token to MarkdownStore.fresh_token(MarkdownStore.current_pid())
-        if is_text(m12_token) is no or trim(m12_token) is "" then
+        if is_text(m12_token) is no then
+            MarkdownStore.anchor_directory_close(m12_anchor)
+            give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": secure temporary token unavailable", code: "io"}
+        end
+        if trim(m12_token) is "" then
             MarkdownStore.anchor_directory_close(m12_anchor)
             give back {ok: no, path: "", error: "cannot write " + m12_path_safe + ": secure temporary token unavailable", code: "io"}
         end
@@ -3443,6 +4000,9 @@ module MarkdownStore
         if MarkdownStore.metadata_regular_file(m12_final_meta) is yes and MarkdownStore.same_file_safe(m12_target_anchored, m12_temp_pin.fd_path) is yes then
             set m12_final_ok to yes
         end
+        // Keep the temporary descriptor pinned until every post-rename
+        // identity check has completed; closing it first would make the
+        // descriptor path stale and vulnerable to fd reuse.
         MarkdownStore.close_pin_quiet(m12_temp_pin)
         MarkdownStore.anchor_directory_close(m12_anchor)
         if m12_final_ok is no then
@@ -3642,13 +4202,16 @@ module MarkdownStore
         if MarkdownStore.text_has_nul(pe_name) is yes or text.index_of(pe_name, "=") is not nothing then
             give back ""
         end
-        set pe_result to MarkdownStore.read_proc_text("/proc/self/environ")
+        set pe_result to MarkdownStore.read_self_environ_entries()
         if pe_result.ok is no then
             give back ""
         end
-        set pe_entries to text.split(pe_result.text, "\u0000")
+        set pe_entries to pe_result.entries
+        if type_of(pe_entries) is not "list" then
+            give back ""
+        end
         if length(pe_entries) > MAX_PROCENV_ENTRIES then
-                give back ""
+            give back ""
         end
         set pe_seen to 0
         for each pe_entry in pe_entries
@@ -3656,8 +4219,12 @@ module MarkdownStore
                 break
             end
             set pe_seen to pe_seen + 1
-            if starts_with(pe_entry, pe_name + "=") then
-                give back text.slice(pe_entry, length(pe_name) + 1, length(pe_entry) - length(pe_name) - 1)
+            if is_text(pe_entry) is yes and starts_with(pe_entry, pe_name + "=") then
+                set pe_value to text.slice(pe_entry, length(pe_name) + 1, length(pe_entry) - length(pe_name) - 1)
+                if is_text(pe_value) is no or MarkdownStore.text_has_nul(pe_value) is yes then
+                    give back ""
+                end
+                give back pe_value
             end
         end
         give back ""
@@ -3756,7 +4323,10 @@ module MarkdownStore
         set m18_lock_path to MarkdownStore.default_lock_path(m18_file_path)
         set m18_pid to MarkdownStore.current_pid()
         set m18_token to MarkdownStore.fresh_token("doc-" + to_text(m18_pid))
-        if is_text(m18_token) is no or trim(m18_token) is "" then
+        if is_text(m18_token) is no then
+            give back {ok: no, path: "", conflict: no, released: no, kind: "lock", code: "io", warning: "", error: "cannot save document: secure lock token unavailable"}
+        end
+        if trim(m18_token) is "" then
             give back {ok: no, path: "", conflict: no, released: no, kind: "lock", code: "io", warning: "", error: "cannot save document: secure lock token unavailable"}
         end
         set m18_acquired to MarkdownStore.acquire_lock(m18_lock_path, m18_pid, m18_token)
@@ -3886,7 +4456,10 @@ module MarkdownStore
         set rrl_lock_path to MarkdownStore.default_lock_path(rrl_file_path)
         set rrl_pid to MarkdownStore.current_pid()
         set rrl_token to MarkdownStore.fresh_token("recovery-" + to_text(rrl_pid))
-        if is_text(rrl_token) is no or trim(rrl_token) is "" then
+        if is_text(rrl_token) is no then
+            give back {ok: no, lock_path: rrl_lock_path, pid: rrl_pid, token: "", error: "secure recovery lock token unavailable"}
+        end
+        if trim(rrl_token) is "" then
             give back {ok: no, lock_path: rrl_lock_path, pid: rrl_pid, token: "", error: "secure recovery lock token unavailable"}
         end
         set rrl_acquired to MarkdownStore.acquire_lock(rrl_lock_path, rrl_pid, rrl_token)
@@ -4205,8 +4778,69 @@ module MarkdownStore
         give back to_text(m30_pid) + ":" + to_text(m30_session)
     end
 
+    to lock_owner_identity_valid(loiv_owner)
+        if is_record(loiv_owner) is no then
+            give back no
+        end
+        set loiv_keys to []
+        try
+            set loiv_keys to keys(loiv_owner)
+        catch error
+            give back no
+        end
+        if type_of(loiv_keys) is not "list" then
+            give back no
+        end
+        for each loiv_required in ["pid", "session", "epoch", "start_time"]
+            set loiv_found to no
+            for each loiv_key in loiv_keys
+                if loiv_key is loiv_required then
+                    set loiv_found to yes
+                    break
+                end
+            end
+            if loiv_found is no then
+                give back no
+            end
+        end
+        set loiv_pid to MarkdownStore.number_or_nothing(loiv_owner.pid)
+        if loiv_pid is nothing then
+            give back no
+        end
+        if loiv_pid <= 0 then
+            give back no
+        end
+        if is_text(loiv_owner.session) is no then
+            give back no
+        end
+        if length(loiv_owner.session) > 4096 then
+            give back no
+        end
+        if MarkdownStore.text_is_utf8(loiv_owner.session) is no or MarkdownStore.text_has_nul(loiv_owner.session) is yes then
+            give back no
+        end
+        set loiv_epoch to MarkdownStore.number_or_nothing(loiv_owner.epoch)
+        if loiv_epoch is nothing then
+            give back no
+        end
+        if loiv_epoch < 0 then
+            give back no
+        end
+        set loiv_start to MarkdownStore.number_or_nothing(loiv_owner.start_time)
+        if loiv_start is nothing then
+            give back no
+        end
+        if loiv_start < 0 then
+            give back no
+        end
+        give back yes
+    end
+
     to lock_owner_identity_matches(loim_left, loim_right)
-        if is_record(loim_left) is no or is_record(loim_right) is no then
+        if MarkdownStore.lock_owner_identity_valid(loim_left) is no then
+            give back no
+        end
+        if MarkdownStore.lock_owner_identity_valid(loim_right) is no then
             give back no
         end
         if MarkdownStore.constant_time_equal(to_text(loim_left.pid), to_text(loim_right.pid)) is no then
@@ -4219,6 +4853,46 @@ module MarkdownStore
             give back no
         end
         if MarkdownStore.constant_time_equal(to_text(loim_left.start_time), to_text(loim_right.start_time)) is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to lock_owner_optional_identity_number(loon_value)
+        set loon_number to MarkdownStore.number_or_nothing(loon_value)
+        if loon_number is nothing then
+            give back "none"
+        end
+        give back to_text(floor(loon_number))
+    end
+
+    // Stale cleanup also handles legacy/hand-written locks that omit the
+    // optional start_time field. The public strict comparator still requires a
+    // complete identity; cleanup compares all validated fields consistently so
+    // a recheck can prove the detachable lock is still the same owner.
+    to lock_owner_cleanup_matches(locm_left, locm_right)
+        if MarkdownStore.lock_owner_valid(locm_left) is no then
+            give back no
+        end
+        if MarkdownStore.lock_owner_valid(locm_right) is no then
+            give back no
+        end
+        set locm_left_pid to MarkdownStore.lock_owner_optional_identity_number(locm_left.pid)
+        set locm_right_pid to MarkdownStore.lock_owner_optional_identity_number(locm_right.pid)
+        if MarkdownStore.constant_time_equal(locm_left_pid, locm_right_pid) is no then
+            give back no
+        end
+        if MarkdownStore.constant_time_equal(to_text(locm_left.session), to_text(locm_right.session)) is no then
+            give back no
+        end
+        set locm_left_epoch to MarkdownStore.lock_owner_optional_identity_number(locm_left.epoch)
+        set locm_right_epoch to MarkdownStore.lock_owner_optional_identity_number(locm_right.epoch)
+        if MarkdownStore.constant_time_equal(locm_left_epoch, locm_right_epoch) is no then
+            give back no
+        end
+        set locm_left_start to MarkdownStore.lock_owner_optional_identity_number(locm_left.start_time)
+        set locm_right_start to MarkdownStore.lock_owner_optional_identity_number(locm_right.start_time)
+        if MarkdownStore.constant_time_equal(locm_left_start, locm_right_start) is no then
             give back no
         end
         give back yes
@@ -4547,7 +5221,10 @@ module MarkdownStore
         set m34_lock_path to MarkdownStore.default_lock_path(m34_file_path)
         set m34_pid to MarkdownStore.current_pid()
         set m34_session to MarkdownStore.fresh_token("doc-" + to_text(m34_pid))
-        if is_text(m34_session) is no or trim(m34_session) is "" then
+        if is_text(m34_session) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: m34_lock_path, owner: nothing, released: no, conflict: no, kind: "lock", code: "io", warning: "", error: "cannot save document: secure lock token unavailable"}
+        end
+        if trim(m34_session) is "" then
             give back {ok: no, locked: no, path: "", backup: "", lock_path: m34_lock_path, owner: nothing, released: no, conflict: no, kind: "lock", code: "io", warning: "", error: "cannot save document: secure lock token unavailable"}
         end
         set m34_acquired to MarkdownStore.acquire_lock(m34_lock_path, m34_pid, m34_session)
@@ -4826,7 +5503,10 @@ module MarkdownStore
         catch error
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session fields cannot be inspected"}
         end
-        if type_of(m40_keys) is not "list" or length(m40_keys) is not 9 then
+        if type_of(m40_keys) is not "list" then
+            give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session has missing or unexpected fields"}
+        end
+        if length(m40_keys) is not 9 then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session has missing or unexpected fields"}
         end
         for each m40_key in m40_keys
@@ -5222,7 +5902,10 @@ module MarkdownStore
         set m48_lock_path to MarkdownStore.default_lock_path(m48_file_path)
         set m48_pid to MarkdownStore.current_pid()
         set m48_token to MarkdownStore.fresh_token("session-" + to_text(m48_pid))
-        if is_text(m48_token) is no or trim(m48_token) is "" then
+        if is_text(m48_token) is no then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: m48_lock_path, owner: nothing, released: no, conflict: no, kind: "lock", code: "io", warning: "", error: "cannot save session: secure lock token unavailable", state: m48_state}
+        end
+        if trim(m48_token) is "" then
             give back {ok: no, locked: no, path: "", backup: "", lock_path: m48_lock_path, owner: nothing, released: no, conflict: no, kind: "lock", code: "io", warning: "", error: "cannot save session: secure lock token unavailable", state: m48_state}
         end
         set m48_acquired to MarkdownStore.acquire_lock(m48_lock_path, m48_pid, m48_token)
@@ -5695,7 +6378,7 @@ module MarkdownStore
             MarkdownStore.remove_quiet(rs_detached)
             give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
         end
-        if MarkdownStore.lock_owner_identity_matches(rs_recheck.owner, rs_current.owner) is no then
+        if MarkdownStore.lock_owner_cleanup_matches(rs_recheck.owner, rs_current.owner) is no then
             MarkdownStore.remove_quiet(rs_detached)
             give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
         end
@@ -5709,7 +6392,7 @@ module MarkdownStore
             MarkdownStore.restore_detached_lock(rs_detached, rs_lock_path)
             give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
         end
-        if MarkdownStore.lock_owner_identity_matches(rs_detached_check.owner, rs_current.owner) is no then
+        if MarkdownStore.lock_owner_cleanup_matches(rs_detached_check.owner, rs_current.owner) is no then
             MarkdownStore.restore_detached_lock(rs_detached, rs_lock_path)
             give back {ok: no, removed: no, error: "lock changed while removing stale lock " + rs_path_safe}
         end

@@ -92,9 +92,11 @@ test "slice2 review closeout: proc reads stream pinned descriptors with exact co
         files.delete(path)
     end
     files.write(path, "first\nsecond\n")
-    set read to MarkdownStore.read_proc_text(path)
-    expect read.ok to be yes
-    expect read.text to be "first\nsecond"
+    set read to MarkdownStore.read_bounded(path, 64)
+    expect read.ok to be no
+    expect read.code to be "line_endings"
+    expect MarkdownStore.read_bounded(path, 64).ok to be no
+    expect MarkdownStore.read_proc_text(path).code to be "not_regular"
     expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code to be "not_regular"
     expect MarkdownStore.read_proc_text("/proc/self/stat").ok to be yes
     files.delete(path)

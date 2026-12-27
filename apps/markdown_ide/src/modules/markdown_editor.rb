@@ -62,10 +62,21 @@ module MarkdownEditor
     to smaller(f1_left, f1_right)
         import MarkdownParser
         import MarkdownHtml
-        if f1_left < f1_right then
-            give back f1_left
+        set f1_left_finite to MarkdownEditor.finite_or_nothing(f1_left)
+        set f1_right_finite to MarkdownEditor.finite_or_nothing(f1_right)
+        if f1_left_finite is nothing and f1_right_finite is nothing then
+            give back nothing
         end
-        give back f1_right
+        if f1_left_finite is nothing then
+            give back f1_right_finite
+        end
+        if f1_right_finite is nothing then
+            give back f1_left_finite
+        end
+        if f1_left_finite < f1_right_finite then
+            give back f1_left_finite
+        end
+        give back f1_right_finite
     end
 
     to lines_from_text(f2a_value)
@@ -75,7 +86,7 @@ module MarkdownEditor
         if f2a_normalized is "" then
             give back [""]
         end
-        if text.count(f2a_normalized, "\n") + 1 > MAX_EDITOR_LINES then
+        if MarkdownParser.line_count(f2a_normalized) > MAX_EDITOR_LINES then
             give back [""]
         end
         set f2a_lines to text.split(f2a_normalized, "\n")
@@ -172,40 +183,79 @@ module MarkdownEditor
         end
     end
 
+    to copy_line_list(cll_value)
+        set cll_output to []
+        if type_of(cll_value) is "list" then
+            for each cll_line in cll_value
+                append("cll_output", cll_line)
+            end
+        end
+        give back cll_output
+    end
+
+    to state_copy_for_status(es_state)
+        set es_lines to [""]
+        set es_cursor_line to 0
+        set es_cursor_col to 0
+        if is_record(es_state) is yes then
+            try
+                if type_of(es_state.lines) is "list" then
+                    set es_copied_lines to MarkdownEditor.copy_line_list(es_state.lines)
+                    if length(es_copied_lines) > 0 then
+                        set es_lines to es_copied_lines
+                    end
+                end
+            catch error
+                set es_lines to [""]
+            end
+            try
+                set es_cl_value to MarkdownEditor.finite_or_nothing(es_state.cursor_line)
+                if es_cl_value is not nothing then
+                    set es_cursor_line to floor(es_cl_value)
+                end
+            catch error
+                set es_cursor_line to 0
+            end
+            try
+                set es_cc_value to MarkdownEditor.finite_or_nothing(es_state.cursor_col)
+                if es_cc_value is not nothing then
+                    set es_cursor_col to floor(es_cc_value)
+                end
+            catch error
+                set es_cursor_col to 0
+            end
+        end
+        give back MarkdownEditor.copy_state_fields(es_state, es_lines, es_cursor_line, es_cursor_col)
+    end
+
     to editor_error_state(es_state, es_message, es_code)
         import MarkdownParser
         import MarkdownHtml
-        if is_record(es_state) is no then
-            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: no, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
-        end
-        set es_state.ok to no
-        set es_state.error_code to MarkdownEditor.safe_text(es_code)
-        set es_state.message to MarkdownEditor.safe_text(es_message)
-        give back es_state
+        set es_copy to MarkdownEditor.state_copy_for_status(es_state)
+        set es_copy.ok to no
+        set es_copy.error_code to MarkdownEditor.safe_text(es_code)
+        set es_copy.message to MarkdownEditor.safe_text(es_message)
+        give back es_copy
     end
 
     to editor_notice_state(es_state, es_message, es_code)
         import MarkdownParser
         import MarkdownHtml
-        if is_record(es_state) is no then
-            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
-        end
-        set es_state.ok to yes
-        set es_state.error_code to MarkdownEditor.safe_text(es_code)
-        set es_state.message to MarkdownEditor.safe_text(es_message)
-        give back es_state
+        set es_copy to MarkdownEditor.state_copy_for_status(es_state)
+        set es_copy.ok to yes
+        set es_copy.error_code to MarkdownEditor.safe_text(es_code)
+        set es_copy.message to MarkdownEditor.safe_text(es_message)
+        give back es_copy
     end
 
     to editor_success_state(es_state, es_message)
         import MarkdownParser
         import MarkdownHtml
-        if is_record(es_state) is no then
-            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
-        end
-        set es_state.ok to yes
-        set es_state.error_code to ""
-        set es_state.message to MarkdownEditor.safe_text(es_message)
-        give back es_state
+        set es_copy to MarkdownEditor.state_copy_for_status(es_state)
+        set es_copy.ok to yes
+        set es_copy.error_code to ""
+        set es_copy.message to MarkdownEditor.safe_text(es_message)
+        give back es_copy
     end
 
     to editor_state_problem(ep_state)
@@ -235,6 +285,11 @@ module MarkdownEditor
         for each ep_line in ep_state.lines
             if is_text(ep_line) is no then
                 give back "editor state contains a non-text line"
+            end
+            // Character count is a lower bound on UTF-8 bytes; reject huge
+            // lines before any UTF-8 conversion or regex validation.
+            if length(ep_line) > MAX_EDITOR_BYTES then
+                give back "document is too large"
             end
             set ep_encoded to nothing
             try
@@ -272,6 +327,29 @@ module MarkdownEditor
                 give back "document is too large"
             end
         end
+        // Validate path and baseline/session metadata after the document
+        // body so untrusted session state cannot inject control-character or
+        // non-text paths or forged booleans into later saves.
+        if ep_state.path is not nothing then
+            if is_text(ep_state.path) is no then
+                give back "editor path is not text"
+            end
+            if MarkdownStore.path_text_invalid(ep_state.path) is yes then
+                give back "editor path is invalid"
+            end
+        end
+        if ep_state.dirty is not yes and ep_state.dirty is not no then
+            give back "editor dirty flag is not a boolean"
+        end
+        if ep_state.ends_with_newline is not yes and ep_state.ends_with_newline is not no then
+            give back "editor newline flag is not a boolean"
+        end
+        if is_text(ep_state.baseline_kind) is no then
+            give back "editor baseline kind is not text"
+        end
+        if is_text(ep_state.baseline_hash) is no then
+            give back "editor baseline hash is not text"
+        end
         give back ""
     end
 
@@ -283,7 +361,10 @@ module MarkdownEditor
         set f2_message to ""
         set f2_input to f2_value
         if is_text(f2_value) is yes then
-            if MarkdownStore.text_is_utf8(f2_value) is no then
+            if length(f2_value) > MAX_EDITOR_BYTES then
+                set f2_code to "too_large"
+                set f2_message to "Document is too large"
+            else if MarkdownStore.text_is_utf8(f2_value) is no then
                 set f2_code to "invalid_utf8"
                 set f2_message to "content is not valid UTF-8 text"
             else if MarkdownStore.text_has_nul(f2_value) is yes then
@@ -299,7 +380,7 @@ module MarkdownEditor
             set f2_message to MarkdownEditor.text_invalid_message("invalid_text")
         end
         if f2_code is "" then
-            if text.count(MarkdownParser.normalize(f2_input), "\n") + 1 > MAX_EDITOR_LINES then
+            if MarkdownParser.line_count(MarkdownParser.normalize(f2_input)) > MAX_EDITOR_LINES then
                 set f2_code to "too_many_lines"
                 set f2_message to "Document has too many lines"
             end
@@ -339,6 +420,9 @@ module MarkdownEditor
             // Reject non-text or non-UTF-8 lines instead of coercing them via
             // safe_text, matching editor_state_problem and state_lines_invalid_code.
             if is_text(cb_line) is no then
+                give back MAX_EDITOR_BYTES + 1
+            end
+            if length(cb_line) > MAX_EDITOR_BYTES then
                 give back MAX_EDITOR_BYTES + 1
             end
             set cb_line_bytes to nothing
@@ -516,8 +600,26 @@ module MarkdownEditor
         if is_text(tv_value) is no then
             give back "invalid_text"
         end
+        if length(tv_value) > MAX_EDITOR_BYTES then
+            give back "too_large"
+        end
         if MarkdownStore.text_is_utf8(tv_value) is no then
             give back "invalid_utf8"
+        end
+        set tv_bytes to nothing
+        try
+            set tv_bytes to bytes.from_text(tv_value)
+            if bytes.text(tv_bytes) is not tv_value then
+                give back "invalid_utf8"
+            end
+        catch error
+            give back "invalid_utf8"
+        end
+        if tv_bytes is nothing then
+            give back "invalid_utf8"
+        end
+        if length(tv_bytes) > MAX_EDITOR_BYTES then
+            give back "too_large"
         end
         if MarkdownStore.text_has_nul(tv_value) is yes then
             give back "nul"
@@ -533,8 +635,26 @@ module MarkdownEditor
         if is_text(tm_value) is no then
             give back "invalid_text"
         end
+        if length(tm_value) > MAX_EDITOR_BYTES then
+            give back "too_large"
+        end
         if MarkdownStore.text_is_utf8(tm_value) is no then
             give back "invalid_utf8"
+        end
+        set tm_bytes to nothing
+        try
+            set tm_bytes to bytes.from_text(tm_value)
+            if bytes.text(tm_bytes) is not tm_value then
+                give back "invalid_utf8"
+            end
+        catch error
+            give back "invalid_utf8"
+        end
+        if tm_bytes is nothing then
+            give back "invalid_utf8"
+        end
+        if length(tm_bytes) > MAX_EDITOR_BYTES then
+            give back "too_large"
         end
         if MarkdownStore.text_has_nul(tm_value) is yes then
             give back "nul"
@@ -552,6 +672,9 @@ module MarkdownEditor
         if tm_code is "line_break" then
             give back "content contains a line break"
         end
+        if tm_code is "too_large" then
+            give back "Document is too large"
+        end
         give back "content is not valid text"
     end
 
@@ -561,6 +684,21 @@ module MarkdownEditor
             set sl_value to MarkdownEditor.safe_text(sl_value)
         end
         if sl_value is "" then
+            give back ""
+        end
+        if length(sl_value) > MAX_EDITOR_BYTES then
+            give back ""
+        end
+        set sl_encoded to nothing
+        try
+            set sl_encoded to bytes.from_text(sl_value)
+            if bytes.text(sl_encoded) is not sl_value then
+                give back ""
+            end
+        catch error
+            give back ""
+        end
+        if sl_encoded is nothing or length(sl_encoded) > MAX_EDITOR_BYTES then
             give back ""
         end
         set sl_text to sl_value
@@ -623,12 +761,26 @@ module MarkdownEditor
         give back f11_output
     end
 
+    to safe_state_cursor(sc_value)
+        try
+            set sc_finite to MarkdownEditor.finite_or_nothing(sc_value)
+            if sc_finite is not nothing then
+                give back floor(sc_finite)
+            end
+        catch error
+        end
+        give back 0
+    end
+
     to copy_state_fields(cs_state, cs_lines, cs_cursor_line, cs_cursor_col)
+        set cs_copied_lines to MarkdownEditor.copy_line_list(cs_lines)
+        set cs_cl to MarkdownEditor.safe_state_cursor(cs_cursor_line)
+        set cs_cc to MarkdownEditor.safe_state_cursor(cs_cursor_col)
         if is_record(cs_state) is no then
             give back {
-                lines: cs_lines,
-                cursor_line: cs_cursor_line,
-                cursor_col: cs_cursor_col,
+                lines: cs_copied_lines,
+                cursor_line: cs_cl,
+                cursor_col: cs_cc,
                 path: nothing,
                 dirty: no,
                 message: "",
@@ -639,19 +791,196 @@ module MarkdownEditor
                 ends_with_newline: no
             }
         end
+        set cs_path to nothing
+        set cs_dirty to no
+        set cs_message to ""
+        set cs_ok to no
+        set cs_error_code to ""
+        set cs_baseline_kind to "none"
+        set cs_baseline_hash to ""
+        set cs_ends_with_newline to no
+        try
+            set cs_raw to cs_state.path
+            if cs_raw is not nothing then
+                set cs_path to cs_raw
+            end
+        catch error
+            set cs_path to nothing
+        end
+        try
+            set cs_raw to cs_state.dirty
+            if cs_raw is not nothing then
+                set cs_dirty to cs_raw
+            end
+        catch error
+            set cs_dirty to no
+        end
+        try
+            set cs_raw to cs_state.message
+            if cs_raw is not nothing then
+                set cs_message to cs_raw
+            end
+        catch error
+            set cs_message to ""
+        end
+        try
+            set cs_raw to cs_state.ok
+            if cs_raw is not nothing then
+                set cs_ok to cs_raw
+            end
+        catch error
+            set cs_ok to no
+        end
+        try
+            set cs_raw to cs_state.error_code
+            if cs_raw is not nothing then
+                set cs_error_code to cs_raw
+            end
+        catch error
+            set cs_error_code to ""
+        end
+        try
+            set cs_raw to cs_state.baseline_kind
+            if cs_raw is not nothing then
+                set cs_baseline_kind to cs_raw
+            end
+        catch error
+            set cs_baseline_kind to "none"
+        end
+        try
+            set cs_raw to cs_state.baseline_hash
+            if cs_raw is not nothing then
+                set cs_baseline_hash to cs_raw
+            end
+        catch error
+            set cs_baseline_hash to ""
+        end
+        try
+            set cs_raw to cs_state.ends_with_newline
+            if cs_raw is not nothing then
+                set cs_ends_with_newline to cs_raw
+            end
+        catch error
+            set cs_ends_with_newline to no
+        end
         give back {
-            lines: cs_lines,
-            cursor_line: cs_cursor_line,
-            cursor_col: cs_cursor_col,
-            path: cs_state.path,
-            dirty: cs_state.dirty,
-            message: cs_state.message,
-            ok: cs_state.ok,
-            error_code: cs_state.error_code,
-            baseline_kind: cs_state.baseline_kind,
-            baseline_hash: cs_state.baseline_hash,
-            ends_with_newline: cs_state.ends_with_newline
+            lines: cs_copied_lines,
+            cursor_line: cs_cl,
+            cursor_col: cs_cc,
+            path: cs_path,
+            dirty: cs_dirty,
+            message: cs_message,
+            ok: cs_ok,
+            error_code: cs_error_code,
+            baseline_kind: cs_baseline_kind,
+            baseline_hash: cs_baseline_hash,
+            ends_with_newline: cs_ends_with_newline
         }
+    end
+
+    to edit_working_state(ws_state)
+        if is_record(ws_state) is no then
+            give back ws_state
+        end
+        set ws_flag to no
+        try
+            set ws_flag to ws_state.ends_with_newline
+        catch error
+            set ws_flag to no
+        end
+        if ws_flag is not yes then
+            give back ws_state
+        end
+        set ws_lines to nothing
+        try
+            set ws_lines to ws_state.lines
+        catch error
+            set ws_lines to nothing
+        end
+        if type_of(ws_lines) is not "list" then
+            give back ws_state
+        end
+        set ws_cl to MarkdownEditor.safe_state_cursor(ws_state.cursor_line)
+        if ws_cl is not length(ws_lines) then
+            give back ws_state
+        end
+        set ws_new_lines to MarkdownEditor.copy_line_list(ws_lines)
+        append("ws_new_lines", "")
+        set ws_out to MarkdownEditor.copy_state_fields(ws_state, ws_new_lines, ws_cl, 0)
+        set ws_out.ends_with_newline to no
+        give back ws_out
+    end
+
+    to normalize_newline_state(nl_lines, nl_flag, nl_cursor_line, nl_cursor_col)
+        set nl_out to MarkdownEditor.copy_line_list(nl_lines)
+        if length(nl_out) is 0 then
+            set nl_out to [""]
+        end
+        set nl_flag_out to no
+        if nl_flag is yes then
+            set nl_flag_out to yes
+        end
+        set nl_orig_len to length(nl_out)
+        set nl_trimmed_tail to no
+        if nl_flag_out is no and nl_orig_len > 1 then
+            if nl_out[nl_orig_len - 1] is "" then
+                set nl_trimmed to []
+                set nl_i to 0
+                while nl_i < nl_orig_len - 1
+                    append("nl_trimmed", nl_out[nl_i])
+                    set nl_i to nl_i + 1
+                end
+                set nl_out to nl_trimmed
+                set nl_flag_out to yes
+                set nl_trimmed_tail to yes
+            end
+        end
+        set nl_last to length(nl_out) - 1
+        set nl_raw_cl to 0
+        try
+            set nl_raw_cl to MarkdownEditor.safe_state_cursor(nl_cursor_line)
+        catch error
+            set nl_raw_cl to 0
+        end
+        set nl_raw_cc to 0
+        try
+            set nl_raw_cc to MarkdownEditor.safe_state_cursor(nl_cursor_col)
+        catch error
+            set nl_raw_cc to 0
+        end
+        set nl_virtual_tail to no
+        if nl_trimmed_tail is yes then
+            if nl_raw_cl is nl_orig_len - 1 then
+                set nl_virtual_tail to yes
+            end
+        else if nl_flag_out is yes then
+            if nl_raw_cl is nl_orig_len then
+                set nl_virtual_tail to yes
+            end
+        end
+        if nl_virtual_tail is yes then
+            give back {lines: nl_out, ends_with_newline: nl_flag_out, cursor_line: length(nl_out), cursor_col: 0}
+        end
+        set nl_cl to nl_raw_cl
+        set nl_was_clamped to no
+        if nl_cl < 0 then
+            set nl_cl to 0
+            set nl_was_clamped to yes
+        end
+        if nl_cl > nl_last then
+            set nl_cl to nl_last
+            set nl_was_clamped to yes
+        end
+        set nl_cc to nl_raw_cc
+        if nl_cc < 0 then
+            set nl_cc to 0
+        end
+        if nl_was_clamped is yes then
+            set nl_cc to length(nl_out[nl_cl])
+        else if nl_cc > length(nl_out[nl_cl]) then
+            set nl_cc to length(nl_out[nl_cl])
+        end
+        give back {lines: nl_out, ends_with_newline: nl_flag_out, cursor_line: nl_cl, cursor_col: nl_cc}
     end
 
     to clamp_column(f12_state)
@@ -661,22 +990,38 @@ module MarkdownEditor
             set f12_fallback to MarkdownEditor.new_editor("", nothing)
             give back MarkdownEditor.editor_error_state(f12_fallback, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
         end
-        set f12_source_ok to type_of(f12_state.lines) is "list"
+        set f12_raw_lines to nothing
+        try
+            set f12_raw_lines to f12_state.lines
+        catch error
+            set f12_raw_lines to nothing
+        end
+        set f12_source_ok to type_of(f12_raw_lines) is "list"
         if f12_source_ok is no then
             set f12_bad to MarkdownEditor.copy_state_fields(f12_state, [""], 0, 0)
             give back MarkdownEditor.editor_error_state(f12_bad, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
         end
+        set f12_raw_cl to 0
+        set f12_raw_cc to 0
+        try
+            set f12_raw_cl to f12_state.cursor_line
+            set f12_raw_cc to f12_state.cursor_col
+        catch error
+            set f12_raw_cl to 0
+            set f12_raw_cc to 0
+        end
         set f12_source_lines to []
-        for each f12_source_line in f12_state.lines
+        for each f12_source_line in f12_raw_lines
             append("f12_source_lines", f12_source_line)
         end
+        set f12_total_bytes to 0
         if length(f12_source_lines) is 0 then
             set f12_new_lines to [""]
         else
             set f12_new_lines to []
             for each f12_line in f12_source_lines
                 if is_text(f12_line) is no then
-                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_state.cursor_line, f12_state.cursor_col)
+                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_raw_cl, f12_raw_cc)
                     set f12_error.ok to no
                     set f12_error.error_code to "invalid_text"
                     set f12_error.message to MarkdownEditor.text_invalid_message("invalid_text")
@@ -684,21 +1029,54 @@ module MarkdownEditor
                 end
                 set f12_line_code to MarkdownEditor.text_invalid_code(f12_line)
                 if f12_line_code is not "" then
-                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_state.cursor_line, f12_state.cursor_col)
+                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_raw_cl, f12_raw_cc)
                     set f12_error.ok to no
                     set f12_error.error_code to f12_line_code
                     set f12_error.message to MarkdownEditor.text_invalid_message(f12_line_code)
                     give back f12_error
                 end
+                set f12_line_bytes to 0
+                try
+                    set f12_line_bytes to length(bytes.from_text(f12_line))
+                catch error
+                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_raw_cl, f12_raw_cc)
+                    set f12_error.ok to no
+                    set f12_error.error_code to "invalid_utf8"
+                    set f12_error.message to MarkdownEditor.text_invalid_message("invalid_utf8")
+                    give back f12_error
+                end
+                if length(f12_new_lines) > 0 then
+                    set f12_total_bytes to f12_total_bytes + 1
+                end
+                set f12_total_bytes to f12_total_bytes + f12_line_bytes
+                if f12_total_bytes > MAX_EDITOR_BYTES then
+                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_raw_cl, f12_raw_cc)
+                    set f12_error.ok to no
+                    set f12_error.error_code to "too_large"
+                    set f12_error.message to MarkdownEditor.text_invalid_message("too_large")
+                    give back f12_error
+                end
                 append("f12_new_lines", f12_line)
             end
         end
-        set f12_last_line to length(f12_new_lines) - 1
-        set f12_line_value to MarkdownEditor.finite_or_nothing(f12_state.cursor_line)
-        set f12_cursor_line to 0
-        if f12_line_value is not nothing then
-            set f12_cursor_line to floor(f12_line_value)
+        set f12_flag to no
+        try
+            set f12_flag to f12_state.ends_with_newline
+        catch error
+            set f12_flag to no
         end
+        if f12_flag is yes then
+            if f12_total_bytes + 1 > MAX_EDITOR_BYTES then
+                set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_raw_cl, f12_raw_cc)
+                set f12_error.ok to no
+                set f12_error.error_code to "too_large"
+                set f12_error.message to MarkdownEditor.text_invalid_message("too_large")
+                give back f12_error
+            end
+            set f12_total_bytes to f12_total_bytes + 1
+        end
+        set f12_last_line to length(f12_new_lines) - 1
+        set f12_cursor_line to MarkdownEditor.safe_state_cursor(f12_raw_cl)
         if f12_cursor_line < 0 then
             set f12_cursor_line to 0
         end
@@ -706,11 +1084,7 @@ module MarkdownEditor
             set f12_cursor_line to f12_last_line
         end
         set f12_length_of_line to length(f12_new_lines[f12_cursor_line])
-        set f12_col_value to MarkdownEditor.finite_or_nothing(f12_state.cursor_col)
-        set f12_cursor_col to 0
-        if f12_col_value is not nothing then
-            set f12_cursor_col to floor(f12_col_value)
-        end
+        set f12_cursor_col to MarkdownEditor.safe_state_cursor(f12_raw_cc)
         if f12_cursor_col > f12_length_of_line then
             set f12_cursor_col to f12_length_of_line
         end
@@ -730,47 +1104,56 @@ module MarkdownEditor
         set pe_lines to [""]
         set pe_total to 0
         set pe_nul to bytes.text([0])
-        if type_of(pe_state.lines) is not "list" then
-            give back {ok: no, code: "invalid_text", message: MarkdownEditor.text_invalid_message("invalid_text"), state: pe_state, bytes: 0}
+        set pe_source_lines to nothing
+        try
+            set pe_source_lines to pe_state.lines
+        catch error
+            set pe_source_lines to nothing
         end
-        if type_of(pe_state.lines) is "list" then
-            if length(pe_state.lines) > MAX_EDITOR_LINES then
-                give back {ok: no, code: "too_many_lines", message: "Document has too many lines", state: pe_state, bytes: 0}
+        if type_of(pe_source_lines) is not "list" then
+            give back {ok: no, code: "invalid_text", message: MarkdownEditor.text_invalid_message("invalid_text"), state: MarkdownEditor.copy_state_fields(pe_state, [""], 0, 0), bytes: 0}
+        end
+        if type_of(pe_source_lines) is "list" then
+            if length(pe_source_lines) > MAX_EDITOR_LINES then
+                give back {ok: no, code: "too_many_lines", message: "Document has too many lines", state: MarkdownEditor.copy_state_fields(pe_state, [""], 0, 0), bytes: 0}
             end
             // Validate every line and measure its exact UTF-8 byte size in a
             // single pass. Operations that replace only one line can then
             // adjust the measured total locally instead of rescanning the
             // whole document for every edit.
-            set pe_lines to pe_state.lines
+            set pe_lines to MarkdownEditor.copy_line_list(pe_source_lines)
             for each pe_line in pe_lines
                 if is_text(pe_line) is no then
-                    give back {ok: no, code: "invalid_text", message: MarkdownEditor.text_invalid_message("invalid_text"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "invalid_text", message: MarkdownEditor.text_invalid_message("invalid_text"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
+                end
+                if length(pe_line) > MAX_EDITOR_BYTES then
+                    give back {ok: no, code: "too_large", message: "Document is too large", state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: MAX_EDITOR_BYTES + 1}
                 end
                 set pe_encoded to nothing
                 try
                     set pe_encoded to bytes.from_text(pe_line)
                 catch error
-                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                 end
                 if pe_encoded is nothing then
-                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                 end
                 try
                     if bytes.text(pe_encoded) is not pe_line then
-                        give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: pe_state, bytes: 0}
+                        give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                     end
                 catch error
-                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "invalid_utf8", message: MarkdownEditor.text_invalid_message("invalid_utf8"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                 end
                 if text.index_of(pe_line, pe_nul) is not nothing then
-                    give back {ok: no, code: "nul", message: MarkdownEditor.text_invalid_message("nul"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "nul", message: MarkdownEditor.text_invalid_message("nul"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                 end
                 if text.index_of(pe_line, "\n") is not nothing or text.index_of(pe_line, "\r") is not nothing then
-                    give back {ok: no, code: "line_break", message: MarkdownEditor.text_invalid_message("line_break"), state: pe_state, bytes: 0}
+                    give back {ok: no, code: "line_break", message: MarkdownEditor.text_invalid_message("line_break"), state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: 0}
                 end
                 set pe_total to pe_total + length(pe_encoded)
                 if pe_total > MAX_EDITOR_BYTES then
-                    give back {ok: no, code: "too_large", message: "Document is too large", state: pe_state, bytes: pe_total}
+                    give back {ok: no, code: "too_large", message: "Document is too large", state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: pe_total}
                 end
             end
             if length(pe_lines) is 0 then
@@ -779,48 +1162,77 @@ module MarkdownEditor
             if length(pe_lines) > 1 then
                 set pe_total to pe_total + length(pe_lines) - 1
             end
-            if pe_state.ends_with_newline is yes then
+            set pe_flag to no
+            try
+                set pe_flag to pe_state.ends_with_newline
+            catch error
+                set pe_flag to no
+            end
+            if pe_flag is yes then
                 set pe_total to pe_total + 1
             end
             if pe_total > MAX_EDITOR_BYTES then
-                give back {ok: no, code: "too_large", message: "Document is too large", state: pe_state, bytes: pe_total}
+                give back {ok: no, code: "too_large", message: "Document is too large", state: MarkdownEditor.copy_state_fields(pe_state, pe_lines, 0, 0), bytes: pe_total}
             end
         else
             set pe_lines to [""]
-            if pe_state.ends_with_newline is yes then
+            set pe_flag to no
+            try
+                set pe_flag to pe_state.ends_with_newline
+            catch error
+                set pe_flag to no
+            end
+            if pe_flag is yes then
                 set pe_total to 1
             end
         end
         set pe_last to length(pe_lines) - 1
-        set pe_cl_value to MarkdownEditor.finite_or_nothing(pe_state.cursor_line)
-        set pe_cl to 0
-        if pe_cl_value is not nothing then
-            set pe_cl to floor(pe_cl_value)
+        set pe_raw_cl to 0
+        try
+            set pe_raw_cl to MarkdownEditor.safe_state_cursor(pe_state.cursor_line)
+        catch error
+            set pe_raw_cl to 0
         end
+        set pe_raw_cc to 0
+        try
+            set pe_raw_cc to MarkdownEditor.safe_state_cursor(pe_state.cursor_col)
+        catch error
+            set pe_raw_cc to 0
+        end
+        set pe_cl to pe_raw_cl
+        set pe_virtual_tail to no
         if pe_cl < 0 then
             set pe_cl to 0
         end
         if pe_cl > pe_last then
-            set pe_cl to pe_last
+            if pe_flag is yes and pe_cl is pe_last + 1 then
+                set pe_virtual_tail to yes
+                set pe_cl to pe_last + 1
+            else
+                set pe_cl to pe_last
+            end
         end
-        set pe_line_length to length(pe_lines[pe_cl])
-        set pe_cc_value to MarkdownEditor.finite_or_nothing(pe_state.cursor_col)
-        set pe_cc to 0
-        if pe_cc_value is not nothing then
-            set pe_cc to floor(pe_cc_value)
+        if pe_virtual_tail is yes then
+            set pe_new_state to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_cl, 0)
+        else
+            set pe_line_length to length(pe_lines[pe_cl])
+            set pe_cc to pe_raw_cc
+            if pe_cc > pe_line_length then
+                set pe_cc to pe_line_length
+            end
+            if pe_cc < 0 then
+                set pe_cc to 0
+            end
+            set pe_new_state to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_cl, pe_cc)
         end
-        if pe_cc > pe_line_length then
-            set pe_cc to pe_line_length
-        end
-        if pe_cc < 0 then
-            set pe_cc to 0
-        end
-        set pe_new_state to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_cl, pe_cc)
         give back {ok: yes, code: "", message: "", state: pe_new_state, bytes: pe_total}
     end
 
     to line_bytes_or_limit(lb_value)
         if is_text(lb_value) is no then
+            give back MAX_EDITOR_BYTES + 1
+        end
+        if length(lb_value) > MAX_EDITOR_BYTES then
             give back MAX_EDITOR_BYTES + 1
         end
         try
@@ -878,8 +1290,15 @@ module MarkdownEditor
             set pe_state to MarkdownEditor.new_editor("", nothing)
         end
         set pe_lines to [""]
-        if type_of(pe_state.lines) is "list" then
-            set pe_lines to pe_state.lines
+        try
+            if type_of(pe_state.lines) is "list" then
+                set pe_lines to MarkdownEditor.copy_line_list(pe_state.lines)
+                if length(pe_lines) is 0 then
+                    set pe_lines to [""]
+                end
+            end
+        catch error
+            set pe_lines to [""]
         end
         set pe_message to "invalid editor state"
         set pe_code to "invalid_text"
@@ -899,7 +1318,16 @@ module MarkdownEditor
                 set pe_code to "invalid_text"
             end
         end
-        set pe_copy to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_state.cursor_line, pe_state.cursor_col)
+        set pe_cursor_line to 0
+        set pe_cursor_col to 0
+        try
+            set pe_cursor_line to MarkdownEditor.safe_state_cursor(pe_state.cursor_line)
+            set pe_cursor_col to MarkdownEditor.safe_state_cursor(pe_state.cursor_col)
+        catch error
+            set pe_cursor_line to 0
+            set pe_cursor_col to 0
+        end
+        set pe_copy to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_cursor_line, pe_cursor_col)
         give back MarkdownEditor.editor_error_state(pe_copy, pe_message, pe_code)
     end
 
@@ -1044,7 +1472,7 @@ module MarkdownEditor
         if f21_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(f21_state, f21_prep)
         end
-        set f21_state to f21_prep.state
+        set f21_state to MarkdownEditor.edit_working_state(f21_prep.state)
         if is_text(f21_value) is no then
             set f21_value to MarkdownEditor.safe_text(f21_value)
         end
@@ -1111,13 +1539,18 @@ module MarkdownEditor
             append("f21_output", f21_state.lines[f21_i])
             set f21_i to f21_i + 1
         end
-        set f21_state.lines to f21_output
-        set f21_state.cursor_line to f21_state.cursor_line + length(f21_parts) - 1
+        set f21_new_line to f21_state.cursor_line + length(f21_parts) - 1
+        set f21_new_col to 0
         if length(f21_parts) is 1 then
-            set f21_state.cursor_col to length(f21_before) + length(f21_parts[0])
+            set f21_new_col to length(f21_before) + length(f21_parts[0])
         else
-            set f21_state.cursor_col to length(f21_last_part)
+            set f21_new_col to length(f21_last_part)
         end
+        set f21_norm to MarkdownEditor.normalize_newline_state(f21_output, f21_state.ends_with_newline, f21_new_line, f21_new_col)
+        set f21_state.lines to f21_norm.lines
+        set f21_state.ends_with_newline to f21_norm.ends_with_newline
+        set f21_state.cursor_line to f21_norm.cursor_line
+        set f21_state.cursor_col to f21_norm.cursor_col
         set f21_state.dirty to yes
         set f21_state to MarkdownEditor.editor_success_state(f21_state, "Inserted text")
         give back f21_state
@@ -1136,7 +1569,7 @@ module MarkdownEditor
         if f23_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(f23_state, f23_prep)
         end
-        set f23_state to f23_prep.state
+        set f23_state to MarkdownEditor.edit_working_state(f23_prep.state)
         if f23_state.cursor_col > 0 then
             set f23_current to f23_state.lines[f23_state.cursor_line]
             set f23_before to MarkdownEditor.safe_slice(f23_current, 0, f23_state.cursor_col - 1)
@@ -1174,6 +1607,11 @@ module MarkdownEditor
             set f23_state.dirty to yes
             set f23_state to MarkdownEditor.editor_success_state(f23_state, "Joined lines")
         end
+        set f23_norm to MarkdownEditor.normalize_newline_state(f23_state.lines, f23_state.ends_with_newline, f23_state.cursor_line, f23_state.cursor_col)
+        set f23_state.lines to f23_norm.lines
+        set f23_state.ends_with_newline to f23_norm.ends_with_newline
+        set f23_state.cursor_line to f23_norm.cursor_line
+        set f23_state.cursor_col to f23_norm.cursor_col
         give back f23_state
     end
 
@@ -1184,7 +1622,7 @@ module MarkdownEditor
         if f24_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(f24_state, f24_prep)
         end
-        set f24_state to f24_prep.state
+        set f24_state to MarkdownEditor.edit_working_state(f24_prep.state)
         set f24_current to f24_state.lines[f24_state.cursor_line]
         if f24_state.cursor_col < length(f24_current) then
             set f24_before to MarkdownEditor.safe_slice(f24_current, 0, f24_state.cursor_col)
@@ -1217,6 +1655,11 @@ module MarkdownEditor
             set f24_state.dirty to yes
             set f24_state to MarkdownEditor.editor_success_state(f24_state, "Joined lines")
         end
+        set f24_norm to MarkdownEditor.normalize_newline_state(f24_state.lines, f24_state.ends_with_newline, f24_state.cursor_line, f24_state.cursor_col)
+        set f24_state.lines to f24_norm.lines
+        set f24_state.ends_with_newline to f24_norm.ends_with_newline
+        set f24_state.cursor_line to f24_norm.cursor_line
+        set f24_state.cursor_col to f24_norm.cursor_col
         give back f24_state
     end
 
@@ -1227,7 +1670,7 @@ module MarkdownEditor
         if f25_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(f25_state, f25_prep)
         end
-        set f25_state to f25_prep.state
+        set f25_state to MarkdownEditor.edit_working_state(f25_prep.state)
         if length(f25_state.lines) is 1 then
             if MarkdownEditor.safe_text(f25_state.lines[0]) is "" and f25_state.ends_with_newline is no then
                 set f25_state.cursor_line to 0
@@ -1261,6 +1704,11 @@ module MarkdownEditor
                 set f25_state.cursor_col to length(f25_state.lines[f25_state.cursor_line])
             end
         end
+        set f25_norm to MarkdownEditor.normalize_newline_state(f25_state.lines, f25_state.ends_with_newline, f25_state.cursor_line, f25_state.cursor_col)
+        set f25_state.lines to f25_norm.lines
+        set f25_state.ends_with_newline to f25_norm.ends_with_newline
+        set f25_state.cursor_line to f25_norm.cursor_line
+        set f25_state.cursor_col to f25_norm.cursor_col
         set f25_state.dirty to yes
         set f25_state to MarkdownEditor.editor_success_state(f25_state, "Deleted line")
         give back f25_state
@@ -1269,7 +1717,27 @@ module MarkdownEditor
     to insert_adjacent_line(ia_state, ia_bytes, ia_value, ia_below, ia_message)
         import MarkdownParser
         import MarkdownHtml
-        if length(ia_state.lines) + 1 > MAX_EDITOR_LINES then
+        if is_record(ia_state) is no then
+            set ia_fallback to MarkdownEditor.new_editor("", nothing)
+            set ia_bad to MarkdownEditor.editor_error_state(ia_fallback, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
+            give back ia_bad
+        end
+        set ia_state to MarkdownEditor.edit_working_state(ia_state)
+        set ia_source_lines to nothing
+        try
+            set ia_source_lines to ia_state.lines
+        catch error
+            set ia_source_lines to nothing
+        end
+        if type_of(ia_source_lines) is not "list" then
+            set ia_bad to MarkdownEditor.editor_error_state(ia_state, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
+            give back ia_bad
+        end
+        set ia_lines to MarkdownEditor.copy_line_list(ia_source_lines)
+        if length(ia_lines) is 0 then
+            set ia_lines to [""]
+        end
+        if length(ia_lines) + 1 > MAX_EDITOR_LINES then
             set ia_state to MarkdownEditor.editor_error_state(ia_state, "Document has too many lines", "too_many_lines")
             give back ia_state
         end
@@ -1283,31 +1751,46 @@ module MarkdownEditor
         end
         set ia_value to MarkdownEditor.single_line(ia_value)
         set ia_line_bytes to MarkdownEditor.line_bytes_or_limit(ia_value)
-        if MarkdownEditor.adjusted_bytes(ia_bytes, length(ia_state.lines), length(ia_state.lines) + 1, 0, ia_line_bytes) > MAX_EDITOR_BYTES then
+        if MarkdownEditor.adjusted_bytes(ia_bytes, length(ia_lines), length(ia_lines) + 1, 0, ia_line_bytes) > MAX_EDITOR_BYTES then
             set ia_state to MarkdownEditor.editor_error_state(ia_state, "Document is too large", "too_large")
             give back ia_state
         end
-        set ia_insert_at to ia_state.cursor_line
+        set ia_cursor_line to 0
+        try
+            set ia_raw_cl to MarkdownEditor.safe_state_cursor(ia_state.cursor_line)
+            if ia_raw_cl >= 0 and ia_raw_cl < length(ia_lines) then
+                set ia_cursor_line to ia_raw_cl
+            else if ia_raw_cl >= length(ia_lines) then
+                set ia_cursor_line to length(ia_lines) - 1
+            end
+        catch error
+            set ia_cursor_line to 0
+        end
+        set ia_insert_at to ia_cursor_line
         if ia_below is yes then
-            set ia_insert_at to ia_state.cursor_line + 1
+            set ia_insert_at to ia_cursor_line + 1
         end
         set ia_output to []
         set ia_i to 0
-        while ia_i < length(ia_state.lines)
+        while ia_i < length(ia_lines)
             if ia_i is ia_insert_at then
                 append("ia_output", ia_value)
             end
-            append("ia_output", ia_state.lines[ia_i])
+            append("ia_output", ia_lines[ia_i])
             set ia_i to ia_i + 1
         end
-        if ia_insert_at >= length(ia_state.lines) then
+        if ia_insert_at >= length(ia_lines) then
             append("ia_output", ia_value)
         end
-        set ia_state.lines to ia_output
+        set ia_new_cursor_line to ia_cursor_line
         if ia_below is yes then
-            set ia_state.cursor_line to ia_state.cursor_line + 1
+            set ia_new_cursor_line to ia_cursor_line + 1
         end
-        set ia_state.cursor_col to length(ia_value)
+        set ia_norm to MarkdownEditor.normalize_newline_state(ia_output, ia_state.ends_with_newline, ia_new_cursor_line, length(ia_value))
+        set ia_state.lines to ia_norm.lines
+        set ia_state.ends_with_newline to ia_norm.ends_with_newline
+        set ia_state.cursor_line to ia_norm.cursor_line
+        set ia_state.cursor_col to ia_norm.cursor_col
         set ia_state.dirty to yes
         set ia_state to MarkdownEditor.editor_success_state(ia_state, ia_message)
         give back ia_state
@@ -1320,7 +1803,7 @@ module MarkdownEditor
         if du_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(du_state, du_prep)
         end
-        set du_state to du_prep.state
+        set du_state to MarkdownEditor.edit_working_state(du_prep.state)
         if length(du_state.lines) + 1 > MAX_EDITOR_LINES then
             set du_state to MarkdownEditor.editor_error_state(du_state, "Document has too many lines", "too_many_lines")
             give back du_state
@@ -1341,7 +1824,7 @@ module MarkdownEditor
         if mu_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(mu_state, mu_prep)
         end
-        set mu_state to mu_prep.state
+        set mu_state to MarkdownEditor.edit_working_state(mu_prep.state)
         if mu_state.cursor_line > 0 then
             set mu_index to mu_state.cursor_line
             set mu_previous to mu_state.lines[mu_index - 1]
@@ -1363,6 +1846,11 @@ module MarkdownEditor
             set mu_state.dirty to yes
             set mu_state to MarkdownEditor.editor_success_state(mu_state, "Moved line up")
         end
+        set mu_norm to MarkdownEditor.normalize_newline_state(mu_state.lines, mu_state.ends_with_newline, mu_state.cursor_line, mu_state.cursor_col)
+        set mu_state.lines to mu_norm.lines
+        set mu_state.ends_with_newline to mu_norm.ends_with_newline
+        set mu_state.cursor_line to mu_norm.cursor_line
+        set mu_state.cursor_col to mu_norm.cursor_col
         give back mu_state
     end
 
@@ -1373,7 +1861,7 @@ module MarkdownEditor
         if md_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(md_state, md_prep)
         end
-        set md_state to md_prep.state
+        set md_state to MarkdownEditor.edit_working_state(md_prep.state)
         if md_state.cursor_line < length(md_state.lines) - 1 then
             set md_index to md_state.cursor_line
             set md_next to md_state.lines[md_index + 1]
@@ -1395,6 +1883,11 @@ module MarkdownEditor
             set md_state.dirty to yes
             set md_state to MarkdownEditor.editor_success_state(md_state, "Moved line down")
         end
+        set md_norm to MarkdownEditor.normalize_newline_state(md_state.lines, md_state.ends_with_newline, md_state.cursor_line, md_state.cursor_col)
+        set md_state.lines to md_norm.lines
+        set md_state.ends_with_newline to md_norm.ends_with_newline
+        set md_state.cursor_line to md_norm.cursor_line
+        set md_state.cursor_col to md_norm.cursor_col
         give back md_state
     end
 
@@ -1405,7 +1898,7 @@ module MarkdownEditor
         if il_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(il_state, il_prep)
         end
-        set il_state to il_prep.state
+        set il_state to MarkdownEditor.edit_working_state(il_prep.state)
         if is_text(il_prefix) is no or il_prefix is "" then
             give back il_state
         end
@@ -1426,6 +1919,11 @@ module MarkdownEditor
         end
         set il_state.lines to MarkdownEditor.replace_line(il_state.lines, il_state.cursor_line, il_new_line)
         set il_state.cursor_col to il_state.cursor_col + length(il_prefix)
+        set il_norm to MarkdownEditor.normalize_newline_state(il_state.lines, il_state.ends_with_newline, il_state.cursor_line, il_state.cursor_col)
+        set il_state.lines to il_norm.lines
+        set il_state.ends_with_newline to il_norm.ends_with_newline
+        set il_state.cursor_line to il_norm.cursor_line
+        set il_state.cursor_col to il_norm.cursor_col
         set il_state.dirty to yes
         set il_state to MarkdownEditor.editor_success_state(il_state, "Indented line")
         give back il_state
@@ -1438,7 +1936,7 @@ module MarkdownEditor
         if dl_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(dl_state, dl_prep)
         end
-        set dl_state to dl_prep.state
+        set dl_state to MarkdownEditor.edit_working_state(dl_prep.state)
         set dl_count_value to MarkdownEditor.finite_or_nothing(dl_count)
         if dl_count_value is nothing then
             give back dl_state
@@ -1471,6 +1969,11 @@ module MarkdownEditor
             if dl_state.cursor_col < 0 then
                 set dl_state.cursor_col to 0
             end
+            set dl_norm to MarkdownEditor.normalize_newline_state(dl_state.lines, dl_state.ends_with_newline, dl_state.cursor_line, dl_state.cursor_col)
+            set dl_state.lines to dl_norm.lines
+            set dl_state.ends_with_newline to dl_norm.ends_with_newline
+            set dl_state.cursor_line to dl_norm.cursor_line
+            set dl_state.cursor_col to dl_norm.cursor_col
             set dl_state.dirty to yes
             set dl_state to MarkdownEditor.editor_success_state(dl_state, "Dedented line")
         end
@@ -1502,7 +2005,7 @@ module MarkdownEditor
         if tw_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(tw_state, tw_prep)
         end
-        set tw_state to tw_prep.state
+        set tw_state to MarkdownEditor.edit_working_state(tw_prep.state)
         set tw_output to []
         set tw_changed to no
         set tw_i to 0
@@ -1525,6 +2028,11 @@ module MarkdownEditor
             set tw_state.dirty to yes
             set tw_state to MarkdownEditor.editor_success_state(tw_state, "Trimmed trailing whitespace")
         end
+        set tw_norm to MarkdownEditor.normalize_newline_state(tw_state.lines, tw_state.ends_with_newline, tw_state.cursor_line, tw_state.cursor_col)
+        set tw_state.lines to tw_norm.lines
+        set tw_state.ends_with_newline to tw_norm.ends_with_newline
+        set tw_state.cursor_line to tw_norm.cursor_line
+        set tw_state.cursor_col to tw_norm.cursor_col
         give back tw_state
     end
 
@@ -1537,12 +2045,12 @@ module MarkdownEditor
         if fm_needle is "" then
             give back {ok: no, matches: [], error: "search query is empty", error_code: "empty_query", truncated: no}
         end
+        if length(fm_needle) > MAX_EDITOR_BYTES then
+            give back {ok: no, matches: [], error: "search query is too large", error_code: "too_large", truncated: no}
+        end
         set fm_needle_invalid to MarkdownEditor.text_invalid_code(fm_needle)
         if fm_needle_invalid is not "" then
             give back {ok: no, matches: [], error: MarkdownEditor.text_invalid_message(fm_needle_invalid), error_code: fm_needle_invalid, truncated: no}
-        end
-        if length(fm_needle) > MAX_EDITOR_BYTES then
-            give back {ok: no, matches: [], error: "search query is too large", error_code: "too_large", truncated: no}
         end
         if is_record(fm_state) is no then
             give back {ok: no, matches: [], error: "invalid editor state", error_code: "invalid_state", truncated: no}
@@ -1673,7 +2181,13 @@ module MarkdownEditor
             set ra_fallback to MarkdownEditor.new_editor("", nothing)
             give back MarkdownEditor.editor_error_state(ra_fallback, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
         end
-        if type_of(ra_state.lines) is not "list" then
+        set ra_raw_lines to nothing
+        try
+            set ra_raw_lines to ra_state.lines
+        catch error
+            set ra_raw_lines to nothing
+        end
+        if type_of(ra_raw_lines) is not "list" then
             set ra_bad to MarkdownEditor.copy_state_fields(ra_state, [""], 0, 0)
             give back MarkdownEditor.editor_error_state(ra_bad, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
         end
@@ -1705,7 +2219,11 @@ module MarkdownEditor
         end
         set ra_replacement_invalid to MarkdownEditor.text_invalid_code_multiline(ra_replacement)
         if ra_replacement_invalid is not "" then
-            set ra_state to MarkdownEditor.editor_error_state(ra_state, MarkdownEditor.text_invalid_message(ra_replacement_invalid), ra_replacement_invalid)
+            set ra_replacement_message to MarkdownEditor.text_invalid_message(ra_replacement_invalid)
+            if ra_replacement_invalid is "too_large" then
+                set ra_replacement_message to "Replacement result is too large"
+            end
+            set ra_state to MarkdownEditor.editor_error_state(ra_state, ra_replacement_message, ra_replacement_invalid)
             give back ra_state
         end
         set ra_source to MarkdownEditor.text_of(ra_state)
@@ -1897,7 +2415,7 @@ module MarkdownEditor
         if f28_prep.ok is no then
             give back MarkdownEditor.prepared_error_state(f28_state, f28_prep)
         end
-        set f28_state to f28_prep.state
+        set f28_state to MarkdownEditor.edit_working_state(f28_prep.state)
         if is_text(f28_value) is no then
             set f28_value to MarkdownEditor.safe_text(f28_value)
         end
@@ -1916,6 +2434,11 @@ module MarkdownEditor
         if f28_state.cursor_col > length(f28_clean) then
             set f28_state.cursor_col to length(f28_clean)
         end
+        set f28_norm to MarkdownEditor.normalize_newline_state(f28_state.lines, f28_state.ends_with_newline, f28_state.cursor_line, f28_state.cursor_col)
+        set f28_state.lines to f28_norm.lines
+        set f28_state.ends_with_newline to f28_norm.ends_with_newline
+        set f28_state.cursor_line to f28_norm.cursor_line
+        set f28_state.cursor_col to f28_norm.cursor_col
         set f28_state.dirty to yes
         set f28_state to MarkdownEditor.editor_success_state(f28_state, "Replaced line")
         give back f28_state
@@ -1928,7 +2451,19 @@ module MarkdownEditor
         if is_record(f29_state) is no then
             set f29_state to MarkdownEditor.new_editor("", nothing)
         else
-            set f29_state to MarkdownEditor.copy_state_fields(f29_state, f29_state.lines, f29_state.cursor_line, f29_state.cursor_col)
+            set f29_lines_raw to nothing
+            try
+                set f29_lines_raw to f29_state.lines
+            catch error
+                set f29_lines_raw to nothing
+            end
+            if type_of(f29_lines_raw) is not "list" then
+                set f29_bad to MarkdownEditor.copy_state_fields(f29_state, [""], 0, 0)
+                give back MarkdownEditor.editor_error_state(f29_bad, MarkdownEditor.text_invalid_message("invalid_text"), "invalid_text")
+            end
+            set f29_cl to MarkdownEditor.safe_state_cursor(f29_state.cursor_line)
+            set f29_cc to MarkdownEditor.safe_state_cursor(f29_state.cursor_col)
+            set f29_state to MarkdownEditor.copy_state_fields(f29_state, f29_lines_raw, f29_cl, f29_cc)
         end
         set f29_state_invalid to MarkdownEditor.state_lines_invalid_code(f29_state)
         if f29_state_invalid is not "" then
@@ -1937,6 +2472,10 @@ module MarkdownEditor
         end
         if is_text(f29_value) is no then
             set f29_value to MarkdownEditor.safe_text(f29_value)
+        end
+        if length(f29_value) > MAX_EDITOR_BYTES then
+            set f29_state to MarkdownEditor.editor_error_state(f29_state, "Document is too large", "too_large")
+            give back f29_state
         end
         if MarkdownStore.text_is_utf8(f29_value) is no then
             set f29_state to MarkdownEditor.editor_error_state(f29_state, "content is not valid UTF-8 text", "invalid_utf8")
@@ -1947,7 +2486,7 @@ module MarkdownEditor
             give back f29_state
         end
         set f29_normalized to MarkdownParser.normalize(f29_value)
-        if text.count(f29_normalized, "\n") + 1 > MAX_EDITOR_LINES then
+        if MarkdownParser.line_count(f29_normalized) > MAX_EDITOR_LINES then
             set f29_state to MarkdownEditor.editor_error_state(f29_state, "Document has too many lines", "too_many_lines")
             give back f29_state
         end

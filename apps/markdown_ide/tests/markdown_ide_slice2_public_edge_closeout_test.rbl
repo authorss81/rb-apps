@@ -51,5 +51,12 @@ test "slice2 public edge closeout: lock identity comparison rejects malformed an
     expect MarkdownStore.lock_owner_identity_matches(nothing, owner) to be no
     expect MarkdownStore.lock_owner_identity_matches(owner, nothing) to be no
     expect MarkdownStore.lock_owner_identity_matches("owner", "owner") to be no
-    expect MarkdownStore.lock_owner_identity_matches({}, {}) to be yes
+    expect MarkdownStore.lock_owner_identity_matches({}, {}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123}, {pid: 123}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", epoch: 1000}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches(owner, {session: "s1", epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: "s1", epoch: "bad", start_time: "42"}, {pid: 123, session: "s1", epoch: "bad", start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 0, session: "s1", epoch: 1000, start_time: "42"}, {pid: 0, session: "s1", epoch: 1000, start_time: "42"}) to be no
+    expect MarkdownStore.lock_owner_identity_matches({pid: 123, session: "s1", epoch: 1000, start_time: -1}, {pid: 123, session: "s1", epoch: 1000, start_time: -1}) to be no
 end

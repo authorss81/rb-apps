@@ -1,0 +1,153 @@
+test "review round22: escaped HTML fields preflight byte budget before allocation"
+    import MarkdownHtml
+    import MarkdownInline
+
+    // A 4M '&' field expands to 20M escaped bytes, above the 16MiB cap.
+    // The preflight helper must reject it without allocating the escaped copy.
+    set chunk to text.pad("", 1000000, "&")
+    set amps to ""
+    set ci to 0
+    while ci < 4
+        set amps to amps + chunk
+        set ci to ci + 1
+    end
+    expect MarkdownInline.escaped_byte_upper_bound(amps) > 16777216 to be yes
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.escape_bounded_text(amps) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+
+    // Code blocks and heading slugs must fail closed through the shared
+    // escaping preflight, including record/API callers that bypass the parser.
+    set code_block to {type: "code", language: "", text: amps}
+    set code_result to MarkdownHtml.render_fragment_result({ok: yes, blocks: [code_block]})
+    expect code_result.ok to be no
+    expect code_result.truncated to be yes
+    expect code_result.html to be ""
+
+    set heading_block to {type: "heading", level: 1, slug: amps, text: "x", inlines: [{type: "text", text: "x"}]}
+    set heading_result to MarkdownHtml.render_fragment_result({ok: yes, blocks: [heading_block]})
+    expect heading_result.ok to be no
+    expect heading_result.truncated to be yes
+    expect heading_result.html to be ""
+
+    // Titles use the same bound before escaping in both success and fallback paths.
+    set title_result to MarkdownHtml.render_document_result({ok: yes, blocks: [], outline: []}, amps)
+    expect title_result.ok to be no
+    expect title_result.error_code to be "too_large"
+    expect title_result.truncated to be yes
+    expect MarkdownHtml.text_byte_size(title_result.html) <= 16777216 to be yes
+    expect MarkdownHtml.fallback_document_with_title(amps, nothing) to be MarkdownHtml.fallback_document_html()
+
+    // field_text caps oversized ASCII and UTF-8 fields before any escape call.
+    set ascii_chunk to text.pad("", 1000000, "a")
+    set huge_ascii to ""
+    set ai to 0
+    while ai < 17
+        set huge_ascii to huge_ascii + ascii_chunk
+        set ai to ai + 1
+    end
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.field_text(huge_ascii) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+    set utf8_chunk to text.pad("", 1000000, "é")
+    set huge_utf8 to ""
+    set ui to 0
+    while ui < 9
+        set huge_utf8 to huge_utf8 + utf8_chunk
+        set ui to ui + 1
+    end
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.field_text(huge_utf8) to be ""
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.field_text("plain") to be "plain"
+end
+
+test "review round22: no_label cache clears after later valid label recomputation"
+    import MarkdownInline
+    set source to "[](x) tail"
+    set key to MarkdownInline.inline_source_key(source)
+    set cache to {source_key: key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: 4096, work_spent: 0, work_exhausted: no}
+
+    // Probe starting after the only ']' caches a negative result.
+    set miss to MarkdownInline.parse_link_cached_known(source, 5, no, cache, key)
+    expect miss.ok to be no
+    expect miss.reason to be "no_label"
+    expect miss.cache.no_label to be yes
+    expect miss.cache.label_from to be 6
+
+    // An earlier start finds the valid bracket and must clear stale no_label.
+    set earlier to MarkdownInline.parse_link_cached_known(source, 0, no, miss.cache, key)
+    expect earlier.ok to be yes
+    expect earlier.node.type to be "link"
+    expect earlier.node.href to be "x"
+    expect earlier.cache.label_at to be 1
+    expect earlier.cache.no_label to be no
+
+    // Repeated lookups reuse the valid cached label instead of returning no_label.
+    set repeated to MarkdownInline.parse_link_cached_known(source, 0, no, earlier.cache, key)
+    expect repeated.ok to be yes
+    expect repeated.node.href to be "x"
+    expect repeated.node.type to be "link"
+    expect repeated.cache.no_label to be no
+end
+
+test "review round22: line limits count trailing newline without off-by-one"
+    import MarkdownEditor
+    import MarkdownParser
+
+    set max_editor to 100000
+    set trailing to text.pad("", max_editor, "\n")
+    set without to text.pad("", max_editor - 1, "\n") + "a"
+    set over to trailing + "\n"
+
+    expect MarkdownParser.line_count(trailing) to be max_editor
+    expect MarkdownParser.line_count(without) to be max_editor
+    expect MarkdownParser.line_count(over) to be max_editor + 1
+    expect MarkdownParser.line_count("") to be 1
+
+    set trailing_lines to MarkdownEditor.lines_from_text(trailing)
+    expect length(trailing_lines) to be max_editor
+    set without_lines to MarkdownEditor.lines_from_text(without)
+    expect length(without_lines) to be max_editor
+    expect MarkdownEditor.lines_from_text(over) to be [""]
+
+    set trailing_state to MarkdownEditor.new_editor(trailing, "doc.md")
+    expect trailing_state.ok to be yes
+    expect length(trailing_state.lines) to be max_editor
+    expect trailing_state.ends_with_newline to be yes
+    set without_state to MarkdownEditor.new_editor(without, "doc.md")
+    expect without_state.ok to be yes
+    expect length(without_state.lines) to be max_editor
+    expect without_state.ends_with_newline to be no
+    set over_state to MarkdownEditor.new_editor(over, "doc.md")
+    expect over_state.ok to be no
+    expect over_state.error_code to be "too_many_lines"
+
+    set replaced_ok to MarkdownEditor.replace_text(MarkdownEditor.new_editor("base", "doc.md"), trailing)
+    expect replaced_ok.ok to be yes
+    expect replaced_ok.ends_with_newline to be yes
+    expect length(replaced_ok.lines) to be max_editor
+    set replaced_over to MarkdownEditor.replace_text(MarkdownEditor.new_editor("base", "doc.md"), over)
+    expect replaced_over.ok to be no
+    expect replaced_over.error_code to be "too_many_lines"
+
+    set parsed_trailing to MarkdownParser.parse(trailing)
+    expect parsed_trailing.ok to be yes
+    expect length(parsed_trailing.blocks) to be 0
+    set parsed_without to MarkdownParser.parse(without)
+    expect parsed_without.ok to be yes
+    expect length(parsed_without.blocks) to be 1
+    set parsed_over to MarkdownParser.parse(over)
+    expect parsed_over.ok to be no
+    expect parsed_over.code to be "too_many_lines"
+    expect length(parsed_over.blocks) to be 0
+
+    // CRLF normalization must not double-count the trailing newline either.
+    set crlf to text.replace(trailing, "\n", "\r\n")
+    expect MarkdownParser.line_count(MarkdownParser.normalize(crlf)) to be max_editor
+    expect MarkdownEditor.new_editor(crlf, "doc.md").ok to be yes
+    expect MarkdownParser.parse(crlf).ok to be yes
+end

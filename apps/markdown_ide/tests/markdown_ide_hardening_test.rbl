@@ -379,14 +379,18 @@ test "cli: verify, hash, backup, get-line, append and recover flags"
     set backed to MarkdownIde.run(["--backup", path])
     expect backed.ok to be yes
     expect files.exists(backup) to be yes
-    expect MarkdownIde.run(["--append", path, "tail"]).ok to be yes
-    expect contains(MarkdownStore.load_document(path).text, "tail") to be yes
     set line to MarkdownIde.run(["--get-line", path, "1"])
     expect line.ok to be yes
     expect line.output to be "# Demo"
     set no_recovery to MarkdownIde.run(["--recover", path])
     expect no_recovery.ok to be yes
     expect contains(no_recovery.output, "No recovery needed") to be yes
+    expect MarkdownIde.run(["--append", path, "tail"]).ok to be yes
+    // Appending creates canonical two-line LF bytes; exact raw-file check is
+    // used because bounded reads fail closed on ambiguous two-line layouts.
+    expect files.read(path) is "# Demo\ntail\n" to be yes
+    expect MarkdownStore.load_document(path).ok to be no
+    expect MarkdownStore.load_document(path).code to be "line_endings"
     files.delete(path)
     set recovered to MarkdownIde.run(["--recover", path])
     expect recovered.ok to be yes

@@ -1,0 +1,207 @@
+test "resume final edges: editor numeric and slice guards fail closed on malformed values"
+    import MarkdownEditor
+    expect MarkdownEditor.finite_or_nothing(nothing) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing("1") is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(9007199254740992) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(-9007199254740992) is nothing to be yes
+    expect MarkdownEditor.finite_or_nothing(42) to be 42
+    expect MarkdownEditor.smaller(3, 2) to be 2
+    expect MarkdownEditor.smaller("bad", 7) to be 7
+    expect MarkdownEditor.smaller(9, nothing) to be 9
+    expect MarkdownEditor.smaller(nothing, "bad") is nothing to be yes
+
+    set maybe_nan to nothing
+    try
+        set maybe_nan to 0.0 / 0.0
+    catch error
+        set maybe_nan to nothing
+    end
+    if maybe_nan is not nothing then
+        expect MarkdownEditor.finite_or_nothing(maybe_nan) is nothing to be yes
+        expect MarkdownEditor.smaller(5, maybe_nan) to be 5
+        expect MarkdownEditor.smaller(maybe_nan, 7) to be 7
+        expect MarkdownEditor.smaller(maybe_nan, maybe_nan) is nothing to be yes
+    end
+
+    expect MarkdownEditor.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownEditor.safe_slice("abc", "bad", 1) to be ""
+    expect MarkdownEditor.safe_slice("abc", 0, 2) to be "ab"
+    expect MarkdownEditor.safe_slice("abc", -5, 2) to be "ab"
+    expect MarkdownEditor.safe_slice("abc", 2, 99) to be "c"
+    expect MarkdownEditor.safe_slice("héllo", 1, 2) to be "él"
+end
+
+test "resume final edges: parser block recognizers and slug helpers reject malformed inputs"
+    import MarkdownParser
+    import MarkdownInline
+    expect MarkdownParser.heading_info(nothing).ok to be no
+    expect MarkdownParser.fence_info(nothing).ok to be no
+    expect MarkdownParser.list_info(nothing).ok to be no
+    expect MarkdownParser.blockquote_info(nothing).ok to be no
+    expect MarkdownParser.thematic_break(nothing) to be no
+    expect MarkdownParser.thematic_break(42) to be no
+    expect MarkdownParser.setext_level(nothing) to be 0
+    expect MarkdownParser.is_fence_close(nothing, nothing) to be no
+    expect MarkdownParser.is_fence_close("```", nothing) to be no
+    expect MarkdownParser.table_delimiter(nothing).ok to be no
+    expect MarkdownParser.table_line_candidate(nothing) to be no
+    expect MarkdownParser.table_line_candidate("no pipe here") to be no
+    expect MarkdownParser.table_line_candidate("| a |") to be yes
+    expect MarkdownParser.trim_left(nothing) to be ""
+    expect MarkdownParser.trim_right(42) to be ""
+    expect MarkdownParser.line_count(nothing) to be 0
+    expect MarkdownParser.line_count("") to be 1
+    expect MarkdownParser.blocks_of(nothing) to be []
+    expect MarkdownParser.outline_of(nothing) to be []
+    expect MarkdownParser.heading_count(nothing) to be 0
+
+    expect MarkdownParser.slug_attempt_cap(2.9, 4096) to be 2
+    expect MarkdownParser.slug_attempt_cap(-1, 4096) to be 4096
+    expect MarkdownParser.slug_attempt_cap(nothing, 4096) to be 4096
+    expect MarkdownParser.slug_attempt_cap(9007199254740991 * 10, 4096) to be 4096
+    expect MarkdownParser.slug_map_ready(nothing) is not nothing to be yes
+    set assigned to MarkdownParser.assign_outline_inner("not a list")
+    expect assigned.blocks to be []
+    expect assigned.outline to be []
+
+    MarkdownInline.work_begin(10000)
+    set slug_result to MarkdownParser.unique_slug_counted_bounded_inner("Hello", nothing, nothing, 4, 4)
+    expect slug_result.slug to be "hello"
+    expect slug_result.truncated to be no
+    set bound_result to MarkdownParser.unique_slug_map_bounded_inner("Hello", nothing, 4, 4)
+    expect bound_result to be "hello"
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+end
+
+test "resume final edges: inline scanners reject malformed bounds and unsafe URLs"
+    import MarkdownInline
+    expect MarkdownInline.find_from(nothing, "x", 0) is nothing to be yes
+    expect MarkdownInline.find_from("abc", "", 0) is nothing to be yes
+    expect MarkdownInline.find_from("abc", "b", "bad") is nothing to be yes
+    expect MarkdownInline.find_from("abc", "b", -99) to be 1
+    expect MarkdownInline.find_from("abc", "b", 99) is nothing to be yes
+    expect MarkdownInline.is_escaped_at(nothing, 0) to be no
+    expect MarkdownInline.is_escaped_at("a\\*b", 2) to be yes
+    expect MarkdownInline.is_escaped_at("a\\\\*b", 3) to be no
+    expect MarkdownInline.is_escaped_at("a*b", "bad") to be no
+    expect MarkdownInline.autolink_at_validated(nothing, 0).ok to be no
+    MarkdownInline.work_begin(10000)
+    expect MarkdownInline.autolink_at_validated("<https://e.test>", "bad").ok to be no
+    expect MarkdownInline.autolink_at_validated("<https://e.test>", -1).ok to be no
+    expect MarkdownInline.autolink_at_validated("<https://e.test>", 99).ok to be no
+    expect MarkdownInline.autolink_at_validated("<https://e.test>", 0).ok to be yes
+    expect MarkdownInline.autolink_at_validated("<javascript:alert(1)>", 0).ok to be no
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.backtick_close_index(nothing).complete to be yes
+    expect MarkdownInline.escape_html(nothing) to be "nothing"
+    expect MarkdownInline.escape_html("<&>") to be "&lt;&amp;&gt;"
+    expect MarkdownInline.escape_html("a" + bytes.text([0]) + "b") to be "ab"
+    expect MarkdownInline.safe_url("HTTPS://Example.test/a") to be "HTTPS://Example.test/a"
+    expect MarkdownInline.safe_url("javascript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url(" java\nscript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url(" ://empty") to be "#"
+    expect MarkdownInline.safe_url("   ") to be ""
+    expect MarkdownInline.url_scheme("https://example.test") to be "https"
+    expect MarkdownInline.url_scheme("no colon") to be ""
+end
+
+test "resume final edges: inline result wrappers reject non-lists and bad limits"
+    import MarkdownInline
+    set bad_render to MarkdownInline.render_result(nothing)
+    expect bad_render.ok to be no
+    expect bad_render.error_code to be "invalid_input"
+    set good_render to MarkdownInline.render_result([{type: "text", text: "x<y"}])
+    expect good_render.ok to be yes
+    expect good_render.html to be "x&lt;y"
+    set bad_plain to MarkdownInline.plain_limited_result(nothing, 10)
+    expect bad_plain.ok to be yes
+    expect bad_plain.text to be ""
+    expect MarkdownInline.plain_limited_result([], -1).ok to be no
+    expect MarkdownInline.plain_limited_result([], "bad").ok to be no
+    set text_nodes to [{type: "text", text: "hello"}]
+    expect MarkdownInline.plain_limited_result(text_nodes, 5).ok to be yes
+    expect MarkdownInline.plain_limited_result(text_nodes, 4).ok to be no
+    expect MarkdownInline.parse_full_result(nothing).error_code to be "invalid_text"
+    expect MarkdownInline.parse_simple_result_public("a" + bytes.text([0])).error_code to be "nul"
+    expect MarkdownInline.inline_input_code(42) to be "invalid_text"
+end
+
+test "resume final edges: html helpers and renderers guard malformed fields"
+    import MarkdownHtml
+    expect MarkdownHtml.field_text(nothing) to be ""
+    expect MarkdownHtml.field_text(42) to be "42"
+    expect MarkdownHtml.cap_items(nothing, 5) to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], "bad") to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], 0) to be []
+    expect MarkdownHtml.cap_items([1, 2, 3], 2) to be [1, 2]
+    expect MarkdownHtml.alignment_attr("center") to be " style=\"text-align:center\""
+    expect MarkdownHtml.alignment_attr("justify") to be ""
+    expect MarkdownHtml.alignment_attr(nothing) to be ""
+    expect MarkdownHtml.known_block_type("heading") to be yes
+    expect MarkdownHtml.known_block_type("unknown") to be no
+    expect MarkdownHtml.known_block_type(nothing) to be no
+    expect MarkdownHtml.document_title(nothing) to be "Markdown"
+    expect MarkdownHtml.document_title({outline: "bad"}) to be "Markdown"
+    expect MarkdownHtml.title_field_text(42) to be "42"
+    expect MarkdownHtml.title_field_text("a" + bytes.text([0]) + "b") to be ""
+    expect MarkdownHtml.block_table_cells(nothing, 10) to be 0
+    expect MarkdownHtml.block_table_cells({type: "table", header: "bad", rows: "bad"}, 10) to be 0
+    expect MarkdownHtml.block_table_cells({type: "table"}, "bad") > 0 to be yes
+    set bad_fragment to MarkdownHtml.render_fragment_result(42)
+    expect bad_fragment.ok to be no
+    expect bad_fragment.error_code to be "invalid_input"
+    set bad_doc to MarkdownHtml.render_document_result(nothing, "T")
+    expect bad_doc.ok to be no
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    expect contains(MarkdownHtml.render_document(nothing, "T"), "<title>T</title>") to be yes
+    expect contains(MarkdownHtml.to_html("# Ok", nothing), "<h1") to be yes
+end
+
+test "resume final edges: ide render and command helpers fail closed on hostile values"
+    import MarkdownIde
+    import MarkdownEditor
+    expect MarkdownIde.render_text_bytes(nothing) to be 0
+    expect MarkdownIde.render_text_bytes(42) to be 0
+    expect MarkdownIde.render_text_bytes("abc") to be 3
+    expect MarkdownIde.safe_slice(nothing, 0, 1) to be ""
+    expect MarkdownIde.safe_slice("abc", "bad", 1) to be ""
+    expect MarkdownIde.safe_slice("abc", 0, 2) to be "ab"
+    expect MarkdownIde.safe_slice("abc", 2, 9) to be "c"
+    expect MarkdownIde.repeat_text("ab", 3) to be "ababab"
+    expect MarkdownIde.repeat_text("ab", 0) to be ""
+    expect MarkdownIde.repeat_text("ab", -1) to be ""
+    expect MarkdownIde.repeat_text("ab", "bad") to be ""
+    expect MarkdownIde.repeat_text("abcd", 5000000) to be ""
+    expect MarkdownIde.repeat_text(nothing, 3) to be ""
+    expect MarkdownIde.parse_int("  +7 ") to be 7
+    expect MarkdownIde.parse_int("1 2") is nothing to be yes
+    expect MarkdownIde.parse_int(nothing) is nothing to be yes
+    expect MarkdownIde.parse_int("99999999999999999") is nothing to be yes
+    expect MarkdownIde.split_words("  a\tb  c ") to be ["a", "b", "c"]
+    expect MarkdownIde.split_words(nothing) to be []
+    expect MarkdownIde.split_words("a" + bytes.text([0]) + "b") to be []
+    expect MarkdownIde.command_name(":GOTO   5") to be ":goto"
+    expect MarkdownIde.command_argument(":GOTO   5") to be "5"
+    expect MarkdownIde.command_name(nothing) to be ""
+    expect MarkdownIde.command_argument(nothing) to be ""
+    expect MarkdownIde.terminal_line(nothing) to be ""
+    expect MarkdownIde.terminal_line(42) to be "42"
+    expect MarkdownIde.terminal_text_valid(nothing) to be no
+    expect MarkdownIde.terminal_text_valid("ok") to be yes
+    expect MarkdownIde.render_items(nothing, 5) to be []
+    expect MarkdownIde.render_items([1, 2, 3], "bad") to be []
+    expect MarkdownIde.render_items([1, 2, 3], 2) to be [1, 2]
+    set limited to MarkdownIde.render_items_limited([1, 2, 3], 2)
+    expect limited.truncated to be yes
+    expect MarkdownIde.render_items_limited(nothing, 2).truncated to be no
+    expect MarkdownIde.render_bound_lines("bad").lines to be []
+    set stats to MarkdownIde.state_stats(nothing)
+    expect stats.lines to be 0
+    expect stats.blocks to be 0
+    expect MarkdownIde.error_result(42).ok to be no
+    expect MarkdownIde.ok_result("ok", no).output to be "ok"
+    expect MarkdownIde.ok_result("ok", no).changed to be no
+end

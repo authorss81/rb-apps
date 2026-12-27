@@ -1,1 +1,0 @@
-../src/modules/ttyd_text.rb

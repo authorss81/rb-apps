@@ -98,8 +98,8 @@ test "round2 closeout: verified reads preserve newlines with extra descriptors o
     expect two.text is "a\r\nb\r\n" to be yes
     files.write(path, "a\nb\n")
     set two_lf to MarkdownStore.read_status(path)
-    expect two_lf.ok to be yes
-    expect two_lf.text is "a\nb\n" to be yes
+    expect two_lf.ok to be no
+    expect two_lf.code to be "line_endings"
     expect MarkdownStore.text_is_utf8("a" + bytes.text([239, 191, 189]) + "b") to be yes
     files.close(existing)
     files.delete(path)

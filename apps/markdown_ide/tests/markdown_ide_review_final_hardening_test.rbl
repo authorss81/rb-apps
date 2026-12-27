@@ -11,8 +11,8 @@ test "review final: exact line endings preserved on ambiguous reads"
     expect crlf_final.text to be "a\r\nb\r\n"
     files.write(path, "a\r\nb")
     set crlf_no_final to MarkdownStore.read_bounded(path, 64)
-    expect crlf_no_final.ok to be yes
-    expect crlf_no_final.text to be "a\nb\n"
+    expect crlf_no_final.ok to be no
+    expect crlf_no_final.code to be "line_endings"
     files.write(path, "a\nb\r\n")
     expect MarkdownStore.read_bounded(path, 64).code to be "line_endings"
     files.write(path, "a\r\nb\r\nc")
@@ -20,7 +20,8 @@ test "review final: exact line endings preserved on ambiguous reads"
     files.write(path, "a\r\nb\nc\n")
     expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\r\nc"
     files.write(path, "a\nb\n")
-    expect MarkdownStore.read_bounded(path, 64).text to be "a\nb\n"
+    expect MarkdownStore.read_bounded(path, 64).ok to be no
+    expect MarkdownStore.read_bounded(path, 64).code to be "line_endings"
     // Reconstruction from stripped lines is refused rather than fabricated.
     expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 4).ok to be no
     expect MarkdownStore.reconstruct_ambiguous_line_endings(["a", "b"], 5).ok to be no

@@ -1,0 +1,118 @@
+test "review round27: preview list items charge work and fail closed on malformed aliased lists"
+    import MarkdownIde
+    import MarkdownInline
+    set bad_items to []
+    set i to 0
+    while i < 100000
+        append("bad_items", 42)
+        set i to i + 1
+    end
+    set blocks to []
+    set bi to 0
+    while bi < 32
+        append("blocks", {type: "list", ordered: no, items: bad_items})
+        set bi to bi + 1
+    end
+    set preview to MarkdownIde.render_preview({blocks: blocks})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "output truncated") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    set items to []
+    set j to 0
+    while j < 20
+        append("items", {text: "x"})
+        set j to j + 1
+    end
+    MarkdownInline.work_begin(3)
+    set limited to MarkdownIde.render_preview({blocks: [{type: "list", ordered: no, items: items}]})
+    expect contains(limited, "- x") to be yes
+    expect contains(limited, "output truncated") to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    set healthy to MarkdownIde.render_preview({blocks: [{type: "list", ordered: yes, start: 1, items: [{text: "one"}, {text: "two"}]}]})
+    expect contains(healthy, "1. one") to be yes
+    expect contains(healthy, "2. two") to be yes
+end
+
+test "review round27: editor helpers enforce exact UTF-8 byte limits"
+    import MarkdownEditor
+    set four to "😀"
+    expect length(bytes.from_text(four)) to be 4
+    set chunk to text.pad("", 1000000, four)
+    set tail to text.pad("", 194304, four)
+    set exact to chunk + chunk + chunk + chunk + tail
+    expect length(exact) to be 4194304
+    expect length(bytes.from_text(exact)) to be 16777216
+    expect MarkdownEditor.text_invalid_code(exact) to be ""
+    expect MarkdownEditor.text_invalid_code_multiline(exact) to be ""
+    expect length(MarkdownEditor.single_line(exact)) to be 4194304
+
+    set over to exact + four
+    expect length(over) to be 4194305
+    expect length(bytes.from_text(over)) to be 16777220
+    expect MarkdownEditor.text_invalid_code(over) to be "too_large"
+    expect MarkdownEditor.text_invalid_code_multiline(over) to be "too_large"
+    expect MarkdownEditor.single_line(over) to be ""
+    expect MarkdownEditor.replace_line(["ok"], 0, over) to be ["ok"]
+
+    set half_over to chunk + chunk + text.pad("", 97153, four)
+    set over_state to {lines: [half_over, half_over], cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+    set clamped_over to MarkdownEditor.clamp_column(over_state)
+    expect clamped_over.ok to be no
+    expect clamped_over.error_code to be "too_large"
+
+    set half_a to chunk + chunk + text.pad("", 97151, four)
+    set half_b to chunk + chunk + text.pad("", 97152, four)
+    set ok_state to {lines: [half_a, half_b], cursor_line: 1, cursor_col: 4, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+    set clamped_ok to MarkdownEditor.clamp_column(ok_state)
+    expect clamped_ok.ok to be yes
+    expect clamped_ok.cursor_line to be 1
+    expect clamped_ok.cursor_col to be 4
+end
+
+test "review round27: finished render caps total lines including truncation marker"
+    import MarkdownIde
+    set lines to text.split(text.pad("", 99999, "\n"), "\n")
+    expect length(lines) to be 100000
+    set finished to MarkdownIde.render_budget_finish({lines: lines, bytes: 0, truncated: yes})
+    set parts to text.split(finished, "\n")
+    expect length(parts) to be 100000
+    expect parts[99999] to be "... (output truncated)"
+    set complete to MarkdownIde.render_budget_finish({lines: lines, bytes: 0, truncated: no})
+    expect length(text.split(complete, "\n")) to be 100000
+    expect contains(complete, "... (output truncated)") to be no
+end
+
+test "review round27: frame cleanup resets preview and html budgets after failure paths"
+    import MarkdownIde
+    import MarkdownInline
+    import MarkdownHtml
+    set boom to to()
+        set missing to nothing
+        give back missing.missing
+    end
+    set bad_doc to {ok: yes, blocks: [{type: "heading", level: 1, text: "x", inlines: [boom]}]}
+    set failed to MarkdownHtml.render_fragment_result(bad_doc)
+    expect is_record(failed) to be yes
+    expect failed.ok to be no
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownInline.render_active() to be no
+    set good to MarkdownHtml.render_fragment_result("# After")
+    expect good.ok to be yes
+    expect contains(good.html, "After") to be yes
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownInline.render_active() to be no
+
+    set weird to MarkdownIde.render_preview({blocks: [{type: "heading", level: 1, text: boom, inlines: [boom]}, {type: "table", header: [boom], aligns: [boom], rows: [[boom]]}]})
+    expect contains(weird, "PREVIEW") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set after to MarkdownIde.render_preview({blocks: [{type: "paragraph", text: "After"}]})
+    expect contains(after, "After") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
