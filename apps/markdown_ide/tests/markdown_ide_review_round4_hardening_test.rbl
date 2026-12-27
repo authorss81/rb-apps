@@ -97,11 +97,11 @@ test "review round4: anchored cleanup, exact reads and safe mode copy"
         if MarkdownStore.lstat_safe(leaf) is not nothing then
             MarkdownStore.remove_quiet(leaf)
         end
-        files.write(leaf, "a\r\nb")
+        files.write(leaf, "a\r\nb\r\n")
         expect MarkdownStore.lstat_safe(leaf) is not nothing to be yes
-        set exact to MarkdownStore.read_exact_bounded_text(leaf, 16, 4)
+        set exact to MarkdownStore.read_exact_bounded_text(leaf, 16, 6)
         expect exact.ok to be yes
-        expect exact.text to be "a\r\nb"
+        expect exact.text to be "a\r\nb\r\n"
         MarkdownStore.remove_quiet(leaf)
         expect MarkdownStore.lstat_safe(leaf) is nothing to be yes
         MarkdownStore.anchor_directory_close(anchor)

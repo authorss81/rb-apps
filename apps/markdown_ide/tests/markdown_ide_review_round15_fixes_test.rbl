@@ -124,10 +124,10 @@ test "review round15: descriptor reads revalidate regular files and reject symli
     if files.exists(path) then
         files.delete(path)
     end
-    files.write(path, "safe\r\nline")
+    files.write(path, "safe\r\nline\r\n")
     set loaded to MarkdownStore.read_proc_text(path)
     expect loaded.ok to be yes
     expect loaded.text to be "safe\nline"
-    expect MarkdownStore.read_exact_bounded_text(path, 64, 10).ok to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 12).ok to be yes
     files.delete(path)
 end

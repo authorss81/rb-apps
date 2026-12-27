@@ -118,6 +118,8 @@ test "review round20: adjusted_bytes rejects nonfinite fractional negative and o
         expect MarkdownEditor.adjusted_bytes(maybe_inf, 1, 1, 0, 0) to be rejected
         expect MarkdownEditor.adjusted_bytes(0, 1, 1, 0, maybe_inf) to be rejected
     end
+
+
     expect MarkdownEditor.valid_byte_count(1e300) to be no
     expect MarkdownEditor.adjusted_bytes(1e300, 1, 1, 0, 0) to be rejected
     expect MarkdownEditor.adjusted_bytes(0, 1e300, 1, 0, 0) to be rejected
@@ -146,6 +148,164 @@ test "review round20: adjusted_bytes rejects nonfinite fractional negative and o
     expect MarkdownEditor.adjusted_bytes(0, 1, limit + 1, 0, 0) to be rejected
     expect MarkdownEditor.adjusted_bytes(limit, 1, 1, 0, 1) to be rejected
     expect MarkdownEditor.adjusted_bytes(0, 2, 1, 0, 0) to be rejected
+end
+
+test "review round21: delete_line on sole empty line does not dirty state"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("", nothing)
+    expect state.dirty to be no
+    expect MarkdownEditor.text_of(state) to be ""
+    set deleted to MarkdownEditor.delete_line(state)
+    expect deleted.ok to be yes
+    expect deleted.dirty to be no
+    expect MarkdownEditor.text_of(deleted) to be ""
+    expect deleted.cursor_line to be 0
+    expect deleted.cursor_col to be 0
+end
+
+test "review round21: delete_line on sole non-empty line still marks dirty"
+    import MarkdownEditor
+    set state to MarkdownEditor.new_editor("hello", nothing)
+    expect state.dirty to be no
+    set deleted to MarkdownEditor.delete_line(state)
+    expect deleted.ok to be yes
+    expect deleted.dirty to be yes
+    expect MarkdownEditor.text_of(deleted) to be ""
+end
+
+test "review round21: render_preview resets inline work frame after malformed table alignments"
+    import MarkdownIde
+    import MarkdownInline
+    import MarkdownParser
+    set broken to {ok: yes, blocks: [{type: "table", header: [[{type: "text", value: "A"}]], aligns: [nothing], rows: [[[{type: "text", value: "1"}]]]}]}
+    // Malformed/non-text alignment metadata should not leak the global
+    // MarkdownInline work frame or poison later renders.
+    set preview to MarkdownIde.render_preview(broken)
+    expect contains(preview, "PREVIEW") to be yes
+    expect MarkdownInline.work_failed() to be no
+    set healthy to MarkdownParser.parse("# After\n\nStill fine.\n")
+    set after to MarkdownIde.render_preview(healthy)
+    expect contains(after, "Still fine.") to be yes
+    expect contains(after, "render budget exceeded") to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review round21: render_preview resets global work frame after rendering"
+    import MarkdownIde
+    import MarkdownInline
+    import MarkdownParser
+    // A prior failed work frame must not poison subsequent preview renders.
+    MarkdownInline.work_begin(1)
+    MarkdownInline.work_charge(10)
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    set doc to MarkdownParser.parse("# After\n\nBody.\n")
+    set preview to MarkdownIde.render_preview(doc)
+    expect contains(preview, "# After") to be yes
+    expect contains(preview, "Body.") to be yes
+    expect contains(preview, "render budget exceeded") to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review round21: render_preview truncation inside render does not leak work frame"
+    import MarkdownIde
+    import MarkdownInline
+    // Deeply nested inline cell content makes the table render fail closed
+    // inside render_preview without relying on a huge source parse.
+    set cell to {type: "text", text: "deep"}
+    set d to 0
+    while d < 130
+        set cell to {type: "strong", children: [cell]}
+        set d to d + 1
+    end
+    set doc to {ok: yes, blocks: [{type: "table", header: [[cell]], aligns: [], rows: []}]}
+    set preview to MarkdownIde.render_preview(doc)
+    expect contains(preview, "table truncated") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set doc2 to {ok: yes, blocks: [{type: "paragraph", text: "Still ok"}]}
+    set preview2 to MarkdownIde.render_preview(doc2)
+    expect contains(preview2, "Still ok") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review round21: outline and preview truncation helpers enforce caps"
+    import MarkdownIde
+    import MarkdownParser
+    // The shared cap helpers used by outline/preview report truncation without
+    // requiring another 100001-element render loop in this test.
+    set clipped to MarkdownIde.render_items_limited([1, 2, 3], 2)
+    expect length(clipped.items) to be 2
+    expect clipped.truncated to be yes
+    set unclipped to MarkdownIde.render_items_limited([1, 2], 2)
+    expect length(unclipped.items) to be 2
+    expect unclipped.truncated to be no
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", 1) to be yes
+    expect MarkdownIde.render_text_exceeds_lines("a\nb", 2) to be no
+    expect MarkdownIde.render_text_exceeds_lines(nothing, 1) to be no
+    expect MarkdownIde.render_budget_finish({lines: ["a"], bytes: 1, truncated: yes}) to be "a\n... (output truncated)"
+    expect MarkdownIde.render_budget_finish({lines: ["a"], bytes: 1, truncated: no}) to be "a"
+    set doc to MarkdownParser.parse("# Title\n\nBody.\n")
+    set outline to MarkdownIde.render_outline(doc)
+    expect contains(outline, "OUTLINE (1 headings)") to be yes
+    expect contains(outline, "... (output truncated)") to be no
+    set preview to MarkdownIde.render_preview(doc)
+    expect contains(preview, "# Title") to be yes
+    expect contains(preview, "... (output truncated)") to be no
+end
+
+test "review round21: html fragment marks truncation when list items are capped"
+    import MarkdownHtml
+    import MarkdownInline
+    MarkdownHtml.html_begin(2000000, 300000)
+    MarkdownInline.render_begin(MarkdownInline.render_default_limit())
+    set huge to []
+    set i to 0
+    while i < 50005
+        append("huge", {inlines: [{type: "text", value: "x"}]})
+        set i to i + 1
+    end
+    set block to {type: "list", ordered: no, items: huge}
+    set out to MarkdownHtml.render_block_checked(block)
+    expect out to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownInline.render_end()
+    MarkdownHtml.html_end()
+end
+
+test "review round21: non-text table alignment entries do not bypass render budget"
+    import MarkdownIde
+    import MarkdownParser
+    import MarkdownInline
+    set doc to MarkdownParser.parse("| A | B |\n| --- | --- |\n| 1 | 2 |")
+    // Inject non-text alignment values that previously rendered as "" for
+    // byte accounting but were appended as text after terminal_line coercion.
+    set blocks to doc.blocks
+    set table_block to blocks[0]
+    set table_block.aligns to [nothing, nothing]
+    set preview to MarkdownIde.render_preview(doc)
+    expect contains(preview, "| 1 | 2 |") to be yes
+    expect MarkdownInline.work_failed() to be no
+    // A second render must not be poisoned by leaked work state.
+    set doc2 to MarkdownParser.parse("# Ok\n\nDone.\n")
+    set preview2 to MarkdownIde.render_preview(doc2)
+    expect contains(preview2, "Done.") to be yes
+end
+
+test "review round21: special read targets fail closed without blocking"
+    import MarkdownStore
+    expect MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe("/dev/null")) to be no
+    expect MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe("/dev/zero")) to be no
+    for each special in ["/dev/null", "/dev/zero", "/dev/full", "/proc/self/stat", "tests/fixtures/symlink-doc.md"]
+        set result to MarkdownStore.read_bounded(special, 64)
+        expect result.ok to be no
+        expect result.code is not "" to be yes
+    end
+    expect MarkdownStore.read_bounded(nothing, 64).code to be "invalid_path"
+    expect MarkdownStore.read_bounded("", 64).code to be "invalid_path"
+    expect MarkdownStore.metadata_regular_file({kind: "fifo", size: 0, is_symlink: no}) to be no
 end
 
 test "review round20: result-mode HTML rendering stays fail-closed on parse errors"

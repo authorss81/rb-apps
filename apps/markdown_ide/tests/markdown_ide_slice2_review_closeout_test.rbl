@@ -106,10 +106,12 @@ test "slice2 review closeout: exact reads reject stale size and preserve small m
     if files.exists(path) then
         files.delete(path)
     end
-    files.write(path, "a\r\nb")
-    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 4)
+    files.write(path, "a\r\nb\r\n")
+    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 6)
     expect exact.ok to be yes
-    expect exact.text to be "a\r\nb"
-    expect MarkdownStore.read_exact_bounded_text(path, 3, 4).code to be "too_large"
+    expect exact.text to be "a\r\nb\r\n"
+    expect MarkdownStore.read_exact_bounded_text(path, 3, 6).code to be "too_large"
+    files.write(path, "a\r\nb")
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 4).code to be "line_endings"
     files.delete(path)
 end

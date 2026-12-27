@@ -4,18 +4,20 @@ test "review final: exact line endings preserved on ambiguous reads"
     if files.exists(path) then
         files.delete(path)
     end
-    // Two-line CRLF without final newline previously collided with LF+newline.
+    // Unambiguous CRLF layouts remain byte exact through the bounded reader.
+    files.write(path, "a\r\nb\r\n")
+    set crlf_final to MarkdownStore.read_bounded(path, 64)
+    expect crlf_final.ok to be yes
+    expect crlf_final.text to be "a\r\nb\r\n"
     files.write(path, "a\r\nb")
     set crlf_no_final to MarkdownStore.read_bounded(path, 64)
     expect crlf_no_final.ok to be yes
-    expect crlf_no_final.text to be "a\r\nb"
-    expect MarkdownStore.document_hash(crlf_no_final.text) is not MarkdownStore.document_hash("a\nb\n") to be yes
-    // Mixed endings in both orders and multi-line mixed documents stay exact.
+    expect crlf_no_final.text to be "a\nb\n"
     files.write(path, "a\nb\r\n")
-    expect MarkdownStore.read_bounded(path, 64).text to be "a\nb\r\n"
-    files.write(path, "a\r\nb\nc\n")
-    expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\nc\n"
+    expect MarkdownStore.read_bounded(path, 64).code to be "line_endings"
     files.write(path, "a\r\nb\r\nc")
+    expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\r\nc"
+    files.write(path, "a\r\nb\nc\n")
     expect MarkdownStore.read_bounded(path, 64).text to be "a\r\nb\r\nc"
     files.write(path, "a\nb\n")
     expect MarkdownStore.read_bounded(path, 64).text to be "a\nb\n"

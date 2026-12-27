@@ -6,23 +6,22 @@ test "review round8: exact reads stream with caps and handle large mixed endings
     end
     set left to text.pad("", 33000, "a")
     set right to text.pad("", 33000, "b")
-    files.write(path, left + "\r\n" + right)
-    set total to 66002
-    // Large ambiguous endings no longer hit a 64 KiB fallback cliff; the
-    // exact read remains bounded by its byte limit and size revalidation.
+    files.write(path, left + "\r\n" + right + "\r\n")
+    set total to 66004
+    // Large unambiguous CRLF endings stream within the exact byte limit.
     set large_exact to MarkdownStore.read_exact_bounded_text(path, 70000, total)
     expect large_exact.ok to be yes
-    expect large_exact.text is left + "\r\n" + right to be yes
+    expect large_exact.text is left + "\r\n" + right + "\r\n" to be yes
     set large_status to MarkdownStore.read_status_limit(path, 70000)
     expect large_status.ok to be yes
-    expect large_status.text is left + "\r\n" + right to be yes
+    expect large_status.text is left + "\r\n" + right + "\r\n" to be yes
     expect MarkdownStore.read_exact_bounded_text(path, 100, total).code is "too_large" to be yes
-    // Small ambiguous endings still reconstruct exact bytes through the
-    // explicitly bounded fallback.
+    // Ambiguous line endings fail closed on exact reads without an unbounded
+    // whole-file fallback.
     files.write(path, "x\r\ny\n")
     set small_exact to MarkdownStore.read_exact_bounded_text(path, 64, 5)
-    expect small_exact.ok to be yes
-    expect small_exact.text is "x\r\ny\n" to be yes
+    expect small_exact.ok to be no
+    expect small_exact.code is "line_endings" to be yes
     files.delete(path)
 end
 

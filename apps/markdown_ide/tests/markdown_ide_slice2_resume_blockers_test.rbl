@@ -1,0 +1,185 @@
+test "slice2 resume blockers: preview inner and inline scan direct helper edges"
+    import MarkdownIde
+    import MarkdownInline
+    set preview to MarkdownIde.render_preview_inner({blocks: [{type: "paragraph", text: "direct"}]})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "direct") to be yes
+    set empty_preview to MarkdownIde.render_preview_inner(nothing)
+    expect contains(empty_preview, "(empty document)") to be yes
+
+    MarkdownInline.work_begin(100000)
+    expect MarkdownInline.find_from_scan("abcabc", "bc", 0) to be 1
+    expect MarkdownInline.find_from_scan("abcabc", "bc", 2) to be 4
+    expect MarkdownInline.find_from_scan("abc", "z", 0) is nothing to be yes
+    expect MarkdownInline.find_from_scan("abc", "a", 3) is nothing to be yes
+    expect MarkdownInline.find_from_scan("abc", "b", -2) to be 1
+    MarkdownInline.work_end()
+    MarkdownInline.work_begin(2)
+    set exhausted to MarkdownInline.find_from_scan(text.pad("", 20000, "a"), "z", 0)
+    expect exhausted to be "work_exhausted"
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+    expect MarkdownInline.find_from_scan("abc", "b", 0) to be "work_exhausted"
+end
+
+test "slice2 resume blockers: proc allowlist admits only internal proc reads"
+    import MarkdownStore
+    expect MarkdownStore.proc_pid_segment_ok("123") to be yes
+    expect MarkdownStore.proc_pid_segment_ok("0") to be no
+    expect MarkdownStore.proc_pid_segment_ok("-1") to be no
+    expect MarkdownStore.proc_pid_segment_ok("12345678901") to be no
+    expect MarkdownStore.proc_pid_segment_ok("12a") to be no
+    expect MarkdownStore.proc_pid_segment_ok(nothing) to be no
+    expect MarkdownStore.proc_pid_segment_ok("") to be no
+
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/stat") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/mounts") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/environ") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/123/stat") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/pid_max") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/sys/kernel/random/uuid") to be yes
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/fd/0") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/version") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/proc/self/cmdline") to be no
+    expect MarkdownStore.proc_internal_path_allowed("/dev/zero") to be no
+    expect MarkdownStore.proc_internal_path_allowed(nothing) to be no
+
+    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/123/stat") to be no
+    expect MarkdownStore.proc_read_path_blocked("/proc/self/stat", "/proc/123/stat") to be no
+    expect MarkdownStore.proc_read_path_blocked("/dev/zero", "/dev/zero") to be yes
+    expect MarkdownStore.proc_read_path_blocked("/proc/version", "/proc/version") to be yes
+    expect MarkdownStore.proc_read_path_blocked("/proc/123/cmdline", "/proc/123/cmdline") to be yes
+    expect MarkdownStore.proc_read_path_blocked("tests/plain.txt", "tests/plain.txt") to be no
+
+    expect MarkdownStore.read_proc_text("/proc/self/stat").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/self/mounts").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/self/environ").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/sys/kernel/pid_max").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/sys/kernel/random/uuid").ok to be yes
+    expect MarkdownStore.read_proc_text("/proc/self/fd/0").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("/proc/version").code to be "not_regular"
+end
+
+test "slice2 resume blockers: two-line reconstruction helper validates and reconstructs"
+    import MarkdownStore
+    expect MarkdownStore.reconstruct_two_line_lf_status(nothing, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: "bad", expected: 4}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a"], expected: 4}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: "4"}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, "bad") is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", 42], expected: 4}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, 3) is nothing to be yes
+    set built to MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4}, 4)
+    expect built.ok to be yes
+    expect built.text to be "a\nb\n"
+    expect built.code to be ""
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 4.5}, 16) is nothing to be yes
+    expect MarkdownStore.reconstruct_two_line_lf_status({lines: ["a", "b"], expected: 3}, 16) is nothing to be yes
+end
+
+test "slice2 resume blockers: exact snapshot helper bounds ambiguous reads"
+    import MarkdownStore
+    set path to "tests/.md_snapshot_direct.txt"
+    set large_path to "tests/.md_snapshot_large_mixed.txt"
+    for each candidate in [path, large_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "a\r\nb")
+    expect MarkdownStore.read_exact_snapshot_copy(nothing, 64, 4).code to be "io"
+    expect MarkdownStore.read_exact_snapshot_copy("", 64, 4).code to be "io"
+    expect MarkdownStore.read_exact_snapshot_copy(path, -1, 4).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_snapshot_copy(path, "NaN", 4).code to be "invalid_limit"
+    expect MarkdownStore.read_exact_snapshot_copy(path, 64, -1).code to be "changed"
+    expect MarkdownStore.read_exact_snapshot_copy(path, 64, nothing).code to be "changed"
+    expect MarkdownStore.read_exact_snapshot_copy(path, 3, 4).code to be "too_large"
+    expect MarkdownStore.read_exact_snapshot_copy(path, 64, 5).code to be "changed"
+    set exact to MarkdownStore.read_exact_snapshot_copy(path, 64, 4)
+    expect exact.ok to be no
+    expect exact.code to be "line_endings"
+    set over_cap to MarkdownStore.read_exact_snapshot_copy(path, 500000, 262145)
+    expect over_cap.ok to be no
+    expect over_cap.code to be "line_endings"
+
+    // Ambiguous mixed endings never allocate through an unbounded whole-file
+    // read on either the exact or bounded path.
+    files.write(large_path, text.pad("", 70000, "a") + "\r\nb")
+    set large to MarkdownStore.read_exact_bounded_text(large_path, 1048576, 70003)
+    expect large.ok to be no
+    expect large.code to be "line_endings"
+    files.write(large_path, text.pad("", 262144, "a") + "\r\nb")
+    set too_big to MarkdownStore.read_exact_bounded_text(large_path, 1048576, 262147)
+    expect too_big.ok to be no
+    expect too_big.code to be "line_endings"
+    set large_bounded to MarkdownStore.read_bounded(large_path, 1048576)
+    set large_expected to text.pad("", 262144, "a") + "\n" + "b\n"
+    expect large_bounded.ok to be yes
+    expect large_bounded.text is large_expected to be yes
+    files.delete(path)
+    files.delete(large_path)
+end
+
+test "slice2 resume blockers: lock writers reject malformed and oversized sessions"
+    import MarkdownStore
+    set doc_path to "tests/.md_resume_lock_session.md"
+    set lock_path to doc_path + ".lock"
+    for each candidate in [doc_path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    set nul to bytes.text([0])
+    expect MarkdownStore.acquire_lock(lock_path, pid, "bad" + nul + "session").ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, pid, text.pad("", 4097, "s")).ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, "bad" + nul).ok to be no
+    expect MarkdownStore.acquire_lock(lock_path, pid, "good-session").ok to be yes
+    expect MarkdownStore.refresh_lock(lock_path, pid, "bad" + nul + "session").ok to be no
+    expect MarkdownStore.refresh_lock(lock_path, pid, text.pad("", 4097, "s")).ok to be no
+    set after_bad to MarkdownStore.refresh_lock(lock_path, pid, "good-session")
+    expect after_bad.ok to be yes
+    MarkdownStore.release_lock_token(lock_path, pid, "good-session")
+    for each candidate in [doc_path, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "slice2 resume blockers: URL rendering escapes hostile attributes and schemes"
+    import MarkdownInline
+    import MarkdownHtml
+    expect MarkdownInline.safe_url("JaVaScRiPt:alert(1)") to be "#"
+    expect MarkdownInline.safe_url("data:text/html,<script>") to be "#"
+    expect MarkdownInline.safe_url("java\tscript:alert(1)") to be "#"
+    expect MarkdownInline.safe_url(" https://example.test/a?b=1 ") to be "https://example.test/a?b=1"
+    expect MarkdownInline.safe_url("//example.test/path") to be "//example.test/path"
+    expect MarkdownInline.safe_url("javascript&#58;alert(1)") is "javascript&#58;alert(1)" to be yes
+
+    set link_html to MarkdownInline.render([
+        {type: "link", href: "javascript:alert(1)", title: "\" onmouseover=\"boom", children: [{type: "text", text: "click"}]}
+    ])
+    expect contains(link_html, "href=\"#\"") to be yes
+    expect contains(link_html, "javascript:") to be no
+    expect contains(link_html, "onmouseover=\\\"boom") to be no
+    expect contains(link_html, "&quot; onmouseover=&quot;boom") to be yes
+
+    set image_html to MarkdownInline.render([
+        {type: "image", src: "javascript:alert(1)", alt: "\" onerror=\"boom", title: "\" onload=\"boom"}
+    ])
+    expect contains(image_html, "src=\"#\"") to be yes
+    expect contains(image_html, "javascript:") to be no
+    expect contains(image_html, "onerror=\\\"boom") to be no
+    expect contains(image_html, "&quot; onerror=&quot;boom") to be yes
+
+    set raw_doc to "# <script>alert(1)</script>\n\n[x](javascript:alert(1))\n\n![a\" onerror=\"b](javascript:alert(2))"
+    set result to MarkdownHtml.render_fragment_result(raw_doc)
+    expect result.ok to be yes
+    expect contains(result.html, "<script>") to be no
+    expect contains(result.html, "javascript:") to be no
+    expect contains(result.html, "href=\"#\"") to be yes
+    expect contains(result.html, "src=\"#\"") to be yes
+    expect contains(result.html, "onerror=\"b\"") to be no
+end

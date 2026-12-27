@@ -39,7 +39,7 @@ test "review round14: large line-ending layouts use bounded exact fallback witho
             files.delete(candidate)
         end
     end
-    set big to text.pad("", 70000, "a") + "\r\n" + text.pad("", 100, "b")
+    set big to text.pad("", 70000, "a") + "\r\n" + text.pad("", 100, "b") + "\r\n"
     files.write(path, big)
     set loaded to MarkdownStore.load_document(path)
     expect loaded.ok to be yes

@@ -175,27 +175,36 @@ module MarkdownEditor
     to editor_error_state(es_state, es_message, es_code)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(es_state) is no then
+            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: no, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+        end
         set es_state.ok to no
-        set es_state.error_code to es_code
-        set es_state.message to es_message
+        set es_state.error_code to MarkdownEditor.safe_text(es_code)
+        set es_state.message to MarkdownEditor.safe_text(es_message)
         give back es_state
     end
 
     to editor_notice_state(es_state, es_message, es_code)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(es_state) is no then
+            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+        end
         set es_state.ok to yes
-        set es_state.error_code to es_code
-        set es_state.message to es_message
+        set es_state.error_code to MarkdownEditor.safe_text(es_code)
+        set es_state.message to MarkdownEditor.safe_text(es_message)
         give back es_state
     end
 
     to editor_success_state(es_state, es_message)
         import MarkdownParser
         import MarkdownHtml
+        if is_record(es_state) is no then
+            set es_state to {lines: [""], cursor_line: 0, cursor_col: 0, path: nothing, dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+        end
         set es_state.ok to yes
         set es_state.error_code to ""
-        set es_state.message to es_message
+        set es_state.message to MarkdownEditor.safe_text(es_message)
         give back es_state
     end
 
@@ -615,6 +624,21 @@ module MarkdownEditor
     end
 
     to copy_state_fields(cs_state, cs_lines, cs_cursor_line, cs_cursor_col)
+        if is_record(cs_state) is no then
+            give back {
+                lines: cs_lines,
+                cursor_line: cs_cursor_line,
+                cursor_col: cs_cursor_col,
+                path: nothing,
+                dirty: no,
+                message: "",
+                ok: no,
+                error_code: "invalid_text",
+                baseline_kind: "none",
+                baseline_hash: "",
+                ends_with_newline: no
+            }
+        end
         give back {
             lines: cs_lines,
             cursor_line: cs_cursor_line,
@@ -664,22 +688,6 @@ module MarkdownEditor
                     set f12_error.ok to no
                     set f12_error.error_code to f12_line_code
                     set f12_error.message to MarkdownEditor.text_invalid_message(f12_line_code)
-                    give back f12_error
-                end
-                set f12_encoded_ok to yes
-                try
-                    set f12_encoded to bytes.from_text(f12_line)
-                    if bytes.text(f12_encoded) is not f12_line then
-                        set f12_encoded_ok to no
-                    end
-                catch error
-                    set f12_encoded_ok to no
-                end
-                if f12_encoded_ok is no then
-                    set f12_error to MarkdownEditor.copy_state_fields(f12_state, f12_source_lines, f12_state.cursor_line, f12_state.cursor_col)
-                    set f12_error.ok to no
-                    set f12_error.error_code to "invalid_utf8"
-                    set f12_error.message to MarkdownEditor.text_invalid_message("invalid_utf8")
                     give back f12_error
                 end
                 append("f12_new_lines", f12_line)
@@ -873,8 +881,26 @@ module MarkdownEditor
         if type_of(pe_state.lines) is "list" then
             set pe_lines to pe_state.lines
         end
+        set pe_message to "invalid editor state"
+        set pe_code to "invalid_text"
+        if is_record(pe_prep) is yes then
+            try
+                if is_text(pe_prep.message) is yes then
+                    set pe_message to pe_prep.message
+                end
+            catch error
+                set pe_message to "invalid editor state"
+            end
+            try
+                if is_text(pe_prep.code) is yes and pe_prep.code is not "" then
+                    set pe_code to pe_prep.code
+                end
+            catch error
+                set pe_code to "invalid_text"
+            end
+        end
         set pe_copy to MarkdownEditor.copy_state_fields(pe_state, pe_lines, pe_state.cursor_line, pe_state.cursor_col)
-        give back MarkdownEditor.editor_error_state(pe_copy, pe_prep.message, pe_prep.code)
+        give back MarkdownEditor.editor_error_state(pe_copy, pe_message, pe_code)
     end
 
     to goto_position(f13_state, f13_line_number, f13_column_number)
@@ -1203,6 +1229,12 @@ module MarkdownEditor
         end
         set f25_state to f25_prep.state
         if length(f25_state.lines) is 1 then
+            if MarkdownEditor.safe_text(f25_state.lines[0]) is "" and f25_state.ends_with_newline is no then
+                set f25_state.cursor_line to 0
+                set f25_state.cursor_col to 0
+                set f25_state to MarkdownEditor.editor_success_state(f25_state, "Deleted line")
+                give back f25_state
+            end
             set f25_state.lines to [""]
             set f25_state.cursor_line to 0
             set f25_state.cursor_col to 0
@@ -1996,7 +2028,7 @@ module MarkdownEditor
         set f31_content to MarkdownEditor.text_of(f31_state)
         set f31_options to {}
         set f31_same_target to no
-        if is_text(f31_state.path) is yes and f31_state.path is f31_target then
+        if MarkdownStore.paths_same_target(f31_state.path, f31_target) is yes then
             set f31_same_target to yes
         end
         if f31_same_target is yes then

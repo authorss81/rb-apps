@@ -172,6 +172,9 @@ module MarkdownHtml
             set ci_limit to 100000
         end
         set ci_limit to floor(ci_limit)
+        if length(ci_value) > ci_limit then
+            MarkdownHtml.html_mark_truncated()
+        end
         set ci_index to 0
         while ci_index < length(ci_value) and ci_index < ci_limit
             append("ci_output", ci_value[ci_index])
@@ -194,6 +197,12 @@ module MarkdownHtml
             end
         end
         try
+            if regex.is_match(ft_text, "[^\u0000-\u007f]") is no then
+                give back ft_text
+            end
+        catch error
+        end
+        try
             set ft_encoded to bytes.from_text(ft_text)
             if bytes.text(ft_encoded) is not ft_text then
                 give back ""
@@ -207,6 +216,12 @@ module MarkdownHtml
     to text_byte_size(tb_value)
         if is_text(tb_value) is no then
             give back MAX_HTML_OUTPUT_BYTES + 1
+        end
+        try
+            if regex.is_match(tb_value, "[^\u0000-\u007f]") is no then
+                give back length(tb_value)
+            end
+        catch error
         end
         try
             set tb_encoded to bytes.from_text(tb_value)
@@ -385,7 +400,8 @@ module MarkdownHtml
             if type_of(f0_block.items) is "list" then
                 set f0_items_len to length(f0_block.items)
                 if f0_items_len > MAX_HTML_ITEMS then
-                    set f0_items_len to MAX_HTML_ITEMS
+                    MarkdownHtml.html_mark_truncated()
+                    give back ""
                 end
                 if MarkdownHtml.html_charge(f0_items_len) is no then
                     give back ""
@@ -443,6 +459,10 @@ module MarkdownHtml
             end
             set f0_aligns to []
             if type_of(f0_block.aligns) is "list" then
+                if length(f0_block.aligns) > MAX_HTML_TABLE_CELLS then
+                    MarkdownHtml.html_mark_truncated()
+                    give back ""
+                end
                 set f0_aligns to MarkdownHtml.cap_items(f0_block.aligns, MAX_HTML_TABLE_CELLS)
             end
             set f0_header_parts to []
@@ -646,6 +666,11 @@ module MarkdownHtml
             if fr_code is "" then
                 set fr_code to "render_failed"
             end
+        else if fr_truncated is yes then
+            set fr_failed to yes
+            set fr_code to "truncated"
+        end
+        if fr_failed is yes then
             set fr_error to "HTML rendering failed"
             if fr_code is "truncated" then
                 set fr_error to "HTML rendering exceeded its size or work budget"
@@ -720,6 +745,10 @@ module MarkdownHtml
         set f1_parts to []
         set f1_total_len to 0
         set f1_total_cells to 0
+        if length(f1_document.blocks) > MAX_HTML_BLOCKS then
+            MarkdownHtml.html_mark_truncated()
+            give back ""
+        end
         set f1_blocks to MarkdownHtml.cap_items(f1_document.blocks, MAX_HTML_BLOCKS)
         if MarkdownHtml.html_charge(length(f1_blocks) * 2) is no then
             give back ""

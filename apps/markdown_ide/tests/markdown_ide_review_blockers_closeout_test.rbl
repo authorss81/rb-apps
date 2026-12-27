@@ -1,0 +1,384 @@
+test "review blockers closeout: single-line delete marks fresh opened file dirty and blocks quit"
+    import MarkdownEditor
+    import MarkdownIde
+    set path to "tests/.md_review_blockers_single.md"
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "only\n")
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be yes
+    expect opened.state.dirty to be no
+    set deleted to MarkdownEditor.delete_line(opened.state)
+    expect deleted.dirty to be yes
+    expect deleted.ok to be yes
+    expect deleted.error_code to be ""
+    expect deleted.message to be "Deleted line"
+    expect MarkdownEditor.text_of(deleted) to be ""
+    expect deleted.cursor_line to be 0
+    expect deleted.cursor_col to be 0
+    set quit to MarkdownIde.apply_command(deleted, ":q")
+    expect quit.ok to be no
+    expect contains(quit.message, "Unsaved changes") to be yes
+    set forced to MarkdownIde.apply_command(deleted, ":q!")
+    expect forced.ok to be yes
+    expect forced.quit to be yes
+    for each candidate in [path, path + ".bak", path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review blockers closeout: preview render frame resets after normal and starved renders"
+    import MarkdownIde
+    import MarkdownInline
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set normal to MarkdownIde.render_preview({blocks: [{type: "paragraph", text: "safe"}]})
+    expect contains(normal, "safe") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    set tiny_table to {type: "table", header: [[{type: "text", text: "h"}]], aligns: [], rows: [[[{type: "text", text: "a"}]]]}
+    MarkdownInline.work_begin(1)
+    set starved to MarkdownIde.render_preview({blocks: [tiny_table]})
+    MarkdownInline.work_end()
+    expect contains(starved, "table truncated") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    // A nested frame must not leak depth or stale failure state across calls.
+    MarkdownInline.work_begin(1000)
+    set nested to MarkdownIde.render_preview({blocks: [{type: "heading", level: 2, text: "Nested"}]})
+    expect contains(nested, "## Nested") to be yes
+    expect MarkdownInline.work_active() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set after to MarkdownInline.find_from("abc", "b", 0)
+    expect after to be 1
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review blockers closeout: HTML fragment rejects truncated block lists and list items"
+    import MarkdownHtml
+    import MarkdownInline
+    set paragraph to {type: "paragraph", inlines: [{type: "text", text: "x"}]}
+    set blocks to []
+    set bi to 0
+    while bi < 50001
+        append("blocks", paragraph)
+        set bi to bi + 1
+    end
+    set fragment to MarkdownHtml.render_fragment_result({blocks: blocks, outline: []})
+    expect fragment.ok to be no
+    expect fragment.error_code to be "truncated"
+    expect fragment.truncated to be yes
+    expect fragment.html to be ""
+    expect fragment.error is not "" to be yes
+
+    set item to {inlines: [{type: "text", text: "i"}]}
+    set items to []
+    set ii to 0
+    while ii < 50001
+        append("items", item)
+        set ii to ii + 1
+    end
+    set list_doc to {blocks: [{type: "list", ordered: no, start: 1, items: items}], outline: []}
+    set list_result to MarkdownHtml.render_fragment_result(list_doc)
+    expect list_result.ok to be no
+    expect list_result.error_code to be "truncated"
+    expect list_result.truncated to be yes
+    expect list_result.error is not "" to be yes
+    expect MarkdownHtml.render_fragment(list_doc) to be ""
+
+    set aligns to []
+    set ai to 0
+    while ai < 257
+        append("aligns", "---")
+        set ai to ai + 1
+    end
+    set table_doc to {blocks: [{type: "table", header: ["h"], aligns: aligns, rows: []}], outline: []}
+    set table_result to MarkdownHtml.render_fragment_result(table_doc)
+    expect table_result.ok to be no
+    expect table_result.error_code to be "truncated"
+    expect table_result.truncated to be yes
+    expect table_result.error is not "" to be yes
+    expect MarkdownInline.render_failed() to be no
+
+    MarkdownHtml.html_begin(1000000, 1000)
+    set direct_list to MarkdownHtml.render_block_inner_active({type: "list", ordered: no, items: items})
+    expect direct_list to be ""
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_error_code() to be "truncated"
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be no
+
+    MarkdownHtml.html_begin(1000000, 1000)
+    set direct_aligns to MarkdownHtml.render_block_inner_active({type: "table", header: ["h"], aligns: aligns, rows: []})
+    expect direct_aligns to be ""
+    expect MarkdownHtml.html_error_code() to be "truncated"
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 1000)
+    set direct_header to MarkdownHtml.render_block_inner_active({type: "table", header: aligns, aligns: [], rows: []})
+    expect direct_header to be ""
+    expect MarkdownHtml.html_error_code() to be "truncated"
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+
+    set unknown_fragment to MarkdownHtml.render_fragment_result({blocks: [{type: "mystery"}], outline: []})
+    expect unknown_fragment.ok to be no
+    expect unknown_fragment.error_code to be "unknown_block"
+    expect unknown_fragment.error is not "" to be yes
+    set invalid_fragment to MarkdownHtml.render_fragment_result(42)
+    expect invalid_fragment.ok to be no
+    expect invalid_fragment.error_code to be "invalid_input"
+    expect invalid_fragment.error is not "" to be yes
+end
+
+test "review blockers closeout: outline and preview report source truncation and total counts"
+    import MarkdownIde
+    import MarkdownInline
+    set huge to text.pad("", 1000000, "x") + text.pad("", 1000000, "x")
+    set heading to {text: huge, line: 1, level: 1}
+    set headings to []
+    set hi to 0
+    while hi < 100001
+        append("headings", heading)
+        set hi to hi + 1
+    end
+    set outline to MarkdownIde.render_outline({outline: headings})
+    expect contains(outline, "OUTLINE (100001 headings)") to be yes
+    expect contains(outline, "output truncated") to be yes
+    expect length(bytes.from_text(outline)) <= 16777216 to be yes
+
+    set paragraph to {type: "paragraph", text: huge}
+    set blocks to []
+    set pi to 0
+    while pi < 100001
+        append("blocks", paragraph)
+        set pi to pi + 1
+    end
+    set preview to MarkdownIde.render_preview({blocks: blocks})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "output truncated") to be yes
+    expect length(bytes.from_text(preview)) <= 16777216 to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review blockers closeout: non-text table alignment entries are byte-accounted"
+    import MarkdownIde
+    set chunk to text.pad("", 1000000, "z")
+    set huge to ""
+    set hi to 0
+    while hi < 17
+        set huge to huge + chunk
+        set hi to hi + 1
+    end
+    // A list is non-text; old accounting measured 0 bytes before terminal_line
+    // expanded it and appended it to the alignment row.
+    set crafted to {type: "table", header: ["h"], aligns: [[huge]], rows: []}
+    set preview to MarkdownIde.render_preview({blocks: [crafted]})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "table truncated") to be yes
+    expect contains(preview, "zzzz") to be no
+    expect length(bytes.from_text(preview)) < 100000 to be yes
+
+    set small_non_text to {type: "table", header: ["h"], aligns: [[1, 2]], rows: []}
+    set small_preview to MarkdownIde.render_preview({blocks: [small_non_text]})
+    expect contains(small_preview, "table truncated") to be no
+    expect contains(small_preview, "| [1, 2] |") to be yes
+end
+
+test "review blockers closeout: file reads fail closed on FIFO/device metadata and size or line caps"
+    import MarkdownStore
+    expect MarkdownStore.metadata_regular_file({kind: "fifo", size: 0, is_symlink: no}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", size: 0, is_symlink: yes}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", size: -1, is_symlink: no}) to be no
+    expect MarkdownStore.metadata_regular_file({kind: "file", size: 1.5, is_symlink: no}) to be no
+    expect MarkdownStore.metadata_directory({kind: "fifo", is_symlink: no}) to be no
+    expect MarkdownStore.metadata_directory({kind: "directory", is_symlink: yes}) to be no
+
+    expect MarkdownStore.read_proc_text("/dev/null").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("/dev/zero").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("tests/fixtures").code to be "not_regular"
+    expect MarkdownStore.read_proc_text("tests/fixtures/symlink-doc.md").code to be "not_regular"
+    expect MarkdownStore.read_status_limit("tests/fixtures/symlink-doc.md", 1024).code to be "not_regular"
+    expect MarkdownStore.read_status_limit("/dev/null", 1024).code to be "not_regular"
+
+    set large_path to "tests/.md_review_blockers_large.txt"
+    set lines_path to "tests/.md_review_blockers_lines.txt"
+    for each candidate in [large_path, lines_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(large_path, text.pad("", 1000000, "a") + text.pad("", 48577, "a"))
+    expect MarkdownStore.read_proc_text(large_path).ok to be no
+    expect MarkdownStore.read_proc_text(large_path).code to be "too_large"
+    set large_status to MarkdownStore.read_status_limit(large_path, 1048576)
+    expect large_status.ok to be no
+    expect large_status.code to be "too_large"
+    set large_bounded to MarkdownStore.read_bounded(large_path, 1048576)
+    expect large_bounded.ok to be no
+    expect large_bounded.code to be "too_large"
+    set large_exact to MarkdownStore.read_exact_bounded_text(large_path, 1048576, 1048577)
+    expect large_exact.ok to be no
+    expect large_exact.code to be "too_large"
+
+    files.write(lines_path, text.pad("", 100000, "\n"))
+    set line_status to MarkdownStore.read_status_limit(lines_path, 1048576)
+    expect line_status.ok to be no
+    expect line_status.code to be "too_many_lines"
+    set lines_bounded to MarkdownStore.read_bounded(lines_path, 1048576)
+    expect lines_bounded.ok to be no
+    expect lines_bounded.code to be "too_many_lines"
+    for each candidate in [large_path, lines_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review blockers closeout: bounded readers reject special leaves and oversized single lines"
+    import MarkdownStore
+    for each special in ["/dev/full", "/dev/null", "/dev/zero", "tests/fixtures/symlink-doc.md"]
+        expect MarkdownStore.read_proc_text(special).code to be "not_regular"
+        expect MarkdownStore.read_status_limit(special, 1024).code to be "not_regular"
+        expect MarkdownStore.read_bounded(special, 1024).code to be "not_regular"
+    end
+    expect MarkdownStore.read_proc_text("/proc/self/stat").ok to be yes
+    expect MarkdownStore.read_status_limit("/proc/self/stat", 1024).code to be "not_regular"
+    expect MarkdownStore.read_bounded("/proc/self/stat", 1024).code to be "not_regular"
+    expect MarkdownStore.read_bounded("tests/fixtures", 1024).ok to be no
+    expect MarkdownStore.read_exact_bounded_text("/proc/self/stat", 1024, 1).ok to be no
+    expect MarkdownStore.read_exact_bounded_text("/dev/full", 1024, 1).ok to be no
+
+    set line_path to "tests/.md_review_blockers_single_line.txt"
+    if files.exists(line_path) then
+        files.delete(line_path)
+    end
+    files.write(line_path, text.pad("", 4096, "s"))
+    expect MarkdownStore.read_proc_text(line_path).ok to be yes
+    set line_status to MarkdownStore.read_status_limit(line_path, 1024)
+    expect line_status.ok to be no
+    expect line_status.code to be "too_large"
+    set line_bounded to MarkdownStore.read_bounded(line_path, 1024)
+    expect line_bounded.ok to be no
+    expect line_bounded.code to be "too_large"
+    set line_exact to MarkdownStore.read_exact_bounded_text(line_path, 1024, 4096)
+    expect line_exact.ok to be no
+    expect line_exact.code to be "too_large"
+    set line_handle to files.open_lines(line_path)
+    set handle_result to MarkdownStore.read_handle_bounded(line_handle, 100, nothing)
+    expect handle_result.ok to be no
+    expect handle_result.code to be "too_large"
+    MarkdownStore.close_handle_quiet(line_handle)
+    expect MarkdownStore.read_handle_bounded(nothing, 100, nothing).code to be "io"
+    expect MarkdownStore.read_handle_bounded({}, -1, nothing).code to be "invalid_limit"
+    expect MarkdownStore.read_handle_bounded({}, "NaN", nothing).code to be "invalid_limit"
+    files.delete(line_path)
+end
+
+test "review blockers closeout: guarded work frame resets on thrown render exceptions"
+    import MarkdownIde
+    import MarkdownInline
+    set exploding to to()
+        set guard_nothing to nothing
+        give back guard_nothing.missing
+    end
+    set caught to no
+    try
+        MarkdownIde.render_work_guarded(1000, exploding)
+    catch error of Error e
+        set caught to yes
+    end
+    expect caught to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    set exhausting to to()
+        MarkdownInline.work_charge(10000)
+        set guard_nothing to nothing
+        give back guard_nothing.missing
+    end
+    set caught to no
+    try
+        MarkdownIde.render_work_guarded(10, exhausting)
+    catch error of Error e
+        set caught to yes
+    end
+    expect caught to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(1000000)
+    set caught to no
+    try
+        MarkdownIde.render_work_guarded(10, exhausting)
+    catch error of Error e
+        set caught to yes
+    end
+    expect caught to be yes
+    expect MarkdownInline.work_active() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review blockers closeout: preview marks every capped source list without silent shortening"
+    import MarkdownIde
+    import MarkdownInline
+    set big_cells to text.split(text.pad("", 100000, "\n"), "\n")
+    set header_preview to MarkdownIde.render_preview({blocks: [{type: "table", header: big_cells, aligns: [], rows: []}]})
+    expect contains(header_preview, "table truncated") to be yes
+    set align_preview to MarkdownIde.render_preview({blocks: [{type: "table", header: ["h"], aligns: big_cells, rows: []}]})
+    expect contains(align_preview, "table truncated") to be yes
+    set rows_preview to MarkdownIde.render_preview({blocks: [{type: "table", header: ["h"], aligns: [], rows: big_cells}]})
+    expect contains(rows_preview, "table truncated") to be yes
+    set row_cells_preview to MarkdownIde.render_preview({blocks: [{type: "table", header: ["h"], aligns: [], rows: [big_cells]}]})
+    expect contains(row_cells_preview, "table truncated") to be yes
+
+    set list_preview to MarkdownIde.render_preview({blocks: [{type: "list", ordered: no, items: big_cells}]})
+    expect contains(list_preview, "output truncated") to be yes
+
+    set long_text to text.pad("", 100001, "\n")
+    set code_preview to MarkdownIde.render_preview({blocks: [{type: "code", language: "", text: long_text}]})
+    expect contains(code_preview, "content truncated") to be yes
+    expect contains(code_preview, "output truncated") to be yes
+    set quote_preview to MarkdownIde.render_preview({blocks: [{type: "blockquote", text: long_text}]})
+    expect contains(quote_preview, "content truncated") to be yes
+    expect contains(quote_preview, "output truncated") to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review blockers closeout: preview table alignment handles malformed non-text values"
+    import MarkdownIde
+    set boom_align to to()
+        set align_nothing to nothing
+        give back align_nothing.missing
+    end
+    set weird to []
+    append("weird", {type: "text", text: "x"})
+    append("weird", nothing)
+    append("weird", 42)
+    append("weird", {kind: "nested"})
+    append("weird", boom_align)
+    set header to [[{type: "text", text: "h"}]]
+    set row to [[{type: "text", text: "r"}]]
+    set preview to MarkdownIde.render_preview({blocks: [{type: "table", header: header, aligns: [weird, nothing, 42, {kind: "x"}, boom_align], rows: [row]}]})
+    expect contains(preview, "PREVIEW") to be yes
+    expect contains(preview, "table truncated") to be no
+    expect contains(preview, "| r |") to be yes
+    set non_list to MarkdownIde.render_preview({blocks: [{type: "table", header: "bad", aligns: 42, rows: {x: 1}}]})
+    expect contains(non_list, "PREVIEW") to be yes
+    expect contains(non_list, "table truncated") to be no
+end

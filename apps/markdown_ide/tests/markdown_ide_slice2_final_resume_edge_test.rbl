@@ -147,21 +147,26 @@ test "slice2 final resume: read_bounded reconstructs two-line ambiguous newline 
     expect lf.text to be "a\nb\n"
     files.write(path, "a\r\nb\n")
     set crlf to MarkdownStore.read_bounded(path, 16)
-    expect crlf.ok to be yes
-    expect crlf.text to be "a\r\nb\n"
-    // Exact bytes are preserved instead of colliding two-line endings.
+    expect crlf.ok to be no
+    expect crlf.code to be "line_endings"
+    // Ambiguous two-line layouts canonicalize to LF with a final newline
+    // instead of invoking an unbounded raw read.
     files.write(path, "a\r\nb")
     set crlf_no_final to MarkdownStore.read_bounded(path, 16)
     expect crlf_no_final.ok to be yes
-    expect crlf_no_final.text to be "a\r\nb"
+    expect crlf_no_final.text to be "a\nb\n"
     files.write(path, "a\nb\r\n")
     set mixed_reverse to MarkdownStore.read_bounded(path, 16)
-    expect mixed_reverse.ok to be yes
-    expect mixed_reverse.text to be "a\nb\r\n"
+    expect mixed_reverse.ok to be no
+    expect mixed_reverse.code to be "line_endings"
+    files.write(path, "a\r\nb\r\nc")
+    set crlf_no_final_three to MarkdownStore.read_bounded(path, 16)
+    expect crlf_no_final_three.ok to be yes
+    expect crlf_no_final_three.text to be "a\r\nb\r\nc"
     files.write(path, "a\r\nb\nc\n")
     set mixed_three to MarkdownStore.read_bounded(path, 16)
     expect mixed_three.ok to be yes
-    expect mixed_three.text to be "a\r\nb\nc\n"
+    expect mixed_three.text to be "a\r\nb\r\nc"
     // A single trailing newline is unambiguous for one-line files.
     files.write(path, "only\n")
     expect MarkdownStore.read_bounded(path, 16).text to be "only\n"

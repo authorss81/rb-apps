@@ -82,19 +82,19 @@ test "review round6: exact reads enforce pre and post size identity"
     if files.exists(path) then
         files.delete(path)
     end
-    files.write(path, "a\r\nb")
-    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 4)
+    files.write(path, "a\r\nb\r\n")
+    set exact to MarkdownStore.read_exact_bounded_text(path, 64, 6)
     expect exact.ok to be yes
-    expect exact.text is "a\r\nb" to be yes
-    expect MarkdownStore.read_exact_bounded_text(path, 64, 5).code is "changed" to be yes
-    expect MarkdownStore.read_exact_bounded_text(path, 3, 4).code is "too_large" to be yes
+    expect exact.text is "a\r\nb\r\n" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 64, 7).code is "changed" to be yes
+    expect MarkdownStore.read_exact_bounded_text(path, 3, 6).code is "too_large" to be yes
     set anchor to MarkdownStore.anchor_directory_open("tests")
     expect anchor.ok to be yes
     if anchor.ok is yes then
         set leaf to MarkdownStore.anchor_child_path(anchor, ".md_round6_exact.txt")
-        set anchored_exact to MarkdownStore.read_exact_bounded_text(leaf, 64, 4)
+        set anchored_exact to MarkdownStore.read_exact_bounded_text(leaf, 64, 6)
         expect anchored_exact.ok to be yes
-        expect anchored_exact.text is "a\r\nb" to be yes
+        expect anchored_exact.text is "a\r\nb\r\n" to be yes
         MarkdownStore.anchor_directory_close(anchor)
     end
     files.delete(path)

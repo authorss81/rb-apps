@@ -46,19 +46,19 @@ test "review round5: reads without proc anchoring fail closed and bad inputs sta
     if files.exists(path) then
         files.delete(path)
     end
-    files.write(path, "a\r\nb")
+    files.write(path, "a\r\nb\r\n")
     set no_proc_status to MarkdownStore.read_status_limit_mode(path, 16, no)
     expect no_proc_status.ok to be no
     expect no_proc_status.code is "not_regular" to be yes
-    set no_proc_direct to MarkdownStore.read_exact_bounded_text_mode(path, 16, 4, no)
+    set no_proc_direct to MarkdownStore.read_exact_bounded_text_mode(path, 16, 6, no)
     expect no_proc_direct.ok to be no
     expect no_proc_direct.code is "not_regular" to be yes
     set exact_status to MarkdownStore.read_status_limit(path, 16)
     expect exact_status.ok to be yes
-    expect exact_status.text is "a\r\nb" to be yes
-    set exact_direct to MarkdownStore.read_exact_bounded_text(path, 16, 4)
+    expect exact_status.text is "a\r\nb\r\n" to be yes
+    set exact_direct to MarkdownStore.read_exact_bounded_text(path, 16, 6)
     expect exact_direct.ok to be yes
-    expect exact_direct.text is "a\r\nb" to be yes
+    expect exact_direct.text is "a\r\nb\r\n" to be yes
     set too_small to MarkdownStore.read_status_limit(path, 2)
     expect too_small.ok to be no
     expect too_small.code is "too_large" to be yes

@@ -200,6 +200,13 @@ module MarkdownInline
         if ub_total_chars > ub_limit then
             give back "too_large"
         end
+        // ASCII is always valid UTF-8 and exactly one byte per character.
+        try
+            if regex.is_match(ub_value, "[^\u0000-\u007f]") is no then
+                give back ""
+            end
+        catch error
+        end
         set ub_offset to 0
         set ub_bytes to 0
         while ub_offset < ub_total_chars
@@ -336,6 +343,12 @@ module MarkdownInline
             give back MAX_RENDER_CHARS + 1
         end
         try
+            if regex.is_match(bs_value, "[^\u0000-\u007f]") is no then
+                give back length(bs_value)
+            end
+        catch error
+        end
+        try
             set bs_encoded to bytes.from_text(bs_value)
             if bytes.text(bs_encoded) is not bs_value then
                 give back MAX_RENDER_CHARS + 1
@@ -400,6 +413,24 @@ module MarkdownInline
         give back text.slice(f0_value, f0_safe_start, f0_safe_count)
     end
 
+    to search_text_code(stc_value)
+        if is_text(stc_value) is no then
+            give back "invalid_text"
+        end
+        set stc_utf8 to MarkdownInline.utf8_bounded_code(stc_value, MAX_INLINE_BYTES)
+        if stc_utf8 is not "" then
+            give back stc_utf8
+        end
+        try
+            if text.index_of(stc_value, bytes.text([0])) is not nothing then
+                give back "nul"
+            end
+        catch error
+            give back "invalid_utf8"
+        end
+        give back ""
+    end
+
     to find_from(f1_haystack, f1_needle, f1_start)
         MarkdownInline.work_begin(MAX_INLINE_WORK)
         set f1_result to nothing
@@ -418,6 +449,9 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
+        if MarkdownInline.search_text_code(f1_haystack) is not "" or MarkdownInline.search_text_code(f1_needle) is not "" then
+            give back nothing
+        end
         if is_number(f1_start) is no then
             give back nothing
         end
@@ -434,7 +468,30 @@ module MarkdownInline
         if f1_start >= length(f1_haystack) then
             give back nothing
         end
+        give back MarkdownInline.find_from_scan(f1_haystack, f1_needle, f1_start)
+    end
+
+    to find_from_scan(f1_haystack, f1_needle, f1_start)
+        if is_text(f1_haystack) is no or is_text(f1_needle) is no or f1_needle is "" then
+            give back nothing
+        end
+        if is_number(f1_start) is no then
+            give back nothing
+        end
+        if f1_start is not f1_start then
+            give back nothing
+        end
+        if f1_start > 9007199254740991 or f1_start < -9007199254740991 then
+            give back nothing
+        end
+        set f1_start to floor(f1_start)
+        if f1_start < 0 then
+            set f1_start to 0
+        end
         set f1_total to length(f1_haystack)
+        if f1_start >= f1_total then
+            give back nothing
+        end
         set f1_needle_len to length(f1_needle)
         set f1_window to INLINE_SEARCH_CHUNK
         if f1_needle_len > f1_window then
@@ -458,8 +515,15 @@ module MarkdownInline
             if MarkdownInline.work_charge(f1_probe_len) is no then
                 give back WORK_EXHAUSTED
             end
-            set f1_chunk to MarkdownInline.safe_slice(f1_haystack, f1_pos, f1_probe_len)
-            set f1_found to text.index_of(f1_chunk, f1_needle)
+            try
+                set f1_chunk to MarkdownInline.safe_slice(f1_haystack, f1_pos, f1_probe_len)
+                set f1_found to text.index_of(f1_chunk, f1_needle)
+            catch error
+                if MarkdownInline.work_failed() is yes then
+                    give back WORK_EXHAUSTED
+                end
+                give back nothing
+            end
             if f1_found is not nothing then
                 give back f1_pos + f1_found
             end
@@ -537,6 +601,9 @@ module MarkdownInline
         if f1_needle is "" then
             give back nothing
         end
+        if MarkdownInline.search_text_code(f1_haystack) is not "" or MarkdownInline.search_text_code(f1_needle) is not "" then
+            give back nothing
+        end
         if is_number(f1_start) is no then
             give back nothing
         end
@@ -546,15 +613,28 @@ module MarkdownInline
         if f1_start > 9007199254740991 or f1_start < -9007199254740991 then
             give back nothing
         end
+        if MarkdownInline.work_active() is no then
+            MarkdownInline.work_begin(MAX_INLINE_WORK)
+            set fu_direct to nothing
+            try
+                set fu_direct to MarkdownInline.find_unescaped_inner(f1_haystack, f1_needle, f1_start)
+            finally
+                MarkdownInline.work_end()
+            end
+            give back fu_direct
+        end
         set fu_i to floor(f1_start)
         if fu_i < 0 then
             set fu_i to 0
+        end
+        if fu_i >= length(f1_haystack) then
+            give back nothing
         end
         while fu_i < length(f1_haystack)
             if MarkdownInline.work_failed() is yes then
                 give back WORK_EXHAUSTED
             end
-            set fu_at to MarkdownInline.find_from(f1_haystack, f1_needle, fu_i)
+            set fu_at to MarkdownInline.find_from_scan(f1_haystack, f1_needle, fu_i)
             if fu_at is WORK_EXHAUSTED or MarkdownInline.work_failed() is yes then
                 give back WORK_EXHAUSTED
             end
@@ -1248,6 +1328,25 @@ module MarkdownInline
         if is_text(al_source) is no then
             give back {ok: no, node: nothing, next: 0}
         end
+        if MarkdownInline.inline_input_code(al_source) is not "" then
+            give back {ok: no, node: nothing, next: 0}
+        end
+        MarkdownInline.work_begin(MAX_INLINE_WORK)
+        set al_result to {ok: no, node: nothing, next: 0}
+        try
+            set al_result to MarkdownInline.autolink_at_validated(al_source, al_open_index)
+        catch error
+            set al_result to {ok: no, node: nothing, next: 0}
+        finally
+            MarkdownInline.work_end()
+        end
+        give back al_result
+    end
+
+    to autolink_at_validated(al_source, al_open_index)
+        if is_text(al_source) is no then
+            give back {ok: no, node: nothing, next: 0}
+        end
         if is_number(al_open_index) is no then
             give back {ok: no, node: nothing, next: 0}
         end
@@ -1262,9 +1361,19 @@ module MarkdownInline
             give back {ok: no, node: nothing, next: 0}
         end
         set al_total to length(al_source)
-        set al_i to al_open_index + 1
+        if al_open_index >= al_total then
+            give back {ok: no, node: nothing, next: al_open_index}
+        end
+        set al_next to al_open_index + 1
+        set al_i to al_next
         set al_close_index to nothing
         while al_i < al_total
+            if MarkdownInline.work_failed() is yes then
+                give back {ok: no, node: nothing, next: al_next}
+            end
+            if MarkdownInline.work_charge(1) is no then
+                give back {ok: no, node: nothing, next: al_next}
+            end
             set al_ch to MarkdownInline.safe_slice(al_source, al_i, 1)
             if al_ch is ">" then
                 set al_close_index to al_i
@@ -1276,39 +1385,46 @@ module MarkdownInline
             set al_i to al_i + 1
         end
         if al_close_index is nothing then
-            give back {ok: no, node: nothing, next: al_open_index + 1}
+            give back {ok: no, node: nothing, next: al_next}
         end
-        set al_inside to MarkdownInline.safe_slice(al_source, al_open_index + 1, al_close_index - al_open_index - 1)
-        if al_inside is "" then
-            give back {ok: no, node: nothing, next: al_open_index + 1}
+        if MarkdownInline.work_failed() is yes then
+            give back {ok: no, node: nothing, next: al_next}
         end
-        if text.index_of(al_inside, " ") is not nothing or text.index_of(al_inside, "\t") is not nothing or text.index_of(al_inside, "\n") is not nothing then
-            give back {ok: no, node: nothing, next: al_open_index + 1}
-        end
-        set al_lowered to lowercase(al_inside)
-        if starts_with(al_lowered, "http://") or starts_with(al_lowered, "https://") then
-            set al_href to MarkdownInline.safe_url(al_inside)
-            if MarkdownInline.url_entity_obfuscated(al_href) is yes then
-                set al_href to "#"
+        try
+            set al_inside to MarkdownInline.safe_slice(al_source, al_next, al_close_index - al_next)
+            if al_inside is "" then
+                give back {ok: no, node: nothing, next: al_next}
             end
-            give back {ok: yes, node: {type: "link", text: al_inside, href: al_href, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
-        end
-        if starts_with(al_lowered, "mailto:") and length(al_inside) > 7 then
-            set al_address to MarkdownInline.safe_slice(al_inside, 7, length(al_inside) - 7)
-            set al_href to MarkdownInline.safe_url(al_inside)
-            if MarkdownInline.url_entity_obfuscated(al_href) is yes then
-                set al_href to "#"
+            if text.index_of(al_inside, " ") is not nothing or text.index_of(al_inside, "\t") is not nothing or text.index_of(al_inside, "\n") is not nothing then
+                give back {ok: no, node: nothing, next: al_next}
             end
-            give back {ok: yes, node: {type: "link", text: al_address, href: al_href, title: nothing, children: [{type: "text", text: al_address}]}, next: al_close_index + 1}
-        end
-        if text.index_of(al_inside, "@") is not nothing and text.index_of(al_inside, ".") is not nothing and starts_with(al_inside, "@") is no then
-            set al_href to MarkdownInline.safe_url("mailto:" + al_inside)
-            if MarkdownInline.url_entity_obfuscated(al_href) is yes then
-                set al_href to "#"
+            set al_lowered to lowercase(al_inside)
+            if starts_with(al_lowered, "http://") or starts_with(al_lowered, "https://") then
+                set al_href to MarkdownInline.safe_url(al_inside)
+                if MarkdownInline.url_entity_obfuscated(al_href) is yes then
+                    set al_href to "#"
+                end
+                give back {ok: yes, node: {type: "link", text: al_inside, href: al_href, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
             end
-            give back {ok: yes, node: {type: "link", text: al_inside, href: al_href, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
+            if starts_with(al_lowered, "mailto:") and length(al_inside) > 7 then
+                set al_address to MarkdownInline.safe_slice(al_inside, 7, length(al_inside) - 7)
+                set al_href to MarkdownInline.safe_url(al_inside)
+                if MarkdownInline.url_entity_obfuscated(al_href) is yes then
+                    set al_href to "#"
+                end
+                give back {ok: yes, node: {type: "link", text: al_address, href: al_href, title: nothing, children: [{type: "text", text: al_address}]}, next: al_close_index + 1}
+            end
+            if text.index_of(al_inside, "@") is not nothing and text.index_of(al_inside, ".") is not nothing and starts_with(al_inside, "@") is no then
+                set al_href to MarkdownInline.safe_url("mailto:" + al_inside)
+                if MarkdownInline.url_entity_obfuscated(al_href) is yes then
+                    set al_href to "#"
+                end
+                give back {ok: yes, node: {type: "link", text: al_inside, href: al_href, title: nothing, children: [{type: "text", text: al_inside}]}, next: al_close_index + 1}
+            end
+        catch error
+            give back {ok: no, node: nothing, next: al_next}
         end
-        give back {ok: no, node: nothing, next: al_open_index + 1}
+        give back {ok: no, node: nothing, next: al_next}
     end
 
     to flush_frames(fl_frames)
@@ -1535,7 +1651,7 @@ module MarkdownInline
                         set ip_i to ip_i + 1
                     end
                 else if ip_ch is "<" then
-                    set ip_auto to MarkdownInline.autolink_at(ip_source, ip_i)
+                    set ip_auto to MarkdownInline.autolink_at_validated(ip_source, ip_i)
                     if ip_auto.ok is yes then
                         set ip_node_pending_text to MarkdownInline.buffer_text(ip_buffer)
                         if ip_node_pending_text is not "" then
@@ -1876,7 +1992,7 @@ module MarkdownInline
                         set is_i to is_i + 1
                     end
                 else if is_ch is "<" then
-                    set is_auto to MarkdownInline.autolink_at(is_source, is_i)
+                    set is_auto to MarkdownInline.autolink_at_validated(is_source, is_i)
                     if is_auto.ok is yes then
                         set is_node_pending_text to MarkdownInline.buffer_text(is_buffer)
                         if is_node_pending_text is not "" then
@@ -2111,11 +2227,19 @@ module MarkdownInline
             end
         end
         try
-            set f5_encoded to bytes.from_text(f5_source)
-            if bytes.text(f5_encoded) is not f5_source then
-                give back ""
+            set f5_ascii to no
+            if regex.is_match(f5_source, "[^\u0000-\u007f]") is no then
+                set f5_ascii to yes
             end
-            set f5_source to regex.replace(f5_source, MI_HTML_CONTROL_PATTERN, "")
+            if f5_ascii is no then
+                set f5_encoded to bytes.from_text(f5_source)
+                if bytes.text(f5_encoded) is not f5_source then
+                    give back ""
+                end
+            end
+            if regex.is_match(f5_source, MI_HTML_CONTROL_PATTERN) is yes then
+                set f5_source to regex.replace(f5_source, MI_HTML_CONTROL_PATTERN, "")
+            end
             set f5_escaped to text.replace(f5_source, "&", "&amp;")
             set f5_escaped to text.replace(f5_escaped, "<", "&lt;")
             set f5_escaped to text.replace(f5_escaped, ">", "&gt;")
@@ -2523,9 +2647,34 @@ module MarkdownInline
     end
 
     to plain(f7_nodes)
-        if type_of(f7_nodes) is not "list" then
-            give back ""
+        if MarkdownInline.work_active() is yes then
+            give back MarkdownInline.plain_limited(f7_nodes, MAX_RENDER_CHARS)
         end
+        MarkdownInline.work_begin(MAX_INLINE_WORK * 512)
+        set pl_result to ""
+        try
+            set pl_result to MarkdownInline.plain_limited(f7_nodes, MAX_RENDER_CHARS)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back pl_result
+    end
+
+    to plain_limited(f7_nodes, pl_limit)
+        give back MarkdownInline.plain_limited_result(f7_nodes, pl_limit).text
+    end
+
+    to plain_limited_result(f7_nodes, pl_limit)
+        if type_of(f7_nodes) is not "list" then
+            give back {ok: yes, text: ""}
+        end
+        if is_number(pl_limit) is no then
+            give back {ok: no, text: ""}
+        end
+        if pl_limit is not pl_limit or pl_limit < 0 or pl_limit > MAX_RENDER_CHARS then
+            give back {ok: no, text: ""}
+        end
+        set pl_limit to floor(pl_limit)
         set il_stack to collections.push_right(collections.deque(), {nodes: f7_nodes, index: 0, depth: 0})
         set il_parts to []
         set il_nodes to 0
@@ -2535,12 +2684,17 @@ module MarkdownInline
             set il_stack to il_pop.deque
             set il_frame to il_pop.value
             if il_frame.index < length(il_frame.nodes) then
+                if MarkdownInline.work_active() is yes then
+                    if MarkdownInline.work_charge(1) is no then
+                        give back {ok: no, text: ""}
+                    end
+                end
                 set il_depth to il_frame.depth
                 if is_number(il_depth) is no then
-                    give back ""
+                    give back {ok: no, text: ""}
                 end
                 if il_depth is not il_depth or il_depth > MAX_RENDER_DEPTH then
-                    give back ""
+                    give back {ok: no, text: ""}
                 end
                 set il_node to il_frame.nodes[il_frame.index]
                 set il_frame.index to il_frame.index + 1
@@ -2549,46 +2703,73 @@ module MarkdownInline
                 end
                 set il_nodes to il_nodes + 1
                 if il_nodes > MAX_RENDER_NODES then
-                    give back ""
+                    give back {ok: no, text: ""}
                 end
                 if is_record(il_node) is no then
                     set il_node to {type: "text", text: ""}
                 end
                 if il_node.type is "text" then
                     set il_piece to MarkdownInline.text_or_empty(il_node.text)
+                    if length(il_piece) > pl_limit - il_chars then
+                        give back {ok: no, text: ""}
+                    end
+                    if MarkdownInline.work_active() is yes then
+                        set il_cost to 1 + floor(length(il_piece) / 256)
+                        if MarkdownInline.work_charge(il_cost) is no then
+                            give back {ok: no, text: ""}
+                        end
+                    end
                     set il_piece_bytes to MarkdownInline.byte_size_fail_closed(il_piece)
-                    if il_piece_bytes > MAX_RENDER_CHARS or il_chars > MAX_RENDER_CHARS - il_piece_bytes then
-                        give back ""
+                    if il_piece_bytes > pl_limit or il_chars > pl_limit - il_piece_bytes then
+                        give back {ok: no, text: ""}
                     end
                     set il_chars to il_chars + il_piece_bytes
                     append("il_parts", il_piece)
                 else if il_node.type is "strong" or il_node.type is "em" or il_node.type is "del" or il_node.type is "link" then
                     if type_of(il_node.children) is "list" then
                         if il_depth + 1 > MAX_RENDER_DEPTH then
-                            give back ""
+                            give back {ok: no, text: ""}
                         end
                         set il_stack to collections.push_right(il_stack, {nodes: il_node.children, index: 0, depth: il_depth + 1})
                     end
                 else if il_node.type is "code" then
                     set il_piece to MarkdownInline.text_or_empty(il_node.text)
+                    if length(il_piece) > pl_limit - il_chars then
+                        give back {ok: no, text: ""}
+                    end
+                    if MarkdownInline.work_active() is yes then
+                        set il_cost to 1 + floor(length(il_piece) / 256)
+                        if MarkdownInline.work_charge(il_cost) is no then
+                            give back {ok: no, text: ""}
+                        end
+                    end
                     set il_piece_bytes to MarkdownInline.byte_size_fail_closed(il_piece)
-                    if il_piece_bytes > MAX_RENDER_CHARS or il_chars > MAX_RENDER_CHARS - il_piece_bytes then
-                        give back ""
+                    if il_piece_bytes > pl_limit or il_chars > pl_limit - il_piece_bytes then
+                        give back {ok: no, text: ""}
                     end
                     set il_chars to il_chars + il_piece_bytes
                     append("il_parts", il_piece)
                 else if il_node.type is "image" then
                     set il_piece to MarkdownInline.text_or_empty(il_node.alt)
+                    if length(il_piece) > pl_limit - il_chars then
+                        give back {ok: no, text: ""}
+                    end
+                    if MarkdownInline.work_active() is yes then
+                        set il_cost to 1 + floor(length(il_piece) / 256)
+                        if MarkdownInline.work_charge(il_cost) is no then
+                            give back {ok: no, text: ""}
+                        end
+                    end
                     set il_piece_bytes to MarkdownInline.byte_size_fail_closed(il_piece)
-                    if il_piece_bytes > MAX_RENDER_CHARS or il_chars > MAX_RENDER_CHARS - il_piece_bytes then
-                        give back ""
+                    if il_piece_bytes > pl_limit or il_chars > pl_limit - il_piece_bytes then
+                        give back {ok: no, text: ""}
                     end
                     set il_chars to il_chars + il_piece_bytes
                     append("il_parts", il_piece)
                 end
             end
         end
-        give back join(il_parts, "")
+        give back {ok: yes, text: join(il_parts, "")}
     end
 
     export all

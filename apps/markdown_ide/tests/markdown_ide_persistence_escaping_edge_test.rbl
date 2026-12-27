@@ -1,0 +1,133 @@
+test "persistence edge: lock JSON validation rejects malformed, deep, oversized and unsafe targets"
+    import MarkdownStore
+    set doc_path to "tests/.md_persist_lock"
+    set lock_path to doc_path + ".lock"
+    for each candidate in [lock_path, "tests/fixtures/symlink-doc.md.lock", "tests/fixtures/symlink-dir/new.lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set pid to MarkdownStore.current_pid()
+    expect pid > 0 to be yes
+    set token to "session-\"quoted\"\nline"
+    set acquired to MarkdownStore.acquire_lock(lock_path, pid, token)
+    expect acquired.ok to be yes
+    set status to MarkdownStore.lock_status(doc_path)
+    expect status.ok to be yes
+    expect status.present to be yes
+    expect status.session to be token
+    expect MarkdownStore.release_lock_token(lock_path, pid, token).ok to be yes
+    expect files.exists(lock_path) to be no
+
+    files.write(lock_path, "[]")
+    expect MarkdownStore.read_lock(lock_path).ok to be no
+    expect MarkdownStore.read_lock(lock_path).code to be "parse"
+    files.write(lock_path, "not json")
+    expect MarkdownStore.read_lock(lock_path).code to be "parse"
+    set deep to ""
+    set di to 0
+    while di < 70
+        set deep to deep + "["
+        set di to di + 1
+    end
+    set di to 0
+    while di < 70
+        set deep to deep + "]"
+        set di to di + 1
+    end
+    files.write(lock_path, deep)
+    set deep_result to MarkdownStore.read_lock(lock_path)
+    expect deep_result.ok to be no
+    expect deep_result.code to be "parse"
+    files.write(lock_path, text.pad("", 70000, "x"))
+    set huge_result to MarkdownStore.read_lock(lock_path)
+    expect huge_result.ok to be no
+    expect huge_result.code to be "too_large"
+
+    expect MarkdownStore.acquire_lock("tests/fixtures/symlink-doc.md", pid, "s").ok to be no
+    expect MarkdownStore.acquire_lock("tests/fixtures", pid, "s").ok to be no
+    expect MarkdownStore.acquire_lock("tests/fixtures/symlink-dir/new.lock", pid, "s").ok to be no
+    files.delete(lock_path)
+end
+
+test "persistence edge: session save and load enforce safety, schema and create-only preservation"
+    import MarkdownStore
+    import MarkdownEditor
+    set session_path to "tests/.md_persist_session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("alpha\nbeta\n", "tests/doc.md")
+    expect MarkdownStore.save_session(state, session_path).ok to be yes
+    set original to files.read(session_path)
+    set create_again to MarkdownStore.save_session_mode(state, session_path, yes)
+    expect create_again.ok to be no
+    expect files.read(session_path) to be original
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be yes
+    expect MarkdownEditor.text_of(loaded.state) to be "alpha\nbeta\n"
+
+    set nul_state to MarkdownEditor.new_editor("bad" + bytes.text([0]), nothing)
+    expect MarkdownStore.save_session(nul_state, session_path).ok to be no
+    set escape_state to MarkdownEditor.new_editor("x", "../escape.md")
+    expect MarkdownStore.save_session(escape_state, session_path).ok to be no
+    expect MarkdownStore.save_session(state, "tests/fixtures/symlink-doc.md").ok to be no
+    expect contains(files.read("tests/fixtures/symlink-target.md"), "safe fixture") to be yes
+    expect MarkdownStore.load_session("tests/fixtures").kind to be "io"
+    expect MarkdownStore.save_session(state, "/tmp/escape.session.json").ok to be no
+
+    set core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "x"}
+    set forged to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "x", integrity: MarkdownStore.session_integrity(core), extra: "unexpected"}
+    files.write(session_path, json.stringify(forged))
+    set forged_result to MarkdownStore.load_session(session_path)
+    expect forged_result.ok to be no
+    expect forged_result.kind to be "schema"
+    files.write(session_path, "[]")
+    expect MarkdownStore.load_session(session_path).kind to be "schema"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "escaping edge: obfuscated URL schemes and attribute controls stay inert"
+    import MarkdownInline
+    import MarkdownHtml
+    import MarkdownParser
+    set targets to [
+        "javascript&#58;alert(1)",
+        "javascript&colon;alert(1)",
+        "java%0ascript:alert(1)",
+        "vbscript&#58;msgbox(1)",
+        "data&colon;text/html,x",
+        "jav&#x61;script:alert(1)"
+    ]
+    for each target in targets
+        set link_nodes to MarkdownInline.parse_full("[click](" + target + ")")
+        expect length(link_nodes) > 0 to be yes
+        expect link_nodes[0].href to be "#"
+        set link_html to lowercase(MarkdownInline.render(link_nodes))
+        expect contains(link_html, "javascript:") to be no
+        expect contains(link_html, "vbscript:") to be no
+        expect contains(link_html, "data:text/html") to be no
+    end
+
+    set direct to MarkdownInline.render([{type: "link", href: "javascript&#58;alert(1)", title: "\"><script>x</script>", children: [{type: "text", text: "safe"}]}])
+    expect contains(direct, "javascript:") to be no
+    expect contains(direct, "<script>") to be no
+    expect contains(direct, "&amp;#58;") to be yes
+    expect contains(direct, "&lt;script&gt;") to be yes
+    expect MarkdownInline.escape_attr("a" + bytes.text([0]) + "\u202e\"'&<>") to be "a&quot;&#39;&amp;&lt;&gt;"
+
+    set markdown to "# <script>alert(1)</script>\n\n[x](javascript:alert(2))\n\n![a\" onerror=\"b](javascript:alert(3))"
+    set page to MarkdownHtml.render_document(MarkdownParser.parse(markdown), "</title><script>x</script>")
+    set lower_page to lowercase(page)
+    expect contains(lower_page, "<script>") to be no
+    expect contains(lower_page, "javascript:") to be no
+    expect contains(page, "onerror=\"b\"") to be no
+    expect contains(page, "&lt;script&gt;") to be yes
+    expect contains(page, "&lt;/title&gt;") to be yes
+end

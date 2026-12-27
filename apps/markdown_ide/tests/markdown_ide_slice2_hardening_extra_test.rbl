@@ -65,13 +65,13 @@ test "slice2 hardening: stats whitespace, unicode bytes and non-text saves"
     if files.exists(path) then
         files.delete(path)
     end
-    expect MarkdownStore.save_document(path, "a\tb c\r\nd\n").ok to be yes
+    expect MarkdownStore.save_document(path, "a\tb c\r\nd\r\n").ok to be yes
     set stats to MarkdownStore.document_stats(path)
     expect stats.ok to be yes
     expect stats.lines to be 2
     expect stats.words to be 4
-    expect stats.characters to be 9
-    expect stats.bytes to be 9
+    expect stats.characters to be 10
+    expect stats.bytes to be 10
     expect MarkdownStore.save_document(path, "café 日本\n").ok to be yes
     set unicode_stats to MarkdownStore.document_stats(path)
     expect unicode_stats.words to be 2

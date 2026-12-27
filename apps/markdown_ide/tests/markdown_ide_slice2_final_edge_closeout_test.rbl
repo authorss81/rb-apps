@@ -1,0 +1,311 @@
+test "slice2 final edge closeout: runtime reason classifier rejects malformed and classifies known failures"
+    import MarkdownStore
+    expect MarkdownStore.runtime_reason_recognized(nothing) to be no
+    expect MarkdownStore.runtime_reason_recognized(42) to be no
+    expect MarkdownStore.runtime_reason_recognized([]) to be no
+    expect MarkdownStore.runtime_reason_recognized("") to be no
+    expect MarkdownStore.runtime_reason_recognized("   ") to be no
+    expect MarkdownStore.runtime_reason_recognized("unrecognized failure mode") to be no
+    expect MarkdownStore.runtime_reason_recognized("  Invalid UTF-8 sequence  ") to be yes
+    expect MarkdownStore.runtime_reason_recognized("INVALID UTF8") to be yes
+    expect MarkdownStore.runtime_reason_recognized("stream did not contain valid UTF-8") to be yes
+    expect MarkdownStore.runtime_reason_recognized("NUL byte in input") to be yes
+    expect MarkdownStore.runtime_reason_recognized("file exceeds limit") to be yes
+    expect MarkdownStore.runtime_reason_recognized("Permission denied") to be yes
+    expect MarkdownStore.runtime_reason_recognized("I/O error") to be yes
+    expect MarkdownStore.runtime_reason_recognized("timed out") to be yes
+    expect MarkdownStore.runtime_reason_recognized("not regular file") to be yes
+end
+
+test "slice2 final edge closeout: render budget validates malformed bytes and truncates oversized lines"
+    import MarkdownIde
+    set budget to MarkdownIde.render_new_budget()
+    expect length(budget.lines) to be 0
+    expect budget.bytes to be 0
+    expect budget.truncated to be no
+    set budget to MarkdownIde.render_budget_add(budget, "hello")
+    expect length(budget.lines) to be 1
+    expect budget.bytes to be 6
+    set budget to MarkdownIde.render_budget_add(budget, nothing)
+    expect length(budget.lines) to be 2
+    expect budget.bytes to be 7
+    set hostile to MarkdownIde.render_budget_add({lines: "bad", bytes: -5, truncated: no}, "x")
+    expect length(hostile.lines) to be 1
+    expect hostile.bytes to be 2
+    set truncated to MarkdownIde.render_budget_add({lines: [], bytes: 16777216, truncated: no}, "x")
+    expect truncated.truncated to be yes
+    set finished to MarkdownIde.render_budget_finish({lines: ["a"], bytes: 2, truncated: yes})
+    expect contains(finished, "... (output truncated)") to be yes
+    expect MarkdownIde.render_budget_finish(42) to be ""
+end
+
+test "slice2 final edge closeout: inline input, budget and scan helpers fail closed"
+    import MarkdownInline
+    expect MarkdownInline.work_active() to be no
+    MarkdownInline.work_begin(1000)
+    expect MarkdownInline.work_active() to be yes
+    expect MarkdownInline.backtick_run_inner("```x", 0) to be 3
+    expect MarkdownInline.backtick_run_inner(nothing, 0) to be 0
+    expect MarkdownInline.backtick_run_inner("```", -1) to be 0
+    expect MarkdownInline.backtick_run_inner("```", 99) to be 0
+    expect MarkdownInline.find_code_close_inner("`a`b", 1, 1) to be 2
+    expect MarkdownInline.find_code_close_inner("`a`b", 0, 1) to be 0
+    expect MarkdownInline.find_code_close_inner("`a`b", 0, 0) is nothing to be yes
+    expect MarkdownInline.find_code_close_inner(nothing, 0, 1) is nothing to be yes
+    expect MarkdownInline.find_code_close_inner("`a`b", "x", 1) is nothing to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.backtick_run_inner("```x", 0) to be 0
+
+    expect MarkdownInline.render_default_limit() to be 200000
+    MarkdownInline.render_begin(100)
+    expect MarkdownInline.render_failed() to be no
+    MarkdownInline.render_mark_failed()
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_failed() to be no
+
+    expect MarkdownInline.escaped_byte_upper_bound("<>&\"'") to be 24
+    expect MarkdownInline.escaped_byte_upper_bound(nothing) > 16777216 to be yes
+    expect MarkdownInline.inline_input_code(nothing) to be "invalid_text"
+    expect MarkdownInline.inline_input_code("ok") to be ""
+    expect MarkdownInline.inline_input_code("a" + bytes.text([0]) + "b") to be "nul"
+    expect MarkdownInline.inline_input_message("invalid_text") to be "inline input must be text"
+    expect MarkdownInline.inline_input_message("invalid_utf8") to be "inline input is not valid UTF-8"
+    expect MarkdownInline.inline_input_message("too_large") to be "inline input is too large"
+    expect MarkdownInline.inline_input_message("nul") to be "inline input contains NUL bytes"
+    expect MarkdownInline.inline_input_message("work_exhausted") to be "inline parse exceeded its work budget"
+    expect MarkdownInline.inline_input_message("other") to be "inline input is invalid"
+
+    set bad_full to MarkdownInline.parse_full_result(nothing)
+    expect bad_full.ok to be no
+    expect bad_full.error_code to be "invalid_text"
+    set good_full to MarkdownInline.parse_full_result("**ok**")
+    expect good_full.ok to be yes
+    expect length(good_full.nodes) > 0 to be yes
+    set bad_simple to MarkdownInline.parse_simple_result(nothing)
+    expect bad_simple.ok to be no
+    expect bad_simple.error_code to be "invalid_text"
+    set good_simple to MarkdownInline.parse_simple_result("*x*")
+    expect good_simple.ok to be yes
+    expect length(good_simple.nodes) > 0 to be yes
+    expect MarkdownInline.parse_result("plain").ok to be yes
+    expect MarkdownInline.parse_simple_result_public("plain").ok to be yes
+    expect MarkdownInline.work_active() to be no
+
+    expect MarkdownInline.url_entity_obfuscated(nothing) to be no
+    expect MarkdownInline.url_entity_obfuscated("plain") to be no
+    expect MarkdownInline.url_entity_obfuscated("javascript&#58;") to be yes
+    expect MarkdownInline.url_entity_obfuscated("&#x3a;") to be yes
+    expect MarkdownInline.url_entity_obfuscated("&colon;") to be yes
+    expect MarkdownInline.url_entity_obfuscated(text.pad("", 262145, "a")) to be yes
+end
+
+test "slice2 final edge closeout: parser slug inner helpers handle hostile cursors and budgets"
+    import MarkdownParser
+    import MarkdownInline
+    MarkdownInline.work_begin(5)
+    expect MarkdownParser.slug_charge(1) to be yes
+    expect MarkdownParser.slug_charge(10) to be no
+    MarkdownInline.work_end()
+    expect MarkdownParser.slug_charge(1) to be no
+
+    MarkdownInline.work_begin(100000)
+    set used to collections.defaultdict(no)
+    set used to collections.put(used, "hello", yes)
+    set used to collections.put(used, "hello-2", yes)
+    set slug to MarkdownParser.unique_slug_map_bounded_inner("Hello", used, 2, 2)
+    expect slug to be "hello-3"
+    set fallback_like to MarkdownParser.unique_slug_map_bounded_inner("Hello", used, 0, 0)
+    expect fallback_like is nothing to be no
+    expect fallback_like is "hello" to be no
+    expect MarkdownParser.unique_slug_map_bounded_inner("Hello", 42, "bad", "bad") is nothing to be no
+    set counted_used to collections.defaultdict(no)
+    set counted_used to collections.put(counted_used, "hello", yes)
+    set next1 to collections.put(collections.defaultdict(no), "hello", 2.5)
+    set r1 to MarkdownParser.unique_slug_counted_bounded_inner("Hello", counted_used, next1, 4, 4)
+    expect r1.slug to be "hello-2"
+    expect r1.truncated to be no
+    set next2 to collections.put(collections.defaultdict(no), "hello", 9007199254740992)
+    set r2 to MarkdownParser.unique_slug_counted_bounded_inner("Hello", counted_used, next2, 4, 4)
+    expect r2.slug to be "hello-2"
+    set next3 to collections.put(collections.defaultdict(no), "hello", "bad")
+    set r3 to MarkdownParser.unique_slug_counted_bounded_inner("Hello", counted_used, next3, 4, 4)
+    expect r3.slug to be "hello-2"
+    MarkdownInline.work_end()
+
+    expect length(MarkdownParser.assign_outline_inner(nothing).outline) to be 0
+    set assigned to MarkdownParser.assign_outline_inner([
+        {type: "heading", line: 1, level: 1, text: "Hello", inlines: []},
+        {type: "heading", line: 2, level: 2, text: 42, inlines: []},
+        {type: "paragraph", line: 3, inlines: []}
+    ])
+    expect length(assigned.outline) to be 2
+    expect assigned.outline[0].slug to be "hello"
+    expect assigned.outline[1].slug is not nothing to be yes
+    expect assigned.outline[0].slug is not assigned.outline[1].slug to be yes
+end
+
+test "slice2 final edge closeout: HTML frame and inner block helpers enforce failure state"
+    import MarkdownHtml
+    import MarkdownInline
+    expect MarkdownHtml.known_block_type("heading") to be yes
+    expect MarkdownHtml.known_block_type("hr") to be yes
+    expect MarkdownHtml.known_block_type("Heading") to be no
+    expect MarkdownHtml.known_block_type(nothing) to be no
+
+    MarkdownHtml.html_begin(1000000, 100)
+    expect MarkdownHtml.html_active() to be yes
+    MarkdownHtml.html_mark_failed_with("custom_failure", yes)
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_error_code() to be "custom_failure"
+    expect MarkdownHtml.html_truncated() to be yes
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+
+    MarkdownHtml.html_begin(1000000, 100)
+    MarkdownHtml.html_mark_truncated()
+    expect MarkdownHtml.html_error_code() to be "truncated"
+    MarkdownHtml.html_end()
+    MarkdownHtml.html_begin(1000000, 100)
+    MarkdownHtml.html_mark_failed()
+    expect MarkdownHtml.html_error_code() to be "render_failed"
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 100)
+    set heading_html to MarkdownHtml.render_block_checked_inner({type: "heading", level: 2, slug: "x", inlines: []})
+    expect contains(heading_html, "<h2 id=\"x\">") to be yes
+    set invalid_html to MarkdownHtml.render_block_checked_inner(nothing)
+    expect invalid_html to be ""
+    expect MarkdownHtml.html_error_code() to be "invalid_block"
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 100)
+    set bad_block_html to MarkdownHtml.render_block_inner_active({type: "mystery"})
+    expect bad_block_html to be ""
+    expect MarkdownHtml.html_error_code() to be "unknown_block"
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 100)
+    set table_block to {type: "table", header: ["a", "b"], rows: [["1", "2"], ["3", "4"]]}
+    expect MarkdownHtml.block_table_cells_inner(table_block, 10) to be 6
+    expect MarkdownHtml.block_table_cells_inner(table_block, 5) to be 6
+    expect MarkdownHtml.block_table_cells_inner(table_block, -1) to be 0
+    expect MarkdownHtml.block_table_cells_inner({type: "paragraph"}, 10) to be 0
+    expect MarkdownHtml.block_table_cells_inner(nothing, 10) to be 0
+    MarkdownHtml.html_end()
+
+    MarkdownHtml.html_begin(1000000, 100)
+    MarkdownInline.render_begin(10000)
+    set core_invalid to MarkdownHtml.render_fragment_core_active({ok: no})
+    expect core_invalid to be ""
+    expect MarkdownHtml.html_error_code() to be "invalid_document"
+    MarkdownInline.render_end()
+    MarkdownHtml.html_end()
+
+    set fallback to MarkdownHtml.fallback_document_html()
+    expect starts_with(fallback, "<!DOCTYPE html>") to be yes
+    expect contains(fallback, "<title>Markdown</title>") to be yes
+    set titled to MarkdownHtml.fallback_document_with_title("", nothing)
+    expect contains(titled, "<title>Markdown</title>") to be yes
+    set escaped_title to MarkdownHtml.fallback_document_with_title("<b>x</b>", nothing)
+    expect contains(escaped_title, "<title>&lt;b&gt;x&lt;/b&gt;</title>") to be yes
+    set direct_doc to MarkdownHtml.render_document_result("# Hi", "T")
+    expect direct_doc.ok to be yes
+    expect contains(direct_doc.html, "<h1") to be yes
+    set direct_bad to MarkdownHtml.render_document_result(42, "T")
+    expect direct_bad.ok to be no
+    expect direct_bad.error_code to be "invalid_input"
+    set doc_bad to MarkdownHtml.render_document_result_inner(42, "T")
+    expect doc_bad.ok to be no
+    expect doc_bad.error_code to be "invalid_input"
+    expect contains(doc_bad.html, "<title>T</title>") to be yes
+    set doc_ok to MarkdownHtml.render_document_result_inner("# Hi", "<T>")
+    expect doc_ok.ok to be yes
+    expect contains(doc_ok.html, "<title>&lt;T&gt;</title>") to be yes
+end
+
+test "slice2 final edge closeout: editor inner helpers validate malformed states and failures"
+    import MarkdownEditor
+    set base to MarkdownEditor.new_editor("a\nb", "doc.md")
+    set copied to MarkdownEditor.copy_state_fields(base, ["x", "y"], 1, 2)
+    expect copied.lines[0] to be "x"
+    expect copied.cursor_line to be 1
+    expect copied.cursor_col to be 2
+    expect copied.path to be "doc.md"
+    expect copied.ok to be yes
+
+    set success to MarkdownEditor.editor_success_state({ok: no, error_code: "bad", message: "", lines: [""], cursor_line: 0, cursor_col: 0}, "done")
+    expect success.ok to be yes
+    expect success.error_code to be ""
+    expect success.message to be "done"
+
+    expect MarkdownEditor.line_bytes_or_limit(nothing) to be 16777217
+    expect MarkdownEditor.line_bytes_or_limit("") to be 0
+    expect MarkdownEditor.line_bytes_or_limit("é") to be 2
+
+    set pe_state to MarkdownEditor.new_editor("a", "doc.md")
+    set pe_result to MarkdownEditor.prepared_error_state(pe_state, {message: "too big", code: "too_large"})
+    expect pe_result.ok to be no
+    expect pe_result.error_code to be "too_large"
+    expect pe_result.message to be "too big"
+    set pe_non_record to MarkdownEditor.prepared_error_state(nothing, {message: "bad", code: "invalid_text"})
+    expect pe_non_record.ok to be no
+    expect pe_non_record.error_code to be "invalid_text"
+
+    set adj_state to MarkdownEditor.new_editor("a\nb", "doc.md")
+    set adj_ok to MarkdownEditor.insert_adjacent_line(adj_state, 3, "c", yes, "Opened line below")
+    expect adj_ok.ok to be yes
+    expect length(adj_ok.lines) to be 3
+    expect adj_ok.lines[1] to be "c"
+    expect adj_ok.cursor_line to be 1
+    expect adj_ok.dirty to be yes
+    set adj_bad to MarkdownEditor.insert_adjacent_line(MarkdownEditor.new_editor("a", "doc.md"), 1, "x" + bytes.text([0]), no, "Opened")
+    expect adj_bad.ok to be no
+    expect adj_bad.error_code to be "nul"
+
+    set search_state to MarkdownEditor.new_editor("abc abc", "doc.md")
+    set matches to MarkdownEditor.find_matches_result(search_state, "abc")
+    expect matches.ok to be yes
+    expect length(matches.matches) to be 2
+    expect MarkdownEditor.find_matches_result(search_state, "").error_code to be "empty_query"
+    expect MarkdownEditor.find_matches_result(search_state, nothing).error_code to be "invalid_text"
+    expect MarkdownEditor.find_matches_result(search_state, "a" + bytes.text([0])).error_code to be "nul"
+    expect MarkdownEditor.find_matches_result(nothing, "a").error_code to be "invalid_state"
+    set nul_state to MarkdownEditor.new_editor("a", "doc.md")
+    set nul_state.lines to ["ok", "x" + bytes.text([0])]
+    expect MarkdownEditor.find_matches_result(nul_state, "ok").error_code to be "nul"
+
+    set repl_state to MarkdownEditor.new_editor("abc", "doc.md")
+    set repl to MarkdownEditor.replace_all_text_result(repl_state, "a", "x")
+    expect repl.ok to be yes
+    expect repl.state.lines[0] to be "xbc"
+    set empty_repl to MarkdownEditor.replace_all_text_result(repl_state, "", "x")
+    expect empty_repl.ok to be yes
+    expect empty_repl.error_code to be "nothing_to_replace"
+    expect MarkdownEditor.replace_all_text_result(nothing, "a", "x").ok to be no
+
+    set html_result to MarkdownEditor.editor_html_result(nothing, "<T>")
+    expect html_result.ok to be yes
+    expect contains(html_result.html, "<title>&lt;T&gt;</title>") to be yes
+    set html_none to MarkdownEditor.editor_html_result(nothing, nothing)
+    expect html_none.ok to be yes
+    expect contains(html_none.html, "<!DOCTYPE html>") to be yes
+
+    set bad_copy to MarkdownEditor.copy_state_fields(nothing, ["a"], 0, 1)
+    expect bad_copy.ok to be no
+    expect bad_copy.lines[0] to be "a"
+    expect bad_copy.cursor_col to be 1
+    set bad_success to MarkdownEditor.editor_success_state(nothing, "saved")
+    expect bad_success.ok to be yes
+    expect bad_success.message to be "saved"
+    set bad_error to MarkdownEditor.editor_error_state(42, "failed", "invalid_text")
+    expect bad_error.ok to be no
+    expect bad_error.error_code to be "invalid_text"
+    set bad_notice to MarkdownEditor.editor_notice_state(42, "notice", "no_matches")
+    expect bad_notice.ok to be yes
+    expect bad_notice.error_code to be "no_matches"
+    set bad_prep to MarkdownEditor.prepared_error_state(nothing, nothing)
+    expect bad_prep.ok to be no
+end

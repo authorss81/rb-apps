@@ -12,7 +12,7 @@ module MarkdownStore
     constant MAX_DOCUMENT_BYTES to 16777216
     constant MAX_SESSION_BYTES to 16777216
     constant MAX_LOCK_BYTES to 65536
-    constant EXACT_READ_FALLBACK_BYTES to 65536
+    constant EXACT_READ_SNAPSHOT_BYTES to 262144
     constant MAX_JSON_DEPTH to 64
     constant MAX_SESSION_JSON_NODES to 250000
     constant MAX_LOCK_JSON_NODES to 256
@@ -196,10 +196,14 @@ module MarkdownStore
         end
         // Prefer the kernel CSPRNG UUID when core uuid generation fails.
         set ft_kernel_uuid to ""
+        set ft_kernel_status to {ok: no, text: ""}
         try
-            set ft_kernel_uuid to files.read("/proc/sys/kernel/random/uuid")
+            set ft_kernel_status to MarkdownStore.read_proc_text("/proc/sys/kernel/random/uuid")
         catch error
-            set ft_kernel_uuid to ""
+            set ft_kernel_status to {ok: no, text: ""}
+        end
+        if ft_kernel_status.ok is yes then
+            set ft_kernel_uuid to ft_kernel_status.text
         end
         give back MarkdownStore.fresh_token_from_candidates(ft_value, ft_primary, ft_kernel_uuid)
     end
@@ -227,6 +231,15 @@ module MarkdownStore
     to text_is_utf8(tu_value)
         if is_text(tu_value) is no then
             give back no
+        end
+        // ASCII is always valid UTF-8 and has identical byte/character
+        // lengths; avoid allocating full byte round-trips for large ASCII
+        // documents while still validating non-ASCII through bytes.from_text.
+        try
+            if regex.is_match(tu_value, "[^\u0000-\u007f]") is no then
+                give back yes
+            end
+        catch error
         end
         try
             if bytes.text(bytes.from_text(tu_value)) is tu_value then
@@ -624,6 +637,73 @@ module MarkdownStore
         give back MarkdownStore.whole_number_or_nothing(m1_parsed)
     end
 
+    to proc_pid_segment_ok(pps_segment)
+        if is_text(pps_segment) is no or pps_segment is "" then
+            give back no
+        end
+        if length(pps_segment) > 10 then
+            give back no
+        end
+        set pps_i to 0
+        while pps_i < length(pps_segment)
+            if text.index_of("0123456789", MarkdownStore.safe_char(pps_segment, pps_i)) is nothing then
+                give back no
+            end
+            set pps_i to pps_i + 1
+        end
+        set pps_num to MarkdownStore.number_or_nothing(pps_segment)
+        if pps_num is nothing then
+            give back no
+        end
+        if pps_num <= 0 then
+            give back no
+        end
+        give back yes
+    end
+
+    to proc_internal_path_allowed(pip_file_path)
+        if is_text(pip_file_path) is no then
+            give back no
+        end
+        if pip_file_path is "/proc/self/stat" or pip_file_path is "/proc/self/mounts" or pip_file_path is "/proc/self/environ" or pip_file_path is "/proc/sys/kernel/pid_max" or pip_file_path is "/proc/sys/kernel/random/uuid" then
+            give back yes
+        end
+        if starts_with(pip_file_path, "/proc/") is no then
+            give back no
+        end
+        set pip_rest to text.slice(pip_file_path, 6, length(pip_file_path) - 6)
+        if pip_rest is "" then
+            give back no
+        end
+        set pip_slash to text.index_of(pip_rest, "/")
+        if pip_slash is nothing then
+            give back no
+        end
+        set pip_pid to text.slice(pip_rest, 0, pip_slash)
+        set pip_leaf to text.slice(pip_rest, pip_slash + 1, length(pip_rest) - pip_slash - 1)
+        if MarkdownStore.proc_pid_segment_ok(pip_pid) is no then
+            give back no
+        end
+        if pip_leaf is "stat" or pip_leaf is "mounts" or pip_leaf is "environ" then
+            give back yes
+        end
+        give back no
+    end
+
+    to proc_read_path_blocked(prb_file_path, prb_real)
+        set prb_special to no
+        if MarkdownStore.path_is_special(prb_real) is yes or MarkdownStore.path_is_special(prb_file_path) is yes then
+            set prb_special to yes
+        end
+        if prb_special is no then
+            give back no
+        end
+        if MarkdownStore.proc_internal_path_allowed(prb_real) is yes and MarkdownStore.proc_internal_path_allowed(prb_file_path) is yes then
+            give back no
+        end
+        give back yes
+    end
+
     to read_proc_text(rp_file_path)
         if is_text(rp_file_path) is no then
             give back {ok: no, text: "", error: "invalid internal proc path", code: "invalid_path"}
@@ -662,6 +742,9 @@ module MarkdownStore
         if MarkdownStore.metadata_regular_file(rp_real_meta) is no then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
+        if MarkdownStore.proc_read_path_blocked(rp_file_path, rp_real) is yes then
+            give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
+        end
         if is_number(rp_real_meta.size) is yes then
             if rp_real_meta.size > MAX_PROCENV_BYTES then
                 give back {ok: no, text: "", error: "file is too large (limit " + to_text(MAX_PROCENV_BYTES) + " bytes)", code: "too_large"}
@@ -679,6 +762,9 @@ module MarkdownStore
         // as the core path-only files API allows.
         set rp_pre_open_meta to MarkdownStore.lstat_safe(rp_real)
         if MarkdownStore.metadata_regular_file(rp_pre_open_meta) is no then
+            give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
+        end
+        if MarkdownStore.proc_read_path_blocked(rp_file_path, rp_real) is yes then
             give back {ok: no, text: "", error: "file is not a regular file", code: "not_regular"}
         end
         if rp_pre_open_meta.size > MAX_PROCENV_BYTES then
@@ -790,6 +876,11 @@ module MarkdownStore
             if is_number(rp_post_meta.size) is yes then
                 if rp_post_meta.size > MAX_PROCENV_BYTES then
                     set rp_identity_ok to no
+                end
+                if is_number(rp_pre_open_meta.size) is yes then
+                    if rp_post_meta.size is not rp_pre_open_meta.size then
+                        set rp_identity_ok to no
+                    end
                 end
             end
         end
@@ -983,6 +1074,43 @@ module MarkdownStore
         end
         try
             if path.same_file(sfs_left, sfs_right) is yes then
+                give back yes
+            end
+        catch error
+        end
+        give back no
+    end
+
+    to paths_same_target(pst_left, pst_right)
+        if is_text(pst_left) is no or is_text(pst_right) is no then
+            give back no
+        end
+        if pst_left is pst_right then
+            give back yes
+        end
+        if MarkdownStore.path_text_invalid(pst_left) is yes or MarkdownStore.path_text_invalid(pst_right) is yes then
+            give back no
+        end
+        if MarkdownStore.same_file_safe(pst_left, pst_right) is yes then
+            give back yes
+        end
+        set pst_left_real to MarkdownStore.realpath_text(pst_left)
+        set pst_right_real to MarkdownStore.realpath_text(pst_right)
+        if pst_left_real is not "" and pst_left_real is pst_right_real then
+            give back yes
+        end
+        try
+            set pst_left_norm to to_text(path.normalize(pst_left))
+            set pst_right_norm to to_text(path.normalize(pst_right))
+            if is_text(pst_left_norm) is yes and is_text(pst_right_norm) is yes and pst_left_norm is not "" and pst_left_norm is pst_right_norm then
+                give back yes
+            end
+        catch error
+        end
+        try
+            set pst_left_res to to_text(path.resolve(pst_left))
+            set pst_right_res to to_text(path.resolve(pst_right))
+            if is_text(pst_left_res) is yes and is_text(pst_right_res) is yes and pst_left_res is not "" and pst_left_res is pst_right_res then
                 give back yes
             end
         catch error
@@ -1269,27 +1397,40 @@ module MarkdownStore
             if rhb_expected is 0 or rhb_expected is nothing then
                 give back {ok: yes, text: "", code: "", error_problem: nothing, needs_exact_read: no}
             end
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes, lines: rhb_lines, expected: rhb_expected}
         end
         if rhb_expected is nothing or is_number(rhb_expected) is no then
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes, lines: rhb_lines, expected: rhb_expected}
         end
         set rhb_lower to rhb_content_bytes + rhb_count - 1
         set rhb_extra to rhb_expected - rhb_lower
         set rhb_page_text to ""
         set rhb_needs_exact to no
         if rhb_extra is 0 then
+            // Minimum newline footprint: every separator is LF and there is no
+            // trailing newline. This is unambiguous from line counts + bytes.
             set rhb_page_text to join(rhb_lines, "\n")
+        else if rhb_extra is 1 and rhb_count is 1 then
+            // A single line's byte footprint uniquely distinguishes a
+            // trailing LF from a trailing CRLF.
+            set rhb_page_text to join(rhb_lines, "\n") + "\n"
         else if rhb_extra is 1 and rhb_count is not 2 then
+            // Uniform LF layout with trailing newline shares its footprint
+            // with an internal CRLF layout; callers pick a bounded policy.
             set rhb_page_text to join(rhb_lines, "\n") + "\n"
             set rhb_needs_exact to yes
         else if rhb_extra is rhb_count + 1 then
+            // Maximum newline footprint: every separator, including the
+            // trailing one, is CRLF. Unambiguous from line counts + bytes.
             set rhb_page_text to join(rhb_lines, "\r\n") + "\r\n"
         else if rhb_count >= 3 and rhb_extra is rhb_count - 1 then
+            // Uniform CRLF layout without a trailing newline; exact fallback
+            // still verifies mixed layouts because the footprint is shared.
             set rhb_page_text to join(rhb_lines, "\r\n")
             set rhb_needs_exact to yes
         else
-            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, lines: rhb_lines, expected: rhb_expected, needs_exact_read: yes}
+            // Ambiguous two-line or mixed newline layout.
+            give back {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes, lines: rhb_lines, expected: rhb_expected}
         end
         set rhb_page_bytes to nothing
         try
@@ -1302,6 +1443,9 @@ module MarkdownStore
         end
         if rhb_page_bytes > rhb_limit then
             give back {ok: no, text: "", code: "too_large", error_problem: nothing, needs_exact_read: no}
+        end
+        if text.count(rhb_page_text, "\n") + 1 > MAX_LINE_COUNT then
+            give back {ok: no, text: "", code: "too_many_lines", error_problem: nothing, needs_exact_read: no}
         end
         give back {ok: yes, text: rhb_page_text, code: "", error_problem: nothing, needs_exact_read: rhb_needs_exact}
     end
@@ -1331,6 +1475,96 @@ module MarkdownStore
         // between LF/CRLF and final-newline layouts. Fail closed for every
         // two-line ambiguity instead of fabricating bytes that alter hashes.
         give back {ok: no, text: ""}
+    end
+
+    to reconstruct_two_line_lf_status(rts_result, rts_limit)
+        if is_record(rts_result) is no then
+            give back nothing
+        end
+        if is_list(rts_result.lines) is no or length(rts_result.lines) is not 2 then
+            give back nothing
+        end
+        if is_number(rts_result.expected) is no or is_number(rts_limit) is no then
+            give back nothing
+        end
+        if MarkdownStore.whole_number_or_nothing(rts_result.expected) is nothing then
+            give back nothing
+        end
+        set rts_left to rts_result.lines[0]
+        set rts_right to rts_result.lines[1]
+        if is_text(rts_left) is no or is_text(rts_right) is no then
+            give back nothing
+        end
+        set rts_content to 0
+        try
+            set rts_content to length(bytes.from_text(rts_left)) + length(bytes.from_text(rts_right))
+        catch error
+            give back nothing
+        end
+        // Two-line streams strip separators, so LF-internal+trailing-LF and
+        // CRLF-internal-without-trailing share size content+2. Default to the
+        // ubiquitous POSIX trailing-newline layout; every other ambiguous
+        // layout fails closed.
+        if rts_result.expected is not rts_content + 2 then
+            give back nothing
+        end
+        set rts_text to rts_left + "\n" + rts_right + "\n"
+        set rts_bytes to length(bytes.from_text(rts_text))
+        if rts_bytes > rts_limit then
+            give back nothing
+        end
+        give back {ok: yes, text: rts_text, code: "", error: "", error_problem: nothing}
+    end
+
+    to read_exact_snapshot_copy(res_source, res_limit, res_expected)
+        if is_text(res_source) is no or res_source is "" then
+            give back {ok: no, text: "", code: "io"}
+        end
+        set res_limit_value to MarkdownStore.whole_number_or_nothing(res_limit)
+        if res_limit_value is nothing then
+            give back {ok: no, text: "", code: "invalid_limit"}
+        end
+        if res_limit_value < 0 then
+            give back {ok: no, text: "", code: "invalid_limit"}
+        end
+        set res_limit_value to floor(res_limit_value)
+        set res_expected_value to MarkdownStore.whole_number_or_nothing(res_expected)
+        if res_expected_value is nothing then
+            give back {ok: no, text: "", code: "changed"}
+        end
+        if res_expected_value < 0 then
+            give back {ok: no, text: "", code: "changed"}
+        end
+        // Core exposes no bounded raw-byte chunk reader. Mixed/ambiguous
+        // line-ending recovery must never fall back to whole-file files.read()
+        // because a racing same-user writer could grow the pinned file past
+        // the caller limit while allocation is in progress. Fail closed for
+        // every ambiguous exact read while preserving deterministic validation
+        // diagnostics for callers and tests.
+        if res_expected_value > res_limit_value then
+            give back {ok: no, text: "", code: "too_large"}
+        end
+        if res_expected_value > EXACT_READ_SNAPSHOT_BYTES then
+            give back {ok: no, text: "", code: "line_endings"}
+        end
+        if MarkdownStore.path_text_invalid(res_source) is yes then
+            give back {ok: no, text: "", code: "io"}
+        end
+        set res_meta to MarkdownStore.lstat_safe(res_source)
+        if MarkdownStore.metadata_regular_file(res_meta) is no or is_number(res_meta.size) is no then
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        set res_size to MarkdownStore.whole_number_or_nothing(res_meta.size)
+        if res_size is nothing or res_size < 0 then
+            give back {ok: no, text: "", code: "not_regular"}
+        end
+        if res_size > res_limit_value then
+            give back {ok: no, text: "", code: "too_large"}
+        end
+        if res_size is not res_expected_value then
+            give back {ok: no, text: "", code: "changed"}
+        end
+        give back {ok: no, text: "", code: "line_endings"}
     end
 
     to read_exact_bounded_text(rex_file_path, rex_limit, rex_expected)
@@ -1408,6 +1642,9 @@ module MarkdownStore
             if MarkdownStore.metadata_regular_file(rex_pre_open_meta) is no then
                 give back {ok: no, text: "", code: "not_regular"}
             end
+            if MarkdownStore.path_is_special(rex_real) is yes then
+                give back {ok: no, text: "", code: "not_regular"}
+            end
             if rex_pre_open_meta.size > rex_limit then
                 give back {ok: no, text: "", code: "too_large"}
             end
@@ -1470,11 +1707,10 @@ module MarkdownStore
             MarkdownStore.close_handle_quiet(rex_handle)
             give back {ok: no, text: "", code: "changed"}
         end
-        // Stream the pinned handle with hard byte and line caps before any
-        // whole-file fallback, so a growing attacker-writable file cannot
-        // force an unbounded allocation on the exact-read path. The line
-        // reader strips CR/LF, so ambiguous mixed line endings still need a
-        // small, explicitly bounded exact fallback (see MDI-011).
+        // Stream the pinned handle with hard byte and line caps, so a
+        // growing attacker-writable file cannot force an unbounded allocation
+        // on the exact-read path. The line reader strips CR/LF, so layouts it
+        // cannot reconstruct unambiguously fail closed (see MDI-011).
         // Keep rex_handle open as the pinned identity token; open a separate
         // stream on the pinned descriptor path so EOF auto-close does not
         // invalidate the descriptor used by the post-read identity checks.
@@ -1525,7 +1761,12 @@ module MarkdownStore
             end
         else
             if rex_stream_result.code is "line_endings" then
-                set rex_need_exact to yes
+                if rex_stream_result.needs_exact_read is yes then
+                    set rex_need_exact to yes
+                else
+                    MarkdownStore.close_handle_quiet(rex_handle)
+                    give back {ok: no, text: "", code: "line_endings"}
+                end
             else if rex_stream_result.code is "too_large" then
                 MarkdownStore.close_handle_quiet(rex_handle)
                 give back {ok: no, text: "", code: "too_large"}
@@ -1544,70 +1785,11 @@ module MarkdownStore
             end
         end
         if rex_need_exact is yes then
-            // The exact fallback is already bounded by rex_limit (at most
-            // MAX_DOCUMENT_BYTES) and revalidated around the read. Do not
-            // reject otherwise valid layouts merely because they exceed the
-            // small streaming fallback threshold.
-            set rex_fallback_meta to MarkdownStore.lstat_safe(rex_real)
-            if MarkdownStore.metadata_regular_file(rex_fallback_meta) is no then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "not_regular"}
-            end
-            if rex_fallback_meta.size > rex_limit then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "too_large"}
-            end
-            if rex_fallback_meta.size is not rex_pre_read_meta.size then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "changed"}
-            end
-            if MarkdownStore.realpath_text(rex_file_path) is not rex_real or MarkdownStore.same_file_safe(rex_file_path, rex_real) is no then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "not_regular"}
-            end
-            if rex_anchored is yes then
-                if MarkdownStore.realpath_text(rex_fd_path) is not rex_real or MarkdownStore.same_file_safe(rex_fd_path, rex_real) is no then
-                    MarkdownStore.close_handle_quiet(rex_handle)
-                    give back {ok: no, text: "", code: "not_regular"}
-                end
-            end
-            set rex_fallback_pre_meta to MarkdownStore.lstat_safe(rex_real)
-            if MarkdownStore.metadata_regular_file(rex_fallback_pre_meta) is no then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "not_regular"}
-            end
-            if rex_fallback_pre_meta.size > rex_limit then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "too_large"}
-            end
-            if is_number(rex_fallback_pre_meta.size) is no or rex_fallback_pre_meta.size is not rex_pre_read_meta.size then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "changed"}
-            end
-            if rex_anchored is no then
-                if MarkdownStore.same_file_safe(rex_file_path, rex_real) is no then
-                    MarkdownStore.close_handle_quiet(rex_handle)
-                    give back {ok: no, text: "", code: "not_regular"}
-                end
-            end
-            set rex_read_code to "io"
-            try
-                set rex_text to files.read(rex_read_path)
-            catch error of Error rex_read_error
-                try
-                    if MarkdownStore.runtime_error_code(rex_read_error) is "invalid_utf8" then
-                        set rex_read_code to "invalid_utf8"
-                    end
-                catch error
-                    set rex_read_code to "io"
-                end
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: rex_read_code}
-            end
-            if is_text(rex_text) is no then
-                MarkdownStore.close_handle_quiet(rex_handle)
-                give back {ok: no, text: "", code: "io"}
-            end
+            // Core exposes no bounded raw-byte reader. Exact callers that
+            // require byte-for-byte line-ending identity must fail closed
+            // rather than invoke an unbounded whole-file read.
+            MarkdownStore.close_handle_quiet(rex_handle)
+            give back {ok: no, text: "", code: "line_endings"}
         end
         set rex_post_meta to MarkdownStore.lstat_safe(rex_real)
         set rex_identity_ok to yes
@@ -1833,17 +2015,18 @@ module MarkdownStore
             set m2_need_exact to yes
         end
         if m2_need_exact is yes then
-            set m2_exact_path to m2_file_path
-            if m2_anchored is yes then
-                set m2_exact_path to m2_fd_path
-            end
-            set m2_exact to MarkdownStore.read_exact_bounded_text_mode(m2_exact_path, m2_limit, m2_expected_size, m2_use_proc)
-            if m2_exact.ok is yes then
-                set m2_read_result to {ok: yes, text: m2_exact.text, code: "", error_problem: nothing, needs_exact_read: no}
-            else if m2_exact.code is "too_large" or m2_exact.code is "too_many_lines" or m2_exact.code is "invalid_utf8" or m2_exact.code is "not_regular" then
-                set m2_read_result to {ok: no, text: "", code: m2_exact.code, error_problem: nothing, needs_exact_read: no}
-            else if m2_read_result.ok is yes then
-                set m2_read_result to {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: yes}
+            if m2_read_result.ok is yes and is_text(m2_read_result.text) is yes then
+                // Canonical streamed layout is accepted without a raw byte
+                // fallback; exact byte identity remains available only for
+                // layouts the bounded line reader can prove unambiguous.
+                set m2_read_result to {ok: yes, text: m2_read_result.text, code: "", error_problem: nothing, needs_exact_read: no}
+            else
+                set m2_reconstructed to MarkdownStore.reconstruct_two_line_lf_status(m2_read_result, m2_limit)
+                if m2_reconstructed is not nothing then
+                    set m2_read_result to m2_reconstructed
+                else
+                    set m2_read_result to {ok: no, text: "", code: "line_endings", error_problem: nothing, needs_exact_read: no}
+                end
             end
         end
         set m2_still_same to no
@@ -2015,6 +2198,9 @@ module MarkdownStore
         end
         set m6_limit to floor(m6_limit)
         if MarkdownStore.path_text_invalid(m6_file_path) is yes then
+            give back {ok: no, text: "", error: "invalid path", code: "invalid_path"}
+        end
+        if MarkdownStore.blank(m6_file_path) then
             give back {ok: no, text: "", error: "invalid path", code: "invalid_path"}
         end
         if MarkdownStore.path_is_special(m6_file_path) is yes then
@@ -4057,7 +4243,19 @@ module MarkdownStore
         if m31_session is nothing then
             set m31_session to ""
         else if is_text(m31_session) is no then
-            set m31_session to to_text(m31_session)
+            set m31_converted_session to nothing
+            try
+                set m31_converted_session to to_text(m31_session)
+            catch error
+                set m31_converted_session to nothing
+            end
+            if is_text(m31_converted_session) is no then
+                give back {ok: no, acquired: no, stale: no, owner: nothing, error: "invalid lock session"}
+            end
+            set m31_session to m31_converted_session
+        end
+        if MarkdownStore.text_is_utf8(m31_session) is no or MarkdownStore.text_has_nul(m31_session) is yes or length(m31_session) > 4096 then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "invalid lock session"}
         end
         if MarkdownStore.path_is_special(m31_file_path) is yes then
             give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + m31_path_safe + " is not a regular file"}
@@ -4431,7 +4629,7 @@ module MarkdownStore
             set m35_effective.create_only to no
         end
         set m35_same_target to no
-        if is_text(m35_state.path) is yes and m35_state.path is m35_target then
+        if MarkdownStore.paths_same_target(m35_state.path, m35_target) is yes then
             set m35_same_target to yes
         end
         if m35_same_target is yes then
@@ -4576,7 +4774,15 @@ module MarkdownStore
         // Domain-separated integrity digest. When MARKDOWN_IDE_SESSION_KEY is
         // configured the digest is HMAC-SHA256 keyed by that secret; otherwise
         // it remains an explicit unkeyed corruption checksum (MDI-010).
-        set m38_body to json.stringify(m38_core)
+        set m38_body to nothing
+        try
+            set m38_body to json.stringify(m38_core)
+        catch error
+            give back ""
+        end
+        if is_text(m38_body) is no then
+            give back ""
+        end
         set m38_key to MarkdownStore.session_integrity_key()
         if m38_key is not "" then
             set m38_tag to MarkdownStore.session_hmac_sha256(m38_key, "markdown_ide-session-keyed-v2\n" + m38_body)
@@ -4818,7 +5024,15 @@ module MarkdownStore
         if MarkdownStore.session_integrity(m43_core) is "" then
             give back {ok: no, path: "", error: "cannot save session: session integrity is unavailable"}
         end
-        set m43_body to json.stringify(MarkdownStore.session_payload(m43_state))
+        set m43_body to nothing
+        try
+            set m43_body to json.stringify(MarkdownStore.session_payload(m43_state))
+        catch error
+            set m43_body to nothing
+        end
+        if is_text(m43_body) is no then
+            give back {ok: no, path: "", error: "cannot save session: cannot serialize session"}
+        end
         if MarkdownStore.text_size(m43_body) > MAX_SESSION_BYTES then
             give back {ok: no, path: "", error: "cannot save session: payload is too large (limit " + to_text(MAX_SESSION_BYTES) + " bytes)"}
         end
@@ -5270,6 +5484,23 @@ module MarkdownStore
         end
         if rl_pid_value <= 0 then
             give back {ok: no, refreshed: no, owner: nothing, error: "invalid process id"}
+        end
+        if rl_session is not nothing then
+            if is_text(rl_session) is no then
+                set rl_converted_session to nothing
+                try
+                    set rl_converted_session to to_text(rl_session)
+                catch error
+                    set rl_converted_session to nothing
+                end
+                if is_text(rl_converted_session) is no then
+                    give back {ok: no, refreshed: no, owner: nothing, error: "invalid lock session"}
+                end
+                set rl_session to rl_converted_session
+            end
+            if MarkdownStore.text_is_utf8(rl_session) is no or MarkdownStore.text_has_nul(rl_session) is yes or length(rl_session) > 4096 then
+                give back {ok: no, refreshed: no, owner: nothing, error: "invalid lock session"}
+            end
         end
         set rl_current to MarkdownStore.read_lock(rl_file_path)
         if rl_current.ok is no then

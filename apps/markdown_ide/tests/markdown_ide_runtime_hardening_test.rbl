@@ -1,0 +1,154 @@
+test "runtime hardening: inline search and autolink reject malformed and oversized inputs"
+    import MarkdownInline
+    set nul to bytes.text([0])
+    expect MarkdownInline.search_text_code("ok") to be ""
+    expect MarkdownInline.search_text_code(nothing) to be "invalid_text"
+    expect MarkdownInline.search_text_code("a" + nul + "b") to be "nul"
+    expect MarkdownInline.find_from("a" + nul + "b", "b", 0) is nothing to be yes
+    expect MarkdownInline.find_from("abc", "b" + nul, 0) is nothing to be yes
+    expect MarkdownInline.find_from_inner("a" + nul + "b", "b", 0) is nothing to be yes
+    expect MarkdownInline.find_unescaped("a" + nul + "*", "*", 0) is nothing to be yes
+    expect MarkdownInline.find_unescaped_inner("a" + nul + "*", "*", 0) is nothing to be yes
+    expect MarkdownInline.find_unescaped("\\*a*", "*", 0) to be 3
+
+    expect MarkdownInline.autolink_at("<https://e.test" + nul + ">", 0).ok to be no
+    expect MarkdownInline.autolink_at("<a" + nul + "@b.test>", 0).ok to be no
+    expect MarkdownInline.autolink_at(nothing, 0).ok to be no
+    expect MarkdownInline.autolink_at("abc", 99).ok to be no
+    set chunk to text.pad("", 1000000, "a")
+    set oversized to "<https://e.test>"
+    set oi to 0
+    while oi < 17
+        set oversized to oversized + chunk
+        set oi to oi + 1
+    end
+    expect MarkdownInline.autolink_at(oversized, 0).ok to be no
+    expect MarkdownInline.autolink_at("<https://e.test>", 0).ok to be yes
+
+    MarkdownInline.work_begin(2)
+    set limited to MarkdownInline.autolink_at_validated("<https://e.test>", 0)
+    expect limited.ok to be no
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "runtime hardening: command parsing fails closed on malformed text"
+    import MarkdownIde
+    import MarkdownEditor
+    set nul to bytes.text([0])
+    set state to MarkdownEditor.new_editor("doc", nothing)
+    expect MarkdownIde.command_text_code("ok") to be ""
+    expect MarkdownIde.command_text_code(nothing) to be "invalid_text"
+    expect MarkdownIde.command_text_code("a" + nul + "b") to be "nul"
+    expect length(MarkdownIde.split_words("a" + nul + " b")) to be 0
+    expect MarkdownIde.command_name("set" + nul + "x") to be ""
+    expect MarkdownIde.command_argument("set " + nul) to be ""
+
+    set bad_set to MarkdownIde.apply_command(state, ":set a" + nul + "b")
+    expect bad_set.ok to be no
+    expect contains(bad_set.message, "NUL") to be yes
+    set bad_help to MarkdownIde.apply_command(state, ":help" + nul)
+    expect bad_help.ok to be no
+    set bad_notext to MarkdownIde.apply_command(state, 42)
+    expect bad_notext.ok to be no
+    expect bad_notext.message to be "command must be text."
+    set good to MarkdownIde.apply_command(state, ":set value")
+    expect good.ok to be yes
+end
+
+test "runtime hardening: editor heading clamps safe integer cursor bounds"
+    import MarkdownIde
+    set max_heading to MarkdownIde.editor_heading({path: "doc.md", dirty: no, cursor_line: 9007199254740991, cursor_col: 9007199254740991})
+    expect contains(max_heading, "line 9007199254740991, col 9007199254740991") to be yes
+    expect contains(max_heading, "9007199254740992") to be no
+    set over_heading to MarkdownIde.editor_heading({path: "doc.md", dirty: no, cursor_line: 9007199254740992, cursor_col: -5})
+    expect contains(over_heading, "line 1, col 1") to be yes
+    set frac_heading to MarkdownIde.editor_heading({path: "doc.md", dirty: no, cursor_line: 1.9, cursor_col: 2.1})
+    expect contains(frac_heading, "line 2, col 3") to be yes
+end
+
+test "runtime hardening: preview bounds direct AST table cells before plain work"
+    import MarkdownIde
+    import MarkdownInline
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], 3).ok to be yes
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], 3).text to be "abc"
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], 2).ok to be no
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], -1).ok to be no
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], 16777217).ok to be no
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "abc"}], "NaN").ok to be no
+    expect MarkdownInline.plain_limited_result(nothing, 10).ok to be yes
+    MarkdownInline.work_begin(1)
+    expect MarkdownInline.plain_limited_result([{type: "text", text: "a"}, {type: "text", text: "b"}], 100).ok to be no
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+
+    set chunk_size to text.pad("", 1000000, "a")
+    set huge_text to ""
+    set hi to 0
+    while hi < 18
+        set huge_text to huge_text + chunk_size
+        set hi to hi + 1
+    end
+    set huge_cell to [{type: "text", text: huge_text}]
+    set huge_table to {type: "table", header: [huge_cell], aligns: [], rows: [[huge_cell]]}
+    set huge_preview to MarkdownIde.render_preview({blocks: [huge_table]})
+    expect contains(huge_preview, "PREVIEW") to be yes
+    expect contains(huge_preview, "table truncated") to be yes
+    expect length(huge_preview) < 100000 to be yes
+
+    set repeated_cell to [{type: "text", text: "cell"}]
+    set row_cells to []
+    set ci to 0
+    while ci < 120000
+        append("row_cells", repeated_cell)
+        set ci to ci + 1
+    end
+    set aliased_table to {type: "table", header: [repeated_cell], aligns: [], rows: [row_cells]}
+    set aliased_preview to MarkdownIde.render_preview({blocks: [aliased_table]})
+    expect contains(aliased_preview, "table truncated") to be yes
+    expect length(aliased_preview) < 1000000 to be yes
+
+    set tiny_table to {type: "table", header: [[{type: "text", text: "h"}]], aligns: [], rows: [[[{type: "text", text: "a"}]]]}
+    MarkdownInline.work_begin(1)
+    set starved_preview to MarkdownIde.render_preview({blocks: [tiny_table]})
+    MarkdownInline.work_end()
+    expect contains(starved_preview, "table truncated") to be yes
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "runtime hardening: save baseline checks resolve path aliases"
+    import MarkdownEditor
+    import MarkdownStore
+    set path to "tests/.md_runtime_alias.md"
+    set alias_path to "tests/./.md_runtime_alias.md"
+    set missing_path to "tests/.md_runtime_missing.md"
+    set missing_alias to "tests/./.md_runtime_missing.md"
+    for each candidate in [path, path + ".bak", path + ".lock", missing_path, missing_path + ".bak", missing_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(path, "one\n")
+    set opened to MarkdownEditor.open_file(path)
+    expect opened.ok to be yes
+    expect MarkdownStore.paths_same_target(path, alias_path) to be yes
+    expect MarkdownStore.paths_same_target(path, path + ".bak") to be no
+    expect MarkdownStore.paths_same_target(nothing, path) to be no
+    files.write(path, "changed\n")
+    set blocked to MarkdownEditor.save_file(opened.state, alias_path)
+    expect blocked.ok to be no
+    expect files.read(path) to be "changed\n"
+
+    set missing_editor to MarkdownEditor.new_editor("new\n", missing_path)
+    expect missing_editor.baseline_kind to be "missing"
+    files.write(missing_path, "external\n")
+    set missing_blocked to MarkdownEditor.save_file(missing_editor, missing_alias)
+    expect missing_blocked.ok to be no
+    expect files.read(missing_path) to be "external\n"
+    for each candidate in [path, path + ".bak", path + ".lock", missing_path, missing_path + ".bak", missing_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
