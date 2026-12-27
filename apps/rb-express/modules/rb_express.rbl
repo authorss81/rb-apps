@@ -1,0 +1,9 @@
+// rb-express canonical-Redblue entry point.
+//
+// The production implementation lives in src/rb-express.rb and remains the
+// importable module used by the compatibility .rb entry, helper modules, and
+// the deterministic test suite. This .rbl entry is the canonical path for new
+// runs.
+import RbExpress
+
+RbExpress.main(sys.argv())

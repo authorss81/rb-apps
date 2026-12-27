@@ -1,0 +1,7 @@
+[package]
+name = "app_logtail"
+version = "0.1.0"
+edition = "2026"
+description = "Structured JSONL & level-prefixed log analyzer, filter, and summary reporter"
+license = "MIT"
+entry = "src/app-logtail.rbl"

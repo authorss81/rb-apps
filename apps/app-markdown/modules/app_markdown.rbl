@@ -1,0 +1,6 @@
+// Canonical Redblue entry point for app-markdown.
+//
+// The parser and CLI live in the adjacent src/app-markdown.rb module so the
+// legacy main.rb entry and this canonical .rbl entry share one implementation.
+import AppMarkdown
+AppMarkdown.main(sys.argv())

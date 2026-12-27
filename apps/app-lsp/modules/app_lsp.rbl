@@ -1,0 +1,8 @@
+// app-lsp canonical-Redblue entry point.
+//
+// The production implementation remains in src/app-lsp.rb so the existing
+// `.rb` entry, both module import links, and the original `.rb` test suite keep
+// working. New runs and scripts should use this `.rbl` entry, which delegates
+// to the same bundled server, persistence, scheduler, and CLI implementation.
+import AppLsp
+AppLsp.main(sys.argv())

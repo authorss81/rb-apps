@@ -1,0 +1,90 @@
+test "parse_line handles JSONL and bracket/colon plain-text formats"
+    import app_logtail as lt
+    set j to lt.parse_line("{\"level\":\"error\",\"msg\":\"DB timeout\",\"service\":\"auth\",\"ts\":100}")
+    expect j.ok to be yes
+    expect j.entry.level to be "ERROR"
+    expect j.entry.rank to be 4
+    expect j.entry.service to be "auth"
+
+    set b to lt.parse_line("[WARN] disk 85% full")
+    expect b.entry.level to be "WARN"
+    expect b.entry.msg to be "disk 85% full"
+
+    set c to lt.parse_line("ERROR: connection refused")
+    expect c.entry.level to be "ERROR"
+    expect c.entry.msg to be "connection refused"
+end
+
+test "ingest_lines skips blank lines and counts skipped lines"
+    import app_logtail as lt
+    set r to lt.ingest_lines(["INFO: boot", "", "   ", "[ERROR] crash"])
+    expect r.ok to be yes
+    expect length(r.entries) to be 2
+    expect r.skipped to be 2
+end
+
+test "query filters by min_level, service, grep substring, and tail_n"
+    import app_logtail as lt
+    set lines to [
+        "{\"level\":\"info\",\"msg\":\"ok\",\"service\":\"api\"}",
+        "{\"level\":\"warn\",\"msg\":\"slow query\",\"service\":\"db\"}",
+        "{\"level\":\"error\",\"msg\":\"timeout 1\",\"service\":\"api\"}",
+        "{\"level\":\"fatal\",\"msg\":\"timeout 2\",\"service\":\"api\"}"
+    ]
+    set es to lt.ingest_lines(lines).entries
+    set q1 to lt.query(es, "error", "api", "timeout", 1)
+    expect q1.ok to be yes
+    expect length(q1.matches) to be 1
+    expect q1.matches[0].msg to be "timeout 2"
+end
+
+test "summarize computes severity breakdown and error_rate"
+    import app_logtail as lt
+    set es to lt.ingest_lines(["INFO: a", "WARN: b", "ERROR: c", "[FATAL] d"]).entries
+    set s to lt.summarize(es)
+    expect s.total to be 4
+    expect s.info_or_lower to be 1
+    expect s.warn to be 1
+    expect s.error_or_fatal to be 2
+    expect s.error_rate to be 0.5
+end
+
+test "parse_line falls back cleanly on malformed JSON starting with {"
+    import app_logtail as lt
+    set r to lt.parse_line("{not valid json")
+    expect r.ok to be yes
+    expect r.entry.level to be "INFO"
+end
+
+test "rejects non-text line and non-list inputs cleanly"
+    import app_logtail as lt
+    expect lt.parse_line(123).ok to be no
+    expect lt.ingest_lines("bad").ok to be no
+    expect lt.query("bad", "info", "", "", 5).ok to be no
+    expect lt.summarize("bad").ok to be no
+end
+
+test "empty entries list summarizes to zero counts without division by zero"
+    import app_logtail as lt
+    set s to lt.summarize([])
+    expect s.total to be 0
+    expect s.error_rate to be 0.0
+end
+
+test "tail_n=0 returns empty list cleanly"
+    import app_logtail as lt
+    set es to lt.ingest_lines(["INFO: a", "INFO: b"]).entries
+    expect lt.query(es, "info", "", "", 0).matches to be []
+end
+
+test "case-insensitive grep matching works"
+    import app_logtail as lt
+    set es to lt.ingest_lines(["INFO: OutOfMemoryError"]).entries
+    expect length(lt.query(es, "info", "", "memory", 10).matches) to be 1
+end
+
+test "trace and debug levels have lower rank than info"
+    import app_logtail as lt
+    set es to lt.ingest_lines(["[TRACE] t", "[DEBUG] d", "[INFO] i"]).entries
+    expect length(lt.query(es, "info", "", "", 10).matches) to be 1
+end

@@ -1,0 +1,1230 @@
+// RbAuthCli is the command-line surface for rb-auth.  Every command returns a
+// result record so the deterministic tests can drive it directly, while main
+// prints the result and reports a descriptive error without relying on a
+// process-exit API (Redblue has none).
+//
+// Mutating commands load the persisted service with backup recovery, apply the
+// existing RbAuth facade, then save through RbAuthStore.save_locked.  The
+// expected integrity carried from the load gives optimistic concurrency: a
+// competing writer that changed the file first makes the save fail instead of
+// silently overwriting it.
+import RbAuth
+import RbAuthStore
+
+module RbAuthCli
+    constant APP_VERSION to "0.3.0"
+    constant CLI_DEFAULT_STORE_PATH to ".rb-auth.store.json"
+    constant CLI_BACKUP_SUFFIX to ".bak"
+
+    to cli_blank(value)
+        if is_text(value) is no then
+            give back yes
+        end
+        give back trim(value) is ""
+    end
+
+    to cli_int_option(value)
+        if is_number(value) then
+            give back {ok: yes, value: floor(value), message: ""}
+        end
+        try
+            set io_number to to_number(trim(to_text(value)))
+            if floor(io_number) is not io_number then
+                give back {ok: no, value: 0, message: "expected a whole number"}
+            end
+            give back {ok: yes, value: floor(io_number), message: ""}
+        catch io_error
+            give back {ok: no, value: 0, message: "invalid number '" + to_text(value) + "'"}
+        end
+    end
+
+    to cli_option_value(args, index, inline, had_equals)
+        if had_equals is yes then
+            give back {ok: yes, value: inline, next: index + 1, message: ""}
+        end
+        if index + 1 < length(args) then
+            give back {ok: yes, value: args[index + 1], next: index + 2, message: ""}
+        end
+        give back {ok: no, value: "", next: index + 1, message: "missing value for " + args[index]}
+    end
+
+    to cli_default_options()
+        give back {
+            file: nothing,
+            json: no,
+            quiet: no,
+            now: nothing,
+            lock: yes,
+            backup: yes,
+            force: no,
+            dry_run: no,
+            help: no,
+            version: no,
+            access_ttl: 300,
+            refresh_ttl: 600,
+            max_age: 0,
+            overlap: 300,
+            grace: 0,
+            time_cost: 1,
+            memory_cost: 8,
+            parallelism: 1,
+            hash_length: 32,
+            key_id: nothing,
+            secret: nothing,
+            username: nothing,
+            password: nothing,
+            new_password: nothing,
+            token: nothing,
+            family: nothing
+        }
+    end
+
+    to cli_parse(arguments)
+        set po_opts to cli_default_options()
+        set po_positionals to []
+        set po_i to 0
+        set po_end to no
+        while po_i < length(arguments)
+            set po_token to arguments[po_i]
+            set po_name to po_token
+            set po_inline to ""
+            set po_had_equals to no
+            if po_end is no and starts_with(po_token, "--") and contains(po_token, "=") then
+                set po_eq to text.index_of(po_token, "=")
+                set po_name to text.slice(po_token, 0, po_eq)
+                set po_inline to text.slice(po_token, po_eq + 1, length(po_token) - po_eq - 1)
+                set po_had_equals to yes
+            end
+            if po_end is yes then
+                append("po_positionals", po_token)
+                set po_i to po_i + 1
+            else if po_token is "--" then
+                set po_end to yes
+                set po_i to po_i + 1
+            else if po_name is "-h" or po_name is "--help" then
+                set po_opts.help to yes
+                set po_i to po_i + 1
+            else if po_name is "-V" or po_name is "--version" then
+                set po_opts.version to yes
+                set po_i to po_i + 1
+            else if po_name is "-f" or po_name is "--file" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.file to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--json" then
+                set po_opts.json to yes
+                set po_i to po_i + 1
+            else if po_name is "-q" or po_name is "--quiet" then
+                set po_opts.quiet to yes
+                set po_i to po_i + 1
+            else if po_name is "--no-lock" then
+                set po_opts.lock to no
+                set po_i to po_i + 1
+            else if po_name is "--lock" then
+                set po_opts.lock to yes
+                set po_i to po_i + 1
+            else if po_name is "--no-backup" then
+                set po_opts.backup to no
+                set po_i to po_i + 1
+            else if po_name is "--backup" then
+                set po_opts.backup to yes
+                set po_i to po_i + 1
+            else if po_name is "--force" then
+                set po_opts.force to yes
+                set po_i to po_i + 1
+            else if po_name is "--dry-run" then
+                set po_opts.dry_run to yes
+                set po_i to po_i + 1
+            else if po_name is "--now" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--now " + po_num.message}
+                end
+                if po_num.value < 0 then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--now must not be negative"}
+                end
+                set po_opts.now to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--access-ttl" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--access-ttl " + po_num.message}
+                end
+                set po_opts.access_ttl to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--refresh-ttl" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--refresh-ttl " + po_num.message}
+                end
+                set po_opts.refresh_ttl to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--max-age" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--max-age " + po_num.message}
+                end
+                set po_opts.max_age to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--overlap" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--overlap " + po_num.message}
+                end
+                set po_opts.overlap to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--grace" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--grace " + po_num.message}
+                end
+                set po_opts.grace to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--time-cost" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--time-cost " + po_num.message}
+                end
+                set po_opts.time_cost to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--memory-cost" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--memory-cost " + po_num.message}
+                end
+                set po_opts.memory_cost to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--parallelism" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--parallelism " + po_num.message}
+                end
+                set po_opts.parallelism to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--hash-length" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_num to cli_int_option(po_got.value)
+                if po_num.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: "--hash-length " + po_num.message}
+                end
+                set po_opts.hash_length to po_num.value
+                set po_i to po_got.next
+            else if po_name is "--key-id" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.key_id to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--secret" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.secret to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--username" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.username to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--password" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.password to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--new-password" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.new_password to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--token" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.token to po_got.value
+                set po_i to po_got.next
+            else if po_name is "--family" then
+                set po_got to cli_option_value(arguments, po_i, po_inline, po_had_equals)
+                if po_got.ok is no then
+                    give back {ok: no, options: po_opts, args: po_positionals, message: po_got.message}
+                end
+                set po_opts.family to po_got.value
+                set po_i to po_got.next
+            else if starts_with(po_token, "-") and po_token is not "-" then
+                give back {ok: no, options: po_opts, args: po_positionals, message: "unknown option " + po_token}
+            else
+                append("po_positionals", po_token)
+                set po_i to po_i + 1
+            end
+        end
+        give back {ok: yes, options: po_opts, args: po_positionals, message: ""}
+    end
+
+    // ---- result helpers -------------------------------------------------------
+
+    to cli_result(ok, output, message, changed, service)
+        give back {
+            ok: ok,
+            output: output,
+            message: message,
+            changed: changed,
+            service: service,
+            warnings: [],
+            recovered: no,
+            access_token: "",
+            refresh_token: "",
+            family: "",
+            access_ttl: 0,
+            access_expires_at: 0,
+            valid: no,
+            reason: "",
+            removed: 0,
+            reuse: no
+        }
+    end
+
+    to cli_ok(output, service, changed)
+        give back cli_result(yes, output, "", changed, service)
+    end
+
+    to cli_error(message)
+        give back cli_result(no, "", message, no, nothing)
+    end
+
+    to cli_add_warning(result, warning)
+        set result.warnings to chain(result.warnings, [warning])
+        give back result
+    end
+
+    to cli_positional(args, index)
+        if index < length(args) then
+            give back args[index]
+        end
+        give back ""
+    end
+
+    to cli_pick(primary, fallback)
+        if is_text(primary) is yes and primary is not "" then
+            give back primary
+        end
+        if is_text(fallback) is yes then
+            give back fallback
+        end
+        give back ""
+    end
+
+    to cli_service_with_keys(service, keys)
+        give back {version: service.version, users: service.users, keys: keys, refresh: service.refresh, access_ttl: service.access_ttl}
+    end
+
+    to cli_service_with_refresh(service, refresh)
+        give back {version: service.version, users: service.users, keys: service.keys, refresh: refresh, access_ttl: service.access_ttl}
+    end
+
+    to cli_load(path)
+        import RbAuthStore
+        set ld_result to RbAuthStore.store_load_with_recovery(path)
+        if ld_result.ok is no then
+            give back {ok: no, service: nothing, integrity: "", recovered: no, quarantine: "", backup: ld_result.backup, error: ld_result.error}
+        end
+        give back {ok: yes, service: ld_result.service, integrity: ld_result.integrity, recovered: ld_result.recovered, quarantine: ld_result.quarantine, backup: ld_result.backup, error: ld_result.error}
+    end
+
+    to cli_commit(service, path, options, expected)
+        import RbAuthStore
+        if options.dry_run is yes then
+            give back {ok: yes, dry_run: yes, path: "", backup: "", integrity: "", released: no, conflict: no, error: ""}
+        end
+        set cm_saved to RbAuthStore.store_save_locked(service, path, {
+            lock: options.lock,
+            backup: options.backup,
+            expected_integrity: expected
+        })
+        give back cm_saved
+    end
+
+    to cli_finish(result, loaded, saved, verb)
+        if loaded.recovered is yes then
+            set result to cli_add_warning(result, "recovered the store from " + loaded.backup)
+        end
+        if saved.ok is no then
+            set result.ok to no
+            set result.message to saved.error
+            set result.changed to no
+            give back result
+        end
+        if saved.dry_run is yes then
+            set result.output to "Would " + verb + " (dry run)"
+            set result.changed to no
+            give back result
+        end
+        set result.changed to yes
+        give back result
+    end
+
+    // ---- usage ---------------------------------------------------------------
+
+    to usage()
+        set us_lines to [
+            "rb-auth - authentication core with Argon2id passwords and refresh tokens",
+            "",
+            "Usage:",
+            "  rb run src/rb-auth.rbl [options] <command> [arguments]",
+            "",
+            "Commands:",
+            "  init                       create a new store with an active key",
+            "  info                       report store, backup and lock state",
+            "  register <user> <pass>     register a user",
+            "  login <user> <pass>        issue an access and refresh token",
+            "  refresh <refresh-token>    rotate a refresh token",
+            "  verify <user> <access>     verify an access token",
+            "  revoke <refresh-token>     revoke one refresh token",
+            "  revoke-hash <sha256>       revoke a refresh token by digest",
+            "  change-password <u> <old> <new>",
+            "  disable <user>             disable a user and revoke sessions",
+            "  enable <user>              re-enable a user",
+            "  key-add <id> [secret]      add a random or supplied signing key",
+            "  key-rotate <id> [secret]   rotate to a new signing key",
+            "  key-revoke <id>            revoke a signing key",
+            "  key-prune                  remove expired and revoked keys",
+            "  keys                       print the redacted key ring",
+            "  stats                      refresh-token lifecycle counts",
+            "  prune                      drop expired and old revoked tokens",
+            "  token-hash <token>         print the SHA-256 digest of a token",
+            "  backup                     copy the store to <store>.bak",
+            "  recover                    restore a corrupt or missing store from backup",
+            "  restore                    restore the backup (use --force if intact)",
+            "  help, version              show this help or the version",
+            "",
+            "Options:",
+            "  -f, --file PATH            store path (default .rb-auth.store.json)",
+            "  --json                     emit machine-readable JSON",
+            "  -q, --quiet                suppress normal output in main",
+            "  --now N                    deterministic clock in epoch seconds",
+            "  --access-ttl N             access-token lifetime (default 300)",
+            "  --refresh-ttl N            refresh-token lifetime (default 600)",
+            "  --max-age N                verify override (0 uses the service ttl)",
+            "  --time-cost N              Argon2id time cost (default 1)",
+            "  --memory-cost N            Argon2id memory cost (default 8)",
+            "  --parallelism N            Argon2id lanes (default 1)",
+            "  --hash-length N            Argon2id output length (default 32)",
+            "  --key-id ID                key id for init or key commands",
+            "  --secret HEX               signing-key material (hex)",
+            "  --overlap N                rotation overlap seconds (default 300)",
+            "  --grace N                  revoked-token pruning grace seconds",
+            "  --no-lock                  skip the cooperative lock",
+            "  --no-backup                do not refresh the .bak file",
+            "  --force                    overwrite or restore even if intact",
+            "  --dry-run                  validate without writing",
+            "  --help, --version          show help or version"
+        ]
+        give back text.join(us_lines, "\n")
+    end
+
+    to version_text()
+        give back "rb-auth " + APP_VERSION
+    end
+
+    // ---- commands ------------------------------------------------------------
+
+    to cmd_init(path, args, now, options)
+        import RbAuth
+        if length(args) > 0 then
+            give back cli_error("init takes no arguments")
+        end
+        if files.exists(path) is yes and options.force is no then
+            give back cli_error("store already exists: " + path + " (use --force to replace it)")
+        end
+        set ci_service to RbAuth.new_service()
+        set ci_key_id to cli_pick(options.key_id, "k1")
+        if is_text(options.secret) is yes and options.secret is not "" then
+            set ci_added to RbAuth.add_key(ci_service.keys, ci_key_id, options.secret, now)
+        else
+            set ci_added to RbAuth.add_random_key(ci_service.keys, ci_key_id, now)
+        end
+        if ci_added.ok is no then
+            give back cli_error(ci_added.error)
+        end
+        set ci_service to cli_service_with_keys(ci_service, ci_added.ring)
+        set ci_saved to cli_commit(ci_service, path, options, "")
+        if ci_saved.ok is no then
+            give back cli_error(ci_saved.error)
+        end
+        set ci_result to cli_ok("Initialized store: " + path, ci_service, yes)
+        if options.json is yes then
+            set ci_result.output to json.stringify({ok: yes, path: path, key: ci_key_id, users: 0})
+        end
+        give back cli_finish(ci_result, {recovered: no, backup: ""}, ci_saved, "initialize " + path)
+    end
+
+    to cmd_info(path, args, now, options)
+        import RbAuthStore
+        if length(args) > 0 then
+            give back cli_error("info takes no arguments")
+        end
+        set info_info to RbAuthStore.store_info(path)
+        set info_status to "missing"
+        if info_info.ok is yes then
+            set info_status to "present"
+        else if info_info.exists is yes then
+            set info_status to "corrupt"
+        end
+        set info_lock_text to "free"
+        if info_info.lock is yes then
+            set info_lock_pid to ""
+            if is_record(info_info.lock_owner) then
+                if is_number(info_info.lock_owner.pid) then
+                    set info_lock_pid to to_text(floor(info_info.lock_owner.pid))
+                end
+            end
+            set info_lock_text to "held by pid " + info_lock_pid
+        else if info_info.lock_stale is yes then
+            set info_lock_text to "stale"
+        end
+        set info_backup_text to "absent"
+        if info_info.backup is yes then
+            set info_backup_text to "present"
+        end
+        set info_record to {
+            ok: yes,
+            path: path,
+            status: info_status,
+            exists: info_info.exists,
+            users: info_info.users,
+            keys: info_info.keys,
+            refresh_tokens: info_info.refresh_tokens,
+            access_ttl: info_info.access_ttl,
+            backup: info_info.backup,
+            lock: info_info.lock,
+            lock_stale: info_info.lock_stale,
+            error: info_info.error
+        }
+        if options.json is yes then
+            give back cli_ok(json.stringify(info_record), nothing, no)
+        end
+        set info_lines to [
+            "Path: " + path,
+            "Status: " + info_status,
+            "Users: " + to_text(info_info.users),
+            "Keys: " + to_text(info_info.keys),
+            "Refresh tokens: " + to_text(info_info.refresh_tokens),
+            "Access TTL: " + to_text(info_info.access_ttl),
+            "Backup: " + info_backup_text,
+            "Lock: " + info_lock_text
+        ]
+        if info_info.ok is no and info_info.error is not "" then
+            set info_lines to chain(info_lines, ["Error: " + info_info.error])
+        end
+        give back cli_ok(text.join(info_lines, "\n"), nothing, no)
+    end
+
+    to cmd_register(path, args, now, options)
+        import RbAuth
+        if length(args) > 2 then
+            give back cli_error("register takes a user name and a password")
+        end
+        set rg_name to cli_pick(cli_positional(args, 0), options.username)
+        set rg_password to cli_pick(cli_positional(args, 1), options.password)
+        if rg_name is "" or rg_password is "" then
+            give back cli_error("register needs a user name and a password")
+        end
+        set rg_loaded to cli_load(path)
+        if rg_loaded.ok is no then
+            give back cli_error(rg_loaded.error)
+        end
+        set rg_registered to RbAuth.register_user(rg_loaded.service, rg_name, rg_password, now, options.time_cost, options.memory_cost, options.parallelism, options.hash_length)
+        if rg_registered.ok is no then
+            give back cli_error(rg_registered.error)
+        end
+        set rg_saved to cli_commit(rg_registered.service, path, options, rg_loaded.integrity)
+        set rg_result to cli_ok("Registered user: " + rg_name, rg_registered.service, yes)
+        if options.json is yes then
+            set rg_result.output to json.stringify({ok: yes, username: rg_name, users: length(rg_registered.service.users)})
+        end
+        give back cli_finish(rg_result, rg_loaded, rg_saved, "register " + rg_name)
+    end
+
+    to cmd_login(path, args, now, options)
+        import RbAuth
+        if length(args) > 2 then
+            give back cli_error("login takes a user name and a password")
+        end
+        set lo_name to cli_pick(cli_positional(args, 0), options.username)
+        set lo_password to cli_pick(cli_positional(args, 1), options.password)
+        if lo_name is "" or lo_password is "" then
+            give back cli_error("login needs a user name and a password")
+        end
+        set lo_loaded to cli_load(path)
+        if lo_loaded.ok is no then
+            give back cli_error(lo_loaded.error)
+        end
+        set lo_login to RbAuth.login(lo_loaded.service, lo_name, lo_password, now, options.access_ttl, options.refresh_ttl)
+        if lo_login.ok is no then
+            give back cli_error(lo_login.error)
+        end
+        set lo_saved to cli_commit(lo_login.service, path, options, lo_loaded.integrity)
+        set lo_result to cli_ok("", lo_login.service, yes)
+        set lo_result.access_token to lo_login.access_token
+        set lo_result.refresh_token to lo_login.refresh_token
+        set lo_result.family to lo_login.family
+        set lo_result.access_ttl to lo_login.access_ttl
+        set lo_result.access_expires_at to lo_login.access_expires_at
+        if options.json is yes then
+            set lo_result.output to json.stringify({
+                ok: yes,
+                username: lo_name,
+                access_token: lo_login.access_token,
+                access_ttl: lo_login.access_ttl,
+                access_expires_at: lo_login.access_expires_at,
+                refresh_token: lo_login.refresh_token,
+                family: lo_login.family
+            })
+        else
+            set lo_lines to [
+                "User: " + lo_name,
+                "Access token: " + lo_login.access_token,
+                "Access expires at: " + to_text(lo_login.access_expires_at),
+                "Refresh token: " + lo_login.refresh_token,
+                "Family: " + lo_login.family
+            ]
+            set lo_result.output to text.join(lo_lines, "\n")
+        end
+        give back cli_finish(lo_result, lo_loaded, lo_saved, "log in " + lo_name)
+    end
+
+    to cmd_refresh(path, args, now, options)
+        import RbAuth
+        if length(args) > 1 then
+            give back cli_error("refresh takes one refresh token")
+        end
+        set rf_token to cli_pick(cli_positional(args, 0), options.token)
+        if rf_token is "" then
+            give back cli_error("refresh needs a refresh token")
+        end
+        set rf_loaded to cli_load(path)
+        if rf_loaded.ok is no then
+            give back cli_error(rf_loaded.error)
+        end
+        set rf_session to RbAuth.refresh_session(rf_loaded.service, rf_token, now, options.access_ttl, options.refresh_ttl)
+        if rf_session.ok is no then
+            if rf_session.reuse is yes then
+                set rf_saved to cli_commit(rf_session.service, path, options, rf_loaded.integrity)
+                set rf_result to cli_error(rf_session.error)
+                set rf_result.reuse to yes
+                set rf_result.service to rf_session.service
+                if rf_saved.ok is no then
+                    set rf_result.message to rf_session.error + " (" + rf_saved.error + ")"
+                end
+                if rf_saved.ok is yes and rf_saved.dry_run is no then
+                    set rf_result.changed to yes
+                end
+                give back rf_result
+            end
+            give back cli_error(rf_session.error)
+        end
+        set rf_saved to cli_commit(rf_session.service, path, options, rf_loaded.integrity)
+        set rf_result to cli_ok("", rf_session.service, yes)
+        set rf_result.access_token to rf_session.access_token
+        set rf_result.refresh_token to rf_session.refresh_token
+        set rf_result.family to rf_session.family
+        set rf_result.access_ttl to rf_session.access_ttl
+        set rf_result.access_expires_at to rf_session.access_expires_at
+        if options.json is yes then
+            set rf_result.output to json.stringify({
+                ok: yes,
+                username: rf_session.username,
+                access_token: rf_session.access_token,
+                access_ttl: rf_session.access_ttl,
+                access_expires_at: rf_session.access_expires_at,
+                refresh_token: rf_session.refresh_token,
+                family: rf_session.family
+            })
+        else
+            set rf_lines to [
+                "User: " + rf_session.username,
+                "Access token: " + rf_session.access_token,
+                "Refresh token: " + rf_session.refresh_token,
+                "Family: " + rf_session.family
+            ]
+            set rf_result.output to text.join(rf_lines, "\n")
+        end
+        give back cli_finish(rf_result, rf_loaded, rf_saved, "refresh the session")
+    end
+
+    to cmd_verify(path, args, now, options)
+        import RbAuth
+        if length(args) > 2 then
+            give back cli_error("verify takes a user name and an access token")
+        end
+        set vf_name to cli_pick(cli_positional(args, 0), options.username)
+        set vf_token to cli_pick(cli_positional(args, 1), options.token)
+        if vf_name is "" or vf_token is "" then
+            give back cli_error("verify needs a user name and an access token")
+        end
+        set vf_loaded to cli_load(path)
+        if vf_loaded.ok is no then
+            give back cli_error(vf_loaded.error)
+        end
+        set vf_check to RbAuth.verify_access(vf_loaded.service, vf_token, vf_name, now, options.max_age)
+        set vf_result to cli_ok("", nothing, no)
+        set vf_result.valid to vf_check.valid
+        set vf_result.reason to vf_check.reason
+        if options.json is yes then
+            set vf_result.output to json.stringify({ok: yes, valid: vf_check.valid, reason: vf_check.reason, username: vf_name})
+        else
+            set vf_result.output to "valid: " + to_text(vf_check.valid) + " (" + vf_check.reason + ")"
+        end
+        if vf_loaded.recovered is yes then
+            set vf_result to cli_add_warning(vf_result, "recovered the store from " + vf_loaded.backup)
+        end
+        give back vf_result
+    end
+
+    to cmd_revoke(path, args, now, options)
+        import RbAuth
+        if length(args) > 1 then
+            give back cli_error("revoke takes one refresh token")
+        end
+        set rv_token to cli_pick(cli_positional(args, 0), options.token)
+        if rv_token is "" then
+            give back cli_error("revoke needs a refresh token")
+        end
+        set rv_loaded to cli_load(path)
+        if rv_loaded.ok is no then
+            give back cli_error(rv_loaded.error)
+        end
+        set rv_revoked to RbAuth.revoke_session(rv_loaded.service, rv_token, now)
+        if rv_revoked.ok is no then
+            give back cli_error(rv_revoked.error)
+        end
+        set rv_saved to cli_commit(rv_revoked.service, path, options, rv_loaded.integrity)
+        set rv_result to cli_ok("Revoked refresh token", rv_revoked.service, yes)
+        set rv_result.removed to rv_revoked.revoked
+        if options.json is yes then
+            set rv_result.output to json.stringify({ok: yes, revoked: rv_revoked.revoked})
+        end
+        give back cli_finish(rv_result, rv_loaded, rv_saved, "revoke the refresh token")
+    end
+
+    to cmd_revoke_hash(path, args, now, options)
+        import RbAuth
+        if length(args) > 1 then
+            give back cli_error("revoke-hash takes one SHA-256 digest")
+        end
+        set rh_hash to cli_pick(cli_positional(args, 0), options.token)
+        if rh_hash is "" then
+            give back cli_error("revoke-hash needs a SHA-256 digest")
+        end
+        set rh_loaded to cli_load(path)
+        if rh_loaded.ok is no then
+            give back cli_error(rh_loaded.error)
+        end
+        set rh_revoked to RbAuth.revoke_refresh_token_hash(rh_loaded.service.refresh, rh_hash, now)
+        if rh_revoked.ok is no then
+            give back cli_error(rh_revoked.error)
+        end
+        set rh_service to cli_service_with_refresh(rh_loaded.service, rh_revoked.store)
+        set rh_saved to cli_commit(rh_service, path, options, rh_loaded.integrity)
+        set rh_result to cli_ok("Revoked refresh token by digest", rh_service, yes)
+        set rh_result.removed to rh_revoked.revoked
+        if options.json is yes then
+            set rh_result.output to json.stringify({ok: yes, revoked: rh_revoked.revoked})
+        end
+        give back cli_finish(rh_result, rh_loaded, rh_saved, "revoke the refresh token")
+    end
+
+    to cmd_change_password(path, args, now, options)
+        import RbAuth
+        if length(args) > 3 then
+            give back cli_error("change-password takes a user, the old password and the new password")
+        end
+        set cp_name to cli_pick(cli_positional(args, 0), options.username)
+        set cp_old to cli_pick(cli_positional(args, 1), options.password)
+        set cp_new to cli_pick(cli_positional(args, 2), options.new_password)
+        if cp_name is "" or cp_old is "" or cp_new is "" then
+            give back cli_error("change-password needs a user and both passwords")
+        end
+        set cp_loaded to cli_load(path)
+        if cp_loaded.ok is no then
+            give back cli_error(cp_loaded.error)
+        end
+        set cp_changed to RbAuth.change_password(cp_loaded.service, cp_name, cp_old, cp_new, now, options.time_cost, options.memory_cost, options.parallelism, options.hash_length)
+        if cp_changed.ok is no then
+            give back cli_error(cp_changed.error)
+        end
+        set cp_saved to cli_commit(cp_changed.service, path, options, cp_loaded.integrity)
+        set cp_result to cli_ok("Changed password for: " + cp_name, cp_changed.service, yes)
+        set cp_result.removed to cp_changed.revoked
+        if options.json is yes then
+            set cp_result.output to json.stringify({ok: yes, username: cp_name, revoked: cp_changed.revoked})
+        end
+        give back cli_finish(cp_result, cp_loaded, cp_saved, "change the password")
+    end
+
+    to cmd_toggle_user(path, args, now, options, disable)
+        import RbAuth
+        if length(args) > 1 then
+            give back cli_error("user state command takes one user name")
+        end
+        set tu_name to cli_pick(cli_positional(args, 0), options.username)
+        if tu_name is "" then
+            give back cli_error("a user name is required")
+        end
+        set tu_loaded to cli_load(path)
+        if tu_loaded.ok is no then
+            give back cli_error(tu_loaded.error)
+        end
+        set tu_changed to nothing
+        set tu_verb to "enable"
+        if disable is yes then
+            set tu_changed to RbAuth.disable_user(tu_loaded.service, tu_name, now)
+            set tu_verb to "disable"
+        else
+            set tu_changed to RbAuth.enable_user(tu_loaded.service, tu_name, now)
+        end
+        if tu_changed.ok is no then
+            give back cli_error(tu_changed.error)
+        end
+        set tu_saved to cli_commit(tu_changed.service, path, options, tu_loaded.integrity)
+        set tu_result to cli_ok("User " + tu_name + " " + tu_verb + "d", tu_changed.service, yes)
+        if options.json is yes then
+            set tu_result.output to json.stringify({ok: yes, username: tu_name, disabled: disable, revoked: tu_changed.revoked})
+        end
+        give back cli_finish(tu_result, tu_loaded, tu_saved, tu_verb + " " + tu_name)
+    end
+
+    to cmd_key_add(path, args, now, options)
+        import RbAuth
+        if length(args) > 2 then
+            give back cli_error("key-add takes a key id and an optional secret")
+        end
+        set ka_id to cli_pick(cli_positional(args, 0), options.key_id)
+        if ka_id is "" then
+            give back cli_error("key-add needs a key id")
+        end
+        set ka_loaded to cli_load(path)
+        if ka_loaded.ok is no then
+            give back cli_error(ka_loaded.error)
+        end
+        set ka_added to nothing
+        set ka_secret to cli_pick(cli_positional(args, 1), options.secret)
+        if ka_secret is "" then
+            set ka_added to RbAuth.add_random_key(ka_loaded.service.keys, ka_id, now)
+        else
+            set ka_added to RbAuth.add_key(ka_loaded.service.keys, ka_id, ka_secret, now)
+        end
+        if ka_added.ok is no then
+            give back cli_error(ka_added.error)
+        end
+        set ka_service to cli_service_with_keys(ka_loaded.service, ka_added.ring)
+        set ka_saved to cli_commit(ka_service, path, options, ka_loaded.integrity)
+        set ka_result to cli_ok("Added key: " + ka_id, ka_service, yes)
+        if options.json is yes then
+            set ka_result.output to json.stringify({ok: yes, key: ka_id, fingerprint: RbAuth.key_fingerprint(ka_added.key.secret)})
+        end
+        give back cli_finish(ka_result, ka_loaded, ka_saved, "add key " + ka_id)
+    end
+
+    to cmd_key_rotate(path, args, now, options)
+        import RbAuth
+        if length(args) > 2 then
+            give back cli_error("key-rotate takes a key id and an optional secret")
+        end
+        set kr_id to cli_pick(cli_positional(args, 0), options.key_id)
+        if kr_id is "" then
+            give back cli_error("key-rotate needs a key id")
+        end
+        set kr_loaded to cli_load(path)
+        if kr_loaded.ok is no then
+            give back cli_error(kr_loaded.error)
+        end
+        set kr_rotated to nothing
+        set kr_secret to cli_pick(cli_positional(args, 1), options.secret)
+        if kr_secret is "" then
+            set kr_rotated to RbAuth.rotate_random_key(kr_loaded.service.keys, kr_id, now, options.overlap)
+        else
+            set kr_rotated to RbAuth.rotate_key(kr_loaded.service.keys, kr_id, kr_secret, now, options.overlap)
+        end
+        if kr_rotated.ok is no then
+            give back cli_error(kr_rotated.error)
+        end
+        set kr_service to cli_service_with_keys(kr_loaded.service, kr_rotated.ring)
+        set kr_saved to cli_commit(kr_service, path, options, kr_loaded.integrity)
+        set kr_result to cli_ok("Rotated key: " + kr_id, kr_service, yes)
+        if options.json is yes then
+            set kr_result.output to json.stringify({ok: yes, key: kr_id, previous: kr_rotated.previous, fingerprint: RbAuth.key_fingerprint(kr_rotated.key.secret)})
+        end
+        give back cli_finish(kr_result, kr_loaded, kr_saved, "rotate key " + kr_id)
+    end
+
+    to cmd_key_revoke(path, args, now, options)
+        import RbAuth
+        if length(args) > 1 then
+            give back cli_error("key-revoke takes one key id")
+        end
+        set kv_id to cli_pick(cli_positional(args, 0), options.key_id)
+        if kv_id is "" then
+            give back cli_error("key-revoke needs a key id")
+        end
+        set kv_loaded to cli_load(path)
+        if kv_loaded.ok is no then
+            give back cli_error(kv_loaded.error)
+        end
+        set kv_revoked to RbAuth.revoke_key(kv_loaded.service.keys, kv_id, now)
+        if kv_revoked.ok is no then
+            give back cli_error(kv_revoked.error)
+        end
+        set kv_service to cli_service_with_keys(kv_loaded.service, kv_revoked.ring)
+        set kv_saved to cli_commit(kv_service, path, options, kv_loaded.integrity)
+        set kv_result to cli_ok("Revoked key: " + kv_id, kv_service, yes)
+        if options.json is yes then
+            set kv_result.output to json.stringify({ok: yes, key: kv_id})
+        end
+        give back cli_finish(kv_result, kv_loaded, kv_saved, "revoke key " + kv_id)
+    end
+
+    to cmd_key_prune(path, args, now, options)
+        import RbAuth
+        if length(args) > 0 then
+            give back cli_error("key-prune takes no arguments")
+        end
+        set kp_loaded to cli_load(path)
+        if kp_loaded.ok is no then
+            give back cli_error(kp_loaded.error)
+        end
+        set kp_pruned to RbAuth.prune_keys(kp_loaded.service.keys, now)
+        if kp_pruned.ok is no then
+            give back cli_error(kp_pruned.error)
+        end
+        set kp_service to cli_service_with_keys(kp_loaded.service, kp_pruned.ring)
+        set kp_saved to cli_commit(kp_service, path, options, kp_loaded.integrity)
+        set kp_result to cli_ok("Pruned keys: " + to_text(kp_pruned.removed), kp_service, yes)
+        set kp_result.removed to kp_pruned.removed
+        if options.json is yes then
+            set kp_result.output to json.stringify({ok: yes, removed: kp_pruned.removed})
+        end
+        give back cli_finish(kp_result, kp_loaded, kp_saved, "prune keys")
+    end
+
+    to cmd_keys(path, args, now, options)
+        import RbAuth
+        if length(args) > 0 then
+            give back cli_error("keys takes no arguments")
+        end
+        set ks_loaded to cli_load(path)
+        if ks_loaded.ok is no then
+            give back cli_error(ks_loaded.error)
+        end
+        set ks_view to RbAuth.redacted_key_ring(ks_loaded.service.keys)
+        set ks_result to cli_ok(json.stringify(ks_view), nothing, no)
+        if ks_loaded.recovered is yes then
+            set ks_result to cli_add_warning(ks_result, "recovered the store from " + ks_loaded.backup)
+        end
+        give back ks_result
+    end
+
+    to cmd_stats(path, args, now, options)
+        import RbAuth
+        if length(args) > 0 then
+            give back cli_error("stats takes no arguments")
+        end
+        set st_loaded to cli_load(path)
+        if st_loaded.ok is no then
+            give back cli_error(st_loaded.error)
+        end
+        set st_stats to RbAuth.refresh_token_stats(st_loaded.service.refresh, now)
+        if st_stats.ok is no then
+            give back cli_error(st_stats.error)
+        end
+        set st_result to cli_ok("", nothing, no)
+        if options.json is yes then
+            set st_result.output to json.stringify({ok: yes, total: st_stats.total, active: st_stats.active, used: st_stats.used, revoked: st_stats.revoked, expired: st_stats.expired, families: st_stats.families})
+        else
+            set st_lines to [
+                "Total: " + to_text(st_stats.total),
+                "Active: " + to_text(st_stats.active),
+                "Used: " + to_text(st_stats.used),
+                "Revoked: " + to_text(st_stats.revoked),
+                "Expired: " + to_text(st_stats.expired),
+                "Families: " + to_text(st_stats.families)
+            ]
+            set st_result.output to text.join(st_lines, "\n")
+        end
+        if st_loaded.recovered is yes then
+            set st_result to cli_add_warning(st_result, "recovered the store from " + st_loaded.backup)
+        end
+        give back st_result
+    end
+
+    to cmd_prune(path, args, now, options)
+        import RbAuth
+        if length(args) > 0 then
+            give back cli_error("prune takes no arguments")
+        end
+        set pr_loaded to cli_load(path)
+        if pr_loaded.ok is no then
+            give back cli_error(pr_loaded.error)
+        end
+        set pr_pruned to RbAuth.prune_refresh_tokens(pr_loaded.service.refresh, now, options.grace)
+        if pr_pruned.ok is no then
+            give back cli_error(pr_pruned.error)
+        end
+        set pr_service to cli_service_with_refresh(pr_loaded.service, pr_pruned.store)
+        set pr_saved to cli_commit(pr_service, path, options, pr_loaded.integrity)
+        set pr_result to cli_ok("Pruned refresh tokens: " + to_text(pr_pruned.removed), pr_service, yes)
+        set pr_result.removed to pr_pruned.removed
+        if options.json is yes then
+            set pr_result.output to json.stringify({ok: yes, removed: pr_pruned.removed})
+        end
+        give back cli_finish(pr_result, pr_loaded, pr_saved, "prune refresh tokens")
+    end
+
+    to cmd_token_hash(path, args, now, options)
+        if length(args) > 1 then
+            give back cli_error("token-hash takes one token")
+        end
+        set th_token to cli_pick(cli_positional(args, 0), options.token)
+        if th_token is "" then
+            give back cli_error("token-hash needs a token")
+        end
+        set th_hash to hash.sha256(bytes.from_text(th_token))
+        if options.json is yes then
+            give back cli_ok(json.stringify({ok: yes, hash: th_hash}), nothing, no)
+        end
+        give back cli_ok(th_hash, nothing, no)
+    end
+
+    to cmd_backup(path, args, now, options)
+        import RbAuthStore
+        if length(args) > 0 then
+            give back cli_error("backup takes no arguments")
+        end
+        set ba_result to RbAuthStore.store_backup(path)
+        if ba_result.ok is no then
+            give back cli_error(ba_result.error)
+        end
+        if ba_result.path is "" then
+            give back cli_ok("No store to back up: " + path, nothing, no)
+        end
+        if options.json is yes then
+            give back cli_ok(json.stringify({ok: yes, path: ba_result.path}), nothing, no)
+        end
+        give back cli_ok("Backup saved to " + ba_result.path, nothing, no)
+    end
+
+    to cmd_recover(path, args, now, options)
+        import RbAuthStore
+        if length(args) > 0 then
+            give back cli_error("recover takes no arguments")
+        end
+        set rc_result to RbAuthStore.store_load_with_recovery(path)
+        if rc_result.ok is no then
+            give back cli_error("cannot recover store: " + rc_result.error)
+        end
+        set rc_result_output to "Store is intact: " + path
+        if rc_result.recovered is yes then
+            set rc_result_output to "Recovered store from " + rc_result.backup
+        end
+        if options.json is yes then
+            give back cli_ok(json.stringify({ok: yes, path: path, recovered: rc_result.recovered, backup: rc_result.backup, quarantine: rc_result.quarantine}), nothing, rc_result.recovered)
+        end
+        give back cli_ok(rc_result_output, nothing, rc_result.recovered)
+    end
+
+    to cmd_restore(path, args, now, options)
+        import RbAuthStore
+        if length(args) > 0 then
+            give back cli_error("restore takes no arguments")
+        end
+        set rs_result to RbAuthStore.store_restore_backup(path, options.force)
+        if rs_result.ok is no then
+            give back cli_error(rs_result.error)
+        end
+        if options.json is yes then
+            give back cli_ok(json.stringify({ok: yes, path: rs_result.path, recovered: rs_result.recovered}), nothing, yes)
+        end
+        give back cli_ok("Restored store from " + path + CLI_BACKUP_SUFFIX, nothing, yes)
+    end
+
+    // ---- dispatch ------------------------------------------------------------
+
+    to dispatch(path, args, now, options)
+        if length(args) is 0 then
+            give back cli_error(usage())
+        end
+        set ds_command to args[0]
+        set ds_args to skip(args, 1)
+        if ds_command is "help" or ds_command is "--help" or ds_command is "-h" then
+            give back cli_ok(usage(), nothing, no)
+        end
+        if ds_command is "version" or ds_command is "--version" or ds_command is "-V" then
+            give back cli_ok(version_text(), nothing, no)
+        end
+        if ds_command is "init" then
+            give back cmd_init(path, ds_args, now, options)
+        end
+        if ds_command is "info" then
+            give back cmd_info(path, ds_args, now, options)
+        end
+        if ds_command is "register" or ds_command is "add-user" then
+            give back cmd_register(path, ds_args, now, options)
+        end
+        if ds_command is "login" then
+            give back cmd_login(path, ds_args, now, options)
+        end
+        if ds_command is "refresh" then
+            give back cmd_refresh(path, ds_args, now, options)
+        end
+        if ds_command is "verify" then
+            give back cmd_verify(path, ds_args, now, options)
+        end
+        if ds_command is "revoke" then
+            give back cmd_revoke(path, ds_args, now, options)
+        end
+        if ds_command is "revoke-hash" then
+            give back cmd_revoke_hash(path, ds_args, now, options)
+        end
+        if ds_command is "change-password" or ds_command is "passwd" then
+            give back cmd_change_password(path, ds_args, now, options)
+        end
+        if ds_command is "disable" then
+            give back cmd_toggle_user(path, ds_args, now, options, yes)
+        end
+        if ds_command is "enable" then
+            give back cmd_toggle_user(path, ds_args, now, options, no)
+        end
+        if ds_command is "key-add" then
+            give back cmd_key_add(path, ds_args, now, options)
+        end
+        if ds_command is "key-rotate" or ds_command is "rotate-key" then
+            give back cmd_key_rotate(path, ds_args, now, options)
+        end
+        if ds_command is "key-revoke" then
+            give back cmd_key_revoke(path, ds_args, now, options)
+        end
+        if ds_command is "key-prune" then
+            give back cmd_key_prune(path, ds_args, now, options)
+        end
+        if ds_command is "keys" then
+            give back cmd_keys(path, ds_args, now, options)
+        end
+        if ds_command is "stats" then
+            give back cmd_stats(path, ds_args, now, options)
+        end
+        if ds_command is "prune" then
+            give back cmd_prune(path, ds_args, now, options)
+        end
+        if ds_command is "token-hash" then
+            give back cmd_token_hash(path, ds_args, now, options)
+        end
+        if ds_command is "backup" then
+            give back cmd_backup(path, ds_args, now, options)
+        end
+        if ds_command is "recover" then
+            give back cmd_recover(path, ds_args, now, options)
+        end
+        if ds_command is "restore" then
+            give back cmd_restore(path, ds_args, now, options)
+        end
+        give back cli_error("unknown command '" + ds_command + "'; try help")
+    end
+
+    to run_command(path, arguments, now)
+        import RbAuthStore
+        set rc_parsed to cli_parse(arguments)
+        if rc_parsed.ok is no then
+            give back cli_error(rc_parsed.message)
+        end
+        if rc_parsed.options.help is yes then
+            give back cli_ok(usage(), nothing, no)
+        end
+        if rc_parsed.options.version is yes then
+            give back cli_ok(version_text(), nothing, no)
+        end
+        set rc_path to path
+        if is_text(rc_parsed.options.file) is yes and rc_parsed.options.file is not "" then
+            set rc_path to rc_parsed.options.file
+        end
+        if cli_blank(rc_path) then
+            set rc_path to CLI_DEFAULT_STORE_PATH
+        end
+        set rc_now to now
+        if rc_parsed.options.now is not nothing then
+            set rc_now to rc_parsed.options.now
+        end
+        if is_number(rc_now) is no then
+            give back cli_error("timestamp must be a number")
+        end
+        give back dispatch(rc_path, rc_parsed.args, floor(rc_now), rc_parsed.options)
+    end
+
+    to main(arguments)
+        set mn_result to run_command(CLI_DEFAULT_STORE_PATH, arguments, time.now().seconds)
+        if mn_result.ok is yes then
+            if mn_result.output is not "" then
+                say mn_result.output
+            end
+            for each mn_warning in mn_result.warnings
+                console.error("Warning: " + mn_warning)
+            end
+        else
+            console.error("Error: " + mn_result.message)
+            for each mn_warning in mn_result.warnings
+                console.error("Warning: " + mn_warning)
+            end
+        end
+        give back mn_result
+    end
+
+    export all
+end

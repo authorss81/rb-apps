@@ -1,0 +1,7 @@
+// app-caddy-lite canonical-Redblue entry point.
+//
+// The implementation lives in src/modules/caddy_lite.rbl so tests can import
+// the CaddyLite module without running the command-line entry point.
+import caddy_lite
+
+caddy_lite.main(sys.argv())

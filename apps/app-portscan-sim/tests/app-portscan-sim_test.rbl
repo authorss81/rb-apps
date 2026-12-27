@@ -1,0 +1,79 @@
+test "record_probe classifies well-known services and updates port states"
+    import app_portscan_sim as ps
+    set inv to ps.create_inventory()
+    set inv to ps.record_probe(inv, "10.0.0.5", 22, "open", "OpenSSH_9.6").inventory
+    set inv to ps.record_probe(inv, "10.0.0.5", 443, "open", "nginx").inventory
+    set inv to ps.record_probe(inv, "10.0.0.5", 6379, "filtered", "").inventory
+    expect length(inv.hosts) to be 1
+    expect inv.hosts[0].ports[0].service to be "ssh"
+    expect inv.hosts[0].ports[1].service to be "https"
+    expect inv.hosts[0].ports[2].service to be "redis"
+end
+
+test "audit_policy detects unexpected open ports and ignores closed/filtered"
+    import app_portscan_sim as ps
+    set inv to ps.create_inventory()
+    set inv to ps.record_probe(inv, "web-1", 443, "open", "caddy").inventory
+    set inv to ps.record_probe(inv, "web-1", 6379, "open", "Redis 7.2").inventory
+    set inv to ps.record_probe(inv, "web-1", 5432, "filtered", "").inventory
+    set aud to ps.audit_policy(inv, [80, 443])
+    expect aud.ok to be yes
+    expect aud.compliant to be no
+    expect aud.open_ports_count to be 2
+    expect length(aud.violations) to be 1
+    expect aud.violations[0].port to be 6379
+    expect aud.violations[0].service to be "redis"
+end
+
+test "record_probe overwrites prior probe result on same host+port"
+    import app_portscan_sim as ps
+    set inv to ps.record_probe(ps.create_inventory(), "h1", 80, "open", "v1").inventory
+    set inv to ps.record_probe(inv, "h1", 80, "closed", "").inventory
+    expect length(inv.hosts[0].ports) to be 1
+    expect inv.hosts[0].ports[0].state to be "closed"
+end
+
+test "audit_policy returns compliant=yes when all open ports are allowlisted"
+    import app_portscan_sim as ps
+    set inv to ps.record_probe(ps.create_inventory(), "h1", 443, "open", "tls").inventory
+    expect ps.audit_policy(inv, [443]).compliant to be yes
+end
+
+test "record_probe rejects invalid port bounds and unknown state"
+    import app_portscan_sim as ps
+    set inv to ps.create_inventory()
+    expect ps.record_probe(inv, "h1", 0, "open", "").ok to be no
+    expect ps.record_probe(inv, "h1", 65536, "open", "").ok to be no
+    expect ps.record_probe(inv, "h1", 80, "stealth", "").ok to be no
+end
+
+test "record_probe rejects empty host or invalid inventory"
+    import app_portscan_sim as ps
+    expect ps.record_probe(ps.create_inventory(), " ", 80, "open", "").ok to be no
+    expect ps.record_probe("bad", "h1", 80, "open", "").ok to be no
+end
+
+test "audit_policy rejects non-record inventory or non-list allowlist"
+    import app_portscan_sim as ps
+    expect ps.audit_policy("bad", [80]).ok to be no
+    expect ps.audit_policy(ps.create_inventory(), "80").ok to be no
+end
+
+test "well_known_service falls back to unknown for high ephemeral ports"
+    import app_portscan_sim as ps
+    expect ps.well_known_service(55555) to be "unknown"
+end
+
+test "multiple hosts are tracked independently"
+    import app_portscan_sim as ps
+    set inv to ps.record_probe(ps.create_inventory(), "h1", 22, "open", "").inventory
+    set inv to ps.record_probe(inv, "h2", 80, "open", "").inventory
+    expect length(inv.hosts) to be 2
+end
+
+test "empty inventory audits as compliant with 0 open ports"
+    import app_portscan_sim as ps
+    set a to ps.audit_policy(ps.create_inventory(), [443])
+    expect a.compliant to be yes
+    expect a.open_ports_count to be 0
+end

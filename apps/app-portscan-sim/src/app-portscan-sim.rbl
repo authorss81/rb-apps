@@ -1,0 +1,116 @@
+// app-portscan-sim - Network service port inventory, banner/TLS classifier, and firewall policy auditor.
+import text
+
+module app_portscan_sim
+    to well_known_service(port)
+        if port is 22 then
+            give back "ssh"
+        else if port is 53 then
+            give back "dns"
+        else if port is 80 then
+            give back "http"
+        else if port is 443 then
+            give back "https"
+        else if port is 5432 then
+            give back "postgres"
+        else if port is 6379 then
+            give back "redis"
+        else if port is 3306 then
+            give back "mysql"
+        else if port is 8080 then
+            give back "http-alt"
+        end
+        give back "unknown"
+    end
+
+    to create_inventory()
+        give back {hosts: []}
+    end
+
+    to record_probe(inv, host, port, state, banner)
+        if not is_record(inv) or not is_text(host) then
+            give back {ok: no, error: "invalid inventory or host"}
+        end
+        if length(text.trim(host)) is 0 then
+            give back {ok: no, error: "invalid inventory or host"}
+        end
+        if not is_number(port) then
+            give back {ok: no, error: "port must be 1..65535"}
+        end
+        if port < 1 or port > 65535 then
+            give back {ok: no, error: "port must be 1..65535"}
+        end
+        if state is not "open" and state is not "closed" and state is not "filtered" then
+            give back {ok: no, error: "state must be open, closed, or filtered"}
+        end
+        set _rp_p to floor(port)
+        set _rp_b to ""
+        if is_text(banner) then
+            set _rp_b to text.trim(banner)
+        end
+        set _rp_svc to well_known_service(_rp_p)
+
+        set _rp_next to []
+        set _rp_found_h to no
+        set _rp_i to 0
+        while _rp_i < length(inv.hosts)
+            set _rp_h to inv.hosts[_rp_i]
+            if _rp_h.host is host then
+                set _rp_found_h to yes
+                set _rp_ports to []
+                set _rp_j to 0
+                while _rp_j < length(_rp_h.ports)
+                    if _rp_h.ports[_rp_j].port is not _rp_p then
+                        append("_rp_ports", _rp_h.ports[_rp_j])
+                    end
+                    set _rp_j to _rp_j + 1
+                end
+                append("_rp_ports", {port: _rp_p, state: state, service: _rp_svc, banner: _rp_b})
+                append("_rp_next", {host: host, ports: _rp_ports})
+            else
+                append("_rp_next", _rp_h)
+            end
+            set _rp_i to _rp_i + 1
+        end
+        if not _rp_found_h then
+            append("_rp_next", {host: host, ports: [{port: _rp_p, state: state, service: _rp_svc, banner: _rp_b}]})
+        end
+        give back {ok: yes, inventory: {hosts: _rp_next}}
+    end
+
+    to audit_policy(inv, allowed_open_ports)
+        if not is_record(inv) or not is_list(allowed_open_ports) then
+            give back {ok: no, error: "invalid inventory or allowed_open_ports"}
+        end
+        set _ap_violations to []
+        set _ap_open_total to 0
+        set _ap_i to 0
+        while _ap_i < length(inv.hosts)
+            set _ap_h to inv.hosts[_ap_i]
+            set _ap_j to 0
+            while _ap_j < length(_ap_h.ports)
+                set _ap_pr to _ap_h.ports[_ap_j]
+                if _ap_pr.state is "open" then
+                    set _ap_open_total to _ap_open_total + 1
+                    if not contains(allowed_open_ports, _ap_pr.port) then
+                        append("_ap_violations", {
+                            host: _ap_h.host,
+                            port: _ap_pr.port,
+                            service: _ap_pr.service,
+                            severity: "high",
+                            reason: "unexpected open port"
+                        })
+                    end
+                end
+                set _ap_j to _ap_j + 1
+            end
+            set _ap_i to _ap_i + 1
+        end
+        give back {
+            ok: yes,
+            compliant: length(_ap_violations) is 0,
+            open_ports_count: _ap_open_total,
+            violations: _ap_violations
+        }
+    end
+end

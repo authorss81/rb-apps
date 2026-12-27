@@ -1,0 +1,226 @@
+// app-logtail - Structured JSONL & level-prefixed log analyzer, filter, spike detector, and summary reporter.
+import text
+import json
+import collections
+
+module app_logtail
+    to _has_key(rec, k)
+        if not is_record(rec) then
+            give back no
+        end
+        set _hk_ks to keys(rec)
+        set _hk_i to 0
+        while _hk_i < length(_hk_ks)
+            if _hk_ks[_hk_i] is k then
+                give back yes
+            end
+            set _hk_i to _hk_i + 1
+        end
+        give back no
+    end
+
+    to _level_rank(lvl)
+        set _lr_u to uppercase(text.trim(to_text(lvl)))
+        if _lr_u is "TRACE" then
+            give back 0
+        end
+        if _lr_u is "DEBUG" then
+            give back 1
+        end
+        if _lr_u is "INFO" then
+            give back 2
+        end
+        if _lr_u is "WARN" or _lr_u is "WARNING" then
+            give back 3
+        end
+        if _lr_u is "ERROR" or _lr_u is "ERR" then
+            give back 4
+        end
+        if _lr_u is "FATAL" or _lr_u is "CRITICAL" then
+            give back 5
+        end
+        give back 2
+    end
+
+    to parse_line(raw_line)
+        if not is_text(raw_line) then
+            give back {ok: no, error: "log line must be text"}
+        end
+        set _pl_s to text.trim(raw_line)
+        if length(_pl_s) is 0 then
+            give back {ok: no, error: "empty log line"}
+        end
+        if text.starts_with(_pl_s, "{") then
+            set _pl_ok to yes
+            set _pl_obj to {}
+            try
+                set _pl_obj to json.parse(_pl_s)
+            catch error of Runtime err
+                set _pl_ok to no
+            end
+            if _pl_ok and is_record(_pl_obj) then
+                set _pl_lvl to "INFO"
+                if _has_key(_pl_obj, "level") then
+                    set _pl_lvl to uppercase(to_text(_pl_obj.level))
+                end
+                set _pl_msg to ""
+                if _has_key(_pl_obj, "msg") then
+                    set _pl_msg to to_text(_pl_obj.msg)
+                else if _has_key(_pl_obj, "message") then
+                    set _pl_msg to to_text(_pl_obj.message)
+                end
+                set _pl_ts to 0
+                if _has_key(_pl_obj, "ts") then
+                    if is_number(_pl_obj.ts) then
+                        set _pl_ts to _pl_obj.ts
+                    end
+                end
+                set _pl_svc to "default"
+                if _has_key(_pl_obj, "service") then
+                    set _pl_svc to to_text(_pl_obj.service)
+                end
+                give back {
+                    ok: yes,
+                    entry: {level: _pl_lvl, rank: _level_rank(_pl_lvl), msg: _pl_msg, ts: _pl_ts, service: _pl_svc, raw: _pl_s}
+                }
+            end
+        end
+        // Fallback plain-text format: [LEVEL] message or LEVEL: message
+        set _pl_lvl to "INFO"
+        set _pl_msg to _pl_s
+        if text.starts_with(_pl_s, "[") then
+            set _pl_rb to text.index_of(_pl_s, "]")
+            if _pl_rb is not nothing then
+                set _pl_lvl to uppercase(text.trim(text.slice(_pl_s, 1, _pl_rb - 1)))
+                set _pl_msg to text.trim(text.slice(_pl_s, _pl_rb + 1, length(_pl_s) - _pl_rb - 1))
+            end
+        else
+            set _pl_col to text.index_of(_pl_s, ":")
+            if _pl_col is not nothing then
+                if _pl_col > 0 and _pl_col <= 10 then
+                    set _pl_cand to uppercase(text.trim(text.slice(_pl_s, 0, _pl_col)))
+                    if _pl_cand is "ERROR" or _pl_cand is "WARN" or _pl_cand is "INFO" or _pl_cand is "DEBUG" or _pl_cand is "FATAL" then
+                        set _pl_lvl to _pl_cand
+                        set _pl_msg to text.trim(text.slice(_pl_s, _pl_col + 1, length(_pl_s) - _pl_col - 1))
+                    end
+                end
+            end
+        end
+        give back {
+            ok: yes,
+            entry: {level: _pl_lvl, rank: _level_rank(_pl_lvl), msg: _pl_msg, ts: 0, service: "default", raw: _pl_s}
+        }
+    end
+
+    to ingest_lines(lines)
+        if not is_list(lines) then
+            give back {ok: no, error: "lines must be a list"}
+        end
+        set _il_entries to []
+        set _il_skipped to 0
+        set _il_i to 0
+        while _il_i < length(lines)
+            set _il_p to parse_line(lines[_il_i])
+            if _il_p.ok then
+                append("_il_entries", _il_p.entry)
+            else
+                set _il_skipped to _il_skipped + 1
+            end
+            set _il_i to _il_i + 1
+        end
+        give back {ok: yes, entries: _il_entries, skipped: _il_skipped}
+    end
+
+    to query(entries, min_level, service_filter, grep_sub, tail_n)
+        if not is_list(entries) then
+            give back {ok: no, error: "entries must be a list"}
+        end
+        set _qr_min_rank to 0
+        if is_text(min_level) then
+            if length(text.trim(min_level)) > 0 then
+                set _qr_min_rank to _level_rank(min_level)
+            end
+        end
+        set _qr_svc to ""
+        if is_text(service_filter) then
+            set _qr_svc to text.trim(service_filter)
+        end
+        set _qr_sub to ""
+        if is_text(grep_sub) then
+            set _qr_sub to lowercase(grep_sub)
+        end
+
+        set _qr_matched to []
+        set _qr_i to 0
+        while _qr_i < length(entries)
+            set _qr_e to entries[_qr_i]
+            set _qr_ok to _qr_e.rank >= _qr_min_rank
+            if _qr_ok and length(_qr_svc) > 0 then
+                if _qr_e.service is not _qr_svc then
+                    set _qr_ok to no
+                end
+            end
+            if _qr_ok and length(_qr_sub) > 0 then
+                if text.index_of(lowercase(_qr_e.msg), _qr_sub) is nothing then
+                    set _qr_ok to no
+                end
+            end
+            if _qr_ok then
+                append("_qr_matched", _qr_e)
+            end
+            set _qr_i to _qr_i + 1
+        end
+
+        set _qr_use_tail to no
+        if is_number(tail_n) then
+            if tail_n >= 0 and length(_qr_matched) > floor(tail_n) then
+                set _qr_use_tail to yes
+            end
+        end
+        if _qr_use_tail then
+            set _qr_start to length(_qr_matched) - floor(tail_n)
+            set _qr_tail to []
+            set _qr_k to _qr_start
+            while _qr_k < length(_qr_matched)
+                append("_qr_tail", _qr_matched[_qr_k])
+                set _qr_k to _qr_k + 1
+            end
+            set _qr_matched to _qr_tail
+        end
+        give back {ok: yes, matches: _qr_matched}
+    end
+
+    to summarize(entries)
+        if not is_list(entries) then
+            give back {ok: no, error: "entries must be a list"}
+        end
+        set _sm_info to 0
+        set _sm_warn to 0
+        set _sm_err to 0
+        set _sm_i to 0
+        while _sm_i < length(entries)
+            set _sm_r to entries[_sm_i].rank
+            if _sm_r >= 4 then
+                set _sm_err to _sm_err + 1
+            else if _sm_r is 3 then
+                set _sm_warn to _sm_warn + 1
+            else
+                set _sm_info to _sm_info + 1
+            end
+            set _sm_i to _sm_i + 1
+        end
+        set _sm_tot to length(entries)
+        set _sm_rate to 0.0
+        if _sm_tot > 0 then
+            set _sm_rate to _sm_err / _sm_tot
+        end
+        give back {
+            ok: yes,
+            total: _sm_tot,
+            info_or_lower: _sm_info,
+            warn: _sm_warn,
+            error_or_fatal: _sm_err,
+            error_rate: _sm_rate
+        }
+    end
+end

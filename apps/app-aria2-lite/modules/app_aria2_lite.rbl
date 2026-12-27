@@ -1,0 +1,2044 @@
+module AppAria2Lite
+
+    constant APP_NAME to "app-aria2-lite"
+    constant APP_VERSION to "0.1.0"
+    constant STATE_FORMAT to "app-aria2-lite-state"
+    constant STATE_VERSION to 1
+    constant DEFAULT_CONNECTIONS to 4
+    constant MAX_CONNECTIONS to 64
+    constant DEFAULT_MIN_SEGMENT to 1
+    constant DEFAULT_MAX_RETRIES to 5
+    constant DEFAULT_BASE_DELAY_MS to 100
+    constant DEFAULT_MAX_DELAY_MS to 8000
+    constant DEFAULT_MAX_REDIRECTS to 8
+    constant MAX_PARTIAL_FETCHES to 1024
+    constant EXIT_OK to 0
+    constant EXIT_ERROR to 1
+    constant EXIT_USAGE to 2
+
+    to option_value(ov_options, ov_name, ov_fallback)
+        if not is_record(ov_options) then
+            give back ov_fallback
+        end
+        for each ov_key in keys(ov_options)
+            if ov_key is ov_name then
+                give back collections.field(ov_options, ov_key)
+            end
+        end
+        give back ov_fallback
+    end
+
+    to int_or(io_value, io_fallback)
+        if is_number(io_value) then
+            give back floor(io_value)
+        end
+        if not is_text(io_value) then
+            give back io_fallback
+        end
+        set io_clean to trim(io_value)
+        if io_clean is "" then
+            give back io_fallback
+        end
+        set io_result to io_fallback
+        try
+            set io_result to floor(to_number(io_clean))
+        catch io_error
+            give back io_fallback
+        end
+        give back io_result
+    end
+
+    to text_or(to_value, to_fallback)
+        if is_text(to_value) then
+            give back to_value
+        end
+        give back to_fallback
+    end
+
+    to clamp_int(ci_value, ci_low, ci_high)
+        set ci_number to int_or(ci_value, ci_low)
+        if ci_number < ci_low then
+            give back ci_low
+        end
+        if ci_number > ci_high then
+            give back ci_high
+        end
+        give back ci_number
+    end
+
+    to non_negative_int(nni_value, nni_fallback)
+        set nni_number to int_or(nni_value, nni_fallback)
+        if nni_number < 0 then
+            give back 0
+        end
+        give back nni_number
+    end
+
+    to byte_length(bl_value)
+        if not is_text(bl_value) then
+            give back 0
+        end
+        give back length(bytes.from_text(bl_value))
+    end
+
+    to slice_bytes_text(sbt_value, sbt_start, sbt_count)
+        if not is_text(sbt_value) then
+            give back ""
+        end
+        set sbt_bytes to bytes.from_text(sbt_value)
+        set sbt_begin to sbt_start
+        if sbt_begin < 0 then
+            set sbt_begin to 0
+        end
+        if sbt_begin > length(sbt_bytes) then
+            set sbt_begin to length(sbt_bytes)
+        end
+        set sbt_size to sbt_count
+        if sbt_size < 0 then
+            set sbt_size to 0
+        end
+        set sbt_stop to sbt_begin + sbt_size
+        if sbt_stop > length(sbt_bytes) then
+            set sbt_stop to length(sbt_bytes)
+        end
+        set sbt_out to []
+        set sbt_i to sbt_begin
+        while sbt_i < sbt_stop
+            set sbt_out to push(sbt_out, sbt_bytes[sbt_i])
+            set sbt_i to sbt_i + 1
+        end
+        give back bytes.text(sbt_out)
+    end
+
+    to take_text_bytes(ttb_value, ttb_count)
+        give back slice_bytes_text(ttb_value, 0, ttb_count)
+    end
+
+    to unique_temp_path(utp_base, utp_tag)
+        if not is_text(utp_base) then
+            give back ""
+        end
+        if trim(utp_base) is "" then
+            give back ""
+        end
+        set utp_now to time.now()
+        set utp_seed to to_text(utp_now.seconds) + "." + to_text(utp_now.nanoseconds) + "." + to_text(random())
+        set utp_candidate to utp_base + ".tmp-" + to_text(utp_tag) + "." + utp_seed
+        set utp_tries to 0
+        while files.exists(utp_candidate) is yes and utp_tries < 100
+            set utp_tries to utp_tries + 1
+            set utp_candidate to utp_base + ".tmp-" + to_text(utp_tag) + "." + utp_seed + "." + to_text(utp_tries)
+        end
+        if files.exists(utp_candidate) is yes then
+            give back ""
+        end
+        give back utp_candidate
+    end
+
+    to remove_quiet(rq_path)
+        if not is_text(rq_path) then
+            give back yes
+        end
+        try
+            if files.exists(rq_path) is yes then
+                files.delete(rq_path)
+            end
+        catch rq_error
+            give back no
+        end
+        give back yes
+    end
+
+    to atomic_write(aw_path, aw_text)
+        if not is_text(aw_path) then
+            give back {ok: no, path: "", message: "no path given"}
+        end
+        if trim(aw_path) is "" then
+            give back {ok: no, path: aw_path, message: "no path given"}
+        end
+        if not is_text(aw_text) then
+            give back {ok: no, path: aw_path, message: "content is not text"}
+        end
+        set aw_temp to unique_temp_path(aw_path, "write")
+        if aw_temp is "" then
+            give back {ok: no, path: aw_path, message: "cannot choose a temporary path"}
+        end
+        try
+            files.write(aw_temp, aw_text)
+            files.rename(aw_temp, aw_path)
+        catch aw_problem
+            remove_quiet(aw_temp)
+            give back {ok: no, path: aw_path, message: "cannot write " + aw_path + ": " + aw_problem}
+        end
+        give back {ok: yes, path: aw_path, message: ""}
+    end
+
+    to now_seconds(ns_options)
+        set ns_clock to option_value(ns_options, "clock", nothing)
+        if is_number(ns_clock) then
+            give back floor(ns_clock)
+        end
+        give back floor(time.now().seconds)
+    end
+
+    to invoke_sleep(is_options, is_milliseconds)
+        if is_milliseconds <= 0 then
+            give back nothing
+        end
+        set is_enabled to option_value(is_options, "sleep", yes)
+        if is_enabled is no then
+            give back nothing
+        end
+        set is_seconds to is_milliseconds / 1000
+        time.sleep(is_seconds)
+        give back nothing
+    end
+
+    to normalize_options(no_options)
+        set no_record to option_value(no_options, "options", no_options)
+        if not is_record(no_record) then
+            set no_record to {}
+        end
+        give back {
+            connections: clamp_int(option_value(no_record, "connections", DEFAULT_CONNECTIONS), 1, MAX_CONNECTIONS),
+            min_segment_size: non_negative_int(option_value(no_record, "min_segment_size", DEFAULT_MIN_SEGMENT), DEFAULT_MIN_SEGMENT),
+            max_retries: non_negative_int(option_value(no_record, "max_retries", DEFAULT_MAX_RETRIES), DEFAULT_MAX_RETRIES),
+            base_delay_ms: non_negative_int(option_value(no_record, "base_delay_ms", DEFAULT_BASE_DELAY_MS), DEFAULT_BASE_DELAY_MS),
+            max_delay_ms: non_negative_int(option_value(no_record, "max_delay_ms", DEFAULT_MAX_DELAY_MS), DEFAULT_MAX_DELAY_MS),
+            max_redirects: non_negative_int(option_value(no_record, "max_redirects", DEFAULT_MAX_REDIRECTS), DEFAULT_MAX_REDIRECTS),
+            sleep: option_value(no_record, "sleep", yes),
+            clock: option_value(no_record, "clock", nothing),
+            state_path: option_value(no_record, "state_path", nothing),
+            expected_sha256: text_or(option_value(no_record, "expected_sha256", ""), ""),
+            user_agent: text_or(option_value(no_record, "user_agent", APP_NAME + "/" + APP_VERSION), APP_NAME + "/" + APP_VERSION)
+        }
+    end
+
+    to header_add(ha_headers, ha_name, ha_value)
+        set ha_out to []
+        if is_list(ha_headers) then
+            set ha_out to ha_headers
+        end
+        give back push(ha_out, {name: to_text(ha_name), value: to_text(ha_value)})
+    end
+
+    to header_values(hv_headers, hv_name)
+        set hv_out to []
+        if not is_list(hv_headers) then
+            give back hv_out
+        end
+        set hv_wanted to lowercase(trim(hv_name))
+        for each hv_header in hv_headers
+            if is_record(hv_header) then
+                set hv_header_name to text_or(option_value(hv_header, "name", ""), "")
+                if lowercase(trim(hv_header_name)) is hv_wanted then
+                    set hv_out to push(hv_out, text_or(option_value(hv_header, "value", ""), ""))
+                end
+            end
+        end
+        give back hv_out
+    end
+
+    to header_get(hg_headers, hg_name, hg_fallback)
+        set hg_values to header_values(hg_headers, hg_name)
+        if length(hg_values) is 0 then
+            give back hg_fallback
+        end
+        give back hg_values[length(hg_values) - 1]
+    end
+
+    to header_set(hs_headers, hs_name, hs_value)
+        set hs_out to []
+        if is_list(hs_headers) then
+            set hs_out to hs_headers
+        end
+        set hs_wanted to lowercase(trim(hs_name))
+        set hs_filtered to []
+        for each hs_header in hs_out
+            if is_record(hs_header) then
+                set hs_header_name to text_or(option_value(hs_header, "name", ""), "")
+                if lowercase(trim(hs_header_name)) is not hs_wanted then
+                    set hs_filtered to push(hs_filtered, hs_header)
+                end
+            end
+        end
+        give back push(hs_filtered, {name: to_text(hs_name), value: to_text(hs_value)})
+    end
+
+    to header_has_token(hht_headers, hht_name, hht_token)
+        set hht_values to header_values(hht_headers, hht_name)
+        set hht_wanted to lowercase(trim(hht_token))
+        for each hht_value in hht_values
+            for each hht_part in split(hht_value, ",")
+                if lowercase(trim(hht_part)) is hht_wanted then
+                    give back yes
+                end
+            end
+        end
+        give back no
+    end
+
+    to parse_url(pu_url)
+        if not is_text(pu_url) then
+            give back {ok: no, message: "url is not text"}
+        end
+        set pu_clean to trim(pu_url)
+        if pu_clean is "" then
+            give back {ok: no, message: "url is empty"}
+        end
+        set pu_lower to lowercase(pu_clean)
+        set pu_scheme to ""
+        set pu_marker to 0
+        if starts_with(pu_lower, "http://") then
+            set pu_scheme to "http"
+            set pu_marker to 7
+        else if starts_with(pu_lower, "https://") then
+            set pu_scheme to "https"
+            set pu_marker to 8
+        else
+            give back {ok: no, message: "unsupported url scheme"}
+        end
+        set pu_rest to text.slice(pu_clean, pu_marker, length(pu_clean) - pu_marker)
+        set pu_slash to text.index_of(pu_rest, "/")
+        set pu_authority to pu_rest
+        set pu_path to "/"
+        if pu_slash is not nothing then
+            set pu_authority to text.slice(pu_rest, 0, pu_slash)
+            set pu_path to text.slice(pu_rest, pu_slash, length(pu_rest) - pu_slash)
+        end
+        if pu_authority is "" then
+            give back {ok: no, message: "url has no host"}
+        end
+        set pu_host to pu_authority
+        set pu_port to 80
+        if pu_scheme is "https" then
+            set pu_port to 443
+        end
+        if starts_with(pu_authority, "[") then
+            set pu_bracket to text.index_of(pu_authority, "]")
+            if pu_bracket is nothing then
+                give back {ok: no, message: "url has an invalid ipv6 host"}
+            end
+            set pu_host to text.slice(pu_authority, 0, pu_bracket + 1)
+            set pu_after to text.slice(pu_authority, pu_bracket + 1, length(pu_authority) - pu_bracket - 1)
+            if starts_with(pu_after, ":") then
+                set pu_port_text to text.slice(pu_after, 1, length(pu_after) - 1)
+                if pu_port_text is not "" then
+                    set pu_port to int_or(pu_port_text, -1)
+                end
+            else if pu_after is not "" then
+                give back {ok: no, message: "url has an invalid ipv6 authority"}
+            end
+        else
+            set pu_colon to text.last_index_of(pu_authority, ":")
+            if pu_colon is not nothing then
+                set pu_host to text.slice(pu_authority, 0, pu_colon)
+                set pu_port to int_or(text.slice(pu_authority, pu_colon + 1, length(pu_authority) - pu_colon - 1), -1)
+            end
+        end
+        if pu_host is "" then
+            give back {ok: no, message: "url has no host"}
+        end
+        if pu_port < 1 or pu_port > 65535 then
+            give back {ok: no, message: "url has an invalid port"}
+        end
+        set pu_fragment to ""
+        set pu_hash to text.index_of(pu_path, "#")
+        if pu_hash is not nothing then
+            set pu_fragment to text.slice(pu_path, pu_hash + 1, length(pu_path) - pu_hash - 1)
+            set pu_path to text.slice(pu_path, 0, pu_hash)
+        end
+        set pu_query to ""
+        set pu_qmark to text.index_of(pu_path, "?")
+        if pu_qmark is not nothing then
+            set pu_query to text.slice(pu_path, pu_qmark + 1, length(pu_path) - pu_qmark - 1)
+            set pu_path to text.slice(pu_path, 0, pu_qmark)
+        end
+        if pu_path is "" then
+            set pu_path to "/"
+        end
+        give back {ok: yes, scheme: pu_scheme, host: pu_host, port: pu_port, authority: pu_authority, path: pu_path, query: pu_query, fragment: pu_fragment, url: pu_clean, message: ""}
+    end
+
+    to origin_of(oo_url)
+        set oo_parsed to parse_url(oo_url)
+        if oo_parsed.ok is no then
+            give back ""
+        end
+        give back oo_parsed.scheme + "://" + oo_parsed.authority
+    end
+
+    to list_without_last(lwl_items)
+        set lwl_out to []
+        if not is_list(lwl_items) then
+            give back lwl_out
+        end
+        set lwl_i to 0
+        while lwl_i < length(lwl_items) - 1
+            set lwl_out to push(lwl_out, lwl_items[lwl_i])
+            set lwl_i to lwl_i + 1
+        end
+        give back lwl_out
+    end
+    to normalize_path(np_path)
+        set np_parts to []
+        for each np_part in split(np_path, "/")
+            if np_part is "" or np_part is "." then
+                set np_part to np_part
+            else if np_part is ".." then
+                if length(np_parts) > 0 then
+                    set np_parts to list_without_last(np_parts)
+                end
+            else
+                set np_parts to push(np_parts, np_part)
+            end
+        end
+        set np_out to join(np_parts, "/")
+        if starts_with(np_path, "/") then
+            set np_out to "/" + np_out
+        end
+        if np_out is "" then
+            set np_out to "/"
+        end
+        give back np_out
+    end
+
+    to resolve_location(rl_base_url, rl_location)
+        set rl_location_clean to trim(rl_location)
+        if rl_location_clean is "" then
+            give back ""
+        end
+        set rl_lower to lowercase(rl_location_clean)
+        if starts_with(rl_lower, "http://") or starts_with(rl_lower, "https://") then
+            give back rl_location_clean
+        end
+        set rl_base to parse_url(rl_base_url)
+        if rl_base.ok is no then
+            give back ""
+        end
+        set rl_origin to rl_base.scheme + "://" + rl_base.authority
+        if starts_with(rl_location_clean, "//") then
+            give back rl_base.scheme + ":" + rl_location_clean
+        end
+        if starts_with(rl_location_clean, "?") then
+            give back rl_origin + rl_base.path + rl_location_clean
+        end
+        if starts_with(rl_location_clean, "#") then
+            set rl_with_query to rl_origin + rl_base.path
+            if rl_base.query is not "" then
+                set rl_with_query to rl_with_query + "?" + rl_base.query
+            end
+            give back rl_with_query + rl_location_clean
+        end
+        set rl_target to rl_location_clean
+        set rl_suffix to ""
+        set rl_hash to text.index_of(rl_target, "#")
+        if rl_hash is not nothing then
+            set rl_suffix to text.slice(rl_target, rl_hash, length(rl_target) - rl_hash)
+            set rl_target to text.slice(rl_target, 0, rl_hash)
+        end
+        set rl_qmark to text.index_of(rl_target, "?")
+        if rl_qmark is not nothing then
+            set rl_suffix to text.slice(rl_target, rl_qmark, length(rl_target) - rl_qmark) + rl_suffix
+            set rl_target to text.slice(rl_target, 0, rl_qmark)
+        end
+        if starts_with(rl_target, "/") then
+            give back rl_origin + normalize_path(rl_target) + rl_suffix
+        end
+        set rl_path to rl_base.path
+        set rl_slash to text.last_index_of(rl_path, "/")
+        set rl_dir to "/"
+        if rl_slash is not nothing then
+            set rl_dir to text.slice(rl_path, 0, rl_slash + 1)
+        end
+        give back rl_origin + normalize_path(rl_dir + rl_target) + rl_suffix
+    end
+
+
+    to strip_cr(sc_text)
+        if not is_text(sc_text) then
+            give back ""
+        end
+        if ends_with(sc_text, "\r") then
+            give back text.slice(sc_text, 0, length(sc_text) - 1)
+        end
+        give back sc_text
+    end
+
+    to parse_response_header_line(prhl_line)
+        set prhl_text to strip_cr(prhl_line)
+        set prhl_colon to text.index_of(prhl_text, ":")
+        if prhl_colon is nothing then
+            give back nothing
+        end
+        set prhl_name to trim(text.slice(prhl_text, 0, prhl_colon))
+        set prhl_value to trim(text.slice(prhl_text, prhl_colon + 1, length(prhl_text) - prhl_colon - 1))
+        if prhl_name is "" then
+            give back nothing
+        end
+        give back {name: prhl_name, value: prhl_value}
+    end
+
+    to text_slice_list(tsl_items, tsl_start, tsl_count)
+        set tsl_out to []
+        set tsl_i to tsl_start
+        set tsl_stop to tsl_start + tsl_count
+        while tsl_i < tsl_stop and tsl_i < length(tsl_items)
+            set tsl_out to push(tsl_out, tsl_items[tsl_i])
+            set tsl_i to tsl_i + 1
+        end
+        give back tsl_out
+    end
+    to parse_response(pr_raw)
+        if not is_text(pr_raw) then
+            give back {ok: no, message: "response is not text"}
+        end
+        set pr_sep to "\r\n\r\n"
+        set pr_marker to text.index_of(pr_raw, pr_sep)
+        set pr_sep_length to 4
+        if pr_marker is nothing then
+            set pr_sep to "\n\n"
+            set pr_marker to text.index_of(pr_raw, pr_sep)
+            set pr_sep_length to 2
+        end
+        if pr_marker is nothing then
+            give back {ok: no, message: "response has no header terminator"}
+        end
+        set pr_head to text.slice(pr_raw, 0, pr_marker)
+        set pr_body to text.slice(pr_raw, pr_marker + pr_sep_length, length(pr_raw) - pr_marker - pr_sep_length)
+        set pr_lines to split(pr_head, "\r\n")
+        if length(pr_lines) <= 1 then
+            set pr_lines to split(pr_head, "\n")
+        end
+        if length(pr_lines) is 0 then
+            give back {ok: no, message: "response has no status line"}
+        end
+        set pr_status_line to trim(strip_cr(pr_lines[0]))
+        set pr_parts to split(pr_status_line, " ")
+        if length(pr_parts) < 2 then
+            give back {ok: no, message: "malformed status line"}
+        end
+        set pr_status to int_or(pr_parts[1], -1)
+        if pr_status < 100 or pr_status > 999 then
+            give back {ok: no, message: "invalid status code"}
+        end
+        set pr_reason to ""
+        if length(pr_parts) > 2 then
+            set pr_reason to join(text_slice_list(pr_parts, 2, length(pr_parts) - 2), " ")
+        end
+        set pr_headers to []
+        set pr_i to 1
+        while pr_i < length(pr_lines)
+            set pr_header to parse_response_header_line(pr_lines[pr_i])
+            if pr_header is not nothing then
+                set pr_headers to push(pr_headers, pr_header)
+            end
+            set pr_i to pr_i + 1
+        end
+        give back {ok: yes, version: pr_parts[0], status: pr_status, reason: pr_reason, headers: pr_headers, body: pr_body, consumed: pr_marker + pr_sep_length, message: ""}
+    end
+
+
+    to parse_content_range(pcr_value)
+        if not is_text(pcr_value) then
+            give back {ok: no, message: "content-range is not text"}
+        end
+        set pcr_text to trim(pcr_value)
+        set pcr_lower to lowercase(pcr_text)
+        if not starts_with(pcr_lower, "bytes ") then
+            give back {ok: no, message: "unsupported content-range unit"}
+        end
+        set pcr_rest to text.slice(pcr_text, 6, length(pcr_text) - 6)
+        set pcr_slash to text.index_of(pcr_rest, "/")
+        if pcr_slash is nothing then
+            give back {ok: no, message: "content-range has no total"}
+        end
+        set pcr_range to trim(text.slice(pcr_rest, 0, pcr_slash))
+        set pcr_total_text to trim(text.slice(pcr_rest, pcr_slash + 1, length(pcr_rest) - pcr_slash - 1))
+        set pcr_total to -1
+        if pcr_total_text is not "*" then
+            set pcr_total to int_or(pcr_total_text, -1)
+        end
+        if pcr_range is "*" then
+            give back {ok: yes, start: nothing, stop: nothing, total: pcr_total, message: ""}
+        end
+        set pcr_dash to text.index_of(pcr_range, "-")
+        if pcr_dash is nothing then
+            give back {ok: no, message: "content-range has no dash"}
+        end
+        set pcr_start to int_or(text.slice(pcr_range, 0, pcr_dash), -1)
+        set pcr_end to int_or(text.slice(pcr_range, pcr_dash + 1, length(pcr_range) - pcr_dash - 1), -1)
+        if pcr_start < 0 or pcr_end < pcr_start then
+            give back {ok: no, message: "content-range bounds are invalid"}
+        end
+        give back {ok: yes, start: pcr_start, stop: pcr_end, total: pcr_total, message: ""}
+    end
+
+    to response_total(rt_headers, rt_body)
+        set rt_body_length to byte_length(rt_body)
+        set rt_header to header_get(rt_headers, "content-length", "")
+        if rt_header is "" then
+            give back rt_body_length
+        end
+        set rt_parsed to int_or(rt_header, -1)
+        if rt_parsed < 0 then
+            give back rt_body_length
+        end
+        give back rt_parsed
+    end
+
+    to parse_retry_after(pra_headers)
+        set pra_value to header_get(pra_headers, "retry-after", "")
+        if pra_value is "" then
+            give back 0
+        end
+        set pra_seconds to int_or(pra_value, -1)
+        if pra_seconds < 0 then
+            give back 0
+        end
+        give back pra_seconds * 1000
+    end
+
+    to is_redirect_status(irs_status)
+        if irs_status is 301 or irs_status is 302 or irs_status is 303 or irs_status is 307 or irs_status is 308 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_retryable_status(irs_status)
+        if irs_status is 408 or irs_status is 425 or irs_status is 429 then
+            give back yes
+        end
+        if irs_status is 500 or irs_status is 502 or irs_status is 503 or irs_status is 504 then
+            give back yes
+        end
+        give back no
+    end
+
+    to backoff_delay(bd_attempt, bd_base_ms, bd_max_ms)
+        set bd_value to bd_base_ms
+        set bd_step to 1
+        while bd_step < bd_attempt
+            set bd_value to bd_value * 2
+            set bd_step to bd_step + 1
+        end
+        if bd_value > bd_max_ms then
+            set bd_value to bd_max_ms
+        end
+        if bd_value < 0 then
+            give back 0
+        end
+        give back bd_value
+    end
+
+    to plan_ranges(pr_total, pr_connections, pr_min_segment)
+        set pr_out to []
+        if pr_total <= 0 then
+            give back pr_out
+        end
+        set pr_count to clamp_int(pr_connections, 1, MAX_CONNECTIONS)
+        set pr_min to non_negative_int(pr_min_segment, 1)
+        if pr_min < 1 then
+            set pr_min to 1
+        end
+        set pr_target to (pr_total + pr_count - 1) / pr_count
+        set pr_target to floor(pr_target)
+        if pr_target < 1 then
+            set pr_target to 1
+        end
+        if pr_target < pr_min then
+            set pr_target to pr_min
+        end
+        set pr_start to 0
+        set pr_index to 0
+        while pr_start < pr_total
+            set pr_end to pr_start + pr_target
+            if pr_end > pr_total then
+                set pr_end to pr_total
+            end
+            set pr_out to push(pr_out, {index: pr_index, start: pr_start, stop: pr_end, length: pr_end - pr_start, offset: 0, complete: no, attempts: 0, failures: 0, worker: 0})
+            set pr_start to pr_end
+            set pr_index to pr_index + 1
+        end
+        give back pr_out
+    end
+
+    to make_request(mr_method, mr_url, mr_headers)
+        set mr_parsed to parse_url(mr_url)
+        if mr_parsed.ok is no then
+            give back {ok: no, method: mr_method, url: mr_url, headers: mr_headers, start: nothing, stop: nothing, probe: no, message: mr_parsed.message}
+        end
+        set mr_target to mr_parsed.path
+        if mr_parsed.query is not "" then
+            set mr_target to mr_target + "?" + mr_parsed.query
+        end
+        set mr_final_headers to header_set(mr_headers, "Host", mr_parsed.authority)
+        set mr_final_headers to header_set(mr_final_headers, "Connection", "close")
+        give back {ok: yes, method: uppercase(mr_method), url: mr_url, parsed: mr_parsed, target: mr_target, headers: mr_final_headers, start: nothing, stop: nothing, probe: no, message: ""}
+    end
+
+    to make_range_request(mrr_url, mrr_start, mrr_end, mrr_headers)
+        set mrr_headers2 to header_set(mrr_headers, "Range", "bytes=" + to_text(mrr_start) + "-" + to_text(mrr_end))
+        set mrr_request to make_request("GET", mrr_url, mrr_headers2)
+        set mrr_request.start to mrr_start
+        set mrr_request.stop to mrr_end
+        set mrr_request.probe to no
+        give back mrr_request
+    end
+
+    to make_probe_request(mpr_url, mpr_headers)
+        set mpr_request to make_range_request(mpr_url, 0, 0, mpr_headers)
+        set mpr_request.probe to yes
+        give back mpr_request
+    end
+
+    to transport_local(tl_path, tl_options)
+        set tl_opts to {}
+        if is_record(tl_options) then
+            set tl_opts to tl_options
+        end
+        give back {
+            kind: "local",
+            path: tl_path,
+            range_support: option_value(tl_opts, "range_support", yes),
+            etag: text_or(option_value(tl_opts, "etag", ""), ""),
+            last_modified: text_or(option_value(tl_opts, "last_modified", ""), ""),
+            fail_statuses: option_value(tl_opts, "fail_statuses", []),
+            fail_all_status: non_negative_int(option_value(tl_opts, "fail_all_status", 0), 0),
+            request_index: 0
+        }
+    end
+
+    to transport_scripted(ts_responses)
+        set ts_list to []
+        if is_list(ts_responses) then
+            set ts_list to ts_responses
+        end
+        give back {kind: "scripted", responses: ts_list, index: 0}
+    end
+
+    to transport_function(tf_handler)
+        give back {kind: "function", handler: tf_handler}
+    end
+
+    to local_failure_status(lfs_transport)
+        set lfs_index to int_or(option_value(lfs_transport, "request_index", 0), 0)
+        set lfs_statuses to option_value(lfs_transport, "fail_statuses", [])
+        if is_list(lfs_statuses) and lfs_index < length(lfs_statuses) then
+            set lfs_status to int_or(lfs_statuses[lfs_index], 0)
+            if lfs_status > 0 then
+                give back lfs_status
+            end
+        end
+        set lfs_all to non_negative_int(option_value(lfs_transport, "fail_all_status", 0), 0)
+        if lfs_all > 0 then
+            give back lfs_all
+        end
+        give back 0
+    end
+
+    to parse_range_header(prh_value)
+        if not is_text(prh_value) then
+            give back {ok: no, start: 0, stop: -1, message: "range is not text"}
+        end
+        set prh_text to trim(prh_value)
+        set prh_lower to lowercase(prh_text)
+        if not starts_with(prh_lower, "bytes=") then
+            give back {ok: no, start: 0, stop: -1, message: "range unit is not bytes"}
+        end
+        set prh_spec to trim(text.slice(prh_text, 6, length(prh_text) - 6))
+        set prh_dash to text.index_of(prh_spec, "-")
+        if prh_dash is nothing then
+            give back {ok: no, start: 0, stop: -1, message: "range has no dash"}
+        end
+        set prh_left to trim(text.slice(prh_spec, 0, prh_dash))
+        set prh_right to trim(text.slice(prh_spec, prh_dash + 1, length(prh_spec) - prh_dash - 1))
+        if prh_left is "" then
+            give back {ok: no, start: 0, stop: -1, message: "suffix ranges are not supported"}
+        end
+        set prh_start to int_or(prh_left, -1)
+        if prh_start < 0 then
+            give back {ok: no, start: 0, stop: -1, message: "range start is invalid"}
+        end
+        set prh_end to -1
+        if prh_right is not "" then
+            set prh_end to int_or(prh_right, -1)
+            if prh_end < prh_start then
+                give back {ok: no, start: 0, stop: -1, message: "range end is invalid"}
+            end
+        end
+        give back {ok: yes, start: prh_start, stop: prh_end, message: ""}
+    end
+    to transport_local_response(tlr_transport, tlr_request)
+        set tlr_index to int_or(option_value(tlr_transport, "request_index", 0), 0)
+        set tlr_next to tlr_transport
+        set tlr_next.request_index to tlr_index + 1
+        set tlr_fail to local_failure_status(tlr_transport)
+        if tlr_fail > 0 then
+            set tlr_headers to []
+            set tlr_headers to header_add(tlr_headers, "Content-Length", "0")
+            give back {ok: yes, transport: tlr_next, response: {status: tlr_fail, reason: "", headers: tlr_headers, body: "", url: tlr_request.url, final_url: tlr_request.url}, message: ""}
+        end
+        set tlr_path to text_or(option_value(tlr_transport, "path", ""), "")
+        if files.exists(tlr_path) is no then
+            give back {ok: no, transport: tlr_next, response: nothing, message: "local origin does not exist: " + tlr_path}
+        end
+        set tlr_full to files.read(tlr_path)
+        set tlr_total to byte_length(tlr_full)
+        set tlr_headers to []
+        set tlr_etag to text_or(option_value(tlr_transport, "etag", ""), "")
+        if tlr_etag is not "" then
+            set tlr_headers to header_add(tlr_headers, "ETag", tlr_etag)
+        end
+        set tlr_modified to text_or(option_value(tlr_transport, "last_modified", ""), "")
+        if tlr_modified is not "" then
+            set tlr_headers to header_add(tlr_headers, "Last-Modified", tlr_modified)
+        end
+        set tlr_range_support to option_value(tlr_transport, "range_support", yes)
+        set tlr_range_value to header_get(tlr_request.headers, "range", "")
+        if tlr_range_support is no or tlr_range_value is "" then
+            set tlr_headers to header_add(tlr_headers, "Content-Length", to_text(tlr_total))
+            set tlr_headers to header_add(tlr_headers, "Accept-Ranges", "none")
+            give back {ok: yes, transport: tlr_next, response: {status: 200, reason: "OK", headers: tlr_headers, body: tlr_full, url: tlr_request.url, final_url: tlr_request.url}, message: ""}
+        end
+        set tlr_parsed_range to parse_range_header(tlr_range_value)
+        if tlr_parsed_range.ok is no then
+            set tlr_headers to header_add(tlr_headers, "Content-Range", "bytes */" + to_text(tlr_total))
+            give back {ok: yes, transport: tlr_next, response: {status: 416, reason: "Range Not Satisfiable", headers: tlr_headers, body: "", url: tlr_request.url, final_url: tlr_request.url}, message: ""}
+        end
+        set tlr_start to tlr_parsed_range.start
+        set tlr_end to tlr_parsed_range.stop
+        if tlr_end < 0 then
+            set tlr_end to tlr_total - 1
+        end
+        if tlr_start >= tlr_total or tlr_start > tlr_end then
+            set tlr_headers to header_add(tlr_headers, "Content-Range", "bytes */" + to_text(tlr_total))
+            give back {ok: yes, transport: tlr_next, response: {status: 416, reason: "Range Not Satisfiable", headers: tlr_headers, body: "", url: tlr_request.url, final_url: tlr_request.url}, message: ""}
+        end
+        if tlr_end >= tlr_total then
+            set tlr_end to tlr_total - 1
+        end
+        set tlr_body to slice_bytes_text(tlr_full, tlr_start, tlr_end - tlr_start + 1)
+        set tlr_headers to header_add(tlr_headers, "Content-Range", "bytes " + to_text(tlr_start) + "-" + to_text(tlr_end) + "/" + to_text(tlr_total))
+        set tlr_headers to header_add(tlr_headers, "Content-Length", to_text(byte_length(tlr_body)))
+        set tlr_headers to header_add(tlr_headers, "Accept-Ranges", "bytes")
+        give back {ok: yes, transport: tlr_next, response: {status: 206, reason: "Partial Content", headers: tlr_headers, body: tlr_body, url: tlr_request.url, final_url: tlr_request.url}, message: ""}
+    end
+
+
+    to transport_request(tr_transport, tr_request)
+        if not is_record(tr_transport) then
+            give back {ok: no, transport: tr_transport, response: nothing, message: "transport is not a record"}
+        end
+        set tr_kind to text_or(option_value(tr_transport, "kind", ""), "")
+        if tr_kind is "local" then
+            give back transport_local_response(tr_transport, tr_request)
+        end
+        if tr_kind is "scripted" then
+            set tr_index to int_or(option_value(tr_transport, "index", 0), 0)
+            set tr_responses to option_value(tr_transport, "responses", [])
+            set tr_next to tr_transport
+            set tr_next.index to tr_index + 1
+            if not is_list(tr_responses) or tr_index >= length(tr_responses) then
+                give back {ok: no, transport: tr_next, response: nothing, message: "no scripted response for request " + to_text(tr_index)}
+            end
+            set tr_spec to tr_responses[tr_index]
+            if not is_record(tr_spec) then
+                give back {ok: no, transport: tr_next, response: nothing, message: "scripted response is not a record"}
+            end
+            set tr_error to text_or(option_value(tr_spec, "error", ""), "")
+            if tr_error is not "" then
+                give back {ok: no, transport: tr_next, response: nothing, message: tr_error}
+            end
+            set tr_status to int_or(option_value(tr_spec, "status", 200), 200)
+            set tr_headers to option_value(tr_spec, "headers", [])
+            set tr_body to text_or(option_value(tr_spec, "body", ""), "")
+            set tr_url to text_or(option_value(tr_spec, "url", tr_request.url), tr_request.url)
+            give back {ok: yes, transport: tr_next, response: {status: tr_status, reason: text_or(option_value(tr_spec, "reason", ""), ""), headers: tr_headers, body: tr_body, url: tr_url, final_url: tr_url}, message: ""}
+        end
+        if tr_kind is "function" then
+            set tr_handler to option_value(tr_transport, "handler", nothing)
+            if tr_handler is nothing then
+                give back {ok: no, transport: tr_transport, response: nothing, message: "function transport has no handler"}
+            end
+            set tr_called to nothing
+            try
+                set tr_called to tr_handler(tr_transport, tr_request)
+            catch tr_err
+                give back {ok: no, transport: tr_transport, response: nothing, message: "function transport raised: " + tr_err}
+            end
+            if not is_record(tr_called) then
+                give back {ok: no, transport: tr_transport, response: nothing, message: "function transport returned no record"}
+            end
+            if option_value(tr_called, "transport", nothing) is nothing then
+                set tr_called.transport to tr_transport
+            end
+            give back tr_called
+        end
+        give back {ok: no, transport: tr_transport, response: nothing, message: "unknown transport kind: " + tr_kind}
+    end
+
+    to perform_request(prf_transport, prf_request, prf_options)
+        set prf_max to non_negative_int(option_value(prf_options, "max_retries", DEFAULT_MAX_RETRIES), DEFAULT_MAX_RETRIES)
+        set prf_base to non_negative_int(option_value(prf_options, "base_delay_ms", DEFAULT_BASE_DELAY_MS), DEFAULT_BASE_DELAY_MS)
+        set prf_max_delay to non_negative_int(option_value(prf_options, "max_delay_ms", DEFAULT_MAX_DELAY_MS), DEFAULT_MAX_DELAY_MS)
+        set prf_attempt to 0
+        set prf_delays to []
+        set prf_last to {ok: no, transport: prf_transport, response: nothing, code: "transport_error", message: "request was not attempted", attempts: 0, retries: 0, delays: prf_delays}
+        while prf_attempt <= prf_max
+            if prf_attempt > 0 then
+                set prf_delay to backoff_delay(prf_attempt, prf_base, prf_max_delay)
+                if prf_last.retry_after_ms > prf_delay then
+                    set prf_delay to prf_last.retry_after_ms
+                end
+                if prf_delay > prf_max_delay then
+                    set prf_delay to prf_max_delay
+                end
+                set prf_delays to push(prf_delays, prf_delay)
+                invoke_sleep(prf_options, prf_delay)
+            end
+            set prf_send to transport_request(prf_transport, prf_request)
+            set prf_transport to prf_send.transport
+            if prf_send.ok is no then
+                set prf_last to {ok: no, transport: prf_transport, response: nothing, code: "transport_error", message: prf_send.message, attempts: prf_attempt + 1, retries: prf_attempt, delays: prf_delays, retry_after_ms: 0}
+            else
+                set prf_status to prf_send.response.status
+                if is_retryable_status(prf_status) is no then
+                    give back {ok: yes, transport: prf_transport, response: prf_send.response, code: "", message: "", attempts: prf_attempt + 1, retries: prf_attempt, delays: prf_delays, retry_after_ms: 0}
+                end
+                set prf_last to {ok: yes, transport: prf_transport, response: prf_send.response, code: "http_error", message: "retryable http status " + to_text(prf_status), attempts: prf_attempt + 1, retries: prf_attempt, delays: prf_delays, retry_after_ms: parse_retry_after(prf_send.response.headers)}
+            end
+            set prf_attempt to prf_attempt + 1
+        end
+        set prf_last.retries to prf_attempt - 1
+        give back prf_last
+    end
+
+    to request_follow(rf_transport, rf_request, rf_options)
+        set rf_current to rf_request
+        set rf_hops to 0
+        set rf_max_hops to non_negative_int(option_value(rf_options, "max_redirects", DEFAULT_MAX_REDIRECTS), DEFAULT_MAX_REDIRECTS)
+        set rf_done to no
+        set rf_total_attempts to 0
+        set rf_total_retries to 0
+        set rf_delays to []
+        while rf_done is no
+            set rf_send to perform_request(rf_transport, rf_current, rf_options)
+            set rf_transport to rf_send.transport
+            set rf_total_attempts to rf_total_attempts + rf_send.attempts
+            set rf_total_retries to rf_total_retries + rf_send.retries
+            set rf_delays to chain(rf_delays, rf_send.delays)
+            if rf_send.ok is no then
+                give back {ok: no, transport: rf_transport, response: nothing, code: rf_send.code, message: rf_send.message, attempts: rf_total_attempts, retries: rf_total_retries, delays: rf_delays, final_url: rf_current.url}
+            end
+            set rf_response to rf_send.response
+            if is_redirect_status(rf_response.status) then
+                set rf_location to header_get(rf_response.headers, "location", "")
+                if rf_location is "" then
+                    give back {ok: no, transport: rf_transport, response: rf_response, code: "redirect_missing_location", message: "redirect has no Location header", attempts: rf_total_attempts, retries: rf_total_retries, delays: rf_delays, final_url: rf_current.url}
+                end
+                if rf_hops >= rf_max_hops then
+                    give back {ok: no, transport: rf_transport, response: rf_response, code: "too_many_redirects", message: "redirect limit reached", attempts: rf_total_attempts, retries: rf_total_retries, delays: rf_delays, final_url: rf_current.url}
+                end
+                set rf_new_url to resolve_location(rf_current.url, rf_location)
+                if rf_new_url is "" then
+                    give back {ok: no, transport: rf_transport, response: rf_response, code: "invalid_redirect", message: "cannot resolve redirect location", attempts: rf_total_attempts, retries: rf_total_retries, delays: rf_delays, final_url: rf_current.url}
+                end
+                set rf_current to make_request(rf_current.method, rf_new_url, rf_current.headers)
+                set rf_current.start to rf_request.start
+                set rf_current.stop to rf_request.stop
+                set rf_current.probe to rf_request.probe
+                set rf_hops to rf_hops + 1
+            else
+                set rf_response.final_url to rf_current.url
+                set rf_done to yes
+            end
+        end
+        give back {ok: yes, transport: rf_transport, response: rf_response, code: "", message: "", attempts: rf_total_attempts, retries: rf_total_retries, delays: rf_delays, final_url: rf_current.url}
+    end
+
+    to probe_url(pu_transport, pu_url, pu_options)
+        set pu_headers to []
+        set pu_headers to header_add(pu_headers, "User-Agent", text_or(option_value(pu_options, "user_agent", APP_NAME + "/" + APP_VERSION), APP_NAME + "/" + APP_VERSION))
+        set pu_request to make_probe_request(pu_url, pu_headers)
+        set pu_send to request_follow(pu_transport, pu_request, pu_options)
+        set pu_transport to pu_send.transport
+        if pu_send.ok is no then
+            give back {ok: no, transport: pu_transport, code: pu_send.code, message: pu_send.message, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url}
+        end
+        set pu_response to pu_send.response
+        set pu_status to pu_response.status
+        set pu_final_url to pu_send.final_url
+        set pu_result to {ok: no, transport: pu_transport, code: "http_error", message: "probe returned status " + to_text(pu_status), status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url}
+        if pu_status is 200 then
+            set pu_total to response_total(pu_response.headers, pu_response.body)
+            give back {ok: yes, transport: pu_transport, supports_ranges: no, total: pu_total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
+        end
+        if pu_status is 206 then
+            set pu_range to parse_content_range(header_get(pu_response.headers, "content-range", ""))
+            if pu_range.ok is no then
+                set pu_result.message to "partial probe has no usable Content-Range"
+                give back pu_result
+            end
+            if pu_range.total < 0 then
+                set pu_result.message to "partial probe does not report a total size"
+                give back pu_result
+            end
+            if pu_range.start is nothing or pu_range.start is not 0 then
+                set pu_result.message to "partial probe returned an unexpected range start"
+                give back pu_result
+            end
+            give back {ok: yes, transport: pu_transport, supports_ranges: yes, total: pu_range.total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
+        end
+        if pu_status is 416 then
+            set pu_range to parse_content_range(header_get(pu_response.headers, "content-range", ""))
+            if pu_range.ok is yes and pu_range.total >= 0 then
+                give back {ok: yes, transport: pu_transport, supports_ranges: yes, total: pu_range.total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: "", status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
+            end
+        end
+        if pu_status >= 200 and pu_status < 300 then
+            set pu_total to response_total(pu_response.headers, pu_response.body)
+            give back {ok: yes, transport: pu_transport, supports_ranges: no, total: pu_total, etag: header_get(pu_response.headers, "etag", ""), last_modified: header_get(pu_response.headers, "last-modified", ""), body: pu_response.body, status: pu_status, attempts: pu_send.attempts, retries: pu_send.retries, delays: pu_send.delays, url: pu_url, final_url: pu_final_url, message: ""}
+        end
+        give back pu_result
+    end
+
+    to segment_part_path(spp_state_path, spp_index)
+        give back spp_state_path + ".part" + to_text(spp_index)
+    end
+
+    to part_digest(pd_path, pd_length)
+        if files.exists(pd_path) is no then
+            give back ""
+        end
+        set pd_text to ""
+        try
+            set pd_text to files.read(pd_path)
+        catch pd_error
+            give back ""
+        end
+        if byte_length(pd_text) < pd_length then
+            give back ""
+        end
+        give back lowercase(hash.sha256(take_text_bytes(pd_text, pd_length)))
+    end
+
+    to part_digest_matches(pdm_path, pdm_length, pdm_digest)
+        if pdm_digest is "" then
+            give back yes
+        end
+        set pdm_actual to part_digest(pdm_path, pdm_length)
+        if pdm_actual is "" then
+            give back no
+        end
+        give back pdm_actual is lowercase(pdm_digest)
+    end
+
+    to new_state(ns_url, ns_output, ns_probe, ns_options, ns_state_path)
+        set ns_segments to plan_ranges(ns_probe.total, ns_options.connections, ns_options.min_segment_size)
+        set ns_size to 1
+        if length(ns_segments) > 0 then
+            set ns_size to ns_segments[0].length
+        end
+        set ns_now to now_seconds(ns_options)
+        give back {
+            format: STATE_FORMAT,
+            version: STATE_VERSION,
+            url: ns_url,
+            final_url: ns_probe.final_url,
+            output: ns_output,
+            total: ns_probe.total,
+            etag: ns_probe.etag,
+            last_modified: ns_probe.last_modified,
+            mode: "range",
+            connections: ns_options.connections,
+            segment_size: ns_size,
+            created: ns_now,
+            updated: ns_now,
+            status: "downloading",
+            completed_bytes: 0,
+            segments: ns_segments
+        }
+    end
+
+    to save_state(ss_state, ss_state_path)
+        set ss_result to atomic_write(ss_state_path, json.stringify(ss_state) + "\n")
+        give back ss_result
+    end
+
+    to state_is_valid(vs_state)
+        set vs_total to int_or(option_value(vs_state, "total", -1), -1)
+        if vs_total < 0 then
+            give back no
+        end
+        set vs_segments to option_value(vs_state, "segments", nothing)
+        if not is_list(vs_segments) then
+            give back no
+        end
+        if vs_total is 0 then
+            if length(vs_segments) is 0 then
+                give back yes
+            end
+            give back no
+        end
+        if length(vs_segments) is 0 then
+            give back no
+        end
+        set vs_cursor to 0
+        set vs_expected_index to 0
+        for each vs_segment in vs_segments
+            if not is_record(vs_segment) then
+                give back no
+            end
+            set vs_index to int_or(option_value(vs_segment, "index", -1), -1)
+            set vs_start to int_or(option_value(vs_segment, "start", -1), -1)
+            set vs_stop to int_or(option_value(vs_segment, "stop", -1), -1)
+            set vs_length to int_or(option_value(vs_segment, "length", -1), -1)
+            set vs_offset to int_or(option_value(vs_segment, "offset", 0), 0)
+            if vs_index is not vs_expected_index then
+                give back no
+            end
+            if vs_start is not vs_cursor then
+                give back no
+            end
+            if vs_length <= 0 or vs_stop is not vs_start + vs_length then
+                give back no
+            end
+            if vs_offset < 0 or vs_offset > vs_length then
+                give back no
+            end
+            set vs_cursor to vs_cursor + vs_length
+            set vs_expected_index to vs_expected_index + 1
+        end
+        if vs_cursor is not vs_total then
+            give back no
+        end
+        set vs_completed to int_or(option_value(vs_state, "completed_bytes", 0), 0)
+        if vs_completed < 0 or vs_completed > vs_total then
+            give back no
+        end
+        give back yes
+    end
+
+    to load_state(ls_state_path)
+        if not is_text(ls_state_path) then
+            give back {ok: no, state: nothing, message: "no state path"}
+        end
+        if files.exists(ls_state_path) is no then
+            give back {ok: no, state: nothing, message: "state file not found"}
+        end
+        set ls_text to ""
+        try
+            set ls_text to files.read(ls_state_path)
+        catch ls_error
+            give back {ok: no, state: nothing, message: "cannot read state file"}
+        end
+        set ls_value to nothing
+        try
+            set ls_value to json.parse(ls_text)
+        catch ls_error
+            give back {ok: no, state: nothing, message: "state file is not valid json"}
+        end
+        if not is_record(ls_value) then
+            give back {ok: no, state: nothing, message: "state file is not an object"}
+        end
+        if text_or(option_value(ls_value, "format", ""), "") is not STATE_FORMAT then
+            give back {ok: no, state: nothing, message: "state file has an unknown format"}
+        end
+        if int_or(option_value(ls_value, "version", 0), 0) is not STATE_VERSION then
+            give back {ok: no, state: nothing, message: "state file has an unsupported version"}
+        end
+        if not is_list(option_value(ls_value, "segments", nothing)) then
+            give back {ok: no, state: nothing, message: "state file has no segments"}
+        end
+        if state_is_valid(ls_value) is no then
+            give back {ok: no, state: nothing, message: "state file is structurally invalid"}
+        end
+        give back {ok: yes, state: ls_value, message: ""}
+    end
+
+    to state_matches(sm_state, sm_url, sm_probe, sm_output)
+        set sm_total to int_or(option_value(sm_state, "total", -1), -1)
+        if sm_total is not sm_probe.total then
+            give back no
+        end
+        set sm_url_value to text_or(option_value(sm_state, "url", ""), "")
+        if sm_url_value is not sm_url then
+            give back no
+        end
+        set sm_output_value to text_or(option_value(sm_state, "output", ""), "")
+        if sm_output_value is not sm_output then
+            give back no
+        end
+        set sm_mode to text_or(option_value(sm_state, "mode", ""), "")
+        if sm_mode is not "range" then
+            give back no
+        end
+        set sm_etag to text_or(option_value(sm_state, "etag", ""), "")
+        if sm_etag is not "" and sm_probe.etag is not "" and sm_etag is not sm_probe.etag then
+            give back no
+        end
+        set sm_modified to text_or(option_value(sm_state, "last_modified", ""), "")
+        if sm_modified is not "" and sm_probe.last_modified is not "" and sm_modified is not sm_probe.last_modified then
+            give back no
+        end
+        give back yes
+    end
+
+    to reconcile_parts(rp_state, rp_state_path)
+        set rp_segments to sort(option_value(rp_state, "segments", []), "index")
+        set rp_out to []
+        set rp_completed to 0
+        for each rp_seg in rp_segments
+            set rp_index to int_or(option_value(rp_seg, "index", length(rp_out)), length(rp_out))
+            set rp_length to non_negative_int(option_value(rp_seg, "length", 0), 0)
+            set rp_offset to non_negative_int(option_value(rp_seg, "offset", 0), 0)
+            set rp_path to segment_part_path(rp_state_path, rp_index)
+            set rp_actual to 0
+            if files.exists(rp_path) is yes then
+                try
+                    set rp_actual to byte_length(files.read(rp_path))
+                catch rp_error
+                    set rp_actual to 0
+                end
+            end
+            set rp_digest to text_or(option_value(rp_seg, "sha256", ""), "")
+            if rp_digest is not "" and rp_length > 0 then
+                if part_digest_matches(rp_path, rp_length, rp_digest) is no then
+                    set rp_offset to 0
+                    set rp_actual to 0
+                    set rp_seg.sha256 to ""
+                    atomic_write(rp_path, "")
+                end
+            end
+            if rp_actual < rp_offset then
+                set rp_offset to rp_actual
+            end
+            if rp_actual > rp_offset then
+                set rp_existing to files.read(rp_path)
+                set rp_trimmed to take_text_bytes(rp_existing, rp_offset)
+                set rp_trim_result to atomic_write(rp_path, rp_trimmed)
+                if rp_trim_result.ok is no then
+                    set rp_offset to rp_actual
+                end
+            end
+            if rp_offset > rp_length then
+                set rp_offset to rp_length
+            end
+            if rp_offset < rp_length then
+                set rp_seg.sha256 to ""
+            end
+            set rp_seg.offset to rp_offset
+            if rp_offset >= rp_length then
+                set rp_seg.complete to yes
+                set rp_completed to rp_completed + rp_length
+            else
+                set rp_seg.complete to no
+                set rp_completed to rp_completed + rp_offset
+            end
+            set rp_out to push(rp_out, rp_seg)
+        end
+        set rp_state.segments to rp_out
+        set rp_state.completed_bytes to rp_completed
+        give back rp_state
+    end
+
+    to list_set_at(lsa_items, lsa_index, lsa_value)
+        set lsa_out to []
+        set lsa_i to 0
+        for each lsa_item in lsa_items
+            if lsa_i is lsa_index then
+                set lsa_out to push(lsa_out, lsa_value)
+            else
+                set lsa_out to push(lsa_out, lsa_item)
+            end
+            set lsa_i to lsa_i + 1
+        end
+        give back lsa_out
+    end
+
+    to update_segment(us_state, us_index, us_value)
+        set us_segments to us_state.segments
+        set us_out to []
+        set us_i to 0
+        for each us_segment in us_segments
+            if us_i is us_index then
+                set us_out to push(us_out, us_value)
+            else
+                set us_out to push(us_out, us_segment)
+            end
+            set us_i to us_i + 1
+        end
+        set us_state.segments to us_out
+        give back us_state
+    end
+
+    to completed_bytes(cb_state)
+        set cb_total to 0
+        for each cb_segment in cb_state.segments
+            if cb_segment.complete is yes then
+                set cb_total to cb_total + cb_segment.length
+            else
+                set cb_total to cb_total + non_negative_int(option_value(cb_segment, "offset", 0), 0)
+            end
+        end
+        give back cb_total
+    end
+
+    to segment_requests(sr_state)
+        set sr_total to 0
+        for each sr_segment in sr_state.segments
+            set sr_total to sr_total + non_negative_int(option_value(sr_segment, "attempts", 0), 0)
+        end
+        give back sr_total
+    end
+
+    to segment_retries(sr_state)
+        set sr_total to 0
+        for each sr_segment in sr_state.segments
+            set sr_total to sr_total + non_negative_int(option_value(sr_segment, "failures", 0), 0)
+        end
+        give back sr_total
+    end
+
+    to segment_delays(sd_state)
+        set sd_out to []
+        for each sd_segment in sd_state.segments
+            set sd_values to option_value(sd_segment, "delays", [])
+            if is_list(sd_values) then
+                set sd_out to chain(sd_out, sd_values)
+            end
+        end
+        give back sd_out
+    end
+
+    to if_range_value(irv_state)
+        set irv_etag to text_or(option_value(irv_state, "etag", ""), "")
+        if irv_etag is not "" then
+            if starts_with(lowercase(irv_etag), "w/") is no then
+                give back irv_etag
+            end
+        end
+        set irv_modified to text_or(option_value(irv_state, "last_modified", ""), "")
+        if irv_modified is not "" then
+            give back irv_modified
+        end
+        give back ""
+    end
+
+    to fetch_segment(fs_transport, fs_state, fs_state_path, fs_index, fs_options)
+        set fs_segment to fs_state.segments[fs_index]
+        set fs_stalls to 0
+        set fs_ok to yes
+        set fs_code to ""
+        set fs_message to ""
+        set fs_body to ""
+        set fs_fallback to no
+        while fs_segment.complete is no and fs_ok is yes and fs_fallback is no and fs_stalls <= MAX_PARTIAL_FETCHES
+            set fs_offset to non_negative_int(option_value(fs_segment, "offset", 0), 0)
+            set fs_length to non_negative_int(option_value(fs_segment, "length", 0), 0)
+            if fs_offset >= fs_length then
+                set fs_segment.complete to yes
+            else
+                set fs_start to fs_segment.start + fs_offset
+                set fs_end to fs_segment.stop - 1
+                set fs_headers to []
+                set fs_headers to header_add(fs_headers, "User-Agent", text_or(option_value(fs_options, "user_agent", APP_NAME + "/" + APP_VERSION), APP_NAME + "/" + APP_VERSION))
+                set fs_if_range to if_range_value(fs_state)
+                if fs_if_range is not "" then
+                    set fs_headers to header_add(fs_headers, "If-Range", fs_if_range)
+                end
+                set fs_request to make_range_request(fs_state.final_url, fs_start, fs_end, fs_headers)
+                set fs_send to request_follow(fs_transport, fs_request, fs_options)
+                set fs_transport to fs_send.transport
+                set fs_segment.attempts to non_negative_int(option_value(fs_segment, "attempts", 0), 0) + fs_send.attempts
+                set fs_segment.failures to non_negative_int(option_value(fs_segment, "failures", 0), 0) + fs_send.retries
+                set fs_previous_delays to option_value(fs_segment, "delays", [])
+                if is_list(fs_previous_delays) is no then
+                    set fs_previous_delays to []
+                end
+                set fs_segment.delays to chain(fs_previous_delays, fs_send.delays)
+                if fs_send.ok is no then
+                    set fs_ok to no
+                    set fs_code to fs_send.code
+                    set fs_message to fs_send.message
+                else
+                    set fs_response to fs_send.response
+                    set fs_status to fs_response.status
+                    if fs_status is 200 then
+                        set fs_fallback to yes
+                        set fs_body to fs_response.body
+                        set fs_code to "range_ignored"
+                        set fs_message to "server ignored the Range header"
+                    else if fs_status is 206 then
+                        set fs_range to parse_content_range(header_get(fs_response.headers, "content-range", ""))
+                        if fs_range.ok is no or fs_range.start is nothing then
+                            set fs_ok to no
+                            set fs_code to "content_range_missing"
+                            set fs_message to "partial response has no usable Content-Range"
+                        else if fs_range.start is not fs_start then
+                            set fs_ok to no
+                            set fs_code to "content_range_mismatch"
+                            set fs_message to "server returned a different range start"
+                        else if fs_range.total >= 0 and fs_range.total is not fs_state.total then
+                            set fs_ok to no
+                            set fs_code to "content_range_total_mismatch"
+                            set fs_message to "server reported a different total size"
+                        end
+                        if fs_ok is yes then
+                            set fs_remaining to fs_length - fs_offset
+                            set fs_piece to fs_response.body
+                            set fs_piece_length to byte_length(fs_piece)
+                            if fs_piece_length > fs_remaining then
+                                set fs_piece to take_text_bytes(fs_piece, fs_remaining)
+                                set fs_piece_length to fs_remaining
+                            end
+                            if fs_piece_length <= 0 then
+                                set fs_ok to no
+                                set fs_code to "empty_body"
+                                set fs_message to "range response had no progress"
+                            else
+                                set fs_part_path to segment_part_path(fs_state_path, fs_segment.index)
+                                set fs_existing to ""
+                                if files.exists(fs_part_path) is yes then
+                                    set fs_existing to files.read(fs_part_path)
+                                end
+                                set fs_existing to take_text_bytes(fs_existing, fs_offset)
+                                set fs_written to atomic_write(fs_part_path, fs_existing + fs_piece)
+                                if fs_written.ok is no then
+                                    set fs_ok to no
+                                    set fs_code to "part_write_failed"
+                                    set fs_message to fs_written.message
+                                else
+                                    set fs_segment.offset to fs_offset + fs_piece_length
+                                    if fs_segment.offset >= fs_length then
+                                        set fs_segment.complete to yes
+                                        set fs_segment.sha256 to lowercase(hash.sha256(take_text_bytes(fs_existing + fs_piece, fs_length)))
+                                    else
+                                        set fs_segment.sha256 to ""
+                                        set fs_stalls to fs_stalls + 1
+                                    end
+                                end
+                            end
+                        end
+                    else if fs_status is 416 then
+                        set fs_range to parse_content_range(header_get(fs_response.headers, "content-range", ""))
+                        if fs_range.ok is yes and fs_range.total is fs_state.total and fs_offset >= fs_length then
+                            set fs_segment.complete to yes
+                            set fs_segment.sha256 to part_digest(segment_part_path(fs_state_path, fs_segment.index), fs_length)
+                        else
+                            set fs_ok to no
+                            set fs_code to "range_not_satisfiable"
+                            set fs_message to "server rejected the requested range"
+                        end
+                    else
+                        set fs_ok to no
+                        set fs_code to "http_error"
+                        set fs_message to "range request returned status " + to_text(fs_status)
+                    end
+                end
+            end
+            set fs_state to update_segment(fs_state, fs_index, fs_segment)
+            set fs_state.completed_bytes to completed_bytes(fs_state)
+            set fs_state.updated to now_seconds(fs_options)
+            save_state(fs_state, fs_state_path)
+            if fs_segment.complete is yes then
+                give back {ok: yes, fallback: no, code: "", message: "", body: "", state: fs_state, segment: fs_segment, transport: fs_transport}
+            end
+        end
+        if fs_fallback is yes then
+            give back {ok: no, fallback: yes, code: fs_code, message: fs_message, body: fs_body, state: fs_state, segment: fs_segment, transport: fs_transport}
+        end
+        if fs_ok is yes and fs_segment.complete is no then
+            set fs_ok to no
+            set fs_code to "partial_fetch_limit"
+            set fs_message to "too many partial responses"
+        end
+        give back {ok: fs_ok, fallback: no, code: fs_code, message: fs_message, body: "", state: fs_state, segment: fs_segment, transport: fs_transport}
+    end
+
+    to run_worker_pool(rwp_transport, rwp_state, rwp_state_path, rwp_options)
+        set rwp_workers to clamp_int(option_value(rwp_options, "connections", DEFAULT_CONNECTIONS), 1, MAX_CONNECTIONS)
+        if rwp_workers > length(rwp_state.segments) then
+            set rwp_workers to length(rwp_state.segments)
+        end
+        if rwp_workers < 1 then
+            set rwp_workers to 1
+        end
+        set rwp_cursor to 0
+        set rwp_worker to 0
+        set rwp_failed to no
+        set rwp_fallback to no
+        set rwp_fallback_body to ""
+        set rwp_failed_index to -1
+        set rwp_failed_code to ""
+        set rwp_failed_message to ""
+        set rwp_state.status to "downloading"
+        while rwp_cursor < length(rwp_state.segments) and rwp_fallback is no
+            set rwp_segment to rwp_state.segments[rwp_cursor]
+            if rwp_segment.complete is no then
+                set rwp_segment.worker to rwp_worker mod rwp_workers
+                set rwp_state to update_segment(rwp_state, rwp_cursor, rwp_segment)
+                set rwp_result to fetch_segment(rwp_transport, rwp_state, rwp_state_path, rwp_cursor, rwp_options)
+                set rwp_transport to rwp_result.transport
+                set rwp_state to rwp_result.state
+                if rwp_result.ok is no then
+                    if rwp_result.fallback is yes then
+                        set rwp_fallback to yes
+                        set rwp_fallback_body to rwp_result.body
+                    else
+                        set rwp_failed to yes
+                        set rwp_failed_index to rwp_segment.index
+                        set rwp_failed_code to rwp_result.code
+                        set rwp_failed_message to rwp_result.message
+                        set rwp_state.status to "failed"
+                    end
+                end
+            end
+            set rwp_cursor to rwp_cursor + 1
+            set rwp_worker to rwp_worker + 1
+        end
+        set rwp_state.completed_bytes to completed_bytes(rwp_state)
+        set rwp_state.updated to now_seconds(rwp_options)
+        if rwp_failed is yes then
+            set rwp_state.status to "failed"
+        end
+        save_state(rwp_state, rwp_state_path)
+        give back {ok: rwp_failed is no and rwp_fallback is no, failed: rwp_failed, fallback: rwp_fallback, fallback_body: rwp_fallback_body, failed_index: rwp_failed_index, failed_code: rwp_failed_code, failed_message: rwp_failed_message, state: rwp_state, transport: rwp_transport}
+    end
+
+    to assemble_output(ao_state, ao_state_path, ao_output, ao_options)
+        set ao_segments to sort(ao_state.segments, "index")
+        set ao_text to ""
+        for each ao_segment in ao_segments
+            if ao_segment.complete is no then
+                give back {ok: no, code: "incomplete_segment", message: "segment " + to_text(ao_segment.index) + " is incomplete", text: "", size: 0}
+            end
+            set ao_part to segment_part_path(ao_state_path, ao_segment.index)
+            if files.exists(ao_part) is no then
+                give back {ok: no, code: "missing_part", message: "segment part is missing: " + ao_part, text: "", size: 0}
+            end
+            set ao_piece to files.read(ao_part)
+            if byte_length(ao_piece) < ao_segment.length then
+                give back {ok: no, code: "short_part", message: "segment part is short: " + ao_part, text: "", size: 0}
+            end
+            set ao_piece to take_text_bytes(ao_piece, ao_segment.length)
+            set ao_part_digest to text_or(option_value(ao_segment, "sha256", ""), "")
+            if ao_part_digest is not "" then
+                if lowercase(hash.sha256(ao_piece)) is not lowercase(ao_part_digest) then
+                    give back {ok: no, code: "part_checksum_mismatch", message: "segment part checksum does not match: " + to_text(ao_segment.index), text: "", size: 0}
+                end
+            end
+            set ao_text to ao_text + ao_piece
+        end
+        set ao_size to byte_length(ao_text)
+        if ao_size is not ao_state.total then
+            give back {ok: no, code: "size_mismatch", message: "assembled " + to_text(ao_size) + " bytes, expected " + to_text(ao_state.total), text: "", size: ao_size}
+        end
+        set ao_expected to text_or(option_value(ao_options, "expected_sha256", ""), "")
+        if ao_expected is not "" then
+            set ao_digest to hash.sha256(ao_text)
+            if lowercase(ao_digest) is not lowercase(ao_expected) then
+                give back {ok: no, code: "checksum_mismatch", message: "assembled checksum does not match", text: "", size: ao_size}
+            end
+        end
+        set ao_written to atomic_write(ao_output, ao_text)
+        if ao_written.ok is no then
+            give back {ok: no, code: "output_write_failed", message: ao_written.message, text: "", size: ao_size}
+        end
+        give back {ok: yes, code: "", message: "", text: ao_text, size: ao_size}
+    end
+
+    to remove_all_parts(rap_state_path)
+        set rap_index to 0
+        while rap_index < MAX_CONNECTIONS
+            remove_quiet(segment_part_path(rap_state_path, rap_index))
+            set rap_index to rap_index + 1
+        end
+        give back yes
+    end
+
+    to cleanup_parts(cp_state, cp_state_path)
+        if is_record(cp_state) then
+            set cp_segments to option_value(cp_state, "segments", [])
+            if is_list(cp_segments) then
+                for each cp_segment in cp_segments
+                    if is_record(cp_segment) then
+                        set cp_index to int_or(option_value(cp_segment, "index", -1), -1)
+                        if cp_index >= 0 and cp_index < MAX_CONNECTIONS then
+                            remove_quiet(segment_part_path(cp_state_path, cp_index))
+                        end
+                    end
+                end
+            end
+        end
+        remove_all_parts(cp_state_path)
+        remove_quiet(cp_state_path)
+        give back yes
+    end
+
+    to download_single(ds_transport, ds_url, ds_total, ds_body, ds_output, ds_options)
+        set ds_have to no
+        set ds_payload to ""
+        set ds_attempts to 0
+        set ds_retries to 0
+        set ds_delays to []
+        if is_text(ds_body) and byte_length(ds_body) is ds_total then
+            set ds_have to yes
+            set ds_payload to ds_body
+        end
+        if ds_have is no then
+            set ds_headers to []
+            set ds_headers to header_add(ds_headers, "User-Agent", text_or(option_value(ds_options, "user_agent", APP_NAME + "/" + APP_VERSION), APP_NAME + "/" + APP_VERSION))
+            set ds_request to make_request("GET", ds_url, ds_headers)
+            set ds_send to request_follow(ds_transport, ds_request, ds_options)
+            set ds_transport to ds_send.transport
+            set ds_attempts to ds_send.attempts
+            set ds_retries to ds_send.retries
+            set ds_delays to ds_send.delays
+            if ds_send.ok is no then
+                give back {ok: no, status: "failed", code: ds_send.code, message: ds_send.message, mode: "single", total: ds_total, downloaded: 0, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+            end
+            if ds_send.response.status < 200 or ds_send.response.status >= 300 then
+                give back {ok: no, status: "failed", code: "http_error", message: "single download returned status " + to_text(ds_send.response.status), mode: "single", total: ds_total, downloaded: 0, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+            end
+            set ds_payload to ds_send.response.body
+        end
+        set ds_size to byte_length(ds_payload)
+        if ds_size is not ds_total then
+            give back {ok: no, status: "failed", code: "size_mismatch", message: "received " + to_text(ds_size) + " bytes, expected " + to_text(ds_total), mode: "single", total: ds_total, downloaded: ds_size, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+        end
+        set ds_expected to text_or(option_value(ds_options, "expected_sha256", ""), "")
+        if ds_expected is not "" then
+            if lowercase(hash.sha256(ds_payload)) is not lowercase(ds_expected) then
+                give back {ok: no, status: "failed", code: "checksum_mismatch", message: "downloaded checksum does not match", mode: "single", total: ds_total, downloaded: ds_size, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+            end
+        end
+        set ds_written to atomic_write(ds_output, ds_payload)
+        if ds_written.ok is no then
+            give back {ok: no, status: "failed", code: "output_write_failed", message: ds_written.message, mode: "single", total: ds_total, downloaded: 0, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+        end
+        give back {ok: yes, status: "complete", code: "", message: "", mode: "single", total: ds_total, downloaded: ds_size, output: ds_output, attempts: ds_attempts, retries: ds_retries, delays: ds_delays, transport: ds_transport}
+    end
+
+    to set_report_field(srf_report, srf_name, srf_value)
+        if srf_name is "ok" then
+            set srf_report.ok to srf_value
+        else if srf_name is "status" then
+            set srf_report.status to srf_value
+        else if srf_name is "code" then
+            set srf_report.code to srf_value
+        else if srf_name is "message" then
+            set srf_report.message to srf_value
+        else if srf_name is "mode" then
+            set srf_report.mode to srf_value
+        else if srf_name is "attempts" then
+            set srf_report.attempts to srf_value
+        else if srf_name is "retries" then
+            set srf_report.retries to srf_value
+        else if srf_name is "delays" then
+            set srf_report.delays to srf_value
+        else if srf_name is "state_path" then
+            set srf_report.state_path to srf_value
+        else if srf_name is "resumed" then
+            set srf_report.resumed to srf_value
+        else if srf_name is "downloaded" then
+            set srf_report.downloaded to srf_value
+        else if srf_name is "percent" then
+            set srf_report.percent to srf_value
+        else if srf_name is "transport" then
+            set srf_report.transport to srf_value
+        else if srf_name is "failed_segments" then
+            set srf_report.failed_segments to srf_value
+        else if srf_name is "last_error" then
+            set srf_report.last_error to srf_value
+        else if srf_name is "last_failed_index" then
+            set srf_report.last_failed_index to srf_value
+        end
+        give back srf_report
+    end
+    to build_report(br_state, br_extra)
+        set br_downloaded to completed_bytes(br_state)
+        set br_report to {
+            ok: no,
+            status: br_state.status,
+            code: "",
+            message: "",
+            url: br_state.url,
+            final_url: br_state.final_url,
+            output: br_state.output,
+            mode: br_state.mode,
+            total: br_state.total,
+            downloaded: br_downloaded,
+            percent: 0,
+            segments: length(br_state.segments),
+            completed_segments: 0,
+            attempts: segment_requests(br_state),
+            retries: segment_retries(br_state),
+            delays: segment_delays(br_state),
+            workers: br_state.connections,
+            state_path: "",
+            resumed: no,
+            failed_segments: 0,
+            last_error: "",
+            last_failed_index: -1
+        }
+        if br_state.total > 0 then
+            set br_report.percent to floor(br_downloaded * 100 / br_state.total)
+        end
+        for each br_segment in br_state.segments
+            if br_segment.complete is yes then
+                set br_report.completed_segments to br_report.completed_segments + 1
+            end
+        end
+        if is_record(br_extra) then
+            for each br_key in keys(br_extra)
+                set br_report to set_report_field(br_report, br_key, collections.field(br_extra, br_key))
+            end
+        end
+        give back br_report
+    end
+
+
+    to is_sha256_hex(ish_value)
+        if not is_text(ish_value) then
+            give back no
+        end
+        set ish_text to lowercase(trim(ish_value))
+        if length(ish_text) is not 64 then
+            give back no
+        end
+        set ish_i to 0
+        while ish_i < 64
+            set ish_char to text.slice(ish_text, ish_i, 1)
+            if text.index_of("0123456789abcdef", ish_char) is nothing then
+                give back no
+            end
+            set ish_i to ish_i + 1
+        end
+        give back yes
+    end
+
+    to validate_download_request(vd_url, vd_output, vd_state_path, vd_options)
+        if parse_url(vd_url).ok is no then
+            give back {ok: no, code: "invalid_url", message: "url must be a valid http or https url"}
+        end
+        if not is_text(vd_output) or trim(vd_output) is "" then
+            give back {ok: no, code: "missing_output", message: "an output path is required"}
+        end
+        if not is_text(vd_state_path) or trim(vd_state_path) is "" then
+            give back {ok: no, code: "missing_state", message: "a state path is required"}
+        end
+        if vd_state_path is vd_output then
+            give back {ok: no, code: "state_conflicts_output", message: "the state path must differ from the output path"}
+        end
+        set vd_expected to text_or(option_value(vd_options, "expected_sha256", ""), "")
+        if vd_expected is not "" then
+            if is_sha256_hex(vd_expected) is no then
+                give back {ok: no, code: "invalid_checksum", message: "expected_sha256 must be 64 hexadecimal characters"}
+            end
+        end
+        give back {ok: yes, code: "", message: ""}
+    end
+
+    to return_cleanup_state(rcp_state_path)
+        remove_quiet(rcp_state_path)
+        give back yes
+    end
+    to return_cleanup_parts_for_report(rcp_report)
+        give back rcp_report
+    end
+    to download(dl_url, dl_output, dl_raw_options)
+        set dl_options to normalize_options(dl_raw_options)
+        set dl_transport to option_value(dl_options, "transport", nothing)
+        if is_record(dl_transport) is no then
+            set dl_transport to option_value(dl_raw_options, "transport", nothing)
+        end
+        if is_record(dl_transport) is no then
+            give back {ok: no, status: "failed", code: "missing_transport", message: "a transport record is required", url: dl_url, output: dl_output, attempts: 0, retries: 0, delays: [], mode: "", total: 0, downloaded: 0}
+        end
+        set dl_state_path to text_or(option_value(dl_raw_options, "state_path", ""), "")
+        if dl_state_path is "" then
+            set dl_state_path to text_or(option_value(dl_options, "state_path", ""), "")
+        end
+        if dl_state_path is "" then
+            set dl_state_path to dl_output + ".aria2"
+        end
+        set dl_validation to validate_download_request(dl_url, dl_output, dl_state_path, dl_options)
+        if dl_validation.ok is no then
+            give back {ok: no, status: "failed", code: dl_validation.code, message: dl_validation.message, url: dl_url, output: dl_output, attempts: 0, retries: 0, delays: [], mode: "", total: 0, downloaded: 0, state_path: dl_state_path}
+        end
+        set dl_probe to probe_url(dl_transport, dl_url, dl_options)
+        set dl_transport to dl_probe.transport
+        if dl_probe.ok is no then
+            give back {ok: no, status: "failed", code: dl_probe.code, message: dl_probe.message, url: dl_url, output: dl_output, final_url: text_or(option_value(dl_probe, "final_url", dl_url), dl_url), mode: "", total: 0, downloaded: 0, attempts: dl_probe.attempts, retries: dl_probe.retries, delays: dl_probe.delays}
+        end
+        if dl_probe.total is 0 then
+            set dl_empty to atomic_write(dl_output, "")
+            if dl_empty.ok is no then
+                give back {ok: no, status: "failed", code: "output_write_failed", message: dl_empty.message, url: dl_url, output: dl_output, mode: "range", total: 0, downloaded: 0, attempts: dl_probe.attempts, retries: dl_probe.retries, delays: dl_probe.delays}
+            end
+            return_cleanup_state(dl_state_path)
+            give back {ok: yes, status: "complete", code: "", message: "", url: dl_url, final_url: dl_probe.final_url, output: dl_output, mode: "range", total: 0, downloaded: 0, percent: 100, segments: 0, completed_segments: 0, attempts: dl_probe.attempts, retries: dl_probe.retries, delays: dl_probe.delays, workers: 0, state_path: dl_state_path, resumed: no}
+        end
+        if dl_probe.supports_ranges is no then
+            set dl_single to download_single(dl_transport, dl_probe.final_url, dl_probe.total, dl_probe.body, dl_output, dl_options)
+            remove_quiet(dl_state_path)
+            set dl_single.attempts to dl_single.attempts + dl_probe.attempts
+            set dl_single.retries to dl_single.retries + dl_probe.retries
+            set dl_single.delays to chain(dl_probe.delays, dl_single.delays)
+            set dl_single.url to dl_url
+            set dl_single.final_url to dl_probe.final_url
+            set dl_single.state_path to dl_state_path
+            return_cleanup_parts_for_report(dl_single)
+            give back dl_single
+        end
+        set dl_loaded to load_state(dl_state_path)
+        set dl_resumed to no
+        set dl_state to nothing
+        if dl_loaded.ok is yes then
+            if state_matches(dl_loaded.state, dl_url, dl_probe, dl_output) is yes then
+                set dl_state to dl_loaded.state
+                set dl_resumed to yes
+            end
+        end
+        if dl_state is nothing then
+            if dl_loaded.ok is yes then
+                cleanup_parts(dl_loaded.state, dl_state_path)
+            else
+                remove_all_parts(dl_state_path)
+                remove_quiet(dl_state_path)
+            end
+            set dl_state to new_state(dl_url, dl_output, dl_probe, dl_options, dl_state_path)
+            remove_all_parts(dl_state_path)
+        end
+        set dl_state.final_url to dl_probe.final_url
+        set dl_state.updated to now_seconds(dl_options)
+        set dl_state to reconcile_parts(dl_state, dl_state_path)
+        set dl_saved to save_state(dl_state, dl_state_path)
+        if dl_saved.ok is no then
+            give back {ok: no, status: "failed", code: "state_write_failed", message: dl_saved.message, url: dl_url, final_url: dl_probe.final_url, output: dl_output, mode: "range", total: dl_probe.total, downloaded: completed_bytes(dl_state), attempts: dl_probe.attempts, retries: dl_probe.retries, delays: dl_probe.delays, state_path: dl_state_path, resumed: dl_resumed}
+        end
+        set dl_run to run_worker_pool(dl_transport, dl_state, dl_state_path, dl_options)
+        set dl_state to dl_run.state
+        set dl_transport to dl_run.transport
+        if dl_run.fallback is yes then
+            set dl_single to download_single(dl_transport, dl_probe.final_url, dl_probe.total, dl_run.fallback_body, dl_output, dl_options)
+            cleanup_parts(dl_state, dl_state_path)
+            set dl_single.attempts to dl_single.attempts + dl_probe.attempts + segment_requests(dl_state)
+            set dl_single.retries to dl_single.retries + dl_probe.retries + segment_retries(dl_state)
+            set dl_single.delays to chain(dl_probe.delays, dl_single.delays)
+            set dl_single.url to dl_url
+            set dl_single.final_url to dl_probe.final_url
+            set dl_single.state_path to dl_state_path
+            set dl_single.resumed to dl_resumed
+            give back dl_single
+        end
+        set dl_extra to {state_path: dl_state_path, resumed: dl_resumed, attempts: dl_probe.attempts + segment_requests(dl_state), retries: dl_probe.retries + segment_retries(dl_state), delays: chain(dl_probe.delays, segment_delays(dl_state))}
+        if dl_run.failed is yes then
+            set dl_report to build_report(dl_state, dl_extra)
+            set dl_report.ok to no
+            set dl_report.status to "failed"
+            set dl_report.code to "segment_failed"
+            set dl_report.message to "one or more segments failed; run again to resume"
+            set dl_report.failed_segments to length(dl_state.segments) - dl_report.completed_segments
+            set dl_report.last_error to dl_run.failed_message
+            set dl_report.last_failed_index to dl_run.failed_index
+            give back dl_report
+        end
+        set dl_assembled to assemble_output(dl_state, dl_state_path, dl_output, dl_options)
+        if dl_assembled.ok is no then
+            set dl_report to build_report(dl_state, dl_extra)
+            set dl_report.ok to no
+            set dl_report.status to "failed"
+            set dl_report.code to dl_assembled.code
+            set dl_report.message to dl_assembled.message
+            give back dl_report
+        end
+        set dl_state.status to "complete"
+        set dl_state.completed_bytes to dl_state.total
+        set dl_state.updated to now_seconds(dl_options)
+        set dl_report to build_report(dl_state, dl_extra)
+        cleanup_parts(dl_state, dl_state_path)
+        set dl_report.ok to yes
+        set dl_report.status to "complete"
+        set dl_report.code to ""
+        set dl_report.message to ""
+        set dl_report.percent to 100
+        set dl_report.downloaded to dl_assembled.size
+        give back dl_report
+    end
+
+
+
+    to default_output_name(don_url)
+        set don_parsed to parse_url(don_url)
+        if don_parsed.ok is no then
+            give back "download.bin"
+        end
+        set don_path to don_parsed.path
+        set don_slash to text.last_index_of(don_path, "/")
+        set don_name to don_path
+        if don_slash is not nothing then
+            set don_name to text.slice(don_path, don_slash + 1, length(don_path) - don_slash - 1)
+        end
+        if don_name is "" then
+            give back "download.bin"
+        end
+        give back don_name
+    end
+
+    to parse_arguments(pa_args)
+        set pa_options to {connections: DEFAULT_CONNECTIONS, min_segment_size: DEFAULT_MIN_SEGMENT, max_retries: DEFAULT_MAX_RETRIES, base_delay_ms: DEFAULT_BASE_DELAY_MS, max_delay_ms: DEFAULT_MAX_DELAY_MS, max_redirects: DEFAULT_MAX_REDIRECTS, state_path: "", output: "", source: "", expected_sha256: "", help: no, version: no}
+        set pa_url to ""
+        set pa_i to 0
+        while pa_i < length(pa_args)
+            set pa_arg to pa_args[pa_i]
+            if pa_arg is "--help" or pa_arg is "-h" then
+                set pa_options.help to yes
+            else if pa_arg is "--version" then
+                set pa_options.version to yes
+            else if pa_arg is "-o" or pa_arg is "--output" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.output to pa_args[pa_i]
+                end
+            else if pa_arg is "-x" or pa_arg is "--connections" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.connections to clamp_int(pa_args[pa_i], 1, MAX_CONNECTIONS)
+                end
+            else if pa_arg is "--min-segment-size" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.min_segment_size to non_negative_int(pa_args[pa_i], DEFAULT_MIN_SEGMENT)
+                end
+            else if pa_arg is "--state" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.state_path to pa_args[pa_i]
+                end
+            else if pa_arg is "--max-retries" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.max_retries to non_negative_int(pa_args[pa_i], DEFAULT_MAX_RETRIES)
+                end
+            else if pa_arg is "--base-delay" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.base_delay_ms to non_negative_int(pa_args[pa_i], DEFAULT_BASE_DELAY_MS)
+                end
+            else if pa_arg is "--max-delay" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.max_delay_ms to non_negative_int(pa_args[pa_i], DEFAULT_MAX_DELAY_MS)
+                end
+            else if pa_arg is "--max-redirects" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.max_redirects to non_negative_int(pa_args[pa_i], DEFAULT_MAX_REDIRECTS)
+                end
+            else if pa_arg is "--source" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.source to pa_args[pa_i]
+                end
+            else if pa_arg is "--expected-sha256" then
+                set pa_i to pa_i + 1
+                if pa_i < length(pa_args) then
+                    set pa_options.expected_sha256 to lowercase(trim(pa_args[pa_i]))
+                end
+            else if pa_arg is "--ignore-range" then
+                set pa_options.ignore_range to yes
+            else if starts_with(pa_arg, "-") then
+                give back {ok: no, options: pa_options, url: pa_url, message: "unknown option: " + pa_arg}
+            else
+                if pa_url is "" then
+                    set pa_url to pa_arg
+                end
+            end
+            set pa_i to pa_i + 1
+        end
+        give back {ok: yes, options: pa_options, url: pa_url, message: ""}
+    end
+
+    to usage_text()
+        give back join([
+            APP_NAME + " " + APP_VERSION + " - multi-connection segmented downloader with resume",
+            "",
+            "Usage:",
+            "  rb run src/app-aria2-lite.rbl URL -o FILE --source ORIGIN [options]",
+            "",
+            "Options:",
+            "  -o, --output FILE          output file path",
+            "  -x, --connections N        parallel range workers (default 4)",
+            "      --min-segment-size N   minimum bytes per segment (default 1)",
+            "      --state FILE           sidecar resume state path",
+            "      --max-retries N        transient retry budget (default 5)",
+            "      --base-delay MS        initial backoff delay (default 100)",
+            "      --max-delay MS         maximum backoff delay (default 8000)",
+            "      --max-redirects N      redirect hop limit (default 8)",
+            "      --source FILE          local origin used by the deterministic transport",
+            "      --expected-sha256 HEX  verify the assembled output digest",
+            "      --ignore-range         simulate a server without Range support",
+            "      --version              print the version",
+            "      --help                 show this help",
+            "",
+            "Redblue has no TCP or threaded HTTP client yet. The range planner, worker",
+            "pool, state journal, retry policy and assembler are complete and are",
+            "exercised by the deterministic --source transport and by rb test."
+        ], "\n")
+    end
+
+    to main(mn_args)
+        set mn_parsed to parse_arguments(mn_args)
+        if mn_parsed.options.help is yes then
+            print(usage_text())
+            give back {exit_code: EXIT_OK, ok: yes, message: ""}
+        end
+        if mn_parsed.options.version is yes then
+            print(APP_NAME + " " + APP_VERSION)
+            give back {exit_code: EXIT_OK, ok: yes, message: ""}
+        end
+        if mn_parsed.ok is no then
+            print("Error: " + mn_parsed.message)
+            print(usage_text())
+            give back {exit_code: EXIT_USAGE, ok: no, message: mn_parsed.message}
+        end
+        if mn_parsed.url is "" then
+            print("Error: a URL is required")
+            print(usage_text())
+            give back {exit_code: EXIT_USAGE, ok: no, message: "missing url"}
+        end
+        if mn_parsed.options.source is "" then
+            print("[BLOCKED_BY_CORE] live HTTP download requires a TCP client API not available in Redblue; use --source FILE for the deterministic transport.")
+            give back {exit_code: EXIT_ERROR, ok: no, message: "no source transport"}
+        end
+        set mn_output to mn_parsed.options.output
+        if mn_output is "" then
+            set mn_output to default_output_name(mn_parsed.url)
+        end
+        set mn_transport to transport_local(mn_parsed.options.source, {range_support: yes})
+        if mn_parsed.options.ignore_range is yes then
+            set mn_transport to transport_local(mn_parsed.options.source, {range_support: no})
+        end
+        set mn_options to mn_parsed.options
+        set mn_options.transport to mn_transport
+        set mn_result to download(mn_parsed.url, mn_output, mn_options)
+        set mn_result.transport to mn_transport
+        print(json.stringify({ok: mn_result.ok, status: mn_result.status, code: mn_result.code, message: mn_result.message, output: mn_result.output, mode: mn_result.mode, total: mn_result.total, downloaded: mn_result.downloaded, segments: mn_result.segments, attempts: mn_result.attempts, retries: mn_result.retries}))
+        if mn_result.ok is yes then
+            give back {exit_code: EXIT_OK, ok: yes, message: mn_result.message, result: mn_result}
+        end
+        give back {exit_code: EXIT_ERROR, ok: no, message: mn_result.message, result: mn_result}
+    end
+
+    export all
+end
+
+
+set arl_entry_result to AppAria2Lite.main(sys.argv())
+if arl_entry_result.ok is no then
+    assert("app-aria2-lite exited with status " + to_text(arl_entry_result.exit_code), "app-aria2-lite completed successfully")
+end

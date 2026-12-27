@@ -1,0 +1,936 @@
+// RbAuthStore persists an RbAuth service to disk with integrity checking,
+// atomic replacement, a rolling backup, corrupt-file quarantine, and a
+// cooperative single-writer lock.
+//
+// Redblue exposes no fsync, exclusive-create, or stat API, so durability and
+// mutual exclusion are best effort: writes go through a unique sibling file
+// followed by rename, and the lock is a JSON payload containing the owner PID,
+// a session token, and an epoch.  Locks owned by dead processes or older than
+// LOCK_STALE_SECONDS are reclaimed.  These gaps are recorded in
+// docs/ledger/rb-auth.md as [BLOCKED_BY_CORE].
+import RbAuth
+import RbAuthCrypto
+
+module RbAuthStore
+    constant STORE_FORMAT to "rb-auth-store"
+    constant STORE_VERSION to 1
+    constant APP_NAME to "rb-auth"
+    constant STORE_APP_VERSION to "0.3.0"
+    constant DEFAULT_STORE_PATH to ".rb-auth.store.json"
+    constant BACKUP_SUFFIX to ".bak"
+    constant LOCK_SUFFIX to ".lock"
+    constant CORRUPT_SUFFIX to ".corrupt"
+    constant LOCK_STALE_SECONDS to 300
+    constant MAX_STORE_BYTES to 16777216
+    constant MAX_LOCK_BYTES to 65536
+    constant MAX_USERNAME to 128
+    constant MAX_PASSWORD_HASH_CHARS to 2048
+
+    // ---- generic helpers ------------------------------------------------------
+
+    to store_blank(value)
+        if is_text(value) is no then
+            give back yes
+        end
+        give back trim(value) is ""
+    end
+
+    to store_number_or_nothing(value)
+        if is_number(value) then
+            give back value
+        end
+        if is_text(value) is no then
+            give back nothing
+        end
+        try
+            give back to_number(trim(value))
+        catch store_number_error
+            give back nothing
+        end
+    end
+
+    to store_text_size(value)
+        if is_text(value) is no then
+            give back 0
+        end
+        give back length(bytes.from_text(value))
+    end
+
+    to store_read_status(path)
+        try
+            give back {ok: yes, text: files.read(path), error: ""}
+        catch error of Error store_read_problem
+            give back {ok: no, text: "", error: to_text(store_read_problem.message)}
+        end
+    end
+
+    to store_path_is_special(path)
+        if is_text(path) is no then
+            give back no
+        end
+        set sp_resolved to path
+        try
+            set sp_resolved to to_text(path.resolve(path))
+        catch error
+            set sp_resolved to to_text(path.normalize(path))
+        end
+        if sp_resolved is "/dev" or starts_with(sp_resolved, "/dev/") then
+            give back yes
+        end
+        if sp_resolved is "/proc" or starts_with(sp_resolved, "/proc/") then
+            give back yes
+        end
+        if sp_resolved is "/sys" or starts_with(sp_resolved, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to store_path_is_directory(path)
+        if is_text(path) is no then
+            give back no
+        end
+        if files.exists(path) is no then
+            give back no
+        end
+        try
+            path.list(path)
+            give back yes
+        catch error
+            give back no
+        end
+    end
+
+    to store_same_path(left, right)
+        if is_text(left) is no or is_text(right) is no then
+            give back no
+        end
+        set sp_left to to_text(path.normalize(left))
+        set sp_right to to_text(path.normalize(right))
+        try
+            set sp_left to to_text(path.resolve(left))
+            set sp_right to to_text(path.resolve(right))
+        catch error
+            set sp_left to to_text(path.normalize(left))
+            set sp_right to to_text(path.normalize(right))
+        end
+        give back sp_left is sp_right
+    end
+
+    to store_read_bounded(path, limit)
+        set rb_result to store_read_status(path)
+        if rb_result.ok is no then
+            give back rb_result
+        end
+        if store_text_size(rb_result.text) > limit then
+            give back {ok: no, text: "", error: "file is too large (limit " + to_text(limit) + " bytes)"}
+        end
+        give back rb_result
+    end
+
+    to store_read_regular(path, limit)
+        if store_path_is_special(path) is yes then
+            give back {ok: no, text: "", error: "path is not a regular file"}
+        end
+        give back store_read_bounded(path, limit)
+    end
+
+    to store_current_pid()
+        set cp_status to store_read_status("/proc/self/stat")
+        if cp_status.ok is yes then
+            set cp_words to []
+            for each cp_word in text.split(cp_status.text, " ")
+                if cp_word is not "" then
+                    append("cp_words", cp_word)
+                end
+            end
+            if length(cp_words) > 0 then
+                set cp_value to store_number_or_nothing(cp_words[0])
+                if cp_value is not nothing then
+                    if cp_value > 0 then
+                        give back floor(cp_value)
+                    end
+                end
+            end
+        end
+        give back 0
+    end
+
+    to store_pid_alive(value)
+        set pa_number to store_number_or_nothing(value)
+        if pa_number is nothing then
+            give back no
+        end
+        if pa_number <= 0 then
+            give back no
+        end
+        give back files.exists("/proc/" + to_text(floor(pa_number)))
+    end
+
+    to store_unique_path(path, suffix)
+        set up_now to time.now()
+        set up_base to path + suffix + "." + to_text(store_current_pid()) + "." + to_text(up_now.seconds) + "." + to_text(up_now.nanoseconds)
+        set up_candidate to up_base
+        set up_attempt to 0
+        while files.exists(up_candidate) and up_attempt < 100
+            set up_attempt to up_attempt + 1
+            set up_candidate to up_base + "-" + to_text(up_attempt)
+        end
+        if files.exists(up_candidate) then
+            give back nothing
+        end
+        give back up_candidate
+    end
+
+    to store_remove_quiet(path)
+        if is_text(path) is no then
+            give back nothing
+        end
+        if trim(path) is "" then
+            give back nothing
+        end
+        if files.exists(path) is no then
+            give back nothing
+        end
+        try
+            files.delete(path)
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to store_write_atomic(path, content)
+        if store_blank(path) then
+            give back {ok: no, path: "", error: "no store path given"}
+        end
+        if store_path_is_directory(path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + path + ": path is a directory"}
+        end
+        if store_path_is_special(path) is yes then
+            give back {ok: no, path: "", error: "cannot write " + path + ": path is not a regular file"}
+        end
+        set wa_temporary to store_unique_path(path, ".tmp")
+        if wa_temporary is nothing then
+            give back {ok: no, path: "", error: "cannot write " + path + ": no unique temporary path available"}
+        end
+        try
+            files.write(wa_temporary, content)
+            files.rename(wa_temporary, path)
+        catch error of Error wa_problem
+            store_remove_quiet(wa_temporary)
+            give back {ok: no, path: "", error: "cannot write " + path + ": " + to_text(wa_problem.message)}
+        end
+        give back {ok: yes, path: path, error: ""}
+    end
+
+    // ---- integrity helpers ----------------------------------------------------
+
+    to store_valid_integrity(value)
+        import RbAuthCrypto
+        if is_text(value) is no then
+            give back no
+        end
+        if starts_with(value, "sha256:") is no then
+            give back no
+        end
+        set vi_hex to text.slice(value, 7, length(value) - 7)
+        if length(vi_hex) is not 64 then
+            give back no
+        end
+        give back RbAuthCrypto.rc_is_hex(vi_hex)
+    end
+
+    to store_service_integrity(service)
+        give back "sha256:" + hash.sha256(json.stringify(service))
+    end
+
+    // ---- canonical service validation -----------------------------------------
+
+    to store_canonical_user(user)
+        give back {
+            username: user.username,
+            salt: user.salt,
+            password_hash: user.password_hash,
+            created_at: floor(user.created_at),
+            updated_at: floor(user.updated_at),
+            disabled: user.disabled
+        }
+    end
+
+    to store_canonical_key(key)
+        give back {
+            id: key.id,
+            secret: key.secret,
+            status: key.status,
+            created_at: key.created_at,
+            activated_at: key.activated_at,
+            expires_at: key.expires_at,
+            rotated_from: key.rotated_from
+        }
+    end
+
+    to store_canonical_ring(ring)
+        set cr_keys to []
+        for each cr_key in ring.keys
+            append("cr_keys", store_canonical_key(cr_key))
+        end
+        give back {version: ring.version, active: ring.active, keys: cr_keys}
+    end
+
+    to store_canonical_token(token)
+        give back {
+            hash: token.hash,
+            family: token.family,
+            user: token.user,
+            issued_at: token.issued_at,
+            expires_at: token.expires_at,
+            used_at: token.used_at,
+            revoked_at: token.revoked_at,
+            replaced_by: token.replaced_by,
+            generation: token.generation,
+            status: token.status
+        }
+    end
+
+    to store_canonical_refresh(refresh)
+        set cr_tokens to []
+        for each cr_token in refresh.tokens
+            append("cr_tokens", store_canonical_token(cr_token))
+        end
+        give back {version: refresh.version, tokens: cr_tokens}
+    end
+
+    to store_user_shape(user)
+        import RbAuthCrypto
+        if is_record(user) is no then
+            give back {ok: no, error: "user record must be a record"}
+        end
+        if is_text(user.username) is no or user.username is "" then
+            give back {ok: no, error: "user name must not be empty"}
+        end
+        if length(user.username) > MAX_USERNAME or trim(user.username) is not user.username then
+            give back {ok: no, error: "user name is invalid"}
+        end
+        if is_text(user.salt) is no or RbAuthCrypto.rc_is_hex(user.salt) is no then
+            give back {ok: no, error: "user salt must be hex text"}
+        end
+        if is_text(user.password_hash) is no then
+            give back {ok: no, error: "user password hash must be text"}
+        end
+        if starts_with(user.password_hash, "$argon2id$") is no then
+            give back {ok: no, error: "user password hash is not argon2id"}
+        end
+        if length(user.password_hash) > MAX_PASSWORD_HASH_CHARS then
+            give back {ok: no, error: "user password hash is too long"}
+        end
+        if is_number(user.created_at) is no or floor(user.created_at) is not user.created_at or user.created_at < 0 then
+            give back {ok: no, error: "user created_at is invalid"}
+        end
+        if is_number(user.updated_at) is no or floor(user.updated_at) is not user.updated_at or user.updated_at < 0 then
+            give back {ok: no, error: "user updated_at is invalid"}
+        end
+        if user.updated_at < user.created_at then
+            give back {ok: no, error: "user updated_at precedes created_at"}
+        end
+        if type_of(user.disabled) is not "yes/no" then
+            give back {ok: no, error: "user disabled flag must be yes or no"}
+        end
+        give back {ok: yes, user: store_canonical_user(user), error: ""}
+    end
+
+    to store_users_shape(users)
+        if is_list(users) is no then
+            give back {ok: no, error: "user list must be a list"}
+        end
+        set us_users to []
+        set us_names to []
+        for each us_user in users
+            set us_check to store_user_shape(us_user)
+            if us_check.ok is no then
+                give back us_check
+            end
+            set us_seen to no
+            for each us_name in us_names
+                if us_name is us_check.user.username then
+                    set us_seen to yes
+                end
+            end
+            if us_seen is yes then
+                give back {ok: no, error: "duplicate user: " + us_check.user.username}
+            end
+            append("us_names", us_check.user.username)
+            append("us_users", us_check.user)
+        end
+        give back {ok: yes, users: us_users, error: ""}
+    end
+
+    to store_service_shape(raw)
+        import RbAuth
+        if is_record(raw) is no then
+            give back {ok: no, error: "service must be a record"}
+        end
+        if is_number(raw.version) is no or floor(raw.version) is not raw.version or raw.version is not 1 then
+            give back {ok: no, error: "unsupported service version"}
+        end
+        set ss_users to store_users_shape(raw.users)
+        if ss_users.ok is no then
+            give back ss_users
+        end
+        if is_record(raw.keys) is no then
+            give back {ok: no, error: "key ring must be a record"}
+        end
+        set ss_keys to RbAuth.validate_key_ring(raw.keys)
+        if ss_keys.ok is no then
+            give back {ok: no, error: ss_keys.error}
+        end
+        if is_record(raw.refresh) is no then
+            give back {ok: no, error: "refresh store must be a record"}
+        end
+        set ss_refresh to RbAuth.validate_refresh_store(raw.refresh)
+        if ss_refresh.ok is no then
+            give back {ok: no, error: ss_refresh.error}
+        end
+        if is_number(raw.access_ttl) is no or floor(raw.access_ttl) is not raw.access_ttl or raw.access_ttl < 0 then
+            give back {ok: no, error: "access ttl must be a non-negative integer"}
+        end
+        set ss_service to {
+            version: 1,
+            users: ss_users.users,
+            keys: store_canonical_ring(raw.keys),
+            refresh: store_canonical_refresh(raw.refresh),
+            access_ttl: floor(raw.access_ttl)
+        }
+        give back {ok: yes, service: ss_service, integrity: store_service_integrity(ss_service), error: ""}
+    end
+
+    to store_payload(service)
+        set sp_shape to store_service_shape(service)
+        if sp_shape.ok is no then
+            give back {ok: no, payload: nothing, integrity: "", error: sp_shape.error}
+        end
+        give back {
+            ok: yes,
+            payload: {
+                format: STORE_FORMAT,
+                version: STORE_VERSION,
+                app: APP_NAME,
+                service: sp_shape.service,
+                integrity: sp_shape.integrity
+            },
+            integrity: sp_shape.integrity,
+            error: ""
+        }
+    end
+
+    to store_store_shape(raw)
+        if is_record(raw) is no then
+            give back {ok: no, kind: "schema", service: nothing, integrity: "", error: "store is not an object"}
+        end
+        if is_text(raw.format) is no or raw.format is not STORE_FORMAT then
+            give back {ok: no, kind: "schema", service: nothing, integrity: "", error: "store has an unknown format"}
+        end
+        if is_number(raw.version) is no or floor(raw.version) is not raw.version then
+            give back {ok: no, kind: "schema", service: nothing, integrity: "", error: "store has no numeric version"}
+        end
+        if raw.version is not STORE_VERSION then
+            give back {ok: no, kind: "version", service: nothing, integrity: "", error: "store version is not supported"}
+        end
+        if is_text(raw.app) is no or raw.app is not APP_NAME then
+            give back {ok: no, kind: "schema", service: nothing, integrity: "", error: "store belongs to another application"}
+        end
+        if store_valid_integrity(raw.integrity) is no then
+            give back {ok: no, kind: "integrity", service: nothing, integrity: "", error: "store has no valid integrity hash"}
+        end
+        set ts_service to store_service_shape(raw.service)
+        if ts_service.ok is no then
+            give back {ok: no, kind: "schema", service: nothing, integrity: "", error: ts_service.error}
+        end
+        if ts_service.integrity is not raw.integrity then
+            give back {ok: no, kind: "integrity", service: nothing, integrity: "", error: "store integrity does not match"}
+        end
+        give back {ok: yes, kind: "", service: ts_service.service, integrity: ts_service.integrity, error: ""}
+    end
+
+    // ---- persistence ----------------------------------------------------------
+
+    to store_save(service, path)
+        set sv_payload to store_payload(service)
+        if sv_payload.ok is no then
+            give back {ok: no, path: "", integrity: "", error: "cannot save store: " + sv_payload.error}
+        end
+        set sv_written to store_write_atomic(path, json.stringify(sv_payload.payload))
+        if sv_written.ok is no then
+            give back {ok: no, path: "", integrity: "", error: sv_written.error}
+        end
+        give back {ok: yes, path: path, integrity: sv_payload.integrity, error: ""}
+    end
+
+    to store_load_limited(path, limit)
+        if store_blank(path) then
+            give back {ok: no, kind: "missing", service: nothing, integrity: "", error: "no store path given"}
+        end
+        if files.exists(path) is no then
+            give back {ok: no, kind: "missing", service: nothing, integrity: "", error: "store not found: " + path}
+        end
+        if store_path_is_directory(path) is yes then
+            give back {ok: no, kind: "io", service: nothing, integrity: "", error: "cannot read store: path is a directory"}
+        end
+        if store_path_is_special(path) is yes then
+            give back {ok: no, kind: "io", service: nothing, integrity: "", error: "cannot read store: path is not a regular file"}
+        end
+        set ll_read to store_read_bounded(path, limit)
+        if ll_read.ok is no then
+            if contains(ll_read.error, "too large") then
+                give back {ok: no, kind: "too_large", service: nothing, integrity: "", error: "cannot read store: " + ll_read.error}
+            end
+            give back {ok: no, kind: "io", service: nothing, integrity: "", error: "cannot read store: " + ll_read.error}
+        end
+        if trim(ll_read.text) is "" then
+            give back {ok: no, kind: "empty", service: nothing, integrity: "", error: "store is empty: " + path}
+        end
+        set ll_raw to nothing
+        try
+            set ll_raw to json.parse(ll_read.text)
+        catch error of Error ll_problem
+            give back {ok: no, kind: "parse", service: nothing, integrity: "", error: "cannot parse store: " + to_text(ll_problem.message)}
+        end
+        give back store_store_shape(ll_raw)
+    end
+
+    to store_load(path)
+        give back store_load_limited(path, MAX_STORE_BYTES)
+    end
+
+    to store_backup(path)
+        if store_blank(path) then
+            give back {ok: no, path: "", error: "no store path given"}
+        end
+        if files.exists(path) is no then
+            give back {ok: yes, path: "", error: ""}
+        end
+        if store_path_is_directory(path) is yes then
+            give back {ok: no, path: "", error: "cannot back up store: path is a directory"}
+        end
+        if store_path_is_special(path) is yes then
+            give back {ok: no, path: "", error: "cannot back up store: path is not a regular file"}
+        end
+        set sb_read to store_read_regular(path, MAX_STORE_BYTES)
+        if sb_read.ok is no then
+            give back {ok: no, path: "", error: "cannot back up store: " + sb_read.error}
+        end
+        set sb_destination to path + BACKUP_SUFFIX
+        if store_same_path(path, sb_destination) is yes then
+            give back {ok: no, path: "", error: "cannot back up store: backup path is the store path"}
+        end
+        set sb_written to store_write_atomic(sb_destination, sb_read.text)
+        if sb_written.ok is no then
+            give back {ok: no, path: "", error: sb_written.error}
+        end
+        give back {ok: yes, path: sb_destination, error: ""}
+    end
+
+    to store_save_with_backup(service, path)
+        set swb_backup to store_backup(path)
+        if swb_backup.ok is no then
+            give back {ok: no, path: "", backup: "", integrity: "", error: swb_backup.error}
+        end
+        set swb_saved to store_save(service, path)
+        if swb_saved.ok is no then
+            give back {ok: no, path: "", backup: swb_backup.path, integrity: "", error: swb_saved.error}
+        end
+        give back {ok: yes, path: swb_saved.path, backup: swb_backup.path, integrity: swb_saved.integrity, error: ""}
+    end
+
+    to store_quarantine(path, suffix)
+        if store_blank(path) then
+            give back ""
+        end
+        if files.exists(path) is no then
+            give back ""
+        end
+        if store_path_is_directory(path) is yes then
+            give back ""
+        end
+        if store_path_is_special(path) is yes then
+            give back ""
+        end
+        set sq_destination to store_unique_path(path, suffix)
+        if sq_destination is nothing then
+            give back ""
+        end
+        try
+            files.rename(path, sq_destination)
+        catch error
+            give back ""
+        end
+        give back sq_destination
+    end
+
+    to store_kind_recoverable(kind)
+        if kind is "missing" or kind is "too_large" or kind is "empty" or kind is "parse" or kind is "schema" or kind is "integrity" or kind is "version" then
+            give back yes
+        end
+        give back no
+    end
+
+    to store_load_with_recovery(path)
+        set lr_primary to store_load(path)
+        set lr_backup_path to path + BACKUP_SUFFIX
+        if lr_primary.ok is yes then
+            give back {ok: yes, kind: "", service: lr_primary.service, integrity: lr_primary.integrity, recovered: no, source: "primary", quarantine: "", backup: lr_backup_path, error: ""}
+        end
+        if store_kind_recoverable(lr_primary.kind) is no then
+            give back {ok: no, kind: lr_primary.kind, service: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: lr_backup_path, error: lr_primary.error}
+        end
+        set lr_quarantine to ""
+        if files.exists(path) is yes then
+            if store_path_is_directory(path) is yes then
+                give back {ok: no, kind: lr_primary.kind, service: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: lr_backup_path, error: lr_primary.error}
+            end
+            set lr_quarantine to store_quarantine(path, CORRUPT_SUFFIX)
+            if lr_quarantine is "" then
+                give back {ok: no, kind: lr_primary.kind, service: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: lr_backup_path, error: lr_primary.error + " (cannot quarantine the unreadable store)"}
+            end
+        end
+        set lr_backup to store_load(lr_backup_path)
+        if lr_backup.ok is no then
+            give back {ok: no, kind: lr_primary.kind, service: nothing, integrity: "", recovered: no, source: "", quarantine: lr_quarantine, backup: lr_backup_path, error: lr_primary.error}
+        end
+        set lr_restored to store_save(lr_backup.service, path)
+        if lr_restored.ok is no then
+            give back {ok: no, kind: lr_primary.kind, service: nothing, integrity: "", recovered: no, source: "backup", quarantine: lr_quarantine, backup: lr_backup_path, error: "recovered a backup but cannot restore the store: " + lr_restored.error}
+        end
+        give back {ok: yes, kind: "", service: lr_backup.service, integrity: lr_backup.integrity, recovered: yes, source: "backup", quarantine: lr_quarantine, backup: lr_backup_path, error: lr_primary.error}
+    end
+
+    to store_restore_backup(path, force)
+        if store_blank(path) then
+            give back {ok: no, path: "", recovered: no, error: "no store path given"}
+        end
+        set rb_backup_path to path + BACKUP_SUFFIX
+        if files.exists(rb_backup_path) is no then
+            give back {ok: no, path: "", recovered: no, error: "backup not found: " + rb_backup_path}
+        end
+        if force is no then
+            set rb_primary to store_load(path)
+            if rb_primary.ok is yes then
+                give back {ok: no, path: "", recovered: no, error: "store is intact: " + path + " (use --force to restore over it)"}
+            end
+        end
+        set rb_backup to store_load(rb_backup_path)
+        if rb_backup.ok is no then
+            give back {ok: no, path: "", recovered: no, error: "cannot restore: " + rb_backup.error}
+        end
+        set rb_saved to store_save(rb_backup.service, path)
+        if rb_saved.ok is no then
+            give back {ok: no, path: "", recovered: no, error: "cannot restore: " + rb_saved.error}
+        end
+        give back {ok: yes, path: path, recovered: yes, error: ""}
+    end
+
+    // ---- cooperative lock -----------------------------------------------------
+
+    to store_lock_payload(pid, session)
+        set lp_epoch to time.now().seconds
+        give back {app: APP_NAME, version: STORE_APP_VERSION, pid: pid, session: session, epoch: lp_epoch}
+    end
+
+    to store_read_lock(path)
+        set rl_read to store_read_regular(path, MAX_LOCK_BYTES)
+        if rl_read.ok is no then
+            give back {ok: no, owner: nothing, error: rl_read.error}
+        end
+        set rl_owner to nothing
+        try
+            set rl_owner to json.parse(trim(rl_read.text))
+        catch error
+            give back {ok: no, owner: nothing, error: "lock is not valid JSON"}
+        end
+        if is_record(rl_owner) is no then
+            give back {ok: no, owner: nothing, error: "lock payload is not an object"}
+        end
+        give back {ok: yes, owner: rl_owner, error: ""}
+    end
+
+    to store_lock_owner_stale(owner, now)
+        if is_record(owner) is no then
+            give back yes
+        end
+        set lo_epoch to store_number_or_nothing(owner.epoch)
+        if lo_epoch is not nothing then
+            if lo_epoch > 0 then
+                if now - lo_epoch > LOCK_STALE_SECONDS then
+                    give back yes
+                end
+                if lo_epoch > now + LOCK_STALE_SECONDS then
+                    give back yes
+                end
+            end
+        end
+        set lo_pid to store_number_or_nothing(owner.pid)
+        if lo_pid is not nothing then
+            if lo_pid > 0 then
+                if store_pid_alive(lo_pid) is yes then
+                    give back no
+                end
+                give back yes
+            end
+        end
+        if lo_epoch is not nothing then
+            if lo_epoch > 0 then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to store_lock_stale(path)
+        set ls_current to store_read_lock(path)
+        if ls_current.ok is no then
+            give back yes
+        end
+        give back store_lock_owner_stale(ls_current.owner, time.now().seconds)
+    end
+
+    to store_default_lock_path(path)
+        if store_blank(path) then
+            give back ""
+        end
+        give back path + LOCK_SUFFIX
+    end
+
+    to store_lock_token(pid, session)
+        give back to_text(pid) + ":" + to_text(session)
+    end
+
+    to store_acquire_lock(path, pid, session)
+        if store_blank(path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "no lock path given"}
+        end
+        if store_path_is_special(path) is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + path + " is not a regular file"}
+        end
+        set al_stale to no
+        if files.exists(path) is yes then
+            if store_path_is_directory(path) is yes then
+                give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + path + " exists but cannot be read safely"}
+            end
+            set al_current to store_read_lock(path)
+            if al_current.ok is yes then
+                set al_owner_pid to store_number_or_nothing(al_current.owner.pid)
+                set al_owner_known to no
+                if al_owner_pid is not nothing then
+                    if al_owner_pid > 0 then
+                        set al_owner_known to yes
+                    end
+                end
+                if al_owner_known is yes and al_owner_pid is pid then
+                    set al_stale to no
+                else if store_lock_owner_stale(al_current.owner, time.now().seconds) is yes then
+                    set al_stale to yes
+                else if al_owner_known is yes then
+                    give back {ok: no, acquired: no, stale: no, owner: al_current.owner, error: "another rb-auth command is already using " + path + " (pid " + to_text(al_owner_pid) + ")"}
+                else
+                    give back {ok: no, acquired: no, stale: no, owner: al_current.owner, error: "lock " + path + " is held by an unknown process"}
+                end
+            else
+                if store_lock_stale(path) is no then
+                    give back {ok: no, acquired: no, stale: no, owner: nothing, error: "lock " + path + " exists but cannot be read safely"}
+                end
+                set al_stale to yes
+            end
+        end
+        set al_payload to store_lock_payload(pid, session)
+        set al_temporary to store_unique_path(path, ".tmp")
+        if al_temporary is nothing then
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, error: "cannot write lock " + path + ": no unique temporary path available"}
+        end
+        try
+            files.write(al_temporary, json.stringify(al_payload) + "\n")
+            files.rename(al_temporary, path)
+        catch error of Error al_problem
+            store_remove_quiet(al_temporary)
+            give back {ok: no, acquired: no, stale: al_stale, owner: al_payload, error: "cannot write lock " + path + ": " + to_text(al_problem.message)}
+        end
+        give back {ok: yes, acquired: yes, stale: al_stale, owner: al_payload, error: ""}
+    end
+
+    to store_release_lock_token(path, pid, session)
+        if store_blank(path) then
+            give back {ok: no, error: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {ok: yes, error: ""}
+        end
+        if store_path_is_directory(path) is yes then
+            give back {ok: no, error: "cannot remove lock " + path + ": path is a directory"}
+        end
+        if store_path_is_special(path) is yes then
+            give back {ok: no, error: "cannot remove lock " + path + ": path is not a regular file"}
+        end
+        set rl_current to store_read_lock(path)
+        if rl_current.ok is yes then
+            set rl_owner_pid to store_number_or_nothing(rl_current.owner.pid)
+            if rl_owner_pid is not nothing then
+                if rl_owner_pid > 0 and rl_owner_pid is not pid then
+                    give back {ok: no, error: "lock is owned by pid " + to_text(rl_owner_pid)}
+                end
+            end
+            if session is not nothing and is_text(rl_current.owner.session) then
+                if rl_current.owner.session is not to_text(session) then
+                    give back {ok: no, error: "lock session does not match the current owner"}
+                end
+            end
+        end
+        try
+            files.delete(path)
+        catch error of Error rl_problem
+            give back {ok: no, error: "cannot remove lock " + path + ": " + to_text(rl_problem.message)}
+        end
+        give back {ok: yes, error: ""}
+    end
+
+    to store_release_lock(path, pid)
+        give back store_release_lock_token(path, pid, nothing)
+    end
+
+    to store_lock_status(path)
+        if store_blank(path) then
+            give back {held: no, stale: no, owner: nothing, error: "no lock path given"}
+        end
+        if files.exists(path) is no then
+            give back {held: no, stale: no, owner: nothing, error: ""}
+        end
+        if store_path_is_directory(path) is yes then
+            give back {held: no, stale: yes, owner: nothing, error: "lock path is a directory"}
+        end
+        set lst_current to store_read_lock(path)
+        if lst_current.ok is no then
+            give back {held: no, stale: yes, owner: nothing, error: lst_current.error}
+        end
+        if store_lock_owner_stale(lst_current.owner, time.now().seconds) is yes then
+            give back {held: no, stale: yes, owner: lst_current.owner, error: ""}
+        end
+        give back {held: yes, stale: no, owner: lst_current.owner, error: ""}
+    end
+
+    // ---- locked save ----------------------------------------------------------
+
+    to store_expected_matches(path, expected_integrity)
+        if is_text(expected_integrity) is no then
+            give back {ok: yes, conflict: no, error: ""}
+        end
+        if store_blank(expected_integrity) then
+            give back {ok: yes, conflict: no, error: ""}
+        end
+        set em_current to store_load(path)
+        if em_current.ok is no then
+            give back {ok: no, conflict: yes, error: "cannot save store: " + em_current.error}
+        end
+        if em_current.integrity is not expected_integrity then
+            give back {ok: no, conflict: yes, error: "cannot save store: the file changed since it was loaded"}
+        end
+        give back {ok: yes, conflict: no, error: ""}
+    end
+
+    to store_save_locked(service, path, options)
+        set sl_opts to options
+        if sl_opts is nothing then
+            set sl_opts to {}
+        end
+        if store_blank(path) then
+            give back {ok: no, locked: no, path: "", backup: "", lock_path: "", owner: nothing, integrity: "", released: no, conflict: no, recovered: no, error: "no store path given"}
+        end
+        set sl_use_lock to yes
+        if "lock" is in keys(sl_opts) then
+            if sl_opts.lock is no then
+                set sl_use_lock to no
+            end
+        end
+        set sl_use_backup to no
+        if "backup" is in keys(sl_opts) then
+            if sl_opts.backup is yes then
+                set sl_use_backup to yes
+            end
+        end
+        set sl_expected to ""
+        if "expected_integrity" is in keys(sl_opts) then
+            if is_text(sl_opts.expected_integrity) then
+                set sl_expected to sl_opts.expected_integrity
+            end
+        end
+        set sl_lock_path to store_default_lock_path(path)
+        set sl_pid to store_current_pid()
+        set sl_session to to_text(sl_pid) + "-" + to_text(time.now().seconds) + "-" + to_text(time.now().nanoseconds)
+        set sl_owner to nothing
+        if sl_use_lock is yes then
+            set sl_acquired to store_acquire_lock(sl_lock_path, sl_pid, sl_session)
+            if sl_acquired.ok is no then
+                give back {ok: no, locked: no, path: "", backup: "", lock_path: sl_lock_path, owner: sl_acquired.owner, integrity: "", released: no, conflict: no, recovered: no, error: sl_acquired.error}
+            end
+            set sl_owner to sl_acquired.owner
+        end
+        set sl_check to store_expected_matches(path, sl_expected)
+        if sl_check.ok is no then
+            set sl_released to no
+            if sl_use_lock is yes then
+                set sl_release_result to store_release_lock_token(sl_lock_path, sl_pid, sl_session)
+                set sl_released to sl_release_result.ok
+            end
+            give back {ok: no, locked: sl_use_lock, path: "", backup: "", lock_path: sl_lock_path, owner: sl_owner, integrity: "", released: sl_released, conflict: sl_check.conflict, recovered: no, error: sl_check.error}
+        end
+        set sl_saved to {ok: no, path: "", backup: "", integrity: "", error: ""}
+        if sl_use_backup is yes then
+            set sl_saved to store_save_with_backup(service, path)
+        else
+            set sl_saved to store_save(service, path)
+        end
+        set sl_released to no
+        set sl_release_error to ""
+        if sl_use_lock is yes then
+            set sl_release_result to store_release_lock_token(sl_lock_path, sl_pid, sl_session)
+            set sl_released to sl_release_result.ok
+            set sl_release_error to sl_release_result.error
+        end
+        if sl_saved.ok is no then
+            give back {ok: no, locked: sl_use_lock, path: "", backup: sl_saved.backup, lock_path: sl_lock_path, owner: sl_owner, integrity: "", released: sl_released, conflict: no, recovered: no, error: sl_saved.error}
+        end
+        if sl_release_error is not "" then
+            give back {ok: no, locked: sl_use_lock, path: sl_saved.path, backup: sl_saved.backup, lock_path: sl_lock_path, owner: sl_owner, integrity: sl_saved.integrity, released: no, conflict: no, recovered: no, error: sl_release_error}
+        end
+        give back {ok: yes, locked: sl_use_lock, path: sl_saved.path, backup: sl_saved.backup, lock_path: sl_lock_path, owner: sl_owner, integrity: sl_saved.integrity, released: sl_released, conflict: no, recovered: no, error: ""}
+    end
+
+    // ---- inspection -----------------------------------------------------------
+
+    to store_info(path)
+        set in_lock_path to store_default_lock_path(path)
+        set in_lock to store_lock_status(in_lock_path)
+        set in_loaded to store_load(path)
+        set in_info to {
+            path: path,
+            exists: files.exists(path),
+            ok: in_loaded.ok,
+            kind: in_loaded.kind,
+            error: in_loaded.error,
+            users: 0,
+            keys: 0,
+            refresh_tokens: 0,
+            access_ttl: 0,
+            backup: files.exists(path + BACKUP_SUFFIX),
+            lock: in_lock.held,
+            lock_stale: in_lock.stale,
+            lock_owner: in_lock.owner
+        }
+        if in_loaded.ok is yes then
+            set in_info.users to length(in_loaded.service.users)
+            set in_info.keys to length(in_loaded.service.keys.keys)
+            set in_info.refresh_tokens to length(in_loaded.service.refresh.tokens)
+            set in_info.access_ttl to in_loaded.service.access_ttl
+        end
+        give back in_info
+    end
+
+    export all
+end
