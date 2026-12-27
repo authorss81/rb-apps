@@ -1,0 +1,133 @@
+// app-envdiff - Environment & Config Drift Auditor across dev/staging/prod snapshots.
+import text
+import collections
+
+module app_envdiff
+    to _has_key(rec, k)
+        if not is_record(rec) then
+            give back no
+        end
+        set _hk_ks to keys(rec)
+        set _hk_i to 0
+        while _hk_i < length(_hk_ks)
+            if _hk_ks[_hk_i] is k then
+                give back yes
+            end
+            set _hk_i to _hk_i + 1
+        end
+        give back no
+    end
+
+    to _type_of(val)
+        if val is nothing then
+            give back "null"
+        end
+        if val is yes or val is no then
+            give back "bool"
+        end
+        if is_number(val) then
+            give back "number"
+        end
+        if is_text(val) then
+            give back "text"
+        end
+        if is_list(val) then
+            give back "list"
+        end
+        if is_record(val) then
+            give back "record"
+        end
+        give back "unknown"
+    end
+
+    to _is_secret_key(k)
+        set _sk_lk to lowercase(k)
+        give back text.index_of(_sk_lk, "secret") is not nothing or text.index_of(_sk_lk, "password") is not nothing or text.index_of(_sk_lk, "token") is not nothing or text.index_of(_sk_lk, "api_key") is not nothing
+    end
+
+    to audit_drift(baseline_name, baseline_cfg, target_name, target_cfg)
+        if not is_record(baseline_cfg) or not is_record(target_cfg) then
+            give back {ok: no, error: "configs must be records"}
+        end
+        set _ad_missing to []
+        set _ad_extra to []
+        set _ad_type_drift to []
+        set _ad_val_drift to []
+
+        set _ad_bks to keys(baseline_cfg)
+        set _ad_i to 0
+        while _ad_i < length(_ad_bks)
+            set _ad_k to _ad_bks[_ad_i]
+            if not _has_key(target_cfg, _ad_k) then
+                append("_ad_missing", _ad_k)
+            else
+                set _ad_bv to collections.field(baseline_cfg, _ad_k)
+                set _ad_tv to collections.field(target_cfg, _ad_k)
+                set _ad_bt to _type_of(_ad_bv)
+                set _ad_tt to _type_of(_ad_tv)
+                if _ad_bt is not _ad_tt then
+                    append("_ad_type_drift", {key: _ad_k, expected_type: _ad_bt, actual_type: _ad_tt})
+                else if _ad_bv is not _ad_tv then
+                    set _ad_disp_b to _ad_bv
+                    set _ad_disp_t to _ad_tv
+                    if _is_secret_key(_ad_k) then
+                        set _ad_disp_b to "***REDACTED***"
+                        set _ad_disp_t to "***REDACTED***"
+                    end
+                    append("_ad_val_drift", {key: _ad_k, baseline: _ad_disp_b, target: _ad_disp_t})
+                end
+            end
+            set _ad_i to _ad_i + 1
+        end
+
+        set _ad_tks to keys(target_cfg)
+        set _ad_j to 0
+        while _ad_j < length(_ad_tks)
+            set _ad_tk to _ad_tks[_ad_j]
+            if not _has_key(baseline_cfg, _ad_tk) then
+                append("_ad_extra", _ad_tk)
+            end
+            set _ad_j to _ad_j + 1
+        end
+
+        set _ad_in_sync to length(_ad_missing) is 0 and length(_ad_extra) is 0 and length(_ad_type_drift) is 0 and length(_ad_val_drift) is 0
+        give back {
+            ok: yes,
+            baseline: baseline_name,
+            target: target_name,
+            in_sync: _ad_in_sync,
+            missing_in_target: _ad_missing,
+            extra_in_target: _ad_extra,
+            type_drift: _ad_type_drift,
+            value_drift: _ad_val_drift
+        }
+    end
+
+    to format_report(diff_res)
+        if not is_record(diff_res) then
+            give back {ok: no, error: "invalid diff result"}
+        end
+        if not diff_res.ok then
+            give back {ok: no, error: "invalid diff result"}
+        end
+        set _fr_lines to ["Env Drift: " + to_text(diff_res.baseline) + " -> " + to_text(diff_res.target)]
+        if diff_res.in_sync then
+            append("_fr_lines", "Status: IN SYNC")
+        else
+            append("_fr_lines", "Status: DRIFT DETECTED")
+            if length(diff_res.missing_in_target) > 0 then
+                append("_fr_lines", "Missing: " + join(diff_res.missing_in_target, ", "))
+            end
+            if length(diff_res.extra_in_target) > 0 then
+                append("_fr_lines", "Extra: " + join(diff_res.extra_in_target, ", "))
+            end
+            set _fr_i to 0
+            while _fr_i < length(diff_res.type_drift)
+                set _fr_td to diff_res.type_drift[_fr_i]
+                append("_fr_lines", "TypeDrift " + _fr_td.key + ": " + _fr_td.expected_type + " vs " + _fr_td.actual_type)
+                set _fr_i to _fr_i + 1
+            end
+        end
+        give back {ok: yes, text: join(_fr_lines, "\n")}
+    end
+end

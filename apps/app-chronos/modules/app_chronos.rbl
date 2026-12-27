@@ -1,0 +1,171 @@
+// app-chronos - CLI Task Timer, Pomodoro, and Time-Tracking Ledger with JSON/CSV/Markdown reports.
+import text
+import collections
+
+module app_chronos
+    to create_ledger()
+        give back {active: nothing, entries: [], next_id: 1}
+    end
+
+    to start_timer(ledger, project, task, tags, now_sec)
+        if not is_record(ledger) or not is_text(project) or not is_text(task) then
+            give back {ok: no, error: "invalid ledger, project, or task"}
+        end
+        if length(text.trim(project)) is 0 or length(text.trim(task)) is 0 then
+            give back {ok: no, error: "project and task must be non-empty"}
+        end
+        if not is_number(now_sec) or now_sec < 0 then
+            give back {ok: no, error: "now_sec must be >= 0"}
+        end
+        if ledger.active is not nothing then
+            give back {ok: no, error: "timer already running for '" + ledger.active.task + "'"}
+        end
+        set _st_tags to []
+        if is_list(tags) then
+            set _st_tags to tags
+        end
+        set _st_active to {
+            id: ledger.next_id,
+            project: text.trim(project),
+            task: text.trim(task),
+            tags: _st_tags,
+            started_at: now_sec
+        }
+        give back {
+            ok: yes,
+            ledger: {active: _st_active, entries: ledger.entries, next_id: ledger.next_id + 1}
+        }
+    end
+
+    to stop_timer(ledger, now_sec, note)
+        if not is_record(ledger) or not is_number(now_sec) then
+            give back {ok: no, error: "invalid ledger or now_sec"}
+        end
+        if ledger.active is nothing then
+            give back {ok: no, error: "no active timer running"}
+        end
+        set _sp_act to ledger.active
+        if now_sec < _sp_act.started_at then
+            give back {ok: no, error: "stop time cannot precede start time"}
+        end
+        set _sp_dur to now_sec - _sp_act.started_at
+        set _sp_note to ""
+        if is_text(note) then
+            set _sp_note to note
+        end
+        set _sp_entry to {
+            id: _sp_act.id,
+            project: _sp_act.project,
+            task: _sp_act.task,
+            tags: _sp_act.tags,
+            started_at: _sp_act.started_at,
+            ended_at: now_sec,
+            duration_sec: _sp_dur,
+            note: _sp_note
+        }
+        set _sp_next to []
+        set _sp_i to 0
+        while _sp_i < length(ledger.entries)
+            append("_sp_next", ledger.entries[_sp_i])
+            set _sp_i to _sp_i + 1
+        end
+        append("_sp_next", _sp_entry)
+        give back {
+            ok: yes,
+            entry: _sp_entry,
+            ledger: {active: nothing, entries: _sp_next, next_id: ledger.next_id}
+        }
+    end
+
+    to summarize_by_project(ledger)
+        if not is_record(ledger) then
+            give back {ok: no, error: "invalid ledger"}
+        end
+        set _sm_projs to []
+        set _sm_secs to []
+        set _sm_cnts to []
+        set _sm_total to 0
+        set _sm_i to 0
+        while _sm_i < length(ledger.entries)
+            set _sm_e to ledger.entries[_sm_i]
+            set _sm_total to _sm_total + _sm_e.duration_sec
+            set _sm_found to -1
+            set _sm_j to 0
+            while _sm_j < length(_sm_projs)
+                if _sm_projs[_sm_j] is _sm_e.project then
+                    set _sm_found to _sm_j
+                end
+                set _sm_j to _sm_j + 1
+            end
+            if _sm_found >= 0 then
+                set _sm_ns to []
+                set _sm_nc to []
+                set _sm_k to 0
+                while _sm_k < length(_sm_projs)
+                    if _sm_k is _sm_found then
+                        append("_sm_ns", _sm_secs[_sm_k] + _sm_e.duration_sec)
+                        append("_sm_nc", _sm_cnts[_sm_k] + 1)
+                    else
+                        append("_sm_ns", _sm_secs[_sm_k])
+                        append("_sm_nc", _sm_cnts[_sm_k])
+                    end
+                    set _sm_k to _sm_k + 1
+                end
+                set _sm_secs to _sm_ns
+                set _sm_cnts to _sm_nc
+            else
+                append("_sm_projs", _sm_e.project)
+                append("_sm_secs", _sm_e.duration_sec)
+                append("_sm_cnts", 1)
+            end
+            set _sm_i to _sm_i + 1
+        end
+        set _sm_rows to []
+        set _sm_r to 0
+        while _sm_r < length(_sm_projs)
+            append("_sm_rows", {project: _sm_projs[_sm_r], total_sec: _sm_secs[_sm_r], sessions: _sm_cnts[_sm_r]})
+            set _sm_r to _sm_r + 1
+        end
+        give back {ok: yes, total_sec: _sm_total, projects: _sm_rows}
+    end
+
+    to format_duration(sec)
+        set _fd_s to floor(sec)
+        if _fd_s < 0 then
+            set _fd_s to 0
+        end
+        set _fd_h to floor(_fd_s / 3600)
+        set _fd_m to floor((_fd_s mod 3600) / 60)
+        set _fd_r to _fd_s mod 60
+        set _fd_hs to to_text(_fd_h)
+        if length(_fd_hs) < 2 then
+            set _fd_hs to "0" + _fd_hs
+        end
+        set _fd_ms to to_text(_fd_m)
+        if length(_fd_ms) < 2 then
+            set _fd_ms to "0" + _fd_ms
+        end
+        set _fd_rs to to_text(_fd_r)
+        if length(_fd_rs) < 2 then
+            set _fd_rs to "0" + _fd_rs
+        end
+        give back _fd_hs + ":" + _fd_ms + ":" + _fd_rs
+    end
+
+    to export_markdown(ledger)
+        set _em_sum to summarize_by_project(ledger)
+        if not _em_sum.ok then
+            give back _em_sum
+        end
+        set _em_lines to ["# Chronos Time Report", "", "| Project | Sessions | Duration |", "| --- | ---: | ---: |"]
+        set _em_i to 0
+        while _em_i < length(_em_sum.projects)
+            set _em_p to _em_sum.projects[_em_i]
+            append("_em_lines", "| " + _em_p.project + " | " + to_text(_em_p.sessions) + " | " + format_duration(_em_p.total_sec) + " |")
+            set _em_i to _em_i + 1
+        end
+        append("_em_lines", "")
+        append("_em_lines", "**Total:** " + format_duration(_em_sum.total_sec))
+        give back {ok: yes, markdown: join(_em_lines, "\n")}
+    end
+end

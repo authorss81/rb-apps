@@ -1,0 +1,82 @@
+test "audit_drift detects missing, extra, type_drift, and value_drift"
+    import app_envdiff as ed
+    set dev to {host: "localhost", port: 8080, debug: yes, legacy: 1}
+    set prod to {host: "api.prod", port: "8080", extra_flag: no}
+    set r to ed.audit_drift("dev", dev, "prod", prod)
+    expect r.ok to be yes
+    expect r.in_sync to be no
+    expect contains(r.missing_in_target, "debug") to be yes
+    expect contains(r.missing_in_target, "legacy") to be yes
+    expect r.extra_in_target to be ["extra_flag"]
+    expect length(r.type_drift) to be 1
+    expect r.type_drift[0].key to be "port"
+    expect length(r.value_drift) to be 1
+    expect r.value_drift[0].key to be "host"
+end
+
+test "audit_drift redacts secret values in value_drift output"
+    import app_envdiff as ed
+    set a to {api_token: "tok_dev_1", db_password: "p1"}
+    set b to {api_token: "tok_prod_2", db_password: "p2"}
+    set r to ed.audit_drift("dev", a, "prod", b)
+    expect r.value_drift[0].baseline to be "***REDACTED***"
+    expect r.value_drift[0].target to be "***REDACTED***"
+    expect r.value_drift[1].baseline to be "***REDACTED***"
+end
+
+test "identical configs report in_sync=yes"
+    import app_envdiff as ed
+    set c to {port: 80, tls: yes}
+    set r to ed.audit_drift("a", c, "b", c)
+    expect r.in_sync to be yes
+    expect length(r.missing_in_target) to be 0
+end
+
+test "format_report renders readable drift summary"
+    import app_envdiff as ed
+    import text
+    set r to ed.audit_drift("dev", {a: 1, port: 80}, "prod", {port: "80", b: 2})
+    set rep to ed.format_report(r)
+    expect rep.ok to be yes
+    expect text.contains(rep.text, "DRIFT DETECTED") to be yes
+    expect text.contains(rep.text, "Missing: a") to be yes
+    expect text.contains(rep.text, "Extra: b") to be yes
+    expect text.contains(rep.text, "TypeDrift port: number vs text") to be yes
+end
+
+test "audit_drift rejects non-record configs"
+    import app_envdiff as ed
+    expect ed.audit_drift("a", "bad", "b", {}).ok to be no
+    expect ed.audit_drift("a", {}, "b", 123).ok to be no
+end
+
+test "format_report rejects invalid diff result"
+    import app_envdiff as ed
+    expect ed.format_report("bad").ok to be no
+    expect ed.format_report({ok: no}).ok to be no
+end
+
+test "empty configs report in_sync=yes"
+    import app_envdiff as ed
+    expect ed.audit_drift("a", {}, "b", {}).in_sync to be yes
+end
+
+test "format_report shows IN SYNC when no drift"
+    import app_envdiff as ed
+    import text
+    set r to ed.audit_drift("a", {x: 1}, "b", {x: 1})
+    expect text.contains(ed.format_report(r).text, "IN SYNC") to be yes
+end
+
+test "boolean vs number is detected as type_drift"
+    import app_envdiff as ed
+    set r to ed.audit_drift("a", {flag: yes}, "b", {flag: 1})
+    expect length(r.type_drift) to be 1
+end
+
+test "null value vs text is detected as type_drift"
+    import app_envdiff as ed
+    set r to ed.audit_drift("a", {x: nothing}, "b", {x: "set"})
+    expect r.type_drift[0].expected_type to be "null"
+    expect r.type_drift[0].actual_type to be "text"
+end

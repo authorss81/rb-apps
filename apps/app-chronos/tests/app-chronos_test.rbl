@@ -1,0 +1,86 @@
+test "start_timer and stop_timer record sessions and compute durations"
+    import app_chronos as ch
+    set l to ch.create_ledger()
+    set l to ch.start_timer(l, "redblue", "JIT pass", ["perf"], 1000).ledger
+    set s1 to ch.stop_timer(l, 4665, "done")
+    expect s1.ok to be yes
+    expect s1.entry.duration_sec to be 3665
+    expect ch.format_duration(3665) to be "01:01:05"
+end
+
+test "summarize_by_project aggregates totals across multiple sessions"
+    import app_chronos as ch
+    set l to ch.create_ledger()
+    set l to ch.start_timer(l, "core", "t1", [], 0).ledger
+    set l to ch.stop_timer(l, 120, "").ledger
+    set l to ch.start_timer(l, "web", "t2", [], 200).ledger
+    set l to ch.stop_timer(l, 260, "").ledger
+    set l to ch.start_timer(l, "core", "t3", [], 300).ledger
+    set l to ch.stop_timer(l, 380, "").ledger
+    set sum to ch.summarize_by_project(l)
+    expect sum.total_sec to be 260
+    expect length(sum.projects) to be 2
+    expect sum.projects[0].project to be "core"
+    expect sum.projects[0].total_sec to be 200
+    expect sum.projects[0].sessions to be 2
+end
+
+test "export_markdown generates formatted Markdown summary table"
+    import app_chronos as ch
+    import text
+    set l to ch.start_timer(ch.create_ledger(), "os", "paging", [], 0).ledger
+    set l to ch.stop_timer(l, 90, "").ledger
+    set md to ch.export_markdown(l)
+    expect md.ok to be yes
+    expect text.contains(md.markdown, "| os | 1 | 00:01:30 |") to be yes
+    expect text.contains(md.markdown, "**Total:** 00:01:30") to be yes
+end
+
+test "start_timer blocks overlapping active timer"
+    import app_chronos as ch
+    set l to ch.start_timer(ch.create_ledger(), "p1", "t1", [], 10).ledger
+    expect ch.start_timer(l, "p2", "t2", [], 20).ok to be no
+end
+
+test "stop_timer fails when no timer active or clock moves backward"
+    import app_chronos as ch
+    expect ch.stop_timer(ch.create_ledger(), 100, "").ok to be no
+    set l to ch.start_timer(ch.create_ledger(), "p1", "t1", [], 500).ledger
+    expect ch.stop_timer(l, 400, "").ok to be no
+end
+
+test "start_timer rejects blank project or task or negative timestamp"
+    import app_chronos as ch
+    set l to ch.create_ledger()
+    expect ch.start_timer(l, "", "t", [], 0).ok to be no
+    expect ch.start_timer(l, "p", "  ", [], 0).ok to be no
+    expect ch.start_timer(l, "p", "t", [], -1).ok to be no
+end
+
+test "zero-duration instant session records 0 seconds cleanly"
+    import app_chronos as ch
+    set l to ch.start_timer(ch.create_ledger(), "p", "t", [], 100).ledger
+    set s to ch.stop_timer(l, 100, "")
+    expect s.ok to be yes
+    expect s.entry.duration_sec to be 0
+end
+
+test "next_id increments sequentially across sessions"
+    import app_chronos as ch
+    set l to ch.start_timer(ch.create_ledger(), "p", "a", [], 0).ledger
+    set s1 to ch.stop_timer(l, 10, "")
+    set l to ch.start_timer(s1.ledger, "p", "b", [], 20).ledger
+    set s2 to ch.stop_timer(l, 30, "")
+    expect s1.entry.id to be 1
+    expect s2.entry.id to be 2
+end
+
+test "format_duration clamps negative numbers to 00:00:00"
+    import app_chronos as ch
+    expect ch.format_duration(-50) to be "00:00:00"
+end
+
+test "summarize_by_project rejects non-record ledger"
+    import app_chronos as ch
+    expect ch.summarize_by_project("bad").ok to be no
+end
