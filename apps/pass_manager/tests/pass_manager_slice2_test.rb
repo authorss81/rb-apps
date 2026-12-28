@@ -81,10 +81,11 @@ test "vault audit reports weak and reused passwords without secrets"
 end
 test "password files feed init add check passwd and reject conflicts"
     import PassManager
-    set t_path to "tests/.pm_slice2_pw.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice2_pw.json"
     set t_backup to t_path + ".bak"
-    set t_password_file to "tests/.pm_slice2_pw.txt"
-    set t_new_file to "tests/.pm_slice2_new.txt"
+    set t_password_file to "tests/" + t_tmp + "slice2_pw.txt"
+    set t_new_file to "tests/" + t_tmp + "slice2_new.txt"
     for each t_file in [t_path, t_backup, t_password_file, t_new_file, t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -105,7 +106,7 @@ test "password files feed init add check passwd and reject conflicts"
     set t_conflict to PassManager.run_command(t_path, ["--password", "x", "--password-file", t_password_file, "check"], 1800000007)
     expect t_conflict.ok to be no
     expect contains(t_conflict.message, "only one") to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/.pm_slice2_missing.txt", "check"], 1800000008).ok to be no
+    expect PassManager.run_command(t_path, ["--password-file", "tests/" + t_tmp + "slice2_missing.txt", "check"], 1800000008).ok to be no
     files.write(t_password_file, "\n")
     set t_empty to PassManager.run_command(t_path, ["--password-file", t_password_file, "check"], 1800000009)
     expect t_empty.ok to be no
@@ -123,9 +124,10 @@ test "password files feed init add check passwd and reject conflicts"
 end
 test "restore replaces a vault from a backup with force and dry-run"
     import PassManager
-    set t_path to "tests/.pm_slice2_restore.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice2_restore.json"
     set t_backup to t_path + ".bak"
-    set t_alt to "tests/.pm_slice2_restore_alt.json"
+    set t_alt to "tests/" + t_tmp + "slice2_restore_alt.json"
     for each t_file in [t_path, t_backup, t_alt, t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -154,7 +156,7 @@ test "restore replaces a vault from a backup with force and dry-run"
     set t_explicit to PassManager.run_command(t_path, ["--password", "master", "--force", "restore", t_alt], 1800000012)
     expect t_explicit.ok to be yes
     expect PassManager.run_command(t_path, ["--password", "master", "get", "third"], 1800000013).ok to be no
-    expect PassManager.run_command(t_path, ["--password", "master", "--force", "restore", "tests/.pm_slice2_missing.bak"], 1800000014).ok to be no
+    expect PassManager.run_command(t_path, ["--password", "master", "--force", "restore", "tests/" + t_tmp + "slice2_missing.bak"], 1800000014).ok to be no
     for each t_file in [t_path, t_backup, t_alt, t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -174,11 +176,13 @@ test "malformed decrypted entries and invalid passwords are rejected cleanly"
     expect PassManager.vault_change_password(t_vault, "master", 7).ok to be no
     set t_not_json to PassManager.copy_vault(t_vault)
     set t_not_json.entries to [{label: "github", blob: PassManager.seal(t_key, "not json")}]
+    set t_not_json.integrity to PassManager.vault_integrity_value(t_not_json.version, t_not_json.salt, t_not_json.iterations, t_not_json.check, t_not_json.entries)
     set t_bad_json to PassManager.vault_get(t_not_json, "master", "github")
     expect t_bad_json.ok to be no
     expect contains(t_bad_json.error, "entry is corrupted") to be yes
     set t_mismatch to PassManager.copy_vault(t_vault)
     set t_mismatch.entries to [{label: "github", blob: PassManager.seal(t_key, json.stringify({name: "other", username: "", password: "", notes: ""}))}]
+    set t_mismatch.integrity to PassManager.vault_integrity_value(t_mismatch.version, t_mismatch.salt, t_mismatch.iterations, t_mismatch.check, t_mismatch.entries)
     set t_bad_label to PassManager.vault_get(t_mismatch, "master", "github")
     expect t_bad_label.ok to be no
     expect contains(t_bad_label.error, "does not match") to be yes
@@ -188,7 +192,8 @@ test "malformed decrypted entries and invalid passwords are rejected cleanly"
 end
 test "cli search duplicate and audit are complete"
     import PassManager
-    set t_path to "tests/.pm_slice2_cli.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice2_cli.json"
     for each t_file in [t_path, t_path + ".bak", t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -229,17 +234,18 @@ test "cli search duplicate and audit are complete"
 end
 test "load save and copy reject directories and device paths"
     import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
     set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
     set t_directory to PassManager.load_vault("tests")
     expect t_directory.ok to be no
     expect t_directory.kind to be "io"
     expect PassManager.save_vault(t_vault, "tests").ok to be no
     expect PassManager.backup_vault_file("tests").ok to be no
-    expect PassManager.copy_vault_file("tests", "tests/.pm_slice2_copy_never.json").ok to be no
-    expect files.exists("tests/.pm_slice2_copy_never.json") to be no
+    expect PassManager.copy_vault_file("tests", "tests/" + t_tmp + "slice2_copy_never.json").ok to be no
+    expect files.exists("tests/" + t_tmp + "slice2_copy_never.json") to be no
     set t_device to PassManager.load_vault("/dev/null")
     expect t_device.ok to be no
     expect t_device.kind to be "io"
     expect PassManager.save_vault(t_vault, "/dev/null").ok to be no
-    expect PassManager.restore_vault_file("tests/.pm_slice2_missing_restore.bak", "tests/.pm_slice2_never.json", nothing).ok to be no
+    expect PassManager.restore_vault_file("tests/" + t_tmp + "slice2_missing_restore.bak", "tests/" + t_tmp + "slice2_never.json", nothing).ok to be no
 end

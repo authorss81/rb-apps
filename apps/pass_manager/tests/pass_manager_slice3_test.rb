@@ -2,7 +2,8 @@
 // recovery, path-alias guards, lock inspection, and unicode round trips.
 test "load_vault_limited enforces a read size ceiling"
     import PassManager
-    set t_path to "tests/.pm_slice3_limit.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_limit.json"
     if files.exists(t_path) then
         files.delete(t_path)
     end
@@ -17,7 +18,7 @@ test "load_vault_limited enforces a read size ceiling"
     expect t_roomy.ok to be yes
     expect length(t_roomy.vault.entries) to be 1
     expect PassManager.load_vault(t_path).ok to be yes
-    expect PassManager.load_vault_limited("tests/.pm_slice3_limit_missing.json", 10).kind to be "missing"
+    expect PassManager.load_vault_limited("tests/" + t_tmp + "slice3_limit_missing.json", 10).kind to be "missing"
     files.delete(t_path)
 end
 test "entry fields reject oversized values and search caps its query"
@@ -42,7 +43,8 @@ test "entry fields reject oversized values and search caps its query"
 end
 test "info reports missing present backup and lock state"
     import PassManager
-    set t_path to "tests/.pm_slice3_info.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_info.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
     for each t_file in [t_path, t_backup, t_lock]
@@ -121,12 +123,13 @@ test "vault import adds updates and rejects conflicts atomically"
 end
 test "run_command import merges files with force dry-run and validation"
     import PassManager
-    set t_path to "tests/.pm_slice3_import.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_import.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
-    set t_file to "tests/.pm_slice3_import_entries.json"
-    set t_bad_file to "tests/.pm_slice3_import_bad.json"
-    set t_dup_file to "tests/.pm_slice3_import_dup.json"
+    set t_file to "tests/" + t_tmp + "slice3_import_entries.json"
+    set t_bad_file to "tests/" + t_tmp + "slice3_import_bad.json"
+    set t_dup_file to "tests/" + t_tmp + "slice3_import_dup.json"
     for each t_file_path in [t_path, t_backup, t_lock, t_file, t_bad_file, t_dup_file]
         if files.exists(t_file_path) then
             files.delete(t_file_path)
@@ -157,7 +160,7 @@ test "run_command import merges files with force dry-run and validation"
     expect t_parsed.added to be 0
     expect t_parsed.updated to be 2
     expect t_parsed.total to be 2
-    expect PassManager.run_command(t_path, ["--password", "master", "import", "tests/.pm_slice3_import_missing.json"], 1800000010).ok to be no
+    expect PassManager.run_command(t_path, ["--password", "master", "import", "tests/" + t_tmp + "slice3_import_missing.json"], 1800000010).ok to be no
     files.write(t_bad_file, "{not json")
     expect PassManager.run_command(t_path, ["--password", "master", "import", t_bad_file], 1800000011).ok to be no
     files.write(t_bad_file, "{\"name\": \"x\"}")
@@ -175,10 +178,11 @@ test "run_command import merges files with force dry-run and validation"
 end
 test "recover restores a missing vault from its backup"
     import PassManager
-    set t_path to "tests/.pm_slice3_recover_missing.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_recover_missing.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
-    set t_prefix to ".pm_slice3_recover_missing.json.corrupt."
+    set t_prefix to t_tmp + "slice3_recover_missing.json.corrupt."
     for each t_file in [t_path, t_backup, t_lock]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -215,11 +219,12 @@ test "recover restores a missing vault from its backup"
 end
 test "path alias guards reject identical copy and restore targets"
     import PassManager
-    set t_path to "tests/.pm_slice3_alias.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_alias.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
-    set t_alias to "./tests/../tests/.pm_slice3_alias.json"
-    set t_alias_backup to "./tests/../tests/.pm_slice3_alias.json.bak"
+    set t_alias to "./tests/../tests/" + t_tmp + "slice3_alias.json"
+    set t_alias_backup to "./tests/../tests/" + t_tmp + "slice3_alias.json.bak"
     for each t_file in [t_path, t_backup, t_lock]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -245,7 +250,8 @@ test "path alias guards reject identical copy and restore targets"
 end
 test "lock_status reports free held stale and malformed locks"
     import PassManager
-    set t_path to "tests/.pm_slice3_status.lock"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "slice3_status.lock"
     if files.exists(t_path) then
         files.delete(t_path)
     end
@@ -258,7 +264,9 @@ test "lock_status reports free held stale and malformed locks"
     expect t_held.held to be yes
     expect t_held.stale to be no
     expect t_held.owner.pid to be t_pid
-    expect PassManager.acquire_lock(t_path, t_pid, "status-two", "/proc").ok to be yes
+    set t_second to PassManager.acquire_lock(t_path, t_pid, "status-two", "/proc")
+    expect t_second.ok to be no
+    expect contains(t_second.message, "already using") to be yes
     expect PassManager.release_lock(t_path, t_pid).ok to be yes
     files.write(t_path, "not json")
     set t_malformed to PassManager.lock_status(t_path, "/proc")

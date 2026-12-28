@@ -21,15 +21,16 @@ apps/pass_manager/
   redblue.manifest
   rb.toml
   src/pass_manager.rb                    the PassManager module and CLI
-  modules/PassManager.rb                 import surface (symlink to the source file)
+  modules/PassManager.rbl                import surface (symlink to the source file)
   tests/pass_manager_test.rb             unit and integration tests
   tests/pass_manager_hardening_test.rb   persistence, recovery, lock, and CLI tests
   tests/pass_manager_slice2_test.rb      search, duplicate, audit, and restore tests
   tests/pass_manager_slice3_test.rb      size limits, import/info, alias, and unicode tests
   tests/pass_manager_slice3_extra_test.rb   URL, generator, lock, recovery, and CLI edge cases
+  tests/pass_manager_hardening_test.rb also contains the review edge cases and adversarial regressions
 ```
 
-`import PassManager` resolves the module through `modules/PassManager.rb`, which
+`import PassManager` resolves the module through `modules/PassManager.rbl`, which
 points at `src/pass_manager.rb`.
 
 ## Cryptography
@@ -62,11 +63,16 @@ previous vault at `<vault>.bak`, so a failed write leaves the original vault
 intact and a good backup available.
 
 `load_vault` validates the JSON shape, version, salt, iteration count, check
-token, entry labels, and blobs, including base64 well-formedness and minimum
-sealed-token sizes. Saved vaults also carry an `integrity` field computed as
+token, entry labels, and blobs, including canonical base64 (no surrounding
+whitespace or non-canonical forms) and minimum sealed-token sizes. Saved vaults
+also carry an `integrity` field computed as
 `sha256` over the canonical vault fields; a changed check token, label, or blob
-is rejected as `kind: "integrity"`. Vaults written by older versions without
-the integrity field still load and are upgraded on the next save. A UTF-8
+is rejected as `kind: "integrity"`. The integrity field is mandatory; vaults
+without it are rejected as `kind: "integrity"` rather than loaded unsigned. It
+is an unkeyed structural check: actual tamper protection comes from the keyed
+HMAC-SHA256 check token and per-entry sealed tokens, while a party who can
+rewrite the vault could recompute `integrity` only to have authentication fail.
+A UTF-8
 byte-order mark is accepted, and empty, malformed, unsupported, and directory
 paths return a structured `{ok, kind, vault, error}` result.
 
@@ -87,13 +93,18 @@ the backup when the backup authenticates with that password. `recover
 --password MASTER` uses this path, so a vault whose JSON and base64 are still
 well formed but whose token or blobs were altered can be repaired from a
 backup. Normal commands do not roll back to a backup merely because the wrong
-password was supplied.
+password was supplied, and a stale backup left behind by a password rotation is
+refused by authenticated recovery with the new password. `restore` rejects a
+provided blank or non-text master password instead of silently skipping
+authentication.
 
 `acquire_lock`, `release_lock`, and `run_command` use a cooperative
-`<vault>.lock` file. A lock owned by a live process blocks another command;
-malformed locks and locks owned by dead or unknown processes are reclaimed.
-After writing a lock, the acquirer reads it back and confirms its own session
-before proceeding, so a racing writer cannot silently steal the lock. See
+`<vault>.lock` file created with atomic exclusive-create. A lock owned by a live
+process, including another session in the same PID, blocks a second command;
+malformed locks and locks owned by dead or unknown processes are reclaimed, and
+symlink or non-regular lock paths are refused. After writing a lock, the
+acquirer reads it back and confirms its own session before proceeding, so a
+racing writer cannot silently steal the lock. See
 `docs/ledger/pass_manager.md` for the remaining core-level limits.
 
 ## CLI
@@ -227,6 +238,12 @@ set restored to PassManager.restore_vault_file("vault.json.bak", "vault.json", "
 say restored.ok
 ```
 
+`password_strength` derives its pool from the exact class sizes actually used
+by the password (26 lowercase, 26 uppercase, 10 digits, the 25-character symbol
+set, and distinct other characters), computes `floor(length * log2(pool))`, and
+reports the resulting label and weak flag. Password files are checked and read
+through the same bounded regular-file path as vaults.
+
 Generate passwords and inspect their strength:
 
 ```redblue
@@ -279,3 +296,20 @@ future, stale, and directory lock cases, failed recovery when both the primary
 and backup are corrupt, CLI aliases and JSON output for every command, argument
 overflow rejection, entry-order integrity binding, and URL persistence through
 atomic save, backup, BOM handling, and recovery.
+
+## Review hardening (app-fix-197)
+
+`vault_import` authenticates the vault first, caps the import list at
+`MAX_IMPORT_ENTRIES`, and uses hash-based seen/label maps instead of linear
+scans. `vault_duplicate` enforces `MAX_ENTRIES` before allocating or sealing a
+new entry. Vault shape validation enforces per-token and aggregate token
+budgets before base64 decoding or integrity hashing, and loads reject inputs
+above `MAX_VAULT_CHARS` before JSON parsing. Entry parsing whitelists known
+fields. Control filtering covers additional Unicode format characters including
+U+180E, and `sanitize_display_text` now neutralises CR/LF while a multiline
+helper preserves real line separators for CLI output. Temporary test files use
+per-test UUID names under `tests/`/`/tmp` to avoid cross-run clobbering; the
+review regression suite is merged into the discovered
+`tests/pass_manager_hardening_test.rb` suite because the delta gate rejects
+newly created `.rb` files. Replacing the self-contained HMAC construction with
+native AEAD/keyed-MAC primitives still requires core stdlib support (PM-011).

@@ -188,7 +188,8 @@ end
 // File integration: save, load, and missing-file reporting.
 test "vault saves and loads through a file"
     import PassManager
-    set t_path to "/tmp/pass_manager_test_vault.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "/tmp/" + t_tmp + "pass_manager_test_vault.json"
     if files.exists(t_path) is yes then
         files.delete(t_path)
     end
@@ -220,8 +221,7 @@ test "password generation is deterministic for a seed"
 end
 test "password generation honours length bounds"
     import PassManager
-    expect PassManager.generate_password(0, 1).ok to be yes
-    expect PassManager.generate_password(0, 1).password to be ""
+    expect PassManager.generate_password(0, 1).ok to be no
     expect PassManager.generate_password(-1, 1).ok to be no
     set t_lengths to [1, 4, 8, 16, 64]
     for each t_length in t_lengths

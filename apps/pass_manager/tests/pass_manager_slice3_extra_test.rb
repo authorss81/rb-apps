@@ -54,10 +54,11 @@ test "url field validation rejects non text and oversized values"
 end
 test "cli add update get import and export handle url fields"
     import PassManager
-    set t_path to "tests/.pm_s3x_url.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_url.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
-    set t_file to "tests/.pm_s3x_url_import.json"
+    set t_file to "tests/" + t_tmp + "s3x_url_import.json"
     for each t_file_path in [t_path, t_backup, t_lock, t_file]
         if files.exists(t_file_path) then
             files.delete(t_file_path)
@@ -99,6 +100,7 @@ test "cli parser understands url and ambiguous flags"
 end
 test "password generator excludes ambiguous characters on request"
     import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
     set t_options to {lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: no}
     set t_first to PassManager.generate_password_with_options(64, t_options, 123)
     set t_second to PassManager.generate_password_with_options(64, t_options, 123)
@@ -113,13 +115,13 @@ test "password generator excludes ambiguous characters on request"
     expect t_classes.uppercase to be yes
     expect t_classes.digits to be yes
     expect t_classes.symbols to be yes
-    set t_cli to PassManager.run_command("tests/.pm_s3x_generate.json", ["generate", "48", "--seed", "9", "--no-ambiguous"], 1800000000)
+    set t_cli to PassManager.run_command("tests/" + t_tmp + "s3x_generate.json", ["generate", "48", "--seed", "9", "--no-ambiguous"], 1800000000)
     expect t_cli.ok to be yes
     expect length(t_cli.output) to be 48
     for each t_char in PassManager.text_chars(t_cli.output)
         expect contains("0Oo1lI", t_char) to be no
     end
-    set t_digits to PassManager.run_command("tests/.pm_s3x_generate.json", ["generate", "8", "--seed", "2", "--no-lowercase", "--no-uppercase", "--no-symbols", "--no-ambiguous"], 1800000001)
+    set t_digits to PassManager.run_command("tests/" + t_tmp + "s3x_generate.json", ["generate", "8", "--seed", "2", "--no-lowercase", "--no-uppercase", "--no-symbols", "--no-ambiguous"], 1800000001)
     expect t_digits.ok to be yes
     for each t_char in PassManager.text_chars(t_digits.output)
         expect contains("23456789", t_char) to be yes
@@ -128,7 +130,8 @@ test "password generator excludes ambiguous characters on request"
 end
 test "password files reject directories devices oversized and missing paths"
     import PassManager
-    set t_big to "tests/.pm_s3x_big.txt"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_big to "tests/" + t_tmp + "s3x_big.txt"
     if files.exists(t_big) then
         files.delete(t_big)
     end
@@ -142,7 +145,7 @@ test "password files reject directories devices oversized and missing paths"
     set t_large to PassManager.read_password_file(t_big, "master password")
     expect t_large.ok to be no
     expect contains(t_large.message, "too large") to be yes
-    set t_missing to PassManager.read_password_file("tests/.pm_s3x_missing_password.txt", "master password")
+    set t_missing to PassManager.read_password_file("tests/" + t_tmp + "s3x_missing_password.txt", "master password")
     expect t_missing.ok to be no
     expect contains(t_missing.message, "not found") to be yes
     files.write(t_big, "secret\r\n\n")
@@ -157,11 +160,13 @@ test "derive key rejects malformed salts passwords and rounds"
     expect PassManager.derive_key("master", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", 4) to be ""
     expect PassManager.derive_key(3, "00112233445566778899aabbccddeeff", 4) to be ""
     expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", "4") to be ""
-    expect length(PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 0)) to be 64
+    expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 0) to be ""
+    expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", -1) to be ""
 end
 test "lock edge cases cover blank paths future epochs and directories"
     import PassManager
-    set t_lock to "tests/.pm_s3x_lock.lock"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_lock to "tests/" + t_tmp + "s3x_lock.lock"
     if files.exists(t_lock) then
         files.delete(t_lock)
     end
@@ -191,10 +196,12 @@ test "lock edge cases cover blank paths future epochs and directories"
     set t_directory to PassManager.acquire_lock("tests", t_pid, "dir", "/proc")
     expect t_directory.ok to be no
     expect PassManager.acquire_lock(t_lock, t_pid, "one", "/proc").ok to be yes
-    expect PassManager.acquire_lock(t_lock, t_pid, "two", "/proc").ok to be yes
+    set t_reacquire to PassManager.acquire_lock(t_lock, t_pid, "two", "/proc")
+    expect t_reacquire.ok to be no
+    expect contains(t_reacquire.message, "already using") to be yes
     set t_owner to PassManager.read_lock(t_lock)
     expect t_owner.ok to be yes
-    expect t_owner.owner.session to be "two"
+    expect t_owner.owner.session to be "one"
     expect PassManager.release_lock(t_lock, t_pid).ok to be yes
     if files.exists(t_lock) then
         files.delete(t_lock)
@@ -202,9 +209,10 @@ test "lock edge cases cover blank paths future epochs and directories"
 end
 test "recovery fails cleanly when both primary and backup are corrupt"
     import PassManager
-    set t_path to "tests/.pm_s3x_both.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_both.json"
     set t_backup to t_path + ".bak"
-    set t_prefix to ".pm_s3x_both.json.corrupt."
+    set t_prefix to t_tmp + "s3x_both.json.corrupt."
     for each t_file in [t_path, t_backup]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -235,7 +243,8 @@ test "recovery fails cleanly when both primary and backup are corrupt"
 end
 test "recover refuses a missing vault when the backup is corrupt"
     import PassManager
-    set t_path to "tests/.pm_s3x_recover_corrupt.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_recover_corrupt.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
     for each t_file in [t_path, t_backup, t_lock]
@@ -256,7 +265,8 @@ test "recover refuses a missing vault when the backup is corrupt"
 end
 test "cli aliases and json outputs cover the full command set"
     import PassManager
-    set t_path to "tests/.pm_s3x_cli.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_cli.json"
     for each t_file in [t_path, t_path + ".bak", t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -312,7 +322,8 @@ test "cli aliases and json outputs cover the full command set"
 end
 test "cli commands reject extra arguments and bad options"
     import PassManager
-    set t_path to "tests/.pm_s3x_cli_errors.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_cli_errors.json"
     for each t_file in [t_path, t_path + ".bak", t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -353,7 +364,8 @@ test "integrity checks bind entry order and optional field presence"
     set t_bad_integrity to {version: t_two.vault.version, salt: t_two.vault.salt, iterations: t_two.vault.iterations, check: t_two.vault.check, entries: t_entries, integrity: 3}
     expect PassManager.vault_shape(t_bad_integrity).kind to be "integrity"
     set t_no_integrity to {version: t_two.vault.version, salt: t_two.vault.salt, iterations: t_two.vault.iterations, check: t_two.vault.check, entries: t_entries}
-    expect PassManager.vault_shape(t_no_integrity).ok to be yes
+    expect PassManager.vault_shape(t_no_integrity).ok to be no
+    expect PassManager.vault_shape(t_no_integrity).kind to be "integrity"
 end
 test "entry name bounds accept the maximum and reject one over"
     import PassManager
@@ -378,10 +390,11 @@ test "entry name bounds accept the maximum and reject one over"
 end
 test "url entries survive atomic save backup recovery bom and reload"
     import PassManager
-    set t_path to "tests/.pm_s3x_persist.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_persist.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
-    set t_prefix to ".pm_s3x_persist.json.tmp."
+    set t_prefix to t_tmp + "s3x_persist.json.tmp."
     for each t_file in [t_path, t_backup, t_lock]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -428,7 +441,8 @@ test "url entries survive atomic save backup recovery bom and reload"
 end
 test "list search and update json never expose the stored password"
     import PassManager
-    set t_path to "tests/.pm_s3x_redact.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_redact.json"
     for each t_file in [t_path, t_path + ".bak", t_path + ".lock"]
         if files.exists(t_file) then
             files.delete(t_file)
@@ -483,8 +497,9 @@ test "lock inspection rejects a directory path without blocking"
 end
 test "backup dry-run rejects alias destination and restore dry-run rejects alias source"
     import PassManager
-    set t_path to "tests/.pm_s3x_alias.json"
-    set t_alias to "tests/../tests/.pm_s3x_alias.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_alias.json"
+    set t_alias to "tests/../tests/" + t_tmp + "s3x_alias.json"
     set t_backup to t_path + ".bak"
     for each t_file in [t_path, t_backup, t_path + ".lock"]
         if files.exists(t_file) then
@@ -513,7 +528,8 @@ test "backup dry-run rejects alias destination and restore dry-run rejects alias
 end
 test "locked mutation releases lock and persists entry"
     import PassManager
-    set t_path to "tests/.pm_s3x_lockmut.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_lockmut.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
     for each t_file in [t_path, t_backup, t_lock]
@@ -535,7 +551,8 @@ test "locked mutation releases lock and persists entry"
 end
 test "run_command_locked detects a stolen lock session after save"
     import PassManager
-    set t_path to "tests/.pm_s3x_stolen2.json"
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "s3x_stolen2.json"
     set t_backup to t_path + ".bak"
     set t_lock to t_path + ".lock"
     for each t_file in [t_path, t_backup, t_lock]
