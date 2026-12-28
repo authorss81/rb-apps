@@ -1,4 +1,4 @@
-// app-goaccess entry point. The implementation lives in src/modules/goaccess_core.rb.
+// app-goaccess entry point. The implementation lives in src/modules/goaccess_core.rbl.
 import sys
 import goaccess_core
 set gov_result to goaccess_core.main(sys.argv())
