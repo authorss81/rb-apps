@@ -96,7 +96,7 @@ test "sealed text rejects a wrong key and tampering"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 2)
     set t_other to PassManager.derive_key("other", "00112233445566778899aabbccddeeff", 2)
-    set t_token to PassManager.seal_with_nonce(t_key, "hello vault", "00112233445566778899aabbccddeeff")
+    set t_token to PassManager.seal_with_nonce(t_key, "hello vault", "10112233445566778899aabbccddeeff")
     expect PassManager.open(t_other, t_token).ok to be no
     expect PassManager.open(t_key, t_token + "AAAA").ok to be no
     expect PassManager.open(t_key, "AAAA").ok to be no
@@ -105,7 +105,7 @@ end
 // Vault creation, password checks, and entry lifecycle.
 test "new vault accepts only its master password"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     expect t_vault.version to be 1
     expect length(t_vault.salt) to be 32
     expect t_vault.entries to be []
@@ -120,7 +120,7 @@ test "default vault uses a fresh salt"
 end
 test "vault adds and reads an entry"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_added to PassManager.vault_add(t_vault, "master", {name: "github", username: "alice", password: "s3cret", notes: "work"})
     expect t_added.ok to be yes
     expect length(t_added.vault.entries) to be 1
@@ -133,7 +133,7 @@ test "vault adds and reads an entry"
 end
 test "vault rejects duplicate and missing entries"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "github", username: "alice", password: "s3cret", notes: ""}).vault
     set t_duplicate to PassManager.vault_add(t_vault, "master", {name: "github", username: "bob", password: "other", notes: ""})
     expect t_duplicate.ok to be no
@@ -144,7 +144,7 @@ test "vault rejects duplicate and missing entries"
 end
 test "vault lists entries in name order"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "zeta", username: "z", password: "z", notes: ""}).vault
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "alpha", username: "a", password: "a", notes: ""}).vault
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "github", username: "g", password: "g", notes: ""}).vault
@@ -159,7 +159,7 @@ test "vault lists entries in name order"
 end
 test "vault removes an entry"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "github", username: "alice", password: "s3cret", notes: ""}).vault
     set t_removed to PassManager.vault_remove(t_vault, "master", "github")
     expect t_removed.ok to be yes
@@ -169,7 +169,7 @@ test "vault removes an entry"
 end
 test "vault changes its master password"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "github", username: "alice", password: "s3cret", notes: ""}).vault
     set t_changed to PassManager.vault_change_password(t_vault, "master", "newpass")
     expect t_changed.ok to be yes
@@ -181,7 +181,7 @@ test "vault changes its master password"
 end
 test "vault detects a corrupted check token"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_bad to {version: t_vault.version, salt: t_vault.salt, iterations: t_vault.iterations, check: "AAAA", entries: t_vault.entries}
     expect PassManager.check_vault(t_bad, "master").ok to be no
 end
@@ -193,7 +193,7 @@ test "vault saves and loads through a file"
     if files.exists(t_path) is yes then
         files.delete(t_path)
     end
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_vault to PassManager.vault_add(t_vault, "master", {name: "github", username: "alice", password: "s3cret", notes: "work"}).vault
     set t_saved to PassManager.save_vault(t_vault, t_path)
     expect t_saved.ok to be yes
@@ -300,7 +300,7 @@ test "password generation enforces the maximum length"
 end
 test "sealed tokens and nonces are never reused"
     import PassManager
-    set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4)
+    set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 10000)
     set t_first to PassManager.seal(t_key, "same plaintext")
     set t_second to PassManager.seal(t_key, "same plaintext")
     expect t_first is not t_second to be yes
@@ -312,14 +312,17 @@ end
 test "key derivation stops above the iteration safety bound"
     import PassManager
     expect length(PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4096)) to be 64
-    expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 4097) to be ""
+    expect length(PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 20000)) to be 64
+    expect PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 20001) to be ""
 end
-test "password changes use a fresh salt"
+test "password changes use a fresh salt and migrate weak KDF rounds"
     import PassManager
-    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 4)
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
     set t_changed to PassManager.vault_change_password(t_vault, "master", "other")
     expect t_changed.ok to be yes
     expect t_changed.vault.salt is not t_vault.salt to be yes
+    expect t_changed.vault.iterations to be 10000
+    expect t_changed.vault.kdf to be "pbkdf2-hmac-sha256"
     expect PassManager.check_vault(t_changed.vault, "other").ok to be yes
     expect PassManager.check_vault(t_changed.vault, "master").ok to be no
 end
