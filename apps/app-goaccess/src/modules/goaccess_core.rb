@@ -23,6 +23,7 @@ module Goaccess
     constant MAX_CHECKPOINT_ITEMS to 100000
     constant MAX_LOG_LINE_BYTES to 65536
     constant MAX_LOG_BYTES to 50000000
+    constant MAX_LOG_LINES to 100000
     constant MAX_LOG_TOKENS to 64
     constant MAX_GROUP_KEYS to 100000
     constant MAX_JSON_DEPTH to 32
@@ -33,12 +34,12 @@ module Goaccess
     constant MAX_REPORT_BYTES to 8000000
     constant MAX_PANEL_HTML_BYTES to 4000000
     constant MAX_UNIQUE_ITEMS to 100000
-    constant SERVE_FLUSH_LINES to 100
     constant SERVE_FLUSH_SECONDS to 1
     constant PREFIX_MOD to 1000000007
     constant PREFIX_BASES to [257, 263, 269, 271, 277, 281, 283, 293]
     constant PREFIX_SEEDS to [911382323, 972663749, 100000003, 100000019, 100000043, 100000057, 100000069, 100000079]
     constant MAX_PREFIX_SAMPLES to 64
+    constant NUL_BYTE to bytes.text([0])
     constant PANEL_ORDER to ["visitors", "requests", "hosts", "files", "static", "not_found", "referrers", "referrer_sites", "user_agents", "browsers", "operating_systems", "status_codes", "methods", "mime_types", "hours"]
     to checkpoint_lstat(cls_path)
         try
@@ -258,16 +259,16 @@ module Goaccess
         if iuc_cp >= 65024 and iuc_cp <= 65039 then
             give back yes
         end
-        if iuc_cp is 6158 then
-            give back yes
-        end
-        if iuc_cp is 1564 then
+        if iuc_cp is 1564 or iuc_cp is 6158 then
             give back yes
         end
         if iuc_cp >= 8203 and iuc_cp <= 8207 then
             give back yes
         end
         if iuc_cp >= 8234 and iuc_cp <= 8238 then
+            give back yes
+        end
+        if iuc_cp >= 8294 and iuc_cp <= 8297 then
             give back yes
         end
         if iuc_cp >= 8288 and iuc_cp <= 8303 then
@@ -287,8 +288,18 @@ module Goaccess
         end
         give back no
     end
+    to text_or_empty(teo_value)
+        if is_text(teo_value) then
+            give back teo_value
+        end
+        try
+            give back to_text(teo_value)
+        catch error
+            give back ""
+        end
+    end
     to sanitize_display(sds_value, sds_max)
-        set sds_text to to_text(sds_value)
+        set sds_text to text_or_empty(sds_value)
         set sds_limit to MAX_DISPLAY_SANITIZE_CHARS
         if is_number(sds_max) and sds_max is sds_max then
             if sds_max >= 1 then
@@ -323,6 +334,18 @@ module Goaccess
             set stv_text to ""
         end
         give back sanitize_display(stv_text, stv_max)
+    end
+    to byte_value_safe(bvs_value)
+        if is_finite_number(bvs_value) is no then
+            give back -1
+        end
+        if bvs_value < 0 or bvs_value > 255 then
+            give back -1
+        end
+        if math.floor(bvs_value) is not bvs_value then
+            give back -1
+        end
+        give back math.floor(bvs_value)
     end
     to safe_stat_count(ssc_value)
         if is_finite_number(ssc_value) is no then
@@ -361,7 +384,10 @@ module Goaccess
         give back sad_l + sad_r
     end
     to safe_bytes_value(sbv_value)
-        if is_finite_number(sbv_value) is no or sbv_value <= 0 then
+        if is_finite_number(sbv_value) is no then
+            give back 0
+        end
+        if sbv_value <= 0 then
             give back 0
         end
         if sbv_value >= MAX_SAFE_INTEGER then
@@ -440,35 +466,33 @@ module Goaccess
         set usb_i to 0
         set usb_size to length(usb_bytes)
         while usb_i < usb_size
-            set usb_b0 to usb_bytes[usb_i]
-            if not is_finite_number(usb_b0) or usb_b0 < 0 or usb_b0 > 255 then
-                set usb_b0 to 63
-            end
-            if usb_b0 < 128 then
+            set usb_b0 to byte_value_safe(usb_bytes[usb_i])
+            if usb_b0 < 0 then
+                set usb_out to push(usb_out, 63)
+                set usb_i to usb_i + 1
+            else if usb_b0 < 128 then
                 set usb_out to push(usb_out, usb_b0)
                 set usb_i to usb_i + 1
             else if usb_b0 >= 194 and usb_b0 <= 223 then
+                set usb_b1 to -1
                 if usb_i + 1 < usb_size then
-                    set usb_b1 to usb_bytes[usb_i + 1]
-                    if usb_b1 >= 128 and usb_b1 <= 191 then
-                        set usb_out to push(usb_out, usb_b0)
-                        set usb_out to push(usb_out, usb_b1)
-                        set usb_i to usb_i + 2
-                    else
-                        set usb_out to push(usb_out, 63)
-                        set usb_i to usb_i + 1
-                    end
+                    set usb_b1 to byte_value_safe(usb_bytes[usb_i + 1])
+                end
+                if usb_b1 >= 128 and usb_b1 <= 191 then
+                    set usb_out to push(usb_out, usb_b0)
+                    set usb_out to push(usb_out, usb_b1)
+                    set usb_i to usb_i + 2
                 else
                     set usb_out to push(usb_out, 63)
                     set usb_i to usb_i + 1
                 end
             else if usb_b0 >= 224 and usb_b0 <= 239 then
                 set usb_ok to no
-                set usb_b1 to 0
-                set usb_b2 to 0
+                set usb_b1 to -1
+                set usb_b2 to -1
                 if usb_i + 2 < usb_size then
-                    set usb_b1 to usb_bytes[usb_i + 1]
-                    set usb_b2 to usb_bytes[usb_i + 2]
+                    set usb_b1 to byte_value_safe(usb_bytes[usb_i + 1])
+                    set usb_b2 to byte_value_safe(usb_bytes[usb_i + 2])
                     if usb_b1 >= 128 and usb_b1 <= 191 and usb_b2 >= 128 and usb_b2 <= 191 then
                         if usb_b0 is 224 then
                             if usb_b1 >= 160 then
@@ -494,13 +518,13 @@ module Goaccess
                 end
             else if usb_b0 >= 240 and usb_b0 <= 244 then
                 set usb_ok to no
-                set usb_b1 to 0
-                set usb_b2 to 0
-                set usb_b3 to 0
+                set usb_b1 to -1
+                set usb_b2 to -1
+                set usb_b3 to -1
                 if usb_i + 3 < usb_size then
-                    set usb_b1 to usb_bytes[usb_i + 1]
-                    set usb_b2 to usb_bytes[usb_i + 2]
-                    set usb_b3 to usb_bytes[usb_i + 3]
+                    set usb_b1 to byte_value_safe(usb_bytes[usb_i + 1])
+                    set usb_b2 to byte_value_safe(usb_bytes[usb_i + 2])
+                    set usb_b3 to byte_value_safe(usb_bytes[usb_i + 3])
                     if usb_b1 >= 128 and usb_b1 <= 191 and usb_b2 >= 128 and usb_b2 <= 191 and usb_b3 >= 128 and usb_b3 <= 191 then
                         if usb_b0 is 240 then
                             if usb_b1 >= 144 then
@@ -612,30 +636,36 @@ module Goaccess
     end
     // ---- log parsing --------------------------------------------------------
     to month_number(mon_name)
-        set mon_key to text.lowercase(slice_safe(mon_name, 0, 3))
-        if mon_key is "jan" then
+        if not is_text(mon_name) then
+            give back 0
+        end
+        set mon_key to text.lowercase(text.trim(mon_name))
+        if mon_key is not "jan" and mon_key is not "january" and mon_key is not "feb" and mon_key is not "february" and mon_key is not "mar" and mon_key is not "march" and mon_key is not "apr" and mon_key is not "april" and mon_key is not "may" and mon_key is not "jun" and mon_key is not "june" and mon_key is not "jul" and mon_key is not "july" and mon_key is not "aug" and mon_key is not "august" and mon_key is not "sep" and mon_key is not "september" and mon_key is not "oct" and mon_key is not "october" and mon_key is not "nov" and mon_key is not "november" and mon_key is not "dec" and mon_key is not "december" then
+            give back 0
+        end
+        if mon_key is "jan" or mon_key is "january" then
             give back 1
-        else if mon_key is "feb" then
+        else if mon_key is "feb" or mon_key is "february" then
             give back 2
-        else if mon_key is "mar" then
+        else if mon_key is "mar" or mon_key is "march" then
             give back 3
-        else if mon_key is "apr" then
+        else if mon_key is "apr" or mon_key is "april" then
             give back 4
         else if mon_key is "may" then
             give back 5
-        else if mon_key is "jun" then
+        else if mon_key is "jun" or mon_key is "june" then
             give back 6
-        else if mon_key is "jul" then
+        else if mon_key is "jul" or mon_key is "july" then
             give back 7
-        else if mon_key is "aug" then
+        else if mon_key is "aug" or mon_key is "august" then
             give back 8
-        else if mon_key is "sep" then
+        else if mon_key is "sep" or mon_key is "september" then
             give back 9
-        else if mon_key is "oct" then
+        else if mon_key is "oct" or mon_key is "october" then
             give back 10
-        else if mon_key is "nov" then
+        else if mon_key is "nov" or mon_key is "november" then
             give back 11
-        else if mon_key is "dec" then
+        else if mon_key is "dec" or mon_key is "december" then
             give back 12
         end
         give back 0
@@ -671,7 +701,7 @@ module Goaccess
         end
         set pat_clean to text.trim(pat_value)
         set pat_parts to text.split(pat_clean, ":")
-        if length(pat_parts) < 4 then
+        if length(pat_parts) is not 4 then
             give back {ok: no, message: "timestamp has no time fields"}
         end
         set pat_date_parts to text.split(pat_parts[0], "/")
@@ -700,6 +730,15 @@ module Goaccess
         set pat_second_raw to pat_second_text
         if pat_space is not nothing then
             set pat_second_raw to slice_safe(pat_second_text, 0, pat_space)
+            set pat_zone to slice_safe(pat_second_text, pat_space + 1, length(pat_second_text) - pat_space - 1)
+            if length(pat_zone) is not 5 or not regex.is_match(pat_zone, "^[+-][0-9][0-9][0-9][0-9]$") then
+                give back {ok: no, message: "timestamp has an invalid timezone"}
+            end
+            set pat_zone_hour to number_or(slice_safe(pat_zone, 1, 2), -1)
+            set pat_zone_minute to number_or(slice_safe(pat_zone, 3, 2), -1)
+            if pat_zone_hour < 0 or pat_zone_hour > 23 or pat_zone_minute < 0 or pat_zone_minute > 59 then
+                give back {ok: no, message: "timestamp has an invalid timezone"}
+            end
         end
         if not is_digits(pat_second_raw) then
             give back {ok: no, message: "timestamp has an invalid time"}
@@ -799,12 +838,19 @@ module Goaccess
                 while slt_index < slt_size
                     set slt_inner to char_at(slt_line, slt_index)
                     if slt_inner is "\\" and slt_index + 1 < slt_size then
-                        if slt_index > slt_seg_start then
-                            set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
+                        set slt_next_ch to char_at(slt_line, slt_index + 1)
+                        if slt_next_ch is "\"" or slt_next_ch is "\\" then
+                            if slt_index > slt_seg_start then
+                                set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
+                            end
+                            set slt_parts to push(slt_parts, slt_next_ch)
+                            set slt_index to slt_index + 2
+                            set slt_seg_start to slt_index
+                        else
+                            // Keep unknown backslash escapes verbatim so raw
+                            // backslashes normalize the same as %5c.
+                            set slt_index to slt_index + 1
                         end
-                        set slt_parts to push(slt_parts, char_at(slt_line, slt_index + 1))
-                        set slt_index to slt_index + 2
-                        set slt_seg_start to slt_index
                     else if slt_inner is "\"" then
                         if slt_index > slt_seg_start then
                             set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
@@ -1468,7 +1514,7 @@ module Goaccess
         set acl_acc.lines_consumed to saturated_add(acl_acc.lines_consumed, 1)
         set acl_parsed to parse_line(acl_raw, acl_format)
         if acl_parsed.ok is no then
-            if is_text(acl_raw) and text.trim(acl_raw) is not "" then
+            if is_not_blank(acl_raw) is yes then
                 set acl_acc.invalid to saturated_add(acl_acc.invalid, 1)
                 if length(acl_acc.errors) < 50 then
                     set acl_acc.errors to push(acl_acc.errors, sanitize_display(acl_parsed.message, 300))
@@ -1516,8 +1562,10 @@ module Goaccess
     to aggregate_lines(agl_lines, agl_format)
         set agl_acc to empty_accumulator(0)
         if is_list(agl_lines) then
-            for each agl_line in agl_lines
-                set agl_acc to accumulate_line(agl_acc, agl_line, agl_format)
+            set agl_index to 0
+            while agl_index < length(agl_lines) and agl_index < MAX_LOG_LINES
+                set agl_acc to accumulate_line(agl_acc, agl_lines[agl_index], agl_format)
+                set agl_index to agl_index + 1
             end
         end
         give back finalize_accumulator(agl_acc)
@@ -1630,7 +1678,10 @@ module Goaccess
     end
     to sort_panel(sop_rows, sop_field, sop_desc)
         set sop_sorted to sop_rows
-        if not is_list(sop_sorted) or length(sop_sorted) is 0 then
+        if not is_list(sop_sorted) then
+            give back []
+        end
+        if length(sop_sorted) is 0 then
             give back []
         end
         if sop_field is "label" then
@@ -1711,20 +1762,28 @@ module Goaccess
             set sts_out.panel to sts_panel
         end
         set sts_sort to record_field_value(sts_state, "sort_field", "hits")
-        if is_text(sts_sort) and (sts_sort is "hits" or sts_sort is "visitors" or sts_sort is "bandwidth" or sts_sort is "label") then
-            set sts_out.sort_field to sts_sort
+        if is_text(sts_sort) then
+            if sts_sort is "hits" or sts_sort is "visitors" or sts_sort is "bandwidth" or sts_sort is "label" then
+                set sts_out.sort_field to sts_sort
+            end
         end
         set sts_selected_raw to record_field_value(sts_state, "selected", 0)
-        if is_finite_number(sts_selected_raw) and sts_selected_raw >= 0 then
-            set sts_out.selected to math.floor(smaller(sts_selected_raw, MAX_SAFE_INTEGER))
+        if is_finite_number(sts_selected_raw) then
+            if sts_selected_raw >= 0 then
+                set sts_out.selected to math.floor(smaller(sts_selected_raw, MAX_SAFE_INTEGER))
+            end
         end
         set sts_offset_raw to record_field_value(sts_state, "offset", 0)
-        if is_finite_number(sts_offset_raw) and sts_offset_raw >= 0 then
-            set sts_out.offset to math.floor(smaller(sts_offset_raw, MAX_SAFE_INTEGER))
+        if is_finite_number(sts_offset_raw) then
+            if sts_offset_raw >= 0 then
+                set sts_out.offset to math.floor(smaller(sts_offset_raw, MAX_SAFE_INTEGER))
+            end
         end
         set sts_page_raw to record_field_value(sts_state, "page_size", DEFAULT_PAGE_SIZE)
-        if is_finite_number(sts_page_raw) and sts_page_raw >= 1 then
-            set sts_out.page_size to math.floor(smaller(sts_page_raw, 1000000))
+        if is_finite_number(sts_page_raw) then
+            if sts_page_raw >= 1 then
+                set sts_out.page_size to math.floor(smaller(sts_page_raw, 1000000))
+            end
         end
         if record_field_value(sts_state, "sort_desc", yes) is not yes then
             set sts_out.sort_desc to no
@@ -1823,6 +1882,12 @@ module Goaccess
     end
     to apply_key(apk_state, apk_key, apk_count)
         set apk_state to state_normalize(apk_state)
+        set apk_total to 0
+        if is_finite_number(apk_count) then
+            if apk_count > 0 then
+                set apk_total to math.floor(smaller(apk_count, MAX_SAFE_INTEGER))
+            end
+        end
         if not is_text(apk_key) then
             set apk_state.message to "Unknown key: ?"
             give back keep_visible(apk_state, apk_count)
@@ -1860,7 +1925,7 @@ module Goaccess
             set apk_state.selected to 0
             set apk_state.message to ""
         else if apk_command is "end" then
-            set apk_state.selected to apk_count - 1
+            set apk_state.selected to larger(0, apk_total - 1)
             set apk_state.message to ""
         else if apk_command is "next" or apk_command is "pagedown" or apk_command is "pgdn" then
             set apk_state.selected to apk_state.selected + apk_state.page_size
@@ -1899,6 +1964,39 @@ module Goaccess
         end
         give back keep_visible(apk_state, apk_count)
     end
+    to decimal_increment(di_text)
+        set di_digits to di_text
+        set di_index to length(di_digits) - 1
+        set di_carry to yes
+        while di_carry is yes and di_index >= 0
+            set di_char to char_at(di_digits, di_index)
+            set di_digit to text.index_of("0123456789", di_char)
+            if di_digit is nothing then
+                set di_digit to 0
+            end
+            if di_digit < 9 then
+                set di_digits to slice_safe(di_digits, 0, di_index) + to_text(di_digit + 1) + slice_safe(di_digits, di_index + 1, length(di_digits) - di_index - 1)
+                set di_carry to no
+            else
+                set di_digits to slice_safe(di_digits, 0, di_index) + "0" + slice_safe(di_digits, di_index + 1, length(di_digits) - di_index - 1)
+                set di_index to di_index - 1
+            end
+        end
+        if di_carry is yes then
+            set di_digits to "1" + di_digits
+        end
+        give back di_digits
+    end
+    to decimal_nonzero(dn_text)
+        set dn_i to 0
+        while dn_i < length(dn_text)
+            if char_at(dn_text, dn_i) is not "0" then
+                give back yes
+            end
+            set dn_i to dn_i + 1
+        end
+        give back no
+    end
     to format_decimal(fdc_value, fdc_places)
         if is_finite_number(fdc_value) is no then
             give back "0"
@@ -1912,47 +2010,102 @@ module Goaccess
                 end
             end
         end
-        set fdc_factor to 1
-        set fdc_step to 0
-        while fdc_step < fdc_places_safe
-            set fdc_factor to fdc_factor * 10
-            set fdc_step to fdc_step + 1
+        // Format from the shortest decimal text representation instead of
+        // multiplying in binary floating point. This rounds decimal ties away
+        // from zero and avoids an arbitrary additive bias near .5 boundaries.
+        set fdc_raw to to_text(fdc_value)
+        set fdc_sign to ""
+        if text.starts_with(fdc_raw, "-") then
+            set fdc_sign to "-"
+            set fdc_raw to slice_safe(fdc_raw, 1, length(fdc_raw) - 1)
         end
-        // Invalid or out-of-range place counts intentionally fall back to
-        // zero decimal places (documented compatibility behavior). Extreme
-        // finite values that overflow scaling are rendered at integer
-        // precision instead of silently turning into "0".
-        set fdc_scaled to fdc_value * fdc_factor
-        if is_finite_number(fdc_scaled) is no then
-            give back to_text(fdc_value)
+        set fdc_exp to 0
+        set fdc_ei to text.index_of(fdc_raw, "e")
+        if fdc_ei is nothing then
+            set fdc_ei to text.index_of(fdc_raw, "E")
         end
-        if fdc_scaled < 1e15 and fdc_scaled > -1e15 then
-            if fdc_scaled >= 0 then
-                set fdc_scaled to fdc_scaled + 1e-9
+        if fdc_ei is not nothing then
+            set fdc_e_cut to math.floor(fdc_ei)
+            set fdc_exp_text to slice_safe(fdc_raw, fdc_e_cut + 1, length(fdc_raw) - fdc_e_cut - 1)
+            try
+                set fdc_exp to math.floor(to_number(fdc_exp_text))
+            catch fdc_exp_error
+                set fdc_exp to 0
+            end
+            set fdc_raw to slice_safe(fdc_raw, 0, fdc_e_cut)
+        end
+        set fdc_dot to text.index_of(fdc_raw, ".")
+        set fdc_point to length(fdc_raw)
+        set fdc_digits to fdc_raw
+        if fdc_dot is not nothing then
+            set fdc_cut to math.floor(fdc_dot)
+            set fdc_point to fdc_cut
+            set fdc_digits to slice_safe(fdc_raw, 0, fdc_cut) + slice_safe(fdc_raw, fdc_cut + 1, length(fdc_raw) - fdc_cut - 1)
+        end
+        set fdc_point to fdc_point + fdc_exp
+        set fdc_lead to 0
+        while fdc_lead < length(fdc_digits) and char_at(fdc_digits, fdc_lead) is "0"
+            set fdc_lead to fdc_lead + 1
+        end
+        if fdc_lead >= length(fdc_digits) then
+            if fdc_places_safe is 0 then
+                give back "0"
+            end
+            set fdc_zero_frac to ""
+            set fdc_z to 0
+            while fdc_z < fdc_places_safe
+                set fdc_zero_frac to fdc_zero_frac + "0"
+                set fdc_z to fdc_z + 1
+            end
+            give back "0." + fdc_zero_frac
+        end
+        set fdc_digits to slice_safe(fdc_digits, fdc_lead, length(fdc_digits) - fdc_lead)
+        set fdc_point to fdc_point - fdc_lead
+        set fdc_shift to fdc_point - length(fdc_digits) + fdc_places_safe
+        set fdc_scaled to ""
+        if fdc_shift >= 0 then
+            set fdc_pad to ""
+            set fdc_p to 0
+            while fdc_p < fdc_shift
+                set fdc_pad to fdc_pad + "0"
+                set fdc_p to fdc_p + 1
+            end
+            set fdc_scaled to fdc_digits + fdc_pad
+        else
+            set fdc_drop to 0 - fdc_shift
+            set fdc_keep to length(fdc_digits) - fdc_drop
+            set fdc_first_dropped to ""
+            if fdc_keep <= 0 then
+                set fdc_scaled to "0"
+                set fdc_first_dropped to char_at(fdc_digits, 0)
             else
-                set fdc_scaled to fdc_scaled - 1e-9
+                set fdc_scaled to slice_safe(fdc_digits, 0, fdc_keep)
+                set fdc_first_dropped to char_at(fdc_digits, fdc_keep)
+            end
+            set fdc_drop_value to 0
+            if fdc_first_dropped is not "" then
+                set fdc_drop_idx to text.index_of("0123456789", fdc_first_dropped)
+                if fdc_drop_idx is not nothing then
+                    set fdc_drop_value to fdc_drop_idx
+                end
+            end
+            if fdc_drop_value >= 5 then
+                set fdc_scaled to decimal_increment(fdc_scaled)
             end
         end
-        set fdc_units to math.round(fdc_scaled)
-        if is_finite_number(fdc_units) is no then
-            give back to_text(fdc_value)
+        if decimal_nonzero(fdc_scaled) is no then
+            set fdc_sign to ""
         end
         if fdc_places_safe is 0 then
-            give back to_text(fdc_units)
+            give back fdc_sign + fdc_scaled
         end
-        set fdc_sign to ""
-        set fdc_abs to fdc_units
-        if fdc_abs < 0 then
-            set fdc_sign to "-"
-            set fdc_abs to 0 - fdc_abs
+        while length(fdc_scaled) <= fdc_places_safe
+            set fdc_scaled to "0" + fdc_scaled
         end
-        set fdc_whole to math.floor(fdc_abs / fdc_factor)
-        set fdc_frac to fdc_abs - fdc_whole * fdc_factor
-        set fdc_frac_text to to_text(fdc_frac)
-        while length(fdc_frac_text) < fdc_places_safe
-            set fdc_frac_text to "0" + fdc_frac_text
-        end
-        give back fdc_sign + to_text(fdc_whole) + "." + fdc_frac_text
+        set fdc_whole_cut to length(fdc_scaled) - fdc_places_safe
+        set fdc_whole to slice_safe(fdc_scaled, 0, fdc_whole_cut)
+        set fdc_frac to slice_safe(fdc_scaled, fdc_whole_cut, fdc_places_safe)
+        give back fdc_sign + fdc_whole + "." + fdc_frac
     end
     to format_bytes_decimal(fbd_value)
         set fbd_text to format_decimal(fbd_value, 1)
@@ -2099,34 +2252,71 @@ module Goaccess
         give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rb --log FILE [--tui]\n  rb run src/app-goaccess.rb --log FILE --report\n  rb run src/app-goaccess.rb --log FILE --json\n  rb run src/app-goaccess.rb --log FILE --html OUT.html\n  rb run src/app-goaccess.rb --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rb --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rb --serve --out OUT.html\n  rb run src/app-goaccess.rb --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML file refreshed by --follow or --serve\n  --checkpoint FILE  crash-safe tailer checkpoint (default FILE.goaccess.ckpt)\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: forever)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic checksummed checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
     end
     // ---- Prometheus metrics -------------------------------------------------
+    to prom_escape_char(pec_char)
+        if pec_char is "\\" then
+            give back "\\\\"
+        else if pec_char is "\"" then
+            give back "\\\""
+        else if pec_char is "\n" then
+            give back "\\n"
+        else if is_unsafe_codepoint(char_codepoint(pec_char)) is yes then
+            give back "?"
+        end
+        give back pec_char
+    end
     to prom_escape_label(pel_value)
-        set pel_text to to_text(pel_value)
-        set pel_out to ""
+        set pel_text to text_or_empty(pel_value)
+        set pel_parts to []
+        set pel_used to 0
         set pel_index to 0
-        while pel_index < length(pel_text) and pel_index < MAX_PROM_LABEL_LENGTH
+        set pel_truncated to no
+        set pel_size to length(pel_text)
+        while pel_index < pel_size
             set pel_char to text.slice(pel_text, pel_index, 1)
-            if pel_char is "\\" then
-                set pel_out to pel_out + "\\\\"
-            else if pel_char is "\"" then
-                set pel_out to pel_out + "\\\""
-            else if pel_char is "\n" then
-                set pel_out to pel_out + "\\n"
-            else if is_unsafe_codepoint(char_codepoint(pel_char)) is yes then
-                set pel_out to pel_out + "?"
-            else
-                set pel_out to pel_out + pel_char
+            set pel_piece to prom_escape_char(pel_char)
+            set pel_piece_size to length(bytes.from_text(pel_piece))
+            if pel_used + pel_piece_size > MAX_PROM_LABEL_LENGTH then
+                set pel_truncated to yes
+                break
             end
+            set pel_parts to push(pel_parts, pel_piece)
+            set pel_used to pel_used + pel_piece_size
             set pel_index to pel_index + 1
         end
-        give back pel_out
+        if pel_truncated is yes then
+            set pel_suffix to "~" + slice_safe(hash_sha256(pel_text), 0, 16)
+            set pel_suffix_size to length(bytes.from_text(pel_suffix))
+            while length(pel_parts) > 0 and pel_used + pel_suffix_size > MAX_PROM_LABEL_LENGTH
+                set pel_last_index to length(pel_parts) - 1
+                set pel_last_piece to pel_parts[pel_last_index]
+                set pel_parts to take(pel_parts, pel_last_index)
+                set pel_used to pel_used - length(bytes.from_text(pel_last_piece))
+            end
+            if pel_used + pel_suffix_size <= MAX_PROM_LABEL_LENGTH then
+                set pel_parts to push(pel_parts, pel_suffix)
+            end
+        end
+        give back text.join(pel_parts, "")
     end
     to prom_value(pva_value)
         if is_finite_number(pva_value) is no then
             give back "0"
         end
-        set pva_rounded to math.round(pva_value * 1000000) / 1000000
+        if pva_value > 1e302 or pva_value < -1e302 then
+            give back to_text(pva_value)
+        end
+        // Preserve exact integer counters/gauges (including odd values near and
+        // beyond 2^53 that would be corrupted by scaling through 1_000_000).
+        if pva_value is math.floor(pva_value) then
+            give back to_text(pva_value)
+        end
+        set pva_scaled to pva_value * 1000000
+        if is_finite_number(pva_scaled) is no then
+            give back to_text(pva_value)
+        end
+        set pva_rounded to math.round(pva_scaled) / 1000000
         if is_finite_number(pva_rounded) is no then
-            give back "0"
+            give back to_text(pva_value)
         end
         give back to_text(pva_rounded)
     end
@@ -2136,7 +2326,15 @@ module Goaccess
         end
         set plb_parts to []
         for each plb_pair in plb_pairs
-            set plb_parts to push(plb_parts, plb_pair[0] + "=\"" + prom_escape_label(plb_pair[1]) + "\"")
+            if is_list(plb_pair) then
+                if length(plb_pair) >= 2 then
+                    set plb_name to text_or_empty(plb_pair[0])
+                    set plb_parts to push(plb_parts, plb_name + "=\"" + prom_escape_label(plb_pair[1]) + "\"")
+                end
+            end
+        end
+        if length(plb_parts) is 0 then
+            give back ""
         end
         give back "{" + text.join(plb_parts, ",") + "}"
     end
@@ -2161,6 +2359,7 @@ module Goaccess
         give back ppl_lines
     end
     to render_prometheus(rpm_stats, rpm_extra)
+        set rpm_stats to stats_normalize(rpm_stats)
         set rpm_meta to rpm_extra
         if not is_record(rpm_meta) then
             set rpm_meta to {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1}
@@ -2270,10 +2469,19 @@ module Goaccess
         give back nft_matches[0]
     end
     to path_text_safe(pts_path)
-        if not is_text(pts_path) or pts_path is "" then
+        if not is_text(pts_path) then
             give back ""
         end
-        if text.index_of(pts_path, "\n") is not nothing or text.index_of(pts_path, "\r") is not nothing then
+        if pts_path is "" then
+            give back ""
+        end
+        if text.index_of(pts_path, "\n") is not nothing then
+            give back ""
+        end
+        if text.index_of(pts_path, "\r") is not nothing then
+            give back ""
+        end
+        if text.index_of(pts_path, NUL_BYTE) is not nothing then
             give back ""
         end
         give back pts_path
@@ -2445,6 +2653,78 @@ module Goaccess
         end
         give back no
     end
+    to paths_alias_safe(pas_left, pas_right)
+        if not is_text(pas_left) or not is_text(pas_right) then
+            give back no
+        end
+        if text.trim(pas_left) is "" or text.trim(pas_right) is "" then
+            give back no
+        end
+        if pas_left is pas_right then
+            give back yes
+        end
+        if same_file_safe_pst(pas_left, pas_right) is yes then
+            give back yes
+        end
+        set pas_left_norm to pas_left
+        set pas_right_norm to pas_right
+        try
+            set pas_left_norm to to_text(path.resolve(pas_left))
+        catch error
+            set pas_left_norm to pas_left
+        end
+        try
+            set pas_right_norm to to_text(path.resolve(pas_right))
+        catch error
+            set pas_right_norm to pas_right
+        end
+        if pas_left_norm is pas_right_norm and pas_left_norm is not "" then
+            give back yes
+        end
+        set pas_left_real to path_real_text(pas_left)
+        set pas_right_real to path_real_text(pas_right)
+        if pas_left_real is not "" and pas_right_real is not "" and pas_left_real is pas_right_real then
+            give back yes
+        end
+        give back no
+    end
+    to validate_io_paths(vio_options, vio_checkpoint)
+        if not is_record(vio_options) then
+            give back {ok: yes, message: ""}
+        end
+        set vio_log to record_field_value(vio_options, "log", nothing)
+        set vio_entries to []
+        if vio_checkpoint is yes then
+            set vio_entries to push(vio_entries, {label: "--checkpoint", path: record_field_value(vio_options, "checkpoint", nothing)})
+        end
+        set vio_entries to push(vio_entries, {label: "--html", path: record_field_value(vio_options, "html", nothing)})
+        set vio_entries to push(vio_entries, {label: "--out", path: record_field_value(vio_options, "out", nothing)})
+        set vio_entries to push(vio_entries, {label: "--metrics", path: record_field_value(vio_options, "metrics", nothing)})
+        for each vio_entry in vio_entries
+            if is_not_blank(vio_entry.path) is yes and is_not_blank(vio_log) is yes then
+                if paths_alias_safe(vio_log, vio_entry.path) is yes then
+                    give back {ok: no, message: "refusing output " + vio_entry.label + " path that aliases the input log"}
+                end
+            end
+        end
+        set vio_i to 0
+        while vio_i < length(vio_entries)
+            set vio_j to vio_i + 1
+            while vio_j < length(vio_entries)
+                set vio_a to vio_entries[vio_i]
+                set vio_b to vio_entries[vio_j]
+                if is_not_blank(vio_a.path) is yes and is_not_blank(vio_b.path) is yes then
+                    set vio_alias to paths_alias_safe(vio_a.path, vio_b.path)
+                    if vio_alias is yes and not ((vio_a.label is "--html" and vio_b.label is "--out") or (vio_a.label is "--out" and vio_b.label is "--html")) then
+                        give back {ok: no, message: "refusing " + vio_a.label + " and " + vio_b.label + " paths that alias each other"}
+                    end
+                end
+                set vio_j to vio_j + 1
+            end
+            set vio_i to vio_i + 1
+        end
+        give back {ok: yes, message: ""}
+    end
     // Safe bounded regular-file read: validates regular-file metadata, pins the
     // parent directory descriptor, opens through the pinned parent, reads via a
     // bounded line handle, and revalidates identity/size after reading.
@@ -2479,7 +2759,7 @@ module Goaccess
             give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
         end
         set srr_real_meta to checkpoint_lstat(srr_real)
-        if srr_real_meta is nothing or srr_real_meta.is_symlink is yes or srr_real_meta.kind is not "file" then
+        if srr_real_meta is nothing or srr_real_meta.is_symlink is yes or srr_real_meta.kind is not "file" or not is_number(srr_real_meta.size) or srr_real_meta.size is not srr_entry.size then
             give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
         end
         set srr_split to path_split_parent_leaf(srr_real)
@@ -2488,8 +2768,10 @@ module Goaccess
         end
         set srr_anchor to anchor_directory_open(srr_split.parent)
         if srr_anchor.ok is no then
-            give back {ok: no, text: "", lines: [], code: "not_regular", message: "cannot anchor parent directory"}
+            give back {ok: no, text: "", lines: [], code: "io", message: "cannot anchor parent directory"}
         end
+        // The anchored descriptor open already requires procfs, and every
+        // later identity check also fails closed if /proc/self/fd is missing.
         set srr_open_path to srr_real
         if srr_anchor_parent is yes then
             set srr_open_path to anchored_child_path(srr_anchor, srr_split.leaf)
@@ -2503,46 +2785,50 @@ module Goaccess
             close_handle_quiet(srr_anchor.handle)
             give back {ok: no, text: "", lines: [], code: "too_large", message: "file is too large"}
         end
+        if srr_child_meta.size is not srr_entry.size then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
+        end
         if path_real_text(srr_open_path) is not srr_real or same_file_safe_pst(srr_open_path, srr_real) is no then
             close_handle_quiet(srr_anchor.handle)
-            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path changed while opening"}
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
         end
         set srr_fds_before to []
-        set srr_proc_ok to yes
         try
             set srr_fds_before to live_fd_names(path.list("/proc/self/fd"))
-        catch error
-            set srr_proc_ok to no
+        catch srr_proc_error
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "io", message: "cannot verify file identity"}
         end
         set srr_handle to nothing
         try
             set srr_handle to files.open_lines(srr_open_path)
-        catch error
+        catch srr_open_error
             set srr_handle to nothing
         end
         if srr_handle is nothing then
             close_handle_quiet(srr_anchor.handle)
             give back {ok: no, text: "", lines: [], code: "io", message: "cannot open file"}
         end
-        if srr_proc_ok is yes then
-            set srr_fds_after to []
-            try
-                set srr_fds_after to live_fd_names(path.list("/proc/self/fd"))
-            catch error
-                set srr_fds_after to []
-            end
-            set srr_open_fd to new_fd_for_target(srr_fds_before, srr_fds_after, srr_real)
-            if srr_open_fd is "" then
-                close_handle_quiet(srr_handle)
-                close_handle_quiet(srr_anchor.handle)
-                give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
-            end
-            set srr_fd_path to "/proc/self/fd/" + srr_open_fd
-            if path_real_text(srr_fd_path) is not srr_real or same_file_safe_pst(srr_fd_path, srr_real) is no then
-                close_handle_quiet(srr_handle)
-                close_handle_quiet(srr_anchor.handle)
-                give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
-            end
+        set srr_fds_after to []
+        try
+            set srr_fds_after to live_fd_names(path.list("/proc/self/fd"))
+        catch srr_after_error
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "io", message: "cannot verify file identity"}
+        end
+        set srr_open_fd to new_fd_for_target(srr_fds_before, srr_fds_after, srr_real)
+        if srr_open_fd is "" then
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
+        end
+        set srr_fd_path to "/proc/self/fd/" + srr_open_fd
+        if path_real_text(srr_fd_path) is not srr_real or same_file_safe_pst(srr_fd_path, srr_real) is no then
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
         end
         set srr_post_meta to checkpoint_lstat(srr_open_path)
         if srr_post_meta is nothing or srr_post_meta.is_symlink is yes or srr_post_meta.kind is not "file" then
@@ -2550,28 +2836,69 @@ module Goaccess
             close_handle_quiet(srr_anchor.handle)
             give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
         end
+        if not is_number(srr_post_meta.size) or srr_post_meta.size is not srr_entry.size then
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
+        end
         set srr_lines to []
         set srr_bytes to 0
         set srr_failed to ""
+        set srr_fail_code to ""
         set srr_keep to yes
+        set srr_anchor_fd_path to srr_anchor.fd_path
         while srr_keep is yes
-            set srr_line to nothing
-            try
-                set srr_line to files.next_line(srr_handle)
-            catch error of Error srr_problem
-                set srr_failed to "cannot read line"
-                set srr_keep to no
+            // Validate identity initially, periodically during long reads, and
+            // again once the byte/separator accounting reaches the recorded
+            // size. That last check runs after the final line but before the
+            // EOF call that closes the descriptor in files.next_line.
+            if length(srr_lines) % 1024 is 0 or srr_bytes + length(srr_lines) >= srr_entry.size then
+                set srr_now_meta to checkpoint_lstat(srr_open_path)
+                set srr_now_real_meta to checkpoint_lstat(srr_real)
+                set srr_now_path_meta to checkpoint_lstat(srr_path)
+                if srr_now_meta is nothing or srr_now_real_meta is nothing or srr_now_path_meta is nothing or srr_now_meta.is_symlink is yes or srr_now_real_meta.is_symlink is yes or srr_now_path_meta.is_symlink is yes or srr_now_meta.kind is not "file" or srr_now_real_meta.kind is not "file" or srr_now_path_meta.kind is not "file" then
+                    set srr_failed to "file changed while reading"
+                    set srr_fail_code to "not_regular"
+                    set srr_keep to no
+                else if not is_number(srr_now_meta.size) or not is_number(srr_now_real_meta.size) or not is_number(srr_now_path_meta.size) or srr_now_meta.size is not srr_entry.size or srr_now_real_meta.size is not srr_entry.size or srr_now_path_meta.size is not srr_entry.size then
+                    set srr_failed to "file changed while reading"
+                    set srr_fail_code to "changed"
+                    set srr_keep to no
+                else if path_real_text(srr_path) is not srr_real or same_file_safe_pst(srr_path, srr_real) is no or path_real_text(srr_open_path) is not srr_real or same_file_safe_pst(srr_open_path, srr_real) is no or path_real_text(srr_fd_path) is not srr_real or same_file_safe_pst(srr_fd_path, srr_real) is no or path_real_text(srr_anchor_fd_path) is not srr_anchor.real or same_file_safe_pst(srr_anchor_fd_path, srr_anchor.real) is no then
+                    set srr_failed to "file changed while reading"
+                    set srr_fail_code to "changed"
+                    set srr_keep to no
+                end
+            end
+            if srr_keep is yes then
+                set srr_line to nothing
+                try
+                    set srr_line to files.next_line(srr_handle)
+                catch error of Error srr_problem
+                    set srr_failed to "cannot read line"
+                    set srr_fail_code to "io"
+                    set srr_keep to no
+                end
             end
             if srr_failed is "" then
                 if srr_line is nothing then
                     set srr_keep to no
                 else if not is_text(srr_line) then
                     set srr_failed to "file is not valid text"
+                    set srr_fail_code to "io"
+                    set srr_keep to no
+                else if length(srr_lines) >= MAX_LOG_LINES then
+                    set srr_failed to "file has too many lines"
+                    set srr_fail_code to "too_large"
                     set srr_keep to no
                 else
                     set srr_line_bytes to length(bytes.from_text(srr_line))
-                    if srr_bytes + srr_line_bytes > srr_limit then
+                    // Count one separator byte per line as well as content so
+                    // empty lines cannot amplify past the byte budget.
+                    set srr_projected to srr_bytes + srr_line_bytes + length(srr_lines) + 1
+                    if srr_projected > srr_limit + 1 then
                         set srr_failed to "file is too large"
+                        set srr_fail_code to "too_large"
                         set srr_keep to no
                     else
                         set srr_bytes to srr_bytes + srr_line_bytes
@@ -2580,23 +2907,35 @@ module Goaccess
                 end
             end
         end
-        close_handle_quiet(srr_handle)
         if srr_failed is not "" then
+            close_handle_quiet(srr_handle)
             close_handle_quiet(srr_anchor.handle)
-            if srr_failed is "file is too large" then
+            if srr_fail_code is "too_large" then
                 give back {ok: no, text: "", lines: [], code: "too_large", message: srr_failed}
+            end
+            if srr_fail_code is "changed" or srr_fail_code is "not_regular" then
+                give back {ok: no, text: "", lines: [], code: srr_fail_code, message: srr_failed}
             end
             give back {ok: no, text: "", lines: [], code: "io", message: srr_failed}
         end
         set srr_final_meta to checkpoint_lstat(srr_real)
+        set srr_path_meta to checkpoint_lstat(srr_path)
         if srr_final_meta is nothing or srr_final_meta.is_symlink is yes or srr_final_meta.kind is not "file" or not is_number(srr_final_meta.size) or srr_final_meta.size is not srr_entry.size then
+            close_handle_quiet(srr_handle)
             close_handle_quiet(srr_anchor.handle)
             give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while reading"}
         end
-        if path_real_text(srr_path) is not srr_real then
+        if srr_path_meta is nothing or srr_path_meta.is_symlink is yes or srr_path_meta.kind is not "file" or not is_number(srr_path_meta.size) or srr_path_meta.size is not srr_entry.size then
+            close_handle_quiet(srr_handle)
             close_handle_quiet(srr_anchor.handle)
             give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while reading"}
         end
+        if path_real_text(srr_path) is not srr_real or same_file_safe_pst(srr_path, srr_real) is no or path_real_text(srr_open_path) is not srr_real or same_file_safe_pst(srr_open_path, srr_real) is no or path_real_text(srr_anchor_fd_path) is not srr_anchor.real or same_file_safe_pst(srr_anchor_fd_path, srr_anchor.real) is no then
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while reading"}
+        end
+        close_handle_quiet(srr_handle)
         close_handle_quiet(srr_anchor.handle)
         set srr_count to length(srr_lines)
         set srr_size to srr_entry.size
@@ -2615,13 +2954,17 @@ module Goaccess
     end
     to write_text_atomic_limited(wta_path, wta_text, wta_label, wta_limit, wta_tag)
         set wta_safe to sanitize_display(wta_path, 240)
-        if not is_text(wta_path) or text.trim(wta_path) is "" then
+        if is_blank(wta_path) is yes then
             give back {ok: no, message: "cannot write " + wta_label + ": no path given"}
+        end
+        if path_text_safe(wta_path) is "" then
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": invalid path"}
         end
         if not is_text(wta_text) then
             set wta_text to ""
         end
-        if length(bytes.from_text(wta_text)) > wta_limit then
+        set wta_text_size to length(bytes.from_text(wta_text))
+        if wta_text_size > wta_limit then
             give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": " + wta_tag + " is too large"}
         end
         if path_parent_has_symlink(wta_path) is yes or path_is_symlink_entry(wta_path) is yes then
@@ -2654,6 +2997,26 @@ module Goaccess
                 close_handle_quiet(wta_anchor.handle)
                 give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is not a regular file"}
             end
+            // Refuse to replace a read-only target instead of copying its
+            // mode (which could also copy executable or setuid bits) onto the
+            // temporary file. An empty append only checks write permission.
+            set wta_writable to no
+            try
+                files.append(wta_target, "")
+                set wta_writable to yes
+            catch error of Error wta_perm_problem
+                set wta_writable to no
+            end
+            if wta_writable is no then
+                close_handle_quiet(wta_anchor.handle)
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is not writable"}
+            end
+        end
+        if files.exists(wta_path) is yes or files.exists(wta_target) is yes then
+            if path_real_text(wta_path) is not path_real_text(wta_target) or same_file_safe_pst(wta_path, wta_target) is no then
+                close_handle_quiet(wta_anchor.handle)
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path changed while opening"}
+            end
         end
         set wta_temp to ""
         set wta_attempt to 0
@@ -2664,13 +3027,39 @@ module Goaccess
             set wta_candidate to anchored_child_path(wta_anchor, wta_candidate_name)
             set wta_created to no
             try
+                // create_exclusive writes the complete payload atomically with
+                // respect to other creators; no path-based rewrite or mode copy
+                // is performed on the staged file.
                 set wta_created to files.create_exclusive(wta_candidate, wta_text)
             catch error of Error wta_problem
                 set wta_created to no
                 set wta_last_problem to wta_problem.message
             end
             if wta_created is yes then
-                set wta_temp to wta_candidate
+                set wta_reserved_ok to yes
+                set wta_reserved_stat to checkpoint_lstat(wta_candidate)
+                if wta_reserved_stat is nothing or wta_reserved_stat.is_symlink is yes or wta_reserved_stat.kind is not "file" or not is_number(wta_reserved_stat.size) or wta_reserved_stat.size is not wta_text_size then
+                    set wta_reserved_ok to no
+                    set wta_last_problem to "temporary file verification failed"
+                end
+                if wta_reserved_ok is yes then
+                    set wta_readback to nothing
+                    try
+                        set wta_readback to files.read(wta_candidate)
+                    catch error of Error wta_read_problem
+                        set wta_reserved_ok to no
+                        set wta_last_problem to wta_read_problem.message
+                    end
+                    if wta_reserved_ok is yes and wta_readback is not wta_text then
+                        set wta_reserved_ok to no
+                        set wta_last_problem to "temporary file content mismatch"
+                    end
+                end
+                if wta_reserved_ok is yes then
+                    set wta_temp to wta_candidate
+                else
+                    checkpoint_delete_quiet(wta_candidate)
+                end
             end
             set wta_attempt to wta_attempt + 1
         end
@@ -2681,21 +3070,17 @@ module Goaccess
             end
             give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": cannot create a private temporary file"}
         end
-        set wta_temp_stat to checkpoint_lstat(wta_temp)
-        if wta_temp_stat is nothing or wta_temp_stat.is_symlink is yes or wta_temp_stat.kind is not "file" then
-            checkpoint_delete_quiet(wta_temp)
-            close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": temporary path is not a regular file"}
-        end
-        if is_number(wta_temp_stat.size) and wta_temp_stat.size is not length(bytes.from_text(wta_text)) then
-            checkpoint_delete_quiet(wta_temp)
-            close_handle_quiet(wta_anchor.handle)
-            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": temporary file size mismatch"}
-        end
         if path_parent_has_symlink(wta_path) is yes or path_is_symlink_entry(wta_path) is yes then
             checkpoint_delete_quiet(wta_temp)
             close_handle_quiet(wta_anchor.handle)
             give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is a symbolic link"}
+        end
+        if files.exists(wta_path) is yes or files.exists(wta_target) is yes then
+            if path_real_text(wta_path) is not path_real_text(wta_target) or same_file_safe_pst(wta_path, wta_target) is no then
+                checkpoint_delete_quiet(wta_temp)
+                close_handle_quiet(wta_anchor.handle)
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path changed while writing"}
+            end
         end
         if files.exists(wta_target) is yes then
             set wta_pre_rename to checkpoint_lstat(wta_target)
@@ -2712,6 +3097,12 @@ module Goaccess
             close_handle_quiet(wta_anchor.handle)
             give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": " + sanitize_display(wta_rename_problem.message, 240)}
         end
+        set wta_post_rename to checkpoint_lstat(wta_target)
+        set wta_post_path to checkpoint_lstat(wta_path)
+        if wta_post_rename is nothing or wta_post_rename.is_symlink is yes or wta_post_rename.kind is not "file" or not is_number(wta_post_rename.size) or wta_post_rename.size is not wta_text_size or wta_post_path is nothing or wta_post_path.is_symlink is yes or wta_post_path.kind is not "file" or not is_number(wta_post_path.size) or wta_post_path.size is not wta_text_size or path_real_text(wta_path) is not path_real_text(wta_target) or same_file_safe_pst(wta_path, wta_target) is no then
+            close_handle_quiet(wta_anchor.handle)
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path changed while writing"}
+        end
         close_handle_quiet(wta_anchor.handle)
         give back {ok: yes, message: ""}
     end
@@ -2719,6 +3110,15 @@ module Goaccess
         give back write_text_atomic_limited(wta_path, wta_text, wta_label, MAX_LOG_BYTES, "output")
     end
     to write_metrics(wmt_path, wmt_stats, wmt_extra)
+        if is_record(wmt_extra) then
+            set wmt_log to record_field_value(wmt_extra, "log_path", nothing)
+            if wmt_log is nothing then
+                set wmt_log to record_field_value(wmt_extra, "log", nothing)
+            end
+            if paths_alias_safe(wmt_path, wmt_log) is yes then
+                give back {ok: no, message: "refusing metrics output path that aliases the input log"}
+            end
+        end
         set wmt_text to render_prometheus(wmt_stats, wmt_extra)
         give back write_text_atomic(wmt_path, wmt_text, "metrics ")
     end
@@ -2736,11 +3136,14 @@ module Goaccess
         give back {added: yes, lines: push(bla_lines, bla_text), used: bla_used + bla_extra + bla_size}
     end
     to render_report(rrp_stats, rrp_options)
+        set rrp_stats to stats_normalize(rrp_stats)
         set rrp_limit to DEFAULT_LIMIT
         if is_record(rrp_options) then
             set rrp_limit to number_or(rrp_options.limit, DEFAULT_LIMIT)
         end
-        if is_finite_number(rrp_limit) is no or rrp_limit < 1 then
+        if is_finite_number(rrp_limit) is no then
+            set rrp_limit to DEFAULT_LIMIT
+        else if rrp_limit < 1 then
             set rrp_limit to DEFAULT_LIMIT
         end
         set rrp_limit to smaller(math.floor(rrp_limit), 10000)
@@ -2860,7 +3263,7 @@ module Goaccess
     to render_panel_minimal()
         give back "<section class=\"panel\"><p class=\"empty\">No data.</p></section>"
     end
-    to render_panel_html_bounded(rph_stats, rph_panel, rph_limit, rph_budget)
+    to render_panel_body(rph_stats, rph_panel, rph_limit, rph_budget)
         if rph_budget < 600 then
             if rph_budget >= 65 then
                 give back render_panel_minimal()
@@ -2972,21 +3375,29 @@ module Goaccess
         end
         give back text.join(rph_lines, "\n")
     end
+    to render_panel_html_bounded(rph_stats, rph_panel, rph_limit, rph_budget)
+        give back render_panel_body(stats_normalize(rph_stats), rph_panel, rph_limit, rph_budget)
+    end
     to render_panel_html(rph_stats, rph_panel, rph_limit)
         give back render_panel_html_bounded(rph_stats, rph_panel, rph_limit, MAX_PANEL_HTML_BYTES)
     end
     to render_html(rht_stats, rht_options)
+        set rht_stats to stats_normalize(rht_stats)
         set rht_limit to DEFAULT_LIMIT
         set rht_interval to 0
         if is_record(rht_options) then
             set rht_limit to number_or(rht_options.limit, DEFAULT_LIMIT)
             set rht_interval to number_or(rht_options.interval, 0)
         end
-        if is_finite_number(rht_limit) is no or rht_limit < 1 then
+        if is_finite_number(rht_limit) is no then
+            set rht_limit to DEFAULT_LIMIT
+        else if rht_limit < 1 then
             set rht_limit to DEFAULT_LIMIT
         end
         set rht_limit to smaller(math.floor(rht_limit), 10000)
-        if is_finite_number(rht_interval) is no or rht_interval < 0 then
+        if is_finite_number(rht_interval) is no then
+            set rht_interval to 0
+        else if rht_interval < 0 then
             set rht_interval to 0
         end
         if rht_interval > 86400 then
@@ -3068,7 +3479,7 @@ module Goaccess
                     set rht_truncated to yes
                 else
                     set rht_panel_budget to smaller(MAX_PANEL_HTML_BYTES, rht_remaining)
-                    set rht_panel_html to render_panel_html_bounded(rht_stats, rht_panel, rht_limit, rht_panel_budget)
+                    set rht_panel_html to render_panel_body(rht_stats, rht_panel, rht_limit, rht_panel_budget)
                     set rht_add to bounded_lines_add(rht_lines, rht_used, rht_panel_html, rht_content_limit)
                     if rht_add.added is yes then
                         set rht_lines to rht_add.lines
@@ -3130,11 +3541,17 @@ module Goaccess
         give back text.join(rht_lines, "\n")
     end
     to has_option_operand(hoo_arguments, hoo_index)
+        if not is_list(hoo_arguments) then
+            give back no
+        end
         if hoo_index + 1 >= length(hoo_arguments) then
             give back no
         end
-        if text.starts_with(hoo_arguments[hoo_index + 1], "--") then
-            give back no
+        set hoo_next to hoo_arguments[hoo_index + 1]
+        if is_text(hoo_next) then
+            if text.starts_with(hoo_next, "--") then
+                give back no
+            end
         end
         give back yes
     end
@@ -3148,7 +3565,10 @@ module Goaccess
         if pcn_low > pcn_high then
             give back {ok: no, value: 0}
         end
-        if not is_text(pcn_raw) or not regex.is_match(pcn_raw, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+        if not is_text(pcn_raw) then
+            give back {ok: no, value: 0}
+        end
+        if not regex.is_match(pcn_raw, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
             give back {ok: no, value: 0}
         end
         set pcn_value to number_or(pcn_raw, nothing)
@@ -3193,17 +3613,21 @@ module Goaccess
                     set par_options.errors to push(par_options.errors, "missing value for --log")
                 else
                     set par_log_value to par_arguments[par_index + 1]
-                    if not is_text(par_log_value) or text.trim(par_log_value) is "" then
+                    set par_index to par_index + 1
+                    if is_blank(par_log_value) is yes then
                         set par_options.errors to push(par_options.errors, "missing value for --log")
+                    else if path_text_safe(par_log_value) is "" then
+                        set par_options.errors to push(par_options.errors, "invalid path for --log")
                     else
-                        set par_index to par_index + 1
                         set par_options.log to par_log_value
                     end
                 end
             else if text.starts_with(par_argument, "--log=") then
                 set par_value to slice_safe(par_argument, 6, length(par_argument) - 6)
-                if not is_text(par_value) or text.trim(par_value) is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --log")
+                else if path_text_safe(par_value) is "" then
+                    set par_options.errors to push(par_options.errors, "invalid path for --log")
                 else
                     set par_options.log to par_value
                 end
@@ -3211,13 +3635,22 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --html")
                 else
+                    set par_html_value to par_arguments[par_index + 1]
                     set par_index to par_index + 1
-                    set par_options.html to par_arguments[par_index]
+                    if is_blank(par_html_value) is yes then
+                        set par_options.errors to push(par_options.errors, "missing value for --html")
+                    else if path_text_safe(par_html_value) is "" then
+                        set par_options.errors to push(par_options.errors, "invalid path for --html")
+                    else
+                        set par_options.html to par_html_value
+                    end
                 end
             else if text.starts_with(par_argument, "--html=") then
                 set par_value to slice_safe(par_argument, 7, length(par_argument) - 7)
-                if par_value is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --html")
+                else if path_text_safe(par_value) is "" then
+                    set par_options.errors to push(par_options.errors, "invalid path for --html")
                 else
                     set par_options.html to par_value
                 end
@@ -3225,13 +3658,22 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --out")
                 else
+                    set par_out_value to par_arguments[par_index + 1]
                     set par_index to par_index + 1
-                    set par_options.out to par_arguments[par_index]
+                    if is_blank(par_out_value) is yes then
+                        set par_options.errors to push(par_options.errors, "missing value for --out")
+                    else if path_text_safe(par_out_value) is "" then
+                        set par_options.errors to push(par_options.errors, "invalid path for --out")
+                    else
+                        set par_options.out to par_out_value
+                    end
                 end
             else if text.starts_with(par_argument, "--out=") then
                 set par_value to slice_safe(par_argument, 6, length(par_argument) - 6)
-                if par_value is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --out")
+                else if path_text_safe(par_value) is "" then
+                    set par_options.errors to push(par_options.errors, "invalid path for --out")
                 else
                     set par_options.out to par_value
                 end
@@ -3239,12 +3681,17 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --format")
                 else
+                    set par_format_value to par_arguments[par_index + 1]
                     set par_index to par_index + 1
-                    set par_options.format to text.lowercase(par_arguments[par_index])
+                    if is_blank(par_format_value) is yes then
+                        set par_options.errors to push(par_options.errors, "missing value for --format")
+                    else
+                        set par_options.format to text.lowercase(par_format_value)
+                    end
                 end
             else if text.starts_with(par_argument, "--format=") then
                 set par_value to slice_safe(par_argument, 9, length(par_argument) - 9)
-                if par_value is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --format")
                 else
                     set par_options.format to text.lowercase(par_value)
@@ -3319,13 +3766,22 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --checkpoint")
                 else
+                    set par_checkpoint_value to par_arguments[par_index + 1]
                     set par_index to par_index + 1
-                    set par_options.checkpoint to par_arguments[par_index]
+                    if is_blank(par_checkpoint_value) is yes then
+                        set par_options.errors to push(par_options.errors, "missing value for --checkpoint")
+                    else if path_text_safe(par_checkpoint_value) is "" then
+                        set par_options.errors to push(par_options.errors, "invalid path for --checkpoint")
+                    else
+                        set par_options.checkpoint to par_checkpoint_value
+                    end
                 end
             else if text.starts_with(par_argument, "--checkpoint=") then
                 set par_value to slice_safe(par_argument, 13, length(par_argument) - 13)
-                if par_value is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --checkpoint")
+                else if path_text_safe(par_value) is "" then
+                    set par_options.errors to push(par_options.errors, "invalid path for --checkpoint")
                 else
                     set par_options.checkpoint to par_value
                 end
@@ -3333,13 +3789,22 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --metrics")
                 else
+                    set par_metrics_value to par_arguments[par_index + 1]
                     set par_index to par_index + 1
-                    set par_options.metrics to par_arguments[par_index]
+                    if is_blank(par_metrics_value) is yes then
+                        set par_options.errors to push(par_options.errors, "missing value for --metrics")
+                    else if path_text_safe(par_metrics_value) is "" then
+                        set par_options.errors to push(par_options.errors, "invalid path for --metrics")
+                    else
+                        set par_options.metrics to par_metrics_value
+                    end
                 end
             else if text.starts_with(par_argument, "--metrics=") then
                 set par_value to slice_safe(par_argument, 10, length(par_argument) - 10)
-                if par_value is "" then
+                if is_blank(par_value) is yes then
                     set par_options.errors to push(par_options.errors, "missing value for --metrics")
+                else if path_text_safe(par_value) is "" then
+                    set par_options.errors to push(par_options.errors, "invalid path for --metrics")
                 else
                     set par_options.metrics to par_value
                 end
@@ -3396,7 +3861,13 @@ module Goaccess
             end
             give back {ok: no, lines: [], message: "cannot read " + rll_safe + ": " + sanitize_display(rll_read.message, 240)}
         end
-        set rll_lines to text.split(rll_read.text, "\n")
+        set rll_lines to []
+        if rll_read.text is not "" then
+            set rll_lines to text.split(rll_read.text, "\n")
+            if text.ends_with(rll_read.text, "\n") and length(rll_lines) > 0 then
+                set rll_lines to take(rll_lines, length(rll_lines) - 1)
+            end
+        end
         give back {ok: yes, lines: rll_lines, message: ""}
     end
     to read_and_aggregate(raa_options)
@@ -3407,32 +3878,120 @@ module Goaccess
         give back {ok: yes, stats: aggregate_lines(raa_read.lines, raa_options.format), message: ""}
     end
     to write_html(wht_path, wht_stats, wht_options)
+        if is_record(wht_options) then
+            set wht_log to record_field_value(wht_options, "log", nothing)
+            if paths_alias_safe(wht_path, wht_log) is yes then
+                give back {ok: no, message: "refusing HTML output path that aliases the input log"}
+            end
+        end
         set wht_html to render_html(wht_stats, wht_options)
         give back write_text_atomic_limited(wht_path, wht_html, "", MAX_HTML_BYTES, "HTML dashboard")
     end
     // ---- crash-safe checkpointing -----------------------------------------
-    to checkpoint_env_key()
+    to checkpoint_env_state()
+        set ces_raw to nothing
         try
-            set cek_raw to files.read("/proc/self/environ")
-            for each cek_entry in text.split(cek_raw, "\u0000")
-                if text.starts_with(cek_entry, "GOACCESS_CHECKPOINT_KEY=") then
-                    give back text.trim(slice_safe(cek_entry, 24, length(cek_entry) - 24))
+            set ces_raw to files.read("/proc/self/environ")
+        catch ces_error
+            give back {ok: no, configured: no, key: "", message: "cannot read process environment for checkpoint key"}
+        end
+        if not is_text(ces_raw) then
+            give back {ok: no, configured: no, key: "", message: "cannot read process environment for checkpoint key"}
+        end
+        for each ces_entry in text.split(ces_raw, "\u0000")
+            if text.starts_with(ces_entry, "GOACCESS_CHECKPOINT_KEY=") then
+                set ces_value to text.trim(slice_safe(ces_entry, 24, length(ces_entry) - 24))
+                if ces_value is "" then
+                    give back {ok: no, configured: yes, key: "", message: "checkpoint key is empty"}
                 end
+                give back {ok: yes, configured: yes, key: ces_value, message: ""}
             end
-        catch cek_error
-            give back ""
+        end
+        give back {ok: yes, configured: no, key: "", message: ""}
+    end
+    to checkpoint_env_key()
+        set cek_state to checkpoint_env_state()
+        if cek_state.ok is yes then
+            give back cek_state.key
         end
         give back ""
+    end
+    to checkpoint_explicit_state(cex_key)
+        if not is_text(cex_key) or text.trim(cex_key) is "" then
+            give back {ok: no, configured: yes, key: "", message: "checkpoint key is empty"}
+        end
+        give back {ok: yes, configured: yes, key: cex_key, message: ""}
+    end
+    to xor_byte(xb_a, xb_b)
+        set xb_left_a to xb_a
+        set xb_left_b to xb_b
+        set xb_result to 0
+        set xb_bit to 1
+        while xb_bit <= 128
+            set xb_bit_a to xb_left_a % 2
+            set xb_bit_b to xb_left_b % 2
+            if xb_bit_a is not xb_bit_b then
+                set xb_result to xb_result + xb_bit
+            end
+            set xb_left_a to math.floor(xb_left_a / 2)
+            set xb_left_b to math.floor(xb_left_b / 2)
+            set xb_bit to xb_bit * 2
+        end
+        give back xb_result
+    end
+    to hmac_sha256(hmc_key, hmc_message)
+        set hmc_block to 64
+        set hmc_key_bytes to bytes.from_text(hmc_key)
+        if length(hmc_key_bytes) > hmc_block then
+            set hmc_key_bytes to hex.decode(hash.sha256(hmc_key_bytes))
+        end
+        set hmc_i to 0
+        set hmc_ipad to []
+        set hmc_opad to []
+        while hmc_i < hmc_block
+            set hmc_byte to 0
+            if hmc_i < length(hmc_key_bytes) then
+                set hmc_byte to hmc_key_bytes[hmc_i]
+            end
+            set hmc_ipad to push(hmc_ipad, xor_byte(hmc_byte, 54))
+            set hmc_opad to push(hmc_opad, xor_byte(hmc_byte, 92))
+            set hmc_i to hmc_i + 1
+        end
+        set hmc_msg_bytes to bytes.from_text(hmc_message)
+        set hmc_j to 0
+        while hmc_j < length(hmc_msg_bytes)
+            set hmc_ipad to push(hmc_ipad, hmc_msg_bytes[hmc_j])
+            set hmc_j to hmc_j + 1
+        end
+        set hmc_inner_hex to hash.sha256(hmc_ipad)
+        set hmc_inner_bytes to hex.decode(hmc_inner_hex)
+        set hmc_k to 0
+        while hmc_k < length(hmc_inner_bytes)
+            set hmc_opad to push(hmc_opad, hmc_inner_bytes[hmc_k])
+            set hmc_k to hmc_k + 1
+        end
+        give back hash.sha256(hmc_opad)
+    end
+    to checkpoint_digest_state(chd_body, chd_state)
+        if not is_text(chd_body) or not is_record(chd_state) or chd_state.ok is not yes then
+            give back ""
+        end
+        if chd_state.key is not "" then
+            give back hmac_sha256(chd_state.key, "goaccess-checkpoint-v1\n" + chd_body)
+        end
+        give back hash_sha256(chd_body)
     end
     to checkpoint_digest(chd_body)
         if not is_text(chd_body) then
             give back ""
         end
-        set chd_key to checkpoint_env_key()
-        if chd_key is not "" then
-            give back hash_sha256("goaccess-checkpoint-v1\n" + chd_key + "\n" + chd_body)
+        give back checkpoint_digest_state(chd_body, checkpoint_env_state())
+    end
+    to checkpoint_digest_keyed(chd_body, chd_key)
+        if not is_text(chd_body) then
+            give back ""
         end
-        give back hash_sha256(chd_body)
+        give back checkpoint_digest_state(chd_body, checkpoint_explicit_state(chd_key))
     end
     to constant_time_text_equal(cte_left, cte_right)
         if not is_text(cte_left) or not is_text(cte_right) then
@@ -3455,11 +4014,32 @@ module Goaccess
         set cpl_acc to cpl_tailer.acc
         set cpl_public_acc to {total: cpl_acc.total, valid: cpl_acc.valid, invalid: cpl_acc.invalid, bandwidth: cpl_acc.bandwidth, lines_consumed: cpl_acc.lines_consumed, first_date: cpl_acc.first_date, last_date: cpl_acc.last_date, errors: cpl_acc.errors, visitors_list: cpl_acc.visitors_list, files_list: cpl_acc.files_list, static_list: cpl_acc.static_list, missing_list: cpl_acc.missing_list, referrers_list: cpl_acc.referrers_list, agents_list: cpl_acc.agents_list, hosts_list: cpl_acc.hosts_list, date_groups: cpl_acc.date_groups, host_groups: cpl_acc.host_groups, file_groups: cpl_acc.file_groups, static_groups: cpl_acc.static_groups, missing_groups: cpl_acc.missing_groups, referrer_groups: cpl_acc.referrer_groups, site_groups: cpl_acc.site_groups, agent_groups: cpl_acc.agent_groups, browser_groups: cpl_acc.browser_groups, os_groups: cpl_acc.os_groups, status_groups: cpl_acc.status_groups, method_groups: cpl_acc.method_groups, mime_groups: cpl_acc.mime_groups, hour_groups: cpl_acc.hour_groups}
         set cpl_rebuilds to record_field_value(cpl_tailer, "rebuilds", 0)
-        give back {version: CHECKPOINT_VERSION, format: cpl_tailer.format, log_path: cpl_tailer.log_path, offset: cpl_tailer.offset, prefix_hash: cpl_tailer.prefix_hash, valid_total: cpl_tailer.valid_total, invalid_total: cpl_tailer.invalid_total, bandwidth_total: cpl_tailer.bandwidth_total, rebuilds: cpl_rebuilds, acc: cpl_public_acc, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+        set cpl_appended to record_field_value(cpl_tailer, "appended", 0)
+        set cpl_saves to record_field_value(cpl_tailer, "checkpoint_saves", 0)
+        set cpl_errors to record_field_value(cpl_tailer, "checkpoint_errors", 0)
+        give back {version: CHECKPOINT_VERSION, format: cpl_tailer.format, log_path: cpl_tailer.log_path, offset: cpl_tailer.offset, prefix_hash: cpl_tailer.prefix_hash, valid_total: cpl_tailer.valid_total, invalid_total: cpl_tailer.invalid_total, bandwidth_total: cpl_tailer.bandwidth_total, rebuilds: cpl_rebuilds, appended: cpl_appended, checkpoint_saves: cpl_saves, checkpoint_errors: cpl_errors, acc: cpl_public_acc, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+    end
+    to format_checkpoint_state(fcp_payload, fcp_state)
+        if not is_record(fcp_state) or fcp_state.ok is not yes then
+            set fcp_message to "checkpoint authentication is unavailable"
+            if is_record(fcp_state) and is_text(fcp_state.message) and fcp_state.message is not "" then
+                set fcp_message to fcp_state.message
+            end
+            give back {ok: no, content: "", message: fcp_message}
+        end
+        set fcp_body to json.stringify(fcp_payload)
+        set fcp_digest to checkpoint_digest_state(fcp_body, fcp_state)
+        if length(fcp_digest) is not 64 then
+            give back {ok: no, content: "", message: "cannot authenticate checkpoint"}
+        end
+        give back {ok: yes, content: fcp_digest + " " + fcp_body + "\n", message: ""}
     end
     to format_checkpoint(fcp_payload)
-        set fcp_body to json.stringify(fcp_payload)
-        give back checkpoint_digest(fcp_body) + " " + fcp_body + "\n"
+        set fcp_formatted to format_checkpoint_state(fcp_payload, checkpoint_env_state())
+        if fcp_formatted.ok is yes then
+            give back fcp_formatted.content
+        end
+        give back ""
     end
     to checkpoint_lstat_safe(cls_path)
         if not is_text(cls_path) or cls_path is "" then
@@ -3493,37 +4073,16 @@ module Goaccess
         end
         give back nothing
     end
-    to save_checkpoint(scp_path, scp_tailer)
-        if not is_text(scp_path) or scp_path is "" then
-            give back {ok: no, message: "no checkpoint path given"}
-        end
-        set scp_safe to sanitize_display(scp_path, 240)
-        if path_parent_has_symlink(scp_path) is yes then
-            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
-        end
-        set scp_entry_stat to checkpoint_lstat(scp_path)
-        if scp_entry_stat is not nothing and checkpoint_lstat_safe(scp_path) is no then
-            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
-        end
-        set scp_content to format_checkpoint(checkpoint_payload(scp_tailer))
-        if length(bytes.from_text(scp_content)) > MAX_CHECKPOINT_BYTES then
-            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": checkpoint is too large"}
-        end
-        set scp_written to write_text_atomic_limited(scp_path, scp_content, "checkpoint ", MAX_CHECKPOINT_BYTES, "checkpoint")
-        if scp_written.ok is no then
-            if text.contains(scp_written.message, "symbolic link") then
-                set scp_written.message to text.replace(scp_written.message, "path is a symbolic link", "path is not a regular file")
-            end
-            give back {ok: no, message: scp_written.message}
-        end
-        give back {ok: yes, message: ""}
-    end
     to json_structure_valid(jsv_text)
         if not is_text(jsv_text) then
             give back {ok: no, message: "checkpoint is not valid JSON"}
         end
+        if length(bytes.from_text(jsv_text)) > MAX_CHECKPOINT_BYTES then
+            give back {ok: no, message: "checkpoint is too large"}
+        end
         set jsv_depth to 0
         set jsv_nodes to 0
+        set jsv_items to 0
         set jsv_stack to []
         set jsv_i to 0
         set jsv_size to length(jsv_text)
@@ -3572,13 +4131,39 @@ module Goaccess
                         set jsv_top.seen to collections.put(jsv_top.seen, jsv_key, yes)
                         set jsv_top.key_count to jsv_top.key_count + 1
                         set jsv_top.expect_key to no
+                        set jsv_items to jsv_items + 1
+                        set jsv_stack to list_set(jsv_stack, jsv_top_index, jsv_top)
+                    else if jsv_top.kind is "arr" then
+                        set jsv_top.key_count to jsv_top.key_count + 1
+                        if jsv_top.key_count > MAX_CHECKPOINT_ITEMS then
+                            give back {ok: no, message: "checkpoint JSON has too many array items"}
+                        end
+                        set jsv_items to jsv_items + 1
                         set jsv_stack to list_set(jsv_stack, jsv_top_index, jsv_top)
                     end
+                end
+                if jsv_items > MAX_CHECKPOINT_ITEMS then
+                    give back {ok: no, message: "checkpoint JSON has too many items"}
                 end
             else if jsv_ch is "{" or jsv_ch is "[" then
                 set jsv_nodes to jsv_nodes + 1
                 if jsv_nodes > MAX_JSON_NODES then
                     give back {ok: no, message: "checkpoint JSON has too many nodes"}
+                end
+                if length(jsv_stack) > 0 then
+                    set jsv_parent_index to length(jsv_stack) - 1
+                    set jsv_parent to jsv_stack[jsv_parent_index]
+                    if jsv_parent.kind is "arr" then
+                        set jsv_parent.key_count to jsv_parent.key_count + 1
+                        if jsv_parent.key_count > MAX_CHECKPOINT_ITEMS then
+                            give back {ok: no, message: "checkpoint JSON has too many array items"}
+                        end
+                        set jsv_items to jsv_items + 1
+                        set jsv_stack to list_set(jsv_stack, jsv_parent_index, jsv_parent)
+                    end
+                end
+                if jsv_items > MAX_CHECKPOINT_ITEMS then
+                    give back {ok: no, message: "checkpoint JSON has too many items"}
                 end
                 set jsv_depth to jsv_depth + 1
                 if jsv_depth > MAX_JSON_DEPTH then
@@ -3614,8 +4199,42 @@ module Goaccess
                     end
                 end
                 set jsv_i to jsv_i + 1
-            else
+            else if jsv_ch is ":" or jsv_ch is " " or jsv_ch is "\t" or jsv_ch is "\n" or jsv_ch is "\r" then
                 set jsv_i to jsv_i + 1
+            else
+                // Primitive token: number, true, false or null. Count it as a
+                // node (and as an array item when directly inside an array)
+                // before json.parse ever sees the document.
+                set jsv_token_start to jsv_i
+                while jsv_i < jsv_size
+                    set jsv_tch to char_at(jsv_text, jsv_i)
+                    if jsv_tch is "," or jsv_tch is "]" or jsv_tch is "}" or jsv_tch is " " or jsv_tch is "\t" or jsv_tch is "\n" or jsv_tch is "\r" then
+                        break
+                    end
+                    set jsv_i to jsv_i + 1
+                end
+                if jsv_i is jsv_token_start then
+                    set jsv_i to jsv_i + 1
+                end
+                set jsv_nodes to jsv_nodes + 1
+                if jsv_nodes > MAX_JSON_NODES then
+                    give back {ok: no, message: "checkpoint JSON has too many nodes"}
+                end
+                if length(jsv_stack) > 0 then
+                    set jsv_top_index to length(jsv_stack) - 1
+                    set jsv_top to jsv_stack[jsv_top_index]
+                    if jsv_top.kind is "arr" then
+                        set jsv_top.key_count to jsv_top.key_count + 1
+                        if jsv_top.key_count > MAX_CHECKPOINT_ITEMS then
+                            give back {ok: no, message: "checkpoint JSON has too many array items"}
+                        end
+                        set jsv_items to jsv_items + 1
+                        set jsv_stack to list_set(jsv_stack, jsv_top_index, jsv_top)
+                    end
+                end
+                if jsv_items > MAX_CHECKPOINT_ITEMS then
+                    give back {ok: no, message: "checkpoint JSON has too many items"}
+                end
             end
         end
         if jsv_depth is not 0 or length(jsv_stack) is not 0 then
@@ -3623,8 +4242,15 @@ module Goaccess
         end
         give back {ok: yes, message: ""}
     end
-    to load_payload(lpl_line)
-        if not is_text(lpl_line) or text.trim(lpl_line) is "" then
+    to load_payload_state(lpl_line, lpl_key_state)
+        if not is_record(lpl_key_state) or lpl_key_state.ok is not yes then
+            set lpl_auth_message to "checkpoint authentication is unavailable"
+            if is_record(lpl_key_state) and is_text(lpl_key_state.message) and lpl_key_state.message is not "" then
+                set lpl_auth_message to lpl_key_state.message
+            end
+            give back {ok: no, payload: nothing, message: lpl_auth_message}
+        end
+        if is_blank(lpl_line) is yes then
             give back {ok: no, payload: nothing, message: "checkpoint is empty"}
         end
         set lpl_separator to text.index_of(lpl_line, " ")
@@ -3636,7 +4262,7 @@ module Goaccess
             give back {ok: no, payload: nothing, message: "checkpoint checksum is invalid"}
         end
         set lpl_body to text.slice(lpl_line, lpl_separator + 1, length(lpl_line) - lpl_separator - 1)
-        if constant_time_text_equal(checkpoint_digest(lpl_body), lpl_checksum) is no then
+        if constant_time_text_equal(checkpoint_digest_state(lpl_body, lpl_key_state), lpl_checksum) is no then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
         end
         set lpl_structure to json_structure_valid(lpl_body)
@@ -3653,6 +4279,12 @@ module Goaccess
             give back {ok: no, payload: nothing, message: "checkpoint payload is not an object"}
         end
         give back {ok: yes, payload: lpl_payload, message: ""}
+    end
+    to load_payload(lpl_line)
+        give back load_payload_state(lpl_line, checkpoint_env_state())
+    end
+    to load_payload_keyed(lpl_line, lpl_key)
+        give back load_payload_state(lpl_line, checkpoint_explicit_state(lpl_key))
     end
     to text_list_valid(tlv_value, tlv_max)
         if not is_list(tlv_value) or length(tlv_value) > tlv_max then
@@ -3694,13 +4326,19 @@ module Goaccess
             if gmv_record.key is not gmv_pair[0] then
                 give back no
             end
-            if is_safe_int(gmv_record.hits) is no or gmv_record.hits < 1 then
+            if is_safe_int(gmv_record.hits) is no then
+                give back no
+            end
+            if gmv_record.hits < 1 then
                 give back no
             end
             if is_safe_int(gmv_record.bandwidth) is no then
                 give back no
             end
-            if unique_text_list_valid(gmv_record.visitors, MAX_CHECKPOINT_ITEMS) is no or length(gmv_record.visitors) < 1 then
+            if unique_text_list_valid(gmv_record.visitors, MAX_CHECKPOINT_ITEMS) is no then
+                give back no
+            end
+            if length(gmv_record.visitors) < 1 then
                 give back no
             end
         end
@@ -3870,33 +4508,35 @@ module Goaccess
         end
         give back yes
     end
+    to rebuild_list_index(rli_indexes, rli_values, rli_domain)
+        if not is_record(rli_indexes) then
+            set rli_indexes to collections.defaultdict(nothing)
+        end
+        set rli_domain_map to collections.defaultdict(no)
+        if is_list(rli_values) then
+            for each rli_item in rli_values
+                if is_text(rli_item) then
+                    set rli_domain_map to collections.put(rli_domain_map, index_key(rli_domain, rli_item, ""), yes)
+                end
+            end
+        end
+        set rli_indexes to collections.put(rli_indexes, rli_domain, rli_domain_map)
+        give back rli_indexes
+    end
     to rebuild_accumulator_indexes(rai_acc)
         if not is_record(rai_acc) then
             give back rai_acc
         end
         set rai_lists to collections.defaultdict(nothing)
-        // Rebuild membership maps directly from the already-validated lists.
-        for each rai_item in rai_acc.visitors_list
-            set rai_lists to collections.put(rai_lists, index_key("v", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.hosts_list
-            set rai_lists to collections.put(rai_lists, index_key("h", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.files_list
-            set rai_lists to collections.put(rai_lists, index_key("f", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.static_list
-            set rai_lists to collections.put(rai_lists, index_key("s", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.missing_list
-            set rai_lists to collections.put(rai_lists, index_key("m", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.referrers_list
-            set rai_lists to collections.put(rai_lists, index_key("r", rai_item, ""), yes)
-        end
-        for each rai_item in rai_acc.agents_list
-            set rai_lists to collections.put(rai_lists, index_key("a", rai_item, ""), yes)
-        end
+        // Rebuild one membership map per domain directly from the validated
+        // lists so post-resume indexing matches the live accumulator shape.
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.visitors_list, "v")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.hosts_list, "h")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.files_list, "f")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.static_list, "s")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.missing_list, "m")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.referrers_list, "r")
+        set rai_lists to rebuild_list_index(rai_lists, rai_acc.agents_list, "a")
         set rai_groups to collections.defaultdict(nothing)
         set rai_groups to rebuild_group_index(rai_groups, rai_acc.date_groups, "date")
         set rai_groups to rebuild_group_index(rai_groups, rai_acc.host_groups, "host")
@@ -3920,19 +4560,22 @@ module Goaccess
         if not is_record(rgi_indexes) then
             set rgi_indexes to collections.defaultdict(nothing)
         end
-        if not is_record(rgi_map) or not is_list(rgi_map.entries) then
-            give back rgi_indexes
+        set rgi_domain_index to map_get(rgi_indexes, rgi_domain)
+        if not is_record(rgi_domain_index) then
+            set rgi_domain_index to collections.defaultdict(no)
         end
-        for each rgi_pair in rgi_map.entries
-            if is_list(rgi_pair) and length(rgi_pair) >= 2 and is_record(rgi_pair[1]) and is_list(rgi_pair[1].visitors) then
-                set rgi_key to rgi_pair[0]
-                for each rgi_visitor in rgi_pair[1].visitors
-                    set rgi_domain_item to rgi_key
-                    set rgi_vkey to index_key(rgi_domain, rgi_key, to_text(rgi_visitor))
-                    set rgi_indexes to collections.put(rgi_indexes, rgi_vkey, yes)
+        if is_record(rgi_map) and is_list(rgi_map.entries) then
+            for each rgi_pair in rgi_map.entries
+                if is_list(rgi_pair) and length(rgi_pair) >= 2 and is_record(rgi_pair[1]) and is_list(rgi_pair[1].visitors) then
+                    set rgi_key to rgi_pair[0]
+                    for each rgi_visitor in rgi_pair[1].visitors
+                        set rgi_vkey to index_key(rgi_domain, rgi_key, to_text(rgi_visitor))
+                        set rgi_domain_index to collections.put(rgi_domain_index, rgi_vkey, yes)
+                    end
                 end
             end
         end
+        set rgi_indexes to collections.put(rgi_indexes, rgi_domain, rgi_domain_index)
         give back rgi_indexes
     end
 
@@ -4134,13 +4777,20 @@ module Goaccess
         set trp_tailer to prefix_signature(trp_tailer, [], 0)
         give back trp_tailer
     end
-    to load_checkpoint(lcp_path)
+    to load_checkpoint_state(lcp_path, lcp_key_state)
         if not is_text(lcp_path) or lcp_path is "" then
             give back {ok: no, state: nothing, message: "no checkpoint path given"}
         end
         set lcp_safe to sanitize_display(lcp_path, 240)
         if path_parent_has_symlink(lcp_path) is yes then
             give back {ok: no, state: nothing, message: "checkpoint path is a symbolic link"}
+        end
+        if not is_record(lcp_key_state) or lcp_key_state.ok is not yes then
+            set lcp_auth_message to "checkpoint authentication is unavailable"
+            if is_record(lcp_key_state) and is_text(lcp_key_state.message) and lcp_key_state.message is not "" then
+                set lcp_auth_message to lcp_key_state.message
+            end
+            give back {ok: no, state: nothing, message: lcp_auth_message}
         end
         set lcp_read to safe_read_regular(lcp_path, MAX_CHECKPOINT_BYTES, yes)
         if lcp_read.ok is no then
@@ -4173,7 +4823,7 @@ module Goaccess
             end
             set lcp_index to lcp_index + 1
         end
-        set lcp_loaded to load_payload(lcp_lines[0])
+        set lcp_loaded to load_payload_state(lcp_lines[0], lcp_key_state)
         if lcp_loaded.ok is no then
             give back {ok: no, state: nothing, message: lcp_loaded.message}
         end
@@ -4203,7 +4853,10 @@ module Goaccess
         set lcp_invalid_total to record_field_value(lcp_state, "invalid_total", nothing)
         set lcp_bandwidth_total to record_field_value(lcp_state, "bandwidth_total", nothing)
         set lcp_rebuilds to record_field_value(lcp_state, "rebuilds", 0)
-        if is_safe_int(lcp_valid_total) is no or is_safe_int(lcp_invalid_total) is no or is_safe_int(lcp_bandwidth_total) is no or is_safe_int(lcp_rebuilds) is no then
+        set lcp_appended to record_field_value(lcp_state, "appended", 0)
+        set lcp_checkpoint_saves to record_field_value(lcp_state, "checkpoint_saves", 0)
+        set lcp_checkpoint_errors to record_field_value(lcp_state, "checkpoint_errors", 0)
+        if is_safe_int(lcp_valid_total) is no or is_safe_int(lcp_invalid_total) is no or is_safe_int(lcp_bandwidth_total) is no or is_safe_int(lcp_rebuilds) is no or is_safe_int(lcp_appended) is no or is_safe_int(lcp_checkpoint_saves) is no or is_safe_int(lcp_checkpoint_errors) is no then
             give back {ok: no, state: nothing, message: "checkpoint totals are invalid"}
         end
         if lcp_acc.lines_consumed is not lcp_offset then
@@ -4233,7 +4886,95 @@ module Goaccess
         end
         set lcp_acc to rebuild_accumulator_indexes(lcp_acc)
         set lcp_state.acc to lcp_acc
+        if record_field_value(lcp_state, "appended", nothing) is nothing then
+            set lcp_state.appended to 0
+        end
+        if record_field_value(lcp_state, "checkpoint_saves", nothing) is nothing then
+            set lcp_state.checkpoint_saves to 0
+        end
+        if record_field_value(lcp_state, "checkpoint_errors", nothing) is nothing then
+            set lcp_state.checkpoint_errors to 0
+        end
         give back {ok: yes, state: lcp_state, message: ""}
+    end
+    to load_checkpoint(lcp_path)
+        give back load_checkpoint_state(lcp_path, checkpoint_env_state())
+    end
+    to load_checkpoint_keyed(lcp_path, lcp_key)
+        give back load_checkpoint_state(lcp_path, checkpoint_explicit_state(lcp_key))
+    end
+    to save_checkpoint_state(scp_path, scp_tailer, scp_key_state)
+        if not is_text(scp_path) or scp_path is "" then
+            give back {ok: no, message: "no checkpoint path given"}
+        end
+        set scp_safe to sanitize_display(scp_path, 240)
+        if path_parent_has_symlink(scp_path) is yes then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
+        end
+        set scp_entry_stat to checkpoint_lstat(scp_path)
+        if scp_entry_stat is not nothing and checkpoint_lstat_safe(scp_path) is no then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
+        end
+        if is_record(scp_tailer) then
+            set scp_log to record_field_value(scp_tailer, "log_path", nothing)
+            if paths_alias_safe(scp_path, scp_log) is yes then
+                give back {ok: no, message: "refusing checkpoint path that aliases the input log"}
+            end
+        end
+        if not is_record(scp_key_state) or scp_key_state.ok is not yes then
+            set scp_key_message to "checkpoint authentication is unavailable"
+            if is_record(scp_key_state) and is_text(scp_key_state.message) and scp_key_state.message is not "" then
+                set scp_key_message to scp_key_state.message
+            end
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": " + scp_key_message}
+        end
+        set scp_formatted to format_checkpoint_state(checkpoint_payload(scp_tailer), scp_key_state)
+        if scp_formatted.ok is no then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": " + sanitize_display(scp_formatted.message, 240)}
+        end
+        set scp_content to scp_formatted.content
+        if length(bytes.from_text(scp_content)) > MAX_CHECKPOINT_BYTES then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": checkpoint is too large"}
+        end
+        set scp_lock_path to scp_path + ".lock"
+        set scp_locked to no
+        try
+            set scp_locked to files.try_lock(scp_lock_path)
+        catch scp_lock_error
+            set scp_locked to no
+        end
+        if scp_locked is not yes then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": checkpoint is locked by another writer"}
+        end
+        // While holding the exclusive sidecar lock, refuse to replace a valid
+        // checkpoint that has already advanced past this writer's offset.
+        set scp_existing_offset to -1
+        if files.exists(scp_path) is yes then
+            set scp_existing to load_checkpoint_state(scp_path, scp_key_state)
+            if scp_existing.ok is yes then
+                set scp_existing_offset to record_field_value(scp_existing.state, "offset", -1)
+            end
+        end
+        set scp_new_offset to record_field_value(scp_tailer, "offset", 0)
+        if is_safe_int(scp_existing_offset) and is_safe_int(scp_new_offset) and scp_new_offset < scp_existing_offset then
+            checkpoint_delete_quiet(scp_lock_path)
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": stale checkpoint state for offset " + to_text(math.floor(scp_new_offset)) + " behind existing offset " + to_text(math.floor(scp_existing_offset))}
+        end
+        set scp_written to write_text_atomic_limited(scp_path, scp_content, "checkpoint ", MAX_CHECKPOINT_BYTES, "checkpoint")
+        checkpoint_delete_quiet(scp_lock_path)
+        if scp_written.ok is no then
+            if text.contains(scp_written.message, "symbolic link") then
+                set scp_written.message to text.replace(scp_written.message, "path is a symbolic link", "path is not a regular file")
+            end
+            give back {ok: no, message: scp_written.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to save_checkpoint(scp_path, scp_tailer)
+        give back save_checkpoint_state(scp_path, scp_tailer, checkpoint_env_state())
+    end
+    to save_checkpoint_keyed(scp_path, scp_tailer, scp_key)
+        give back save_checkpoint_state(scp_path, scp_tailer, checkpoint_explicit_state(scp_key))
     end
     // ---- incremental file tailer ------------------------------------------
     to new_tailer(nwt_format, nwt_log, nwt_checkpoint)
@@ -4242,7 +4983,7 @@ module Goaccess
     end
     to open_tailer(opt_log, opt_format, opt_checkpoint)
         set opt_tailer to new_tailer(opt_format, opt_log, opt_checkpoint)
-        if not is_text(opt_log) or text.trim(opt_log) is "" then
+        if is_blank(opt_log) is yes then
             give back {ok: yes, tailer: opt_tailer, resumed: no, message: "no log file given"}
         end
         if not is_text(opt_checkpoint) or opt_checkpoint is "" then
@@ -4272,6 +5013,9 @@ module Goaccess
         set opt_tailer.invalid_total to opt_loaded.state.invalid_total
         set opt_tailer.bandwidth_total to opt_loaded.state.bandwidth_total
         set opt_tailer.rebuilds to record_field_value(opt_loaded.state, "rebuilds", 0)
+        set opt_tailer.appended to record_field_value(opt_loaded.state, "appended", 0)
+        set opt_tailer.checkpoint_saves to record_field_value(opt_loaded.state, "checkpoint_saves", 0)
+        set opt_tailer.checkpoint_errors to record_field_value(opt_loaded.state, "checkpoint_errors", 0)
         // Verify the checkpointed prefix against the current log before
         // exposing a resumed state; a mismatch is treated as a fresh start.
         set opt_read to safe_read_regular(opt_log, MAX_LOG_BYTES, yes)
@@ -4419,11 +5163,13 @@ module Goaccess
         if not is_text(tcp_tailer.checkpoint_path) or tcp_tailer.checkpoint_path is "" then
             give back {ok: no, tailer: tcp_tailer, message: "no checkpoint path"}
         end
-        set tcp_saved to save_checkpoint(tcp_tailer.checkpoint_path, tcp_tailer)
+        set tcp_pending to tcp_tailer
+        set tcp_pending.checkpoint_saves to saturated_add(tcp_tailer.checkpoint_saves, 1)
+        set tcp_saved to save_checkpoint(tcp_tailer.checkpoint_path, tcp_pending)
         if tcp_saved.ok is yes then
-            set tcp_tailer.checkpoint_saves to tcp_tailer.checkpoint_saves + 1
+            set tcp_tailer.checkpoint_saves to tcp_pending.checkpoint_saves
         else
-            set tcp_tailer.checkpoint_errors to tcp_tailer.checkpoint_errors + 1
+            set tcp_tailer.checkpoint_errors to saturated_add(tcp_tailer.checkpoint_errors, 1)
             set tcp_tailer.last_error to tcp_saved.message
         end
         give back {ok: tcp_saved.ok, tailer: tcp_tailer, message: tcp_saved.message}
@@ -4435,6 +5181,11 @@ module Goaccess
         give back dcp_log + DEFAULT_CHECKPOINT_SUFFIX
     end
     to run_once(ron_options)
+        set ron_validate to validate_io_paths(ron_options, no)
+        if ron_validate.ok is no then
+            console.error("Error: " + ron_validate.message)
+            give back {ok: no, message: ron_validate.message}
+        end
         set ron_result to read_and_aggregate(ron_options)
         if ron_result.ok is no then
             console.error("Error: " + ron_result.message)
@@ -4465,17 +5216,28 @@ module Goaccess
                 set ron_ok to no
                 set ron_message to ron_write.message
             else
-                say "Wrote HTML dashboard to " + ron_options.html
+                say "Wrote HTML dashboard to " + sanitize_display(ron_options.html, 240)
             end
         end
         give back {ok: ron_ok, message: ron_message}
     end
     to run_tui(rtu_options)
-        if not is_text(rtu_options.log) or text.trim(rtu_options.log) is "" then
+        if is_blank(rtu_options.log) is yes then
             console.error("Error: --log FILE is required for the TUI.")
             give back {ok: no, message: "--log FILE is required for the TUI."}
         end
-        set rtu_open to open_tailer(rtu_options.log, rtu_options.format, rtu_options.checkpoint)
+        if rtu_options.checkpoint is nothing then
+            set rtu_checkpoint to default_checkpoint_path(rtu_options.log)
+        else
+            set rtu_checkpoint to rtu_options.checkpoint
+        end
+        set rtu_options.checkpoint to rtu_checkpoint
+        set rtu_validate to validate_io_paths(rtu_options, yes)
+        if rtu_validate.ok is no then
+            console.error("Error: " + rtu_validate.message)
+            give back {ok: no, message: rtu_validate.message}
+        end
+        set rtu_open to open_tailer(rtu_options.log, rtu_options.format, rtu_checkpoint)
         set rtu_tailer to rtu_open.tailer
         set rtu_stats to rtu_tailer.stats
         set rtu_state to initial_state(rtu_options.page_size)
@@ -4532,7 +5294,18 @@ module Goaccess
         say "Goodbye."
         give back {ok: yes, message: ""}
     end
+    to serve_flush_due(sfd_now, sfd_last)
+        if is_finite_number(sfd_now) is no or is_finite_number(sfd_last) is no then
+            give back no
+        end
+        give back sfd_now - sfd_last >= SERVE_FLUSH_SECONDS
+    end
     to run_server(rsv_options)
+        set rsv_validate to validate_io_paths(rsv_options, no)
+        if rsv_validate.ok is no then
+            console.error("Error: " + rsv_validate.message)
+            give back {ok: no, message: rsv_validate.message}
+        end
         set rsv_acc to empty_accumulator(0)
         if rsv_options.log is not nothing then
             set rsv_seed to read_log_lines(rsv_options.log)
@@ -4591,7 +5364,7 @@ module Goaccess
                 give back {ok: no, message: rsv_metrics.message}
             end
         end
-        say "Serving dashboard to " + rsv_options.out + " (stdin line stream; Ctrl-D to stop)."
+        say "Serving dashboard to " + sanitize_display(rsv_options.out, 240) + " (stdin line stream; Ctrl-D to stop)."
         set rsv_failed to no
         set rsv_fail_message to ""
         set rsv_pending to 0
@@ -4614,7 +5387,7 @@ module Goaccess
                 set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
                 set rsv_pending to rsv_pending + 1
                 set rsv_now to time.now().seconds
-                if rsv_pending >= SERVE_FLUSH_LINES or rsv_now - rsv_last_flush >= SERVE_FLUSH_SECONDS then
+                if serve_flush_due(rsv_now, rsv_last_flush) is yes then
                     set rsv_stats to finalize_accumulator(rsv_acc)
                     set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
                     if rsv_write.ok is no then
@@ -4685,7 +5458,7 @@ module Goaccess
         give back fiv_interval
     end
     to run_follow(rfl_options)
-        if not is_text(rfl_options.log) or text.trim(rfl_options.log) is "" then
+        if is_blank(rfl_options.log) is yes then
             console.error("Error: --log FILE is required for --follow.")
             give back {ok: no, message: "--log FILE is required for --follow."}
         end
@@ -4693,15 +5466,21 @@ module Goaccess
         if rfl_checkpoint is nothing then
             set rfl_checkpoint to default_checkpoint_path(rfl_options.log)
         end
+        if rfl_options.html is nothing and rfl_options.out is not nothing then
+            set rfl_options.html to rfl_options.out
+        end
+        set rfl_validate_options to {log: rfl_options.log, checkpoint: rfl_checkpoint, html: rfl_options.html, out: rfl_options.out, metrics: rfl_options.metrics}
+        set rfl_validate to validate_io_paths(rfl_validate_options, yes)
+        if rfl_validate.ok is no then
+            console.error("Error: " + rfl_validate.message)
+            give back {ok: no, message: rfl_validate.message}
+        end
         set rfl_open to open_tailer(rfl_options.log, rfl_options.format, rfl_checkpoint)
         set rfl_tailer to rfl_open.tailer
         if rfl_open.resumed is yes then
             say "Resumed from checkpoint at line " + to_text(rfl_tailer.offset) + "."
         else if rfl_open.message is not "" then
             say "Starting fresh (" + rfl_open.message + ")."
-        end
-        if rfl_options.html is nothing and rfl_options.out is not nothing then
-            set rfl_options.html to rfl_options.out
         end
         set rfl_interval to follow_interval(rfl_options)
         set rfl_rounds to 0
@@ -4758,6 +5537,16 @@ module Goaccess
             end
         end
         give back {ok: yes, message: ""}
+    end
+    to exit_code_for(ecf_result)
+        if not is_record(ecf_result) then
+            give back 1
+        end
+        set ecf_ok to record_field_value(ecf_result, "ok", no)
+        if ecf_ok is not yes then
+            give back 1
+        end
+        give back 0
     end
     to main(mna_arguments)
         set mna_options to parse_args(mna_arguments)

@@ -94,9 +94,31 @@ back.
 After each refresh the full accumulator (counters, unique-visitor sets, and
 every panel group) is written to the checkpoint atomically:
 
-1. the payload is serialised to JSON and prefixed with its SHA-256 checksum;
-2. the record is written to `FILE.tmp`;
-3. `FILE.tmp` is renamed over `FILE`.
+1. the payload is serialised to JSON and prefixed with an HMAC-SHA-256 tag when
+   `GOACCESS_CHECKPOINT_KEY` is present; if the process environment cannot be
+   read or the variable is present but empty, checkpoint authentication and
+   writes fail closed, while an explicitly absent key retains the legacy
+   unkeyed SHA-256 format (the explicit `*_keyed` module helpers always require
+   a non-empty key and there is no silent keyed-to-unkeyed fallback);
+2. an exclusive sidecar lock (`FILE.lock` via `files.try_lock`) serialises
+   writers; while holding it, a save whose offset trails a valid existing
+   checkpoint is rejected as stale instead of rolling state backward;
+3. a private random sibling temporary is created directly with the complete
+   payload through `files.create_exclusive`, verified as a regular file with
+   exact size and matching readback, and renamed over `FILE` through a pinned
+   parent descriptor; symlink, non-regular and read-only targets are rejected,
+   the committed path/identity/size is checked again, and temporary/lock files
+   are cleaned up. No `files.copy` is used, so executable/setuid permission bits
+   from an existing target are never copied onto a temporary or checkpoint.
+
+The checkpoint payload omits in-memory dedupe maps; loading reconstructs both
+list and group membership indexes from the validated lists/groups so resumed
+tailers handle repeated hosts, paths and visitors without duplication. Log and
+checkpoint reads stream lines with a line-count ceiling and count newline
+separators toward the byte budget, bounding empty-line amplification. They also
+pin parent directories and open descriptors through `/proc/self/fd`, verify
+descriptor/file identity and size before and during reads, and fail closed if
+that procfs identity information is unavailable.
 
 When the file disappears during rotation, a tailer that already consumed lines
 keeps its state, emits `goaccess_tailer_up 0`, warns once, and retries instead of
@@ -104,13 +126,16 @@ exiting; only an initial load with no data is fatal. `--follow` intervals below
 one second are raised to one second unless `--max-refreshes` bounds the loop, so
 `--interval 0` cannot busy-spin forever.
 
-On startup the checkpoint is loaded, the checksum, version, format, and record
-shape are validated, and the first `offset` lines are re-hashed. A checksum
+On startup the checkpoint is loaded, the tag, version, format, and record shape
+are validated, and the first `offset` lines are re-hashed. An authentication
 failure, a different log format, or a re-hashed prefix that no longer matches
 (a rotated or rewritten log) triggers a clean rebuild instead of corrupt data.
 The re-hash also detects truncation when the file now has fewer lines than the
-checkpoint offset. Because Redblue exposes no `fsync`, power-loss durability of
-the final rename still depends on the operating system writeback policy.
+checkpoint offset. Because Redblue exposes no `fsync`, `chmod`/mode metadata,
+native no-follow open, or `renameat`, power-loss durability of the final rename
+depends on the operating system writeback policy, new files inherit the process
+umask, and a narrow path-based leaf-swap/rename race remains around the pinned
+descriptor checks.
 
 ### Prometheus metrics
 
@@ -196,9 +221,12 @@ transitions, text/JSON/HTML rendering, argument parsing, fixture loading, and
 HTML file writing. Slice 2 adds incremental-vs-batch accumulator equivalence,
 partial-line holdback, append-only tailing, truncation and rewrite rebuilds,
 checkpoint round trips and resume, corruption/version/format rejection,
-checkpoint error counters, monotonic lifetime counters across rebuilds,
-transient log disappearance/reappearance, Prometheus rendering and label
-escaping, CLI option/format validation, and metrics file writing.
+checkpoint error counters, keyed HMAC acceptance/rejection, stale-writer and
+lock rejection, monotonic lifetime counters across rebuilds, transient log
+disappearance/reappearance, Prometheus rendering and label escaping, CLI
+option/format validation, metrics file writing, raw-backslash parser parity,
+empty-line amplification bounds, timestamp/sanitizer hardening, and
+symlink/regular-file identity checks.
 
 ## Redblue core limitations
 
@@ -213,8 +241,12 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
 - The tailer re-reads the whole log file each refresh to discover new lines
   (no OS tail/inotify/offset-read API), but it only parses and aggregates the
   new complete lines, so repeated work is bounded by the file I/O.
-- Checkpoint writes use an atomic temp-file rename but cannot call `fsync`, so
-  power-loss durability depends on the OS writeback policy.
+- Checkpoint writes use an exclusive temp file plus atomic rename under a
+  sidecar lock, but cannot call `fsync`/`chmod`, inspect mode bits, use
+  no-follow opens or `renameat`; power-loss durability depends on the OS
+  writeback policy, new files inherit the process umask without copying target
+  permission bits, `/proc/self/fd` is required for descriptor identity checks,
+  and a narrow path-based leaf-swap race remains around those checks.
 - The CLI cannot return a non-zero process exit status, so failed runs print
   `Error: ...` and return an `{ok: no, message: ...}` result but still exit 0.
 

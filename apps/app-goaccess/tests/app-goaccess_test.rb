@@ -70,6 +70,8 @@ test "goaccess: month_number maps names and rejects junk"
     expect goaccess_core.month_number("OCT") to be 10
     expect goaccess_core.month_number("dec") to be 12
     expect goaccess_core.month_number("nope") to be 0
+    expect goaccess_core.month_number("January<script>") to be 0
+    expect goaccess_core.month_number("Jan1") to be 0
 end
 test "goaccess: parse_time reads Apache timestamps"
     import goaccess_core
@@ -108,6 +110,25 @@ test "goaccess: parse_time validates calendar dates and sane years"
     expect zero_day.ok to be no
     set fractional_hour to goaccess_core.parse_time("10/Oct/2000:1.5:55:36 -0700")
     expect fractional_hour.ok to be no
+    set trailing_z to goaccess_core.parse_time("10/Oct/2000:13:55:36Z")
+    expect trailing_z.ok to be no
+    set trailing_zone to goaccess_core.parse_time("10/Oct/2000:13:55:36 -0700junk")
+    expect trailing_zone.ok to be no
+    set extra_colon to goaccess_core.parse_time("10/Oct/2000:13:55:36:00 -0700")
+    expect extra_colon.ok to be no
+    set bad_zone to goaccess_core.parse_time("10/Oct/2000:13:55:36 -24:00")
+    expect bad_zone.ok to be no
+end
+test "goaccess: sanitizer rejects bidi and invisible formatting controls"
+    import goaccess_core
+    expect goaccess_core.is_unsafe_codepoint(1564) to be yes
+    expect goaccess_core.is_unsafe_codepoint(6158) to be yes
+    expect goaccess_core.is_unsafe_codepoint(8207) to be yes
+    expect goaccess_core.is_unsafe_codepoint(8238) to be yes
+    set control to bytes.text([226, 128, 142])
+    set sanitized to goaccess_core.sanitize_display("a" + control + "b", 40)
+    expect text.contains(sanitized, "?") to be yes
+    expect text.contains(sanitized, control) to be no
 end
 test "goaccess: parse_request splits method path and query"
     import goaccess_core
@@ -564,6 +585,54 @@ test "goaccess: malformed percent escapes do not create parser differentials"
     expect one_space.ok to be yes
     expect one_space.entry.path to be "/a%1 b"
 end
+test "goaccess: raw backslashes and percent-encoded separators normalize alike"
+    import goaccess_core
+    set raw_slash to goaccess_core.parse_line("1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /a\\b HTTP/1.1\" 200 1 \"-\" \"x\"", "combined")
+    set pct_slash to goaccess_core.parse_line("1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /a%5cb HTTP/1.1\" 200 1 \"-\" \"x\"", "combined")
+    expect raw_slash.ok to be yes
+    expect pct_slash.ok to be yes
+    expect raw_slash.entry.path to be "/a/b"
+    expect pct_slash.entry.path to be "/a/b"
+    expect raw_slash.entry.path to be pct_slash.entry.path
+    set raw_traversal to goaccess_core.parse_line("1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /..\\admin HTTP/1.1\" 200 1 \"-\" \"x\"", "combined")
+    set pct_traversal to goaccess_core.parse_line("1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /..%5cadmin HTTP/1.1\" 200 1 \"-\" \"x\"", "combined")
+    expect raw_traversal.entry.path to be "/admin"
+    expect pct_traversal.entry.path to be raw_traversal.entry.path
+    set tokens to goaccess_core.split_log_tokens("\"Agent a\\qb\" tail")
+    expect length(tokens) to be 2
+    expect tokens[0] to be "Agent a\\qb"
+end
+test "goaccess: empty-line amplification is bounded by the line ceiling"
+    import goaccess_core
+    import files
+    set path to "tests/fixtures/tmp-" + text.replace(uuid.generate(), "-", "") + "-blank.log"
+    try
+        set block to ""
+        set part to 0
+        while part < 1000
+            set block to block + "\n"
+            set part to part + 1
+        end
+        set blanks to ""
+        set chunks to 0
+        while chunks < 102
+            set blanks to blanks + block
+            set chunks to chunks + 1
+        end
+        files.write(path, blanks)
+        set read to goaccess_core.read_log_lines(path)
+        expect read.ok to be no
+        expect text.contains(read.message, "too large") to be yes
+        set direct to goaccess_core.safe_read_regular(path, 50000000, yes)
+        expect direct.ok to be no
+        expect direct.code to be "too_large"
+        expect text.contains(direct.message, "too many lines") to be yes
+    finally
+        if files.exists(path) then
+            files.delete(path)
+        end
+    end
+end
 test "goaccess: parser handles IPv6 escaped quotes and extra fields"
     import goaccess_core
     set ipv6_line to "2001:db8::1 - - [10/Oct/2000:13:55:36 -0700] \"GET /v6 HTTP/1.1\" 200 9 \"-\" \"curl/7.68.0\""
@@ -1010,22 +1079,48 @@ test "goaccess: checkpoint resume counts only appended lines"
         expect first.tailer.stats.total to be 5
         set saved to goaccess_core.tailer_checkpoint(first.tailer)
         expect saved.ok to be yes
-        files.append(log, "1.1.1.1 - - [12/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\"\n")
+        files.append(log, "192.168.1.5 - - [12/Oct/2000:01:00:00 +0000] \"GET /index.html HTTP/1.1\" 200 2326 \"-\" \"curl/7.68.0\"\n")
+        files.append(log, "1.1.1.1 - - [12/Oct/2000:02:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\"\n")
         set reopened to goaccess_core.open_tailer(log, "combined", checkpoint)
         expect reopened.resumed to be yes
         expect reopened.tailer.offset to be 6
         set second to goaccess_core.tailer_read(reopened.tailer)
-        expect second.appended to be 1
-        expect second.tailer.offset to be 7
-        expect second.tailer.stats.total to be 6
-        expect second.tailer.stats.bandwidth to be 7072
+        expect second.appended to be 2
+        expect second.tailer.offset to be 8
+        expect second.tailer.stats.total to be 7
+        expect second.tailer.stats.bandwidth to be 9398
         expect second.tailer.stats.unique_hosts to be 4
+        expect second.tailer.stats.unique_visitors to be 4
+        expect second.tailer.stats.unique_files to be 6
+        set repeat_file_visitors to -1
+        set repeat_file_hits to -1
+        for each row in second.tailer.stats.files
+            if row.label is "/index.html" then
+                set repeat_file_visitors to row.visitors
+                set repeat_file_hits to row.hits
+            end
+        end
+        expect repeat_file_visitors to be 1
+        expect repeat_file_hits to be 2
+        set repeat_host_visitors to -1
+        set repeat_host_hits to -1
+        for each row in second.tailer.stats.hosts
+            if row.label is "192.168.1.5" then
+                set repeat_host_visitors to row.visitors
+                set repeat_host_hits to row.hits
+            end
+        end
+        expect repeat_host_visitors to be 1
+        expect repeat_host_hits to be 3
     finally
         if files.exists(log) then
             files.delete(log)
         end
         if files.exists(checkpoint) then
             files.delete(checkpoint)
+        end
+        if files.exists(checkpoint + ".lock") then
+            files.delete(checkpoint + ".lock")
         end
     end
 end
@@ -1596,23 +1691,32 @@ test "goaccess: checkpoint writes use unique temp files and reject symlink targe
         set loaded to goaccess_core.load_checkpoint(checkpoint)
         expect loaded.ok to be yes
         set symlink_path to "tests/fixtures/symlink-entry"
-        if files.exists(symlink_path) then
-            set symlink_load to goaccess_core.load_checkpoint(symlink_path)
-            expect symlink_load.ok to be no
-            expect text.contains(symlink_load.message, "symbolic link") to be yes
-            set symlink_save to goaccess_core.save_checkpoint(symlink_path, refreshed.tailer)
-            expect symlink_save.ok to be no
-            expect text.contains(symlink_save.message, "regular file") to be yes
-            set log_symlink to goaccess_core.read_log_lines(symlink_path)
-            expect log_symlink.ok to be no
-            expect text.contains(log_symlink.message, "regular file") to be yes
-        end
+        set symlink_load to goaccess_core.load_checkpoint(symlink_path)
+        expect symlink_load.ok to be no
+        expect text.contains(symlink_load.message, "symbolic link") to be yes
+        set symlink_save to goaccess_core.save_checkpoint(symlink_path, refreshed.tailer)
+        expect symlink_save.ok to be no
+        expect text.contains(symlink_save.message, "regular file") to be yes
+        set log_symlink to goaccess_core.read_log_lines(symlink_path)
+        expect log_symlink.ok to be no
+        expect text.contains(log_symlink.message, "regular file") to be yes
+        set dir_symlink_path to "tests/fixtures/symlink-dir/access.log"
+        expect files.exists(dir_symlink_path) to be yes
+        set dir_symlink_load to goaccess_core.load_checkpoint(dir_symlink_path)
+        expect dir_symlink_load.ok to be no
+        expect text.contains(dir_symlink_load.message, "symbolic link") to be yes
+        set dir_symlink_log to goaccess_core.read_log_lines(dir_symlink_path)
+        expect dir_symlink_log.ok to be no
+        expect text.contains(dir_symlink_log.message, "regular file") to be yes
     finally
         if files.exists(legacy_temp) then
             files.delete(legacy_temp)
         end
         if files.exists(checkpoint) then
             files.delete(checkpoint)
+        end
+        if files.exists(checkpoint + ".lock") then
+            files.delete(checkpoint + ".lock")
         end
     end
 end
@@ -1652,7 +1756,7 @@ test "goaccess: write and mode failures propagate through run_follow and run_ser
         expect tui_result.ok to be no
         expect text.contains(tui_result.message, "cannot write") to be yes
     finally
-        for each tmp_file in [fail_ckpt_html, fail_ckpt_metrics, serve_out]
+        for each tmp_file in [fail_ckpt_html, fail_ckpt_metrics, serve_out, "tests/fixtures/access.log.goaccess.ckpt"]
             if files.exists(tmp_file) then
                 files.delete(tmp_file)
             end
@@ -1827,4 +1931,621 @@ test "goaccess: tailer signature catches middle rewrites and checkpoint lifetime
             files.delete(checkpoint)
         end
     end
+end
+
+test "goaccess: char_codepoint and utf8_sanitize_bytes reject malformed sequences"
+    import goaccess_core
+    expect goaccess_core.char_codepoint("A") to be 65
+    expect goaccess_core.char_codepoint("é") to be 233
+    expect goaccess_core.char_codepoint("€") to be 8364
+    expect goaccess_core.char_codepoint("😀") to be 128512
+    expect goaccess_core.char_codepoint("") to be 0
+    expect goaccess_core.char_codepoint(nothing) to be 65533
+    expect goaccess_core.char_codepoint(65) to be 65533
+    expect goaccess_core.char_codepoint("AB") to be 65533
+    expect goaccess_core.utf8_sanitize_bytes(nothing) to be ""
+    expect goaccess_core.utf8_sanitize_bytes("not-a-list") to be ""
+    expect goaccess_core.utf8_sanitize_bytes([65, 195, 169]) to be "Aé"
+    expect goaccess_core.utf8_sanitize_bytes([240, 159, 152, 128]) to be "😀"
+    // Overlong, truncated, surrogate, out-of-range, and non-byte entries.
+    expect goaccess_core.utf8_sanitize_bytes([192, 128]) to be "??"
+    expect goaccess_core.utf8_sanitize_bytes([224, 128, 128]) to be "???"
+    expect goaccess_core.utf8_sanitize_bytes([237, 160, 128]) to be "???"
+    expect goaccess_core.utf8_sanitize_bytes([244, 144, 128, 128]) to be "????"
+    expect goaccess_core.utf8_sanitize_bytes([226, 130]) to be "??"
+    expect goaccess_core.utf8_sanitize_bytes([255, 65]) to be "?A"
+    expect goaccess_core.utf8_sanitize_bytes([65, "x", 1.5, -1, 256, nothing]) to be "A?????"
+    expect goaccess_core.utf8_sanitize_bytes([226, "x", 130]) to be "???"
+    set sanitized_bad to goaccess_core.utf8_sanitize_bytes([240, 128, 128, 128, 65])
+    expect length(bytes.from_text(sanitized_bad)) > 0 to be yes
+    set decoded_ok to yes
+    try
+        set ignored_text to bytes.text(bytes.from_text(sanitized_bad))
+    catch error of Error decode_problem
+        set decoded_ok to no
+    end
+    expect decoded_ok to be yes
+end
+test "goaccess: apply_key validates counts before end selection"
+    import goaccess_core
+    set state to goaccess_core.initial_state(5)
+    set end_nothing to goaccess_core.apply_key(state, "end", nothing)
+    expect end_nothing.selected to be 0
+    set end_string to goaccess_core.apply_key(state, "end", "not-a-number")
+    expect end_string.selected to be 0
+    set end_negative to goaccess_core.apply_key(state, "end", -5)
+    expect end_negative.selected to be 0
+    set end_zero to goaccess_core.apply_key(state, "end", 0)
+    expect end_zero.selected to be 0
+    set end_float to goaccess_core.apply_key(state, "end", 10.9)
+    expect end_float.selected to be 9
+    set end_valid to goaccess_core.apply_key(state, "end", 10)
+    expect end_valid.selected to be 9
+    set end_huge to goaccess_core.apply_key(state, "end", 1e300)
+    expect end_huge.selected to be 9007199254740990
+    set down_nothing to goaccess_core.apply_key(state, "down", nothing)
+    expect down_nothing.selected to be 0
+    set down_valid to goaccess_core.apply_key(state, "down", 10)
+    expect down_valid.selected to be 1
+end
+test "goaccess: parse_args rejects non-text and unsafe path operands safely"
+    import goaccess_core
+    set weird_values to [5, ["x"], {a: 1}, yes, nothing, 1.5]
+    for each weird in weird_values
+        set o_format to goaccess_core.parse_args(["--format", weird])
+        expect length(o_format.errors) > 0 to be yes
+        expect o_format.format to be "combined"
+        set o_log to goaccess_core.parse_args(["--log", weird])
+        expect length(o_log.errors) > 0 to be yes
+        expect o_log.log is nothing to be yes
+        set o_html to goaccess_core.parse_args(["--html", weird])
+        expect length(o_html.errors) > 0 to be yes
+        expect o_html.html is nothing to be yes
+        set o_out to goaccess_core.parse_args(["--out", weird])
+        expect length(o_out.errors) > 0 to be yes
+        expect o_out.out is nothing to be yes
+        set o_ckpt to goaccess_core.parse_args(["--checkpoint", weird])
+        expect length(o_ckpt.errors) > 0 to be yes
+        expect o_ckpt.checkpoint is nothing to be yes
+        set o_metrics to goaccess_core.parse_args(["--metrics", weird])
+        expect length(o_metrics.errors) > 0 to be yes
+        expect o_metrics.metrics is nothing to be yes
+        set o_interval to goaccess_core.parse_args(["--interval", weird])
+        expect length(o_interval.errors) > 0 to be yes
+        expect o_interval.interval to be 1
+    end
+    set o_blank to goaccess_core.parse_args(["--format=   ", "--html=", "--out=", "--checkpoint=", "--metrics="])
+    expect length(o_blank.errors) to be 5
+    set nul to bytes.text([0])
+    set bad_paths to ["a" + bytes.text([10]) + "b", "a" + bytes.text([13]) + "b", "a" + nul + "b"]
+    for each bad_path in bad_paths
+        set o_bad_log to goaccess_core.parse_args(["--log", bad_path])
+        expect text.contains(o_bad_log.errors[0], "--log") to be yes
+        expect o_bad_log.log is nothing to be yes
+        set o_bad_html to goaccess_core.parse_args(["--html=" + bad_path])
+        expect text.contains(o_bad_html.errors[0], "--html") to be yes
+        expect o_bad_html.html is nothing to be yes
+        set o_bad_ckpt to goaccess_core.parse_args(["--checkpoint", bad_path])
+        expect text.contains(o_bad_ckpt.errors[0], "--checkpoint") to be yes
+        expect o_bad_ckpt.checkpoint is nothing to be yes
+    end
+    set o_nonlist to goaccess_core.parse_args(nothing)
+    expect length(o_nonlist.errors) to be 1
+    set o_valid to goaccess_core.parse_args(["--format", "VHOST", "--html", "out.html", "--checkpoint", "state.ckpt"])
+    expect o_valid.format to be "vhost"
+    expect o_valid.html to be "out.html"
+    expect o_valid.checkpoint to be "state.ckpt"
+end
+test "goaccess: path_text_safe rejects CR LF and NUL"
+    import goaccess_core
+    expect goaccess_core.path_text_safe("ok/path.log") to be "ok/path.log"
+    expect goaccess_core.path_text_safe("bad\npath") to be ""
+    expect goaccess_core.path_text_safe("bad\rpath") to be ""
+    expect goaccess_core.path_text_safe("bad" + bytes.text([0]) + "path") to be ""
+    expect goaccess_core.path_text_safe(nothing) to be ""
+    expect goaccess_core.path_text_safe("") to be ""
+end
+test "goaccess: prom_value preserves large finite gauges and escapes labels safely"
+    import goaccess_core
+    set huge to goaccess_core.prom_value(1e308)
+    expect huge is not "0" to be yes
+    expect length(huge) > 100 to be yes
+    set huge2 to goaccess_core.prom_value(1e307)
+    expect huge2 is not "0" to be yes
+    set neg_huge to goaccess_core.prom_value(-1e308)
+    expect text.starts_with(neg_huge, "-") to be yes
+    expect goaccess_core.prom_value(1e302) is not "0" to be yes
+    expect goaccess_core.prom_value(nothing) to be "0"
+    expect goaccess_core.prom_value("bad") to be "0"
+    set quote to bytes.text([34])
+    set slash to bytes.text([92])
+    set many_quotes to ""
+    set idx to 0
+    while idx < 160
+        set many_quotes to many_quotes + quote
+        set idx to idx + 1
+    end
+    set escaped_quotes to goaccess_core.prom_escape_label(many_quotes)
+    expect length(bytes.from_text(escaped_quotes)) <= 160 to be yes
+    expect text.ends_with(escaped_quotes, slash) to be no
+    set many_slashes to ""
+    set idx to 0
+    while idx < 160
+        set many_slashes to many_slashes + slash
+        set idx to idx + 1
+    end
+    set escaped_slashes to goaccess_core.prom_escape_label(many_slashes)
+    expect length(bytes.from_text(escaped_slashes)) <= 160 to be yes
+    expect text.ends_with(escaped_slashes, slash) to be no
+    set base to ""
+    set idx to 0
+    while idx < 40
+        set base to base + "abcdefghij"
+        set idx to idx + 1
+    end
+    set first_long to goaccess_core.prom_escape_label(base + "a")
+    set second_long to goaccess_core.prom_escape_label(base + "b")
+    expect first_long is not second_long to be yes
+    expect length(bytes.from_text(first_long)) <= 160 to be yes
+    expect length(bytes.from_text(second_long)) <= 160 to be yes
+    expect goaccess_core.prom_escape_label(base + "a") to be first_long
+    expect goaccess_core.prom_labels([]) to be ""
+    expect goaccess_core.prom_labels(["bad"]) to be ""
+    expect goaccess_core.prom_labels([["only-name"]]) to be ""
+    set label_sample to goaccess_core.prom_labels([[5, "v"]])
+    expect text.contains(label_sample, "5=") to be yes
+    expect text.contains(label_sample, "v") to be yes
+    expect is_text(label_sample) to be yes
+    set bad_label to goaccess_core.prom_escape_label(["x"])
+    expect is_text(bad_label) to be yes
+end
+test "goaccess: render inputs are normalized against malformed stats"
+    import goaccess_core
+    set esc to bytes.text([27])
+    set hostile_stats to {total: "bad", valid: 1e308, invalid: -4, bandwidth: nothing, generated_at: "g" + esc + "x", first_date: "f" + esc, last_date: 5, errors: ["e" + esc, 7, ["nested"]], hosts: [{label: "h" + esc + "z", hits: "bad", visitors: nothing, bandwidth: -2}, "not-a-row"], files: "not-a-list", status_codes: [{label: 200, hits: 1e308, visitors: 1, bandwidth: 1}]}
+    set report to goaccess_core.render_report(hostile_stats, {limit: 5})
+    expect text.contains(report, esc) to be no
+    expect text.contains(report, "GOACCESS") to be yes
+    set html to goaccess_core.render_html(hostile_stats, {limit: 5, interval: "bad"})
+    expect text.contains(html, esc) to be no
+    expect text.contains(html, "<!DOCTYPE html>") to be yes
+    set prom to goaccess_core.render_prometheus(hostile_stats, nothing)
+    expect text.contains(prom, esc) to be no
+    expect text.contains(prom, "goaccess_info") to be yes
+    set panel to goaccess_core.render_panel_html(hostile_stats, "status_codes", 5)
+    expect text.contains(panel, esc) to be no
+    set screen to goaccess_core.render_screen(hostile_stats, {panel: "files", selected: "bad", offset: nothing, page_size: 1e300, sort_field: "bogus", sort_desc: yes, show_help: no, paused: no, running: yes, message: "m" + esc})
+    expect text.contains(screen, "m" + esc) to be no
+    expect text.contains(screen, "g" + esc) to be no
+    expect text.contains(screen, "GOACCESS") to be yes
+    expect text.contains(goaccess_core.render_report(nothing, nothing), "GOACCESS") to be yes
+    expect text.contains(goaccess_core.render_html(nothing, nothing), "<!DOCTYPE html>") to be yes
+    expect text.contains(goaccess_core.render_prometheus(nothing, nothing), "goaccess_info") to be yes
+    expect is_text(goaccess_core.render_panel_html_bounded(nothing, "files", 5, 200000)) to be yes
+end
+test "goaccess: CRLF and NUL log inputs sanitize safely"
+    import goaccess_core
+    import files
+    set line to "1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 200 5 \"-\" \"agent\""
+    set crlf to goaccess_core.parse_line(line + "\r", "combined")
+    expect crlf.ok to be yes
+    expect crlf.entry.path to be "/a"
+    set nul to bytes.text([0])
+    set esc to bytes.text([27])
+    set hostile to "2.2.2.2 - - [10/Oct/2000:13:55:37 -0700] \"GET /b" + nul + "%1b%5b31m HTTP/1.1\" 404 7 \"http://ref" + nul + ".example/x\" \"ag" + nul + "ent\""
+    set parsed to goaccess_core.parse_line(hostile, "combined")
+    expect parsed.ok to be yes
+    expect text.contains(parsed.entry.path, nul) to be no
+    expect text.contains(parsed.entry.path, "?") to be yes
+    expect text.contains(parsed.entry.path, esc) to be no
+    expect text.contains(parsed.entry.user_agent, nul) to be no
+    expect text.contains(parsed.entry.referrer, nul) to be no
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set log to "tests/fixtures/tmp-" + suffix + "-crlf-nul.log"
+    set out to "tests/fixtures/tmp-" + suffix + "-crlf-nul.html"
+    try
+        files.write(log, line + "\r\n" + hostile + "\r\n\r\n")
+        set loaded to goaccess_core.read_log_lines(log)
+        expect loaded.ok to be yes
+        expect length(loaded.lines) to be 3
+        set result to goaccess_core.read_and_aggregate({log: log, format: "combined"})
+        expect result.ok to be yes
+        expect result.stats.total to be 2
+        expect result.stats.valid to be 2
+        expect result.stats.invalid to be 0
+        expect result.stats.bandwidth to be 12
+        expect result.stats.unique_hosts to be 2
+        set report to goaccess_core.render_report(result.stats, {limit: 5})
+        set html to goaccess_core.render_html(result.stats, {limit: 5})
+        set metrics to goaccess_core.render_prometheus(result.stats, nothing)
+        for each rendered in [report, html, metrics]
+            expect text.contains(rendered, nul) to be no
+            expect text.contains(rendered, esc) to be no
+        end
+        set wrote to goaccess_core.write_html(out, result.stats, {limit: 5})
+        expect wrote.ok to be yes
+        set written_html to files.read(out)
+        expect text.contains(written_html, nul) to be no
+        expect text.contains(written_html, esc) to be no
+    finally
+        if files.exists(out) then
+            files.delete(out)
+        end
+        if files.exists(log) then
+            files.delete(log)
+        end
+    end
+end
+test "goaccess: log line counting matches tailer across trailing blank lines"
+    import goaccess_core
+    import files
+    set line_one to "1.1.1.1 - - [10/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 10 \"-\" \"curl/7.68.0\""
+    set line_two to "2.2.2.2 - - [10/Oct/2000:01:00:01 +0000] \"GET /b HTTP/1.1\" 200 20 \"-\" \"curl/7.68.0\""
+    set cases to ["", line_one + "\n", line_one + "\n\n", line_one + "\n" + line_two + "\n\n\n", line_one + "\r\n" + line_two + "\r\n\r\n"]
+    set case_index to 0
+    for each content in cases
+        set path to "tests/fixtures/tmp-" + text.replace(uuid.generate(), "-", "") + "-lines-" + to_text(case_index) + ".log"
+        try
+            files.write(path, content)
+            set loaded to goaccess_core.read_log_lines(path)
+            expect loaded.ok to be yes
+            set expected_lines to goaccess_core.complete_lines(content)
+            expect length(loaded.lines) to be length(expected_lines)
+            set acc to goaccess_core.empty_accumulator(0)
+            for each log_line in loaded.lines
+                set acc to goaccess_core.accumulate_line(acc, log_line, "combined")
+            end
+            set tailer to goaccess_core.new_tailer("combined", path, nothing)
+            set refreshed to goaccess_core.tailer_refresh(tailer, content)
+            expect acc.lines_consumed to be length(expected_lines)
+            expect refreshed.tailer.acc.lines_consumed to be length(expected_lines)
+            expect refreshed.tailer.offset to be length(expected_lines)
+            expect refreshed.appended to be length(expected_lines)
+            expect refreshed.tailer.stats.valid to be acc.valid
+            expect refreshed.tailer.stats.total to be acc.total
+        finally
+            if files.exists(path) then
+                files.delete(path)
+            end
+        end
+        set case_index to case_index + 1
+    end
+    set append_path to "tests/fixtures/tmp-" + text.replace(uuid.generate(), "-", "") + "-lines-append.log"
+    try
+        files.write(append_path, line_one + "\n\n")
+        set first_tailer to goaccess_core.new_tailer("combined", append_path, nothing)
+        set first to goaccess_core.tailer_refresh(first_tailer, line_one + "\n\n")
+        expect first.tailer.offset to be 2
+        expect first.tailer.acc.lines_consumed to be 2
+        files.append(append_path, line_two + "\n")
+        set second to goaccess_core.tailer_read(first.tailer)
+        expect second.ok to be yes
+        expect second.appended to be 1
+        expect second.tailer.offset to be 3
+        expect second.tailer.acc.lines_consumed to be 3
+        expect second.tailer.stats.valid to be 2
+    finally
+        if files.exists(append_path) then
+            files.delete(append_path)
+        end
+    end
+end
+test "goaccess: checkpoint counters HMAC and permissions are crash safe"
+    import goaccess_core
+    import files
+    import path
+    expect goaccess_core.hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set log to "tests/fixtures/tmp-" + suffix + "-counters.log"
+    set checkpoint to "tests/fixtures/tmp-" + suffix + "-counters.ckpt"
+    set legacy_path to "tests/fixtures/tmp-" + suffix + "-legacy.ckpt"
+    set perm_path to "tests/fixtures/tmp-" + suffix + "-perm.ckpt"
+    set ro_path to "tests/fixtures/tmp-" + suffix + "-readonly.ckpt"
+    set extra_line to "4.4.4.4 - - [12/Oct/2000:01:00:00 +0000] \"GET /z HTTP/1.1\" 200 30 \"-\" \"curl/7.68.0\""
+    try
+        set base to files.read("tests/fixtures/access.log")
+        files.write(log, base)
+        set tailer to goaccess_core.new_tailer("combined", log, checkpoint)
+        set first_read to goaccess_core.tailer_read(tailer)
+        expect first_read.ok to be yes
+        expect first_read.tailer.appended to be 6
+        set save_one to goaccess_core.tailer_checkpoint(first_read.tailer)
+        expect save_one.ok to be yes
+        expect save_one.tailer.checkpoint_saves to be 1
+        expect save_one.tailer.checkpoint_errors to be 0
+        set loaded_one to goaccess_core.load_checkpoint(checkpoint)
+        expect loaded_one.ok to be yes
+        expect loaded_one.state.appended to be 6
+        expect loaded_one.state.checkpoint_saves to be 1
+        expect loaded_one.state.checkpoint_errors to be 0
+        set opened to goaccess_core.open_tailer(log, "combined", checkpoint)
+        expect opened.resumed to be yes
+        expect opened.tailer.appended to be 6
+        expect opened.tailer.checkpoint_saves to be 1
+        expect opened.tailer.checkpoint_errors to be 0
+        files.append(log, extra_line + "\n")
+        set second_read to goaccess_core.tailer_read(opened.tailer)
+        expect second_read.appended to be 1
+        set save_two to goaccess_core.tailer_checkpoint(second_read.tailer)
+        expect save_two.ok to be yes
+        expect save_two.tailer.checkpoint_saves to be 2
+        set loaded_two to goaccess_core.load_checkpoint(checkpoint)
+        expect loaded_two.ok to be yes
+        expect loaded_two.state.appended to be 7
+        expect loaded_two.state.checkpoint_saves to be 2
+        set with_errors to save_two.tailer
+        set with_errors.checkpoint_errors to 3
+        set saved_errors to goaccess_core.save_checkpoint(checkpoint, with_errors)
+        expect saved_errors.ok to be yes
+        set error_opened to goaccess_core.open_tailer(log, "combined", checkpoint)
+        expect error_opened.resumed to be yes
+        expect error_opened.tailer.checkpoint_errors to be 3
+        set bad_tailer to error_opened.tailer
+        set bad_tailer.checkpoint_path to "/nonexistent-dir-app-goaccess/counters.ckpt"
+        set fail_one to goaccess_core.tailer_checkpoint(bad_tailer)
+        expect fail_one.ok to be no
+        expect fail_one.tailer.checkpoint_errors to be 4
+        expect fail_one.tailer.checkpoint_saves to be 2
+        set fail_two to goaccess_core.tailer_checkpoint(fail_one.tailer)
+        expect fail_two.ok to be no
+        expect fail_two.tailer.checkpoint_errors to be 5
+        expect fail_two.tailer.checkpoint_saves to be 2
+        set empty_hash to goaccess_core.lines_prefix_hash([], 0)
+        set legacy_payload to {version: 1, format: "combined", log_path: log, offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
+        set legacy_body to json.stringify(legacy_payload)
+        files.write(legacy_path, goaccess_core.checkpoint_digest(legacy_body) + " " + legacy_body + "\n")
+        set legacy_loaded to goaccess_core.load_checkpoint(legacy_path)
+        expect legacy_loaded.ok to be yes
+        expect legacy_loaded.state.appended to be 0
+        expect legacy_loaded.state.checkpoint_saves to be 0
+        expect legacy_loaded.state.checkpoint_errors to be 0
+        set tampered_body to text.replace(legacy_body, "\"offset\": 0", "\"offset\": 1")
+        files.write(legacy_path, goaccess_core.checkpoint_digest(legacy_body) + " " + tampered_body + "\n")
+        set tampered_loaded to goaccess_core.load_checkpoint(legacy_path)
+        expect tampered_loaded.ok to be no
+        expect text.contains(tampered_loaded.message, "checksum") to be yes
+        set keyed_secret to "test-key-" + suffix
+        set hmac_digest to goaccess_core.checkpoint_digest_keyed(legacy_body, keyed_secret)
+        expect hmac_digest to be goaccess_core.hmac_sha256(keyed_secret, "goaccess-checkpoint-v1\n" + legacy_body)
+        expect goaccess_core.checkpoint_digest_keyed(legacy_body, "") to be ""
+        files.write(legacy_path, hmac_digest + " " + legacy_body + "\n")
+        set hmac_loaded to goaccess_core.load_checkpoint_keyed(legacy_path, keyed_secret)
+        expect hmac_loaded.ok to be yes
+        set hmac_loaded_ok to goaccess_core.load_payload_keyed(hmac_digest + " " + legacy_body, keyed_secret)
+        expect hmac_loaded_ok.ok to be yes
+        set hmac_wrong to goaccess_core.load_checkpoint_keyed(legacy_path, "wrong-" + keyed_secret)
+        expect hmac_wrong.ok to be no
+        expect text.contains(hmac_wrong.message, "checksum") to be yes
+        set hmac_empty to goaccess_core.load_checkpoint_keyed(legacy_path, "")
+        expect hmac_empty.ok to be no
+        expect text.contains(hmac_empty.message, "empty") to be yes
+        set hmac_unkeyed to goaccess_core.load_checkpoint(legacy_path)
+        expect hmac_unkeyed.ok to be no
+        expect text.contains(hmac_unkeyed.message, "checksum") to be yes
+        set keyed_saved to goaccess_core.save_checkpoint_keyed(legacy_path, first_read.tailer, keyed_secret)
+        expect keyed_saved.ok to be yes
+        set keyed_roundtrip to goaccess_core.load_checkpoint_keyed(legacy_path, keyed_secret)
+        expect keyed_roundtrip.ok to be yes
+        expect keyed_roundtrip.state.offset to be 6
+        set keyed_wrong_roundtrip to goaccess_core.load_checkpoint_keyed(legacy_path, "wrong-" + keyed_secret)
+        expect keyed_wrong_roundtrip.ok to be no
+        set keyed_empty_save to goaccess_core.save_checkpoint_keyed(legacy_path, first_read.tailer, "")
+        expect keyed_empty_save.ok to be no
+        expect text.contains(keyed_empty_save.message, "empty") to be yes
+        set sh_before to path.lstat("/bin/sh")
+        files.copy("/bin/sh", perm_path)
+        set perm_tailer to goaccess_core.new_tailer("combined", log, perm_path)
+        set perm_refresh to goaccess_core.tailer_refresh(perm_tailer, files.read(log))
+        set perm_saved to goaccess_core.save_checkpoint(perm_path, perm_refresh.tailer)
+        expect perm_saved.ok to be yes
+        set perm_loaded to goaccess_core.load_checkpoint(perm_path)
+        expect perm_loaded.ok to be yes
+        expect perm_loaded.state.format to be "combined"
+        expect path.lstat(perm_path).kind to be "file"
+        expect path.lstat(perm_path).is_symlink to be no
+        set sh_after to path.lstat("/bin/sh")
+        expect sh_after.kind to be sh_before.kind
+        expect sh_after.is_symlink to be sh_before.is_symlink
+        expect sh_after.size to be sh_before.size
+        files.copy("/proc/self/environ", ro_path)
+        set ro_before to length(bytes.from_text(files.read(ro_path)))
+        set ro_tailer to goaccess_core.new_tailer("combined", log, ro_path)
+        set ro_refresh to goaccess_core.tailer_refresh(ro_tailer, files.read(log))
+        set ro_saved to goaccess_core.save_checkpoint(ro_path, ro_refresh.tailer)
+        expect ro_saved.ok to be no
+        expect text.contains(ro_saved.message, "cannot write checkpoint") to be yes
+        set ro_after to length(bytes.from_text(files.read(ro_path)))
+        expect ro_after to be ro_before
+        set leftover to no
+        for each name in path.list("tests/fixtures")
+            if text.contains(name, suffix) and (text.contains(name, ".tmp-") or text.ends_with(name, ".lock")) then
+                set leftover to yes
+            end
+        end
+        expect leftover to be no
+    finally
+        for each tmp_file in [log, checkpoint, legacy_path, perm_path, ro_path]
+            if files.exists(tmp_file) then
+                files.delete(tmp_file)
+            end
+        end
+        for each name in path.list("tests/fixtures")
+            if text.contains(name, suffix) and (text.contains(name, ".tmp-") or text.ends_with(name, ".lock")) then
+                files.delete("tests/fixtures/" + name)
+            end
+        end
+    end
+end
+test "goaccess: output paths reject aliases symlinks and sanitize terminal errors"
+    import goaccess_core
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set leaf to "tmp-" + suffix + "-collision.log"
+    set log to "tests/fixtures/" + leaf
+    set alias_path to "tests/fixtures/./" + leaf
+    set out_path to "tests/fixtures/tmp-" + suffix + "-collision-out.html"
+    set metrics_path to "tests/fixtures/tmp-" + suffix + "-collision-out.prom"
+    set dest_path to "tests/fixtures/tmp-" + suffix + "-collision-dest.html"
+    set esc to bytes.text([27])
+    try
+        set base to files.read("tests/fixtures/access.log")
+        files.write(log, base)
+        set stats to goaccess_core.aggregate_lines(goaccess_core.read_log_lines(log).lines, "combined")
+        set equal_result to goaccess_core.main(["--log", log, "--html", log])
+        expect equal_result.ok to be no
+        expect text.contains(equal_result.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set alias_result to goaccess_core.main(["--log", log, "--metrics", alias_path])
+        expect alias_result.ok to be no
+        expect text.contains(alias_result.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set checkpoint_result to goaccess_core.main(["--follow", "--log", log, "--checkpoint", log, "--max-refreshes", "1"])
+        expect checkpoint_result.ok to be no
+        expect text.contains(checkpoint_result.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set serve_result to goaccess_core.main(["--serve", "--log", log, "--out", alias_path])
+        expect serve_result.ok to be no
+        expect text.contains(serve_result.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set pair_result to goaccess_core.main(["--log", log, "--html", out_path, "--metrics", out_path])
+        expect pair_result.ok to be no
+        expect text.contains(pair_result.message, "alias each other") to be yes
+        expect files.exists(out_path) to be no
+        set symlink_result to goaccess_core.main(["--log", "tests/fixtures/access.log", "--html", "tests/fixtures/symlink-entry"])
+        expect symlink_result.ok to be no
+        expect text.contains(symlink_result.message, "aliases the input log") to be yes
+        expect files.read("tests/fixtures/access.log") to be base
+        set dir_link_result to goaccess_core.main(["--log", "tests/fixtures/access.log", "--html", "tests/fixtures/symlink-dir/access.log"])
+        expect dir_link_result.ok to be no
+        expect text.contains(dir_link_result.message, "aliases the input log") to be yes
+        expect files.read("tests/fixtures/access.log") to be base
+        set direct_html to goaccess_core.write_html(log, stats, {log: log})
+        expect direct_html.ok to be no
+        expect text.contains(direct_html.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set direct_metrics to goaccess_core.write_metrics(log, stats, {log_path: log})
+        expect direct_metrics.ok to be no
+        expect text.contains(direct_metrics.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set direct_symlink to goaccess_core.write_html("tests/fixtures/symlink-entry", stats, {log: "tests/fixtures/access.log"})
+        expect direct_symlink.ok to be no
+        expect text.contains(direct_symlink.message, "aliases the input log") to be yes
+        set direct_tailer to goaccess_core.new_tailer("combined", log, log)
+        set direct_refresh to goaccess_core.tailer_refresh(direct_tailer, base)
+        set direct_checkpoint to goaccess_core.save_checkpoint(log, direct_refresh.tailer)
+        expect direct_checkpoint.ok to be no
+        expect text.contains(direct_checkpoint.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set tui_default to {log: log, format: "combined", checkpoint: nothing, html: nothing, out: nothing, metrics: log + ".goaccess.ckpt", interval: 0, page_size: 5, limit: 5}
+        set tui_result to goaccess_core.run_tui(tui_default)
+        expect tui_result.ok to be no
+        expect text.contains(tui_result.message, "alias each other") to be yes
+        expect text.contains(tui_result.message, "--checkpoint") to be yes
+        expect files.exists(log + ".goaccess.ckpt") to be no
+        expect files.read(log) to be base
+        set tui_alias to {log: log, format: "combined", checkpoint: log, html: nothing, out: nothing, metrics: nothing, interval: 0, page_size: 5, limit: 5}
+        set tui_alias_result to goaccess_core.run_tui(tui_alias)
+        expect tui_alias_result.ok to be no
+        expect text.contains(tui_alias_result.message, "aliases the input log") to be yes
+        expect files.read(log) to be base
+        set hostile_out to "tests/fixtures/no-such-" + esc + "[31m/out.html"
+        set hostile_once to goaccess_core.parse_args(["--log", "tests/fixtures/access.log", "--html", hostile_out])
+        set hostile_once_result to goaccess_core.run_once(hostile_once)
+        expect hostile_once_result.ok to be no
+        expect text.contains(hostile_once_result.message, esc) to be no
+        expect text.contains(hostile_once_result.message, "?") to be yes
+        set hostile_serve to goaccess_core.parse_args(["--serve", "--log", "tests/fixtures/access.log", "--out", hostile_out])
+        set hostile_serve_result to goaccess_core.run_server(hostile_serve)
+        expect hostile_serve_result.ok to be no
+        expect text.contains(hostile_serve_result.message, esc) to be no
+        expect text.contains(hostile_serve_result.message, "?") to be yes
+        set hostile_follow to goaccess_core.parse_args(["--follow", "--log", "tests/fixtures/access.log", "--html", hostile_out, "--max-refreshes", "1"])
+        set hostile_follow_result to goaccess_core.run_follow(hostile_follow)
+        expect hostile_follow_result.ok to be no
+        expect text.contains(hostile_follow_result.message, esc) to be no
+        expect text.contains(hostile_follow_result.message, "?") to be yes
+    finally
+        for each tmp_file in [log, out_path, metrics_path, dest_path, log + ".goaccess.ckpt", "tests/fixtures/access.log.goaccess.ckpt"]
+            if files.exists(tmp_file) then
+                files.delete(tmp_file)
+            end
+        end
+    end
+end
+test "goaccess: interleaved checkpoint writers stay atomic and leave no temp files"
+    import goaccess_core
+    import files
+    import path
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set leaf to "tmp-" + suffix + "-atomic.ckpt"
+    set checkpoint to "tests/fixtures/" + leaf
+    set log to "tests/fixtures/tmp-" + suffix + "-atomic.log"
+    set extra_line to "5.5.5.5 - - [12/Oct/2000:01:00:01 +0000] \"GET /y HTTP/1.1\" 200 40 \"-\" \"curl/7.68.0\""
+    try
+        files.write(log, files.read("tests/fixtures/access.log"))
+        set first_tailer to goaccess_core.new_tailer("combined", log, checkpoint)
+        set first_read to goaccess_core.tailer_read(first_tailer)
+        set first_save to goaccess_core.tailer_checkpoint(first_read.tailer)
+        expect first_save.ok to be yes
+        files.append(log, extra_line + "\n")
+        set second_tailer to goaccess_core.new_tailer("combined", log, checkpoint)
+        set second_read to goaccess_core.tailer_read(second_tailer)
+        expect second_read.tailer.offset to be 7
+        set second_save to goaccess_core.tailer_checkpoint(second_read.tailer)
+        expect second_save.ok to be yes
+        set loaded_second to goaccess_core.load_checkpoint(checkpoint)
+        expect loaded_second.ok to be yes
+        expect loaded_second.state.offset to be 7
+        set stale_save to goaccess_core.tailer_checkpoint(first_read.tailer)
+        expect stale_save.ok to be no
+        expect text.contains(stale_save.message, "stale") to be yes
+        expect stale_save.tailer.checkpoint_errors to be 1
+        expect stale_save.tailer.checkpoint_saves to be 0
+        set loaded_stale to goaccess_core.load_checkpoint(checkpoint)
+        expect loaded_stale.ok to be yes
+        expect loaded_stale.state.offset to be 7
+        files.write(checkpoint + ".lock", "held")
+        set locked_save to goaccess_core.tailer_checkpoint(second_read.tailer)
+        expect locked_save.ok to be no
+        expect text.contains(locked_save.message, "locked") to be yes
+        expect locked_save.tailer.checkpoint_errors to be 1
+        expect locked_save.tailer.checkpoint_saves to be 0
+        files.delete(checkpoint + ".lock")
+        set fresh_save to goaccess_core.tailer_checkpoint(second_read.tailer)
+        expect fresh_save.ok to be yes
+        set loaded_fresh to goaccess_core.load_checkpoint(checkpoint)
+        expect loaded_fresh.ok to be yes
+        expect loaded_fresh.state.offset to be 7
+        set leftover to no
+        for each name in path.list("tests/fixtures")
+            if text.starts_with(name, leaf + ".tmp-") or name is leaf + ".lock" then
+                set leftover to yes
+            end
+        end
+        expect leftover to be no
+    finally
+        if files.exists(checkpoint) then
+            files.delete(checkpoint)
+        end
+        if files.exists(checkpoint + ".lock") then
+            files.delete(checkpoint + ".lock")
+        end
+        if files.exists(log) then
+            files.delete(log)
+        end
+        for each name in path.list("tests/fixtures")
+            if text.starts_with(name, leaf + ".tmp-") then
+                files.delete("tests/fixtures/" + name)
+            end
+        end
+    end
+end
+test "goaccess: serve flush gating is time based"
+    import goaccess_core
+    expect goaccess_core.serve_flush_due(10, 10) to be no
+    expect goaccess_core.serve_flush_due(10.9, 10) to be no
+    expect goaccess_core.serve_flush_due(11, 10) to be yes
+    expect goaccess_core.serve_flush_due(12, 10) to be yes
+    expect goaccess_core.serve_flush_due("bad", 10) to be no
+    expect goaccess_core.serve_flush_due(10, nothing) to be no
 end
