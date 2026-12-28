@@ -16,7 +16,41 @@ module Goaccess
     constant DEFAULT_PAGE_SIZE to 15
     constant CHECKPOINT_VERSION to 1
     constant DEFAULT_CHECKPOINT_SUFFIX to ".goaccess.ckpt"
+    constant MAX_SAFE_INTEGER to 9007199254740991
+    constant MAX_PROM_PANEL_ROWS to 50
+    constant MAX_PROM_LABEL_LENGTH to 160
+    constant MAX_CHECKPOINT_BYTES to 5000000
+    constant MAX_CHECKPOINT_ITEMS to 100000
+    constant MAX_LOG_LINE_BYTES to 65536
+    constant MAX_LOG_BYTES to 50000000
+    constant MAX_LOG_TOKENS to 64
+    constant MAX_GROUP_KEYS to 100000
+    constant MAX_JSON_DEPTH to 32
+    constant MAX_JSON_NODES to 200000
+    constant MAX_DISPLAY_SANITIZE_CHARS to 4096
+    constant MAX_FORMAT_PLACES to 12
+    constant MAX_HTML_BYTES to 8000000
+    constant MAX_REPORT_BYTES to 8000000
+    constant MAX_PANEL_HTML_BYTES to 4000000
+    constant MAX_UNIQUE_ITEMS to 100000
+    constant SERVE_FLUSH_LINES to 100
+    constant SERVE_FLUSH_SECONDS to 1
+    constant PREFIX_MOD to 1000000007
+    constant PREFIX_BASES to [257, 263, 269, 271, 277, 281, 283, 293]
+    constant PREFIX_SEEDS to [911382323, 972663749, 100000003, 100000019, 100000043, 100000057, 100000069, 100000079]
+    constant MAX_PREFIX_SAMPLES to 64
     constant PANEL_ORDER to ["visitors", "requests", "hosts", "files", "static", "not_found", "referrers", "referrer_sites", "user_agents", "browsers", "operating_systems", "status_codes", "methods", "mime_types", "hours"]
+    to checkpoint_lstat(cls_path)
+        try
+            set cls_stat to path.lstat(cls_path)
+            if is_record(cls_stat) then
+                give back cls_stat
+            end
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
     // ---- small text and number helpers --------------------------------------
     to slice_safe(ssv_value, ssv_start, ssv_count)
         if not is_text(ssv_value) then
@@ -42,6 +76,22 @@ module Goaccess
         end
         give back text.slice(ssv_value, ssv_from, ssv_to - ssv_from)
     end
+    to list_set(lts_values, lts_index, lts_value)
+        if not is_list(lts_values) then
+            give back []
+        end
+        set lts_out to []
+        set lts_i to 0
+        while lts_i < length(lts_values)
+            if lts_i is lts_index then
+                set lts_out to push(lts_out, lts_value)
+            else
+                set lts_out to push(lts_out, lts_values[lts_i])
+            end
+            set lts_i to lts_i + 1
+        end
+        give back lts_out
+    end
     to char_at(cav_value, cav_index)
         if not is_text(cav_value) then
             give back ""
@@ -66,7 +116,25 @@ module Goaccess
         end
         give back regex.is_match(idg_value, "^[0-9]+$")
     end
+    to is_finite_number(ifn_value)
+        if not is_number(ifn_value) then
+            give back no
+        end
+        if ifn_value is not ifn_value then
+            give back no
+        end
+        if ifn_value > 1e308 or ifn_value < -1e308 then
+            give back no
+        end
+        give back yes
+    end
     to number_or(nor_value, nor_fallback)
+        if is_number(nor_value) then
+            if is_finite_number(nor_value) then
+                give back nor_value
+            end
+            give back nor_fallback
+        end
         set nor_number to nothing
         try
             set nor_number to to_number(nor_value)
@@ -76,7 +144,136 @@ module Goaccess
         if nor_number is nothing then
             give back nor_fallback
         end
+        if is_finite_number(nor_number) is no then
+            give back nor_fallback
+        end
         give back nor_number
+    end
+    to is_safe_int(isn_value)
+        if is_finite_number(isn_value) is no then
+            give back no
+        end
+        if math.floor(isn_value) is not isn_value then
+            give back no
+        end
+        if isn_value < 0 or isn_value > MAX_SAFE_INTEGER then
+            give back no
+        end
+        give back yes
+    end
+    to char_codepoint(chr_value)
+        set chr_bytes to bytes.from_text(chr_value)
+        set chr_len to length(chr_bytes)
+        if chr_len is 0 then
+            give back 0
+        end
+        if chr_len is 1 then
+            give back chr_bytes[0]
+        end
+        if chr_len is 2 then
+            give back (chr_bytes[0] - 192) * 64 + (chr_bytes[1] - 128)
+        end
+        if chr_len is 3 then
+            give back (chr_bytes[0] - 224) * 4096 + (chr_bytes[1] - 128) * 64 + (chr_bytes[2] - 128)
+        end
+        if chr_len is 4 then
+            give back (chr_bytes[0] - 240) * 262144 + (chr_bytes[1] - 128) * 4096 + (chr_bytes[2] - 128) * 64 + (chr_bytes[3] - 128)
+        end
+        give back 65533
+    end
+    to is_unsafe_codepoint(iuc_cp)
+        if iuc_cp < 32 or iuc_cp is 127 then
+            give back yes
+        end
+        if iuc_cp >= 128 and iuc_cp <= 159 then
+            give back yes
+        end
+        if iuc_cp is 1564 then
+            give back yes
+        end
+        if iuc_cp >= 8203 and iuc_cp <= 8207 then
+            give back yes
+        end
+        if iuc_cp >= 8234 and iuc_cp <= 8238 then
+            give back yes
+        end
+        if iuc_cp >= 8288 and iuc_cp <= 8303 then
+            give back yes
+        end
+        if iuc_cp is 8232 or iuc_cp is 8233 then
+            give back yes
+        end
+        if iuc_cp is 65279 then
+            give back yes
+        end
+        if iuc_cp >= 65529 and iuc_cp <= 65531 then
+            give back yes
+        end
+        if iuc_cp >= 917504 and iuc_cp <= 917631 then
+            give back yes
+        end
+        give back no
+    end
+    to sanitize_display(sds_value, sds_max)
+        set sds_text to to_text(sds_value)
+        set sds_limit to MAX_DISPLAY_SANITIZE_CHARS
+        if is_number(sds_max) and sds_max is sds_max then
+            if sds_max >= 1 then
+                set sds_limit to math.floor(sds_max)
+            end
+        end
+        if sds_limit > MAX_DISPLAY_SANITIZE_CHARS then
+            set sds_limit to MAX_DISPLAY_SANITIZE_CHARS
+        end
+        set sds_parts to []
+        set sds_index to 0
+        set sds_size to length(sds_text)
+        while sds_index < sds_size and sds_index < sds_limit
+            set sds_char to text.slice(sds_text, sds_index, 1)
+            if is_unsafe_codepoint(char_codepoint(sds_char)) is yes then
+                set sds_parts to push(sds_parts, "?")
+            else
+                set sds_parts to push(sds_parts, sds_char)
+            end
+            set sds_index to sds_index + 1
+        end
+        give back text.join(sds_parts, "")
+    end
+    to safe_text(sft_value, sft_max)
+        give back sanitize_display(sft_value, sft_max)
+    end
+    to saturated_add(sad_left, sad_right)
+        set sad_l to 0
+        if is_finite_number(sad_left) then
+            if sad_left > 0 then
+                set sad_l to math.floor(sad_left)
+                if sad_l > MAX_SAFE_INTEGER then
+                    set sad_l to MAX_SAFE_INTEGER
+                end
+            end
+        end
+        set sad_r to 0
+        if is_finite_number(sad_right) then
+            if sad_right > 0 then
+                set sad_r to math.floor(sad_right)
+                if sad_r > MAX_SAFE_INTEGER then
+                    set sad_r to MAX_SAFE_INTEGER
+                end
+            end
+        end
+        if sad_l >= MAX_SAFE_INTEGER - sad_r then
+            give back MAX_SAFE_INTEGER
+        end
+        give back sad_l + sad_r
+    end
+    to safe_bytes_value(sbv_value)
+        if is_finite_number(sbv_value) is no or sbv_value <= 0 then
+            give back 0
+        end
+        if sbv_value >= MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
+        give back math.floor(sbv_value)
     end
     to clamp(clp_value, clp_low, clp_high)
         if clp_value < clp_low then
@@ -374,58 +571,78 @@ module Goaccess
         set slt_tokens to []
         set slt_index to 0
         set slt_size to length(slt_line)
-        while slt_index < slt_size
+        while slt_index < slt_size and length(slt_tokens) < MAX_LOG_TOKENS
             set slt_ch to char_at(slt_line, slt_index)
             if slt_ch is " " or slt_ch is "\t" or slt_ch is "\r" then
                 set slt_index to slt_index + 1
             else if slt_ch is "\"" then
                 set slt_index to slt_index + 1
-                set slt_current to ""
+                set slt_parts to []
+                set slt_seg_start to slt_index
+                set slt_closed to no
                 while slt_index < slt_size
                     set slt_inner to char_at(slt_line, slt_index)
                     if slt_inner is "\\" and slt_index + 1 < slt_size then
-                        set slt_current to slt_current + char_at(slt_line, slt_index + 1)
+                        if slt_index > slt_seg_start then
+                            set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
+                        end
+                        set slt_parts to push(slt_parts, char_at(slt_line, slt_index + 1))
                         set slt_index to slt_index + 2
+                        set slt_seg_start to slt_index
                     else if slt_inner is "\"" then
+                        if slt_index > slt_seg_start then
+                            set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
+                        end
                         set slt_index to slt_index + 1
+                        set slt_closed to yes
                         break
                     else
-                        set slt_current to slt_current + slt_inner
                         set slt_index to slt_index + 1
                     end
                 end
-                set slt_tokens to push(slt_tokens, slt_current)
+                if slt_closed is no and slt_index > slt_seg_start then
+                    set slt_parts to push(slt_parts, slice_safe(slt_line, slt_seg_start, slt_index - slt_seg_start))
+                end
+                set slt_tokens to push(slt_tokens, text.join(slt_parts, ""))
             else if slt_ch is "[" then
                 set slt_index to slt_index + 1
-                set slt_current to ""
+                set slt_start to slt_index
                 while slt_index < slt_size
                     set slt_inner to char_at(slt_line, slt_index)
                     if slt_inner is "]" then
+                        set slt_tokens to push(slt_tokens, slice_safe(slt_line, slt_start, slt_index - slt_start))
                         set slt_index to slt_index + 1
+                        set slt_start to -1
                         break
                     end
-                    set slt_current to slt_current + slt_inner
                     set slt_index to slt_index + 1
                 end
-                set slt_tokens to push(slt_tokens, slt_current)
+                if slt_start is not -1 then
+                    set slt_tokens to push(slt_tokens, slice_safe(slt_line, slt_start, slt_index - slt_start))
+                end
             else
-                set slt_current to ""
+                set slt_start to slt_index
                 while slt_index < slt_size
                     set slt_inner to char_at(slt_line, slt_index)
                     if slt_inner is " " or slt_inner is "\t" or slt_inner is "\r" then
                         break
                     end
-                    set slt_current to slt_current + slt_inner
                     set slt_index to slt_index + 1
                 end
-                set slt_tokens to push(slt_tokens, slt_current)
+                set slt_tokens to push(slt_tokens, slice_safe(slt_line, slt_start, slt_index - slt_start))
             end
         end
         give back slt_tokens
     end
     to parse_line(pln_raw, pln_format)
+        if pln_format is not "combined" and pln_format is not "common" and pln_format is not "vhost" then
+            give back {ok: no, message: "invalid log format", entry: nothing}
+        end
         if not is_text(pln_raw) then
             give back {ok: no, message: "line is not text", entry: nothing}
+        end
+        if length(bytes.from_text(pln_raw)) > MAX_LOG_LINE_BYTES then
+            give back {ok: no, message: "line is too long", entry: nothing}
         end
         set pln_line to text.trim(pln_raw)
         if pln_line is "" then
@@ -451,11 +668,13 @@ module Goaccess
         set pln_bytes_text to pln_tokens[pln_offset + 6]
         set pln_referrer to "-"
         set pln_agent to "-"
-        if pln_count >= 9 then
-            set pln_referrer to pln_tokens[pln_offset + 7]
-            set pln_agent to pln_tokens[pln_offset + 8]
-        else if pln_count is 8 then
-            set pln_referrer to pln_tokens[pln_offset + 7]
+        if pln_format is not "common" then
+            if pln_count >= 9 then
+                set pln_referrer to pln_tokens[pln_offset + 7]
+                set pln_agent to pln_tokens[pln_offset + 8]
+            else if pln_count is 8 then
+                set pln_referrer to pln_tokens[pln_offset + 7]
+            end
         end
         if pln_host is "" then
             give back {ok: no, message: "line has no host", entry: nothing}
@@ -472,17 +691,20 @@ module Goaccess
             if not is_digits(pln_bytes_text) then
                 give back {ok: no, message: "line has an invalid byte count", entry: nothing}
             end
-            set pln_bytes to number_or(pln_bytes_text, 0)
-        end
-        if pln_bytes < 0 then
-            set pln_bytes to 0
+            if length(pln_bytes_text) > 16 then
+                give back {ok: no, message: "line has an invalid byte count", entry: nothing}
+            end
+            set pln_bytes to number_or(pln_bytes_text, -1)
+            if pln_bytes < 0 or pln_bytes > MAX_SAFE_INTEGER then
+                give back {ok: no, message: "line has an invalid byte count", entry: nothing}
+            end
         end
         set pln_time to parse_time(pln_time_text)
         if pln_time.ok is no then
             give back {ok: no, message: pln_time.message, entry: nothing}
         end
         set pln_request to parse_request(pln_request_text)
-        set pln_entry to {host: pln_host, ident: pln_ident, user: pln_user, vhost: pln_vhost, date: pln_time.date, hour: pln_time.hour, minute: pln_time.minute, second: pln_time.second, method: pln_request.method, target: pln_request.target, protocol: pln_request.protocol, path: pln_request.path, query: pln_request.query, status: math.floor(pln_status), bytes: math.floor(pln_bytes), referrer: pln_referrer, user_agent: pln_agent}
+        set pln_entry to {host: sanitize_display(pln_host, 512), ident: sanitize_display(pln_ident, 512), user: sanitize_display(pln_user, 512), vhost: sanitize_display(pln_vhost, 512), date: pln_time.date, hour: pln_time.hour, minute: pln_time.minute, second: pln_time.second, method: sanitize_display(pln_request.method, 64), target: sanitize_display(pln_request.target, 2048), protocol: sanitize_display(pln_request.protocol, 64), path: sanitize_display(pln_request.path, 2048), query: sanitize_display(pln_request.query, 2048), status: math.floor(pln_status), bytes: math.floor(pln_bytes), referrer: sanitize_display(pln_referrer, 2048), user_agent: sanitize_display(pln_agent, 2048)}
         give back {ok: yes, message: "", entry: pln_entry}
     end
     to referrer_site(rfs_referrer)
@@ -671,22 +893,54 @@ module Goaccess
         end
         give back lad_result
     end
+    to unwrap_collection_value(ucv_value)
+        if is_record(ucv_value) then
+            for each ucv_name in keys(ucv_value)
+                if ucv_name is "value" then
+                    give back collections.field(ucv_value, "value")
+                end
+            end
+        end
+        give back ucv_value
+    end
+    to map_has_key(mhk_map, mhk_key)
+        if not is_record(mhk_map) then
+            give back no
+        end
+        try
+            set mhk_entry to unwrap_collection_value(collections.get(mhk_map, mhk_key))
+            if mhk_entry is not nothing then
+                give back yes
+            end
+        catch error
+            give back no
+        end
+        give back no
+    end
     to map_get(mge_map, mge_key)
         if not is_record(mge_map) then
             give back nothing
         end
-        if not is_list(mge_map.entries) then
+        try
+            give back unwrap_collection_value(collections.get(mge_map, mge_key))
+        catch error
             give back nothing
-        end
-        for each mge_pair in mge_map.entries
-            if mge_pair[0] is mge_key then
-                give back mge_pair[1]
-            end
         end
         give back nothing
     end
     to map_put(mpt_map, mpt_key, mpt_value)
         give back collections.put(mpt_map, mpt_key, mpt_value)
+    end
+    to record_field_value(rfv_record, rfv_key, rfv_fallback)
+        if not is_record(rfv_record) then
+            give back rfv_fallback
+        end
+        for each rfv_name in keys(rfv_record)
+            if rfv_name is rfv_key then
+                give back collections.field(rfv_record, rfv_key)
+            end
+        end
+        give back rfv_fallback
     end
     to field_or(for_record, for_key, for_fallback)
         if not is_record(for_record) then
@@ -717,28 +971,76 @@ module Goaccess
         end
         give back for_value
     end
+    to index_key(ikd_domain, ikd_key, ikd_sub)
+        give back to_text(length(ikd_domain)) + ":" + ikd_domain + to_text(length(ikd_key)) + ":" + ikd_key + to_text(length(ikd_sub)) + ":" + ikd_sub
+    end
+    to indexed_list_add(ila_values, ila_indexes, ila_domain, ila_value, ila_cap)
+        if not is_list(ila_values) then
+            set ila_values to []
+        end
+        if not is_record(ila_indexes) then
+            set ila_indexes to collections.defaultdict(no)
+        end
+        if length(ila_values) >= ila_cap then
+            give back {values: ila_values, indexes: ila_indexes}
+        end
+        set ila_key to index_key(ila_domain, ila_value, "")
+        if map_get(ila_indexes, ila_key) is yes then
+            give back {values: ila_values, indexes: ila_indexes}
+        end
+        set ila_indexes to collections.put(ila_indexes, ila_key, yes)
+        give back {values: push(ila_values, ila_value), indexes: ila_indexes}
+    end
+    to group_visit_indexed(gvi_groups, gvi_key, gvi_bytes, gvi_visitor, gvi_indexes, gvi_domain)
+        set gvi_safe_key to sanitize_display(gvi_key, 2048)
+        if not is_record(gvi_indexes) then
+            set gvi_indexes to collections.defaultdict(no)
+        end
+        set gvi_existing to map_get(gvi_groups, gvi_safe_key)
+        set gvi_hits to 1
+        set gvi_bandwidth to safe_bytes_value(gvi_bytes)
+        set gvi_visitors to []
+        if gvi_existing is not nothing then
+            set gvi_hits to saturated_add(gvi_existing.hits, 1)
+            set gvi_bandwidth to saturated_add(gvi_existing.bandwidth, safe_bytes_value(gvi_bytes))
+            set gvi_visitors to gvi_existing.visitors
+        end
+        if gvi_existing is nothing and length(gvi_groups.entries) >= MAX_GROUP_KEYS then
+            give back {groups: gvi_groups, indexes: gvi_indexes}
+        end
+        if gvi_visitor is not nothing and length(gvi_visitors) < MAX_UNIQUE_ITEMS then
+            set gvi_vkey to index_key(gvi_domain, gvi_safe_key, gvi_visitor)
+            if map_get(gvi_indexes, gvi_vkey) is not yes then
+                set gvi_indexes to collections.put(gvi_indexes, gvi_vkey, yes)
+                set gvi_visitors to push(gvi_visitors, gvi_visitor)
+            end
+        end
+        set gvi_record to {key: gvi_safe_key, hits: gvi_hits, visitors: gvi_visitors, bandwidth: gvi_bandwidth}
+        give back {groups: collections.put(gvi_groups, gvi_safe_key, gvi_record), indexes: gvi_indexes}
+    end
     to group_visit(gvs_groups, gvs_key, gvs_bytes, gvs_visitor)
         set gvs_existing to map_get(gvs_groups, gvs_key)
         set gvs_hits to 1
-        set gvs_bandwidth to gvs_bytes
+        set gvs_bandwidth to safe_bytes_value(gvs_bytes)
         set gvs_visitors to []
         if gvs_existing is not nothing then
-            set gvs_hits to gvs_existing.hits + 1
-            set gvs_bandwidth to gvs_existing.bandwidth + gvs_bytes
+            set gvs_hits to saturated_add(gvs_existing.hits, 1)
+            set gvs_bandwidth to saturated_add(gvs_existing.bandwidth, safe_bytes_value(gvs_bytes))
             set gvs_visitors to gvs_existing.visitors
         end
-        if gvs_bandwidth < 0 then
-            set gvs_bandwidth to 0
-        end
-        if gvs_visitor is not nothing then
+        if gvs_visitor is not nothing and length(gvs_visitors) < MAX_UNIQUE_ITEMS then
             set gvs_visitors to list_add(gvs_visitors, gvs_visitor)
         end
-        set gvs_record to {key: gvs_key, hits: gvs_hits, visitors: gvs_visitors, bandwidth: gvs_bandwidth}
-        give back collections.put(gvs_groups, gvs_key, gvs_record)
+        set gvs_safe_key to sanitize_display(gvs_key, 2048)
+        set gvs_record to {key: gvs_safe_key, hits: gvs_hits, visitors: gvs_visitors, bandwidth: gvs_bandwidth}
+        if gvs_existing is nothing and length(gvs_groups.entries) >= MAX_GROUP_KEYS then
+            give back gvs_groups
+        end
+        give back collections.put(gvs_groups, gvs_safe_key, gvs_record)
     end
     to groups_to_rows(gtr_groups)
         set gtr_rows to []
-        if not is_record(gtr_groups) then
+        if not is_record(gtr_groups) or not is_list(gtr_groups.entries) then
             give back gtr_rows
         end
         for each gtr_pair in gtr_groups.entries
@@ -747,23 +1049,45 @@ module Goaccess
         end
         give back gtr_rows
     end
+    to clone_rows(cln_rows)
+        set cln_out to []
+        if not is_list(cln_rows) then
+            give back cln_out
+        end
+        for each cln_row in cln_rows
+            set cln_out to push(cln_out, {label: cln_row.label, key: cln_row.key, hits: cln_row.hits, visitors: cln_row.visitors, bandwidth: cln_row.bandwidth})
+        end
+        give back cln_out
+    end
     // ---- aggregation --------------------------------------------------------
     to empty_stats(ems_marker)
         give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, unique_visitors: 0, unique_files: 0, unique_static_files: 0, unique_404: 0, unique_referrers: 0, unique_user_agents: 0, unique_hosts: 0, visitors_by_date: [], requests_by_date: [], hosts: [], files: [], static_files: [], not_found: [], referrers: [], referrer_sites: [], user_agents: [], browsers: [], operating_systems: [], status_codes: [], methods: [], mime_types: [], hours: [], errors: [], first_date: "-", last_date: "-", generated_at: ""}
     end
     to empty_accumulator(eac_marker)
-        give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, first_date: "-", last_date: "-", errors: [], visitors_list: [], files_list: [], static_list: [], missing_list: [], referrers_list: [], agents_list: [], hosts_list: [], date_groups: collections.defaultdict(nothing), host_groups: collections.defaultdict(nothing), file_groups: collections.defaultdict(nothing), static_groups: collections.defaultdict(nothing), missing_groups: collections.defaultdict(nothing), referrer_groups: collections.defaultdict(nothing), site_groups: collections.defaultdict(nothing), agent_groups: collections.defaultdict(nothing), browser_groups: collections.defaultdict(nothing), os_groups: collections.defaultdict(nothing), status_groups: collections.defaultdict(nothing), method_groups: collections.defaultdict(nothing), mime_groups: collections.defaultdict(nothing), hour_groups: collections.defaultdict(nothing)}
+        give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, lines_consumed: 0, first_date: "-", last_date: "-", errors: [], visitors_list: [], files_list: [], static_list: [], missing_list: [], referrers_list: [], agents_list: [], hosts_list: [], date_groups: collections.defaultdict(nothing), host_groups: collections.defaultdict(nothing), file_groups: collections.defaultdict(nothing), static_groups: collections.defaultdict(nothing), missing_groups: collections.defaultdict(nothing), referrer_groups: collections.defaultdict(nothing), site_groups: collections.defaultdict(nothing), agent_groups: collections.defaultdict(nothing), browser_groups: collections.defaultdict(nothing), os_groups: collections.defaultdict(nothing), status_groups: collections.defaultdict(nothing), method_groups: collections.defaultdict(nothing), mime_groups: collections.defaultdict(nothing), hour_groups: collections.defaultdict(nothing), idx_lists: collections.defaultdict(nothing), idx_groups: collections.defaultdict(nothing)}
     end
     to accumulate_entry(ace_acc, ace_raw)
         set ace_entry to classify(ace_raw)
-        set ace_acc.total to ace_acc.total + 1
-        set ace_acc.valid to ace_acc.valid + 1
-        set ace_acc.bandwidth to ace_acc.bandwidth + ace_entry.bytes
+        set ace_acc.total to saturated_add(ace_acc.total, 1)
+        set ace_acc.valid to saturated_add(ace_acc.valid, 1)
+        set ace_acc.bandwidth to saturated_add(ace_acc.bandwidth, safe_bytes_value(ace_entry.bytes))
         set ace_host to ace_entry.host
         set ace_path to ace_entry.path
-        set ace_acc.visitors_list to list_add(ace_acc.visitors_list, ace_host)
-        set ace_acc.hosts_list to list_add(ace_acc.hosts_list, ace_host)
-        set ace_acc.files_list to list_add(ace_acc.files_list, ace_path)
+        if not is_record(ace_acc.idx_lists) then
+            set ace_acc.idx_lists to collections.defaultdict(nothing)
+        end
+        if not is_record(ace_acc.idx_groups) then
+            set ace_acc.idx_groups to collections.defaultdict(nothing)
+        end
+        set ace_added to indexed_list_add(ace_acc.visitors_list, map_get(ace_acc.idx_lists, "v"), "v", ace_host, MAX_UNIQUE_ITEMS)
+        set ace_acc.visitors_list to ace_added.values
+        set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "v", ace_added.indexes)
+        set ace_added to indexed_list_add(ace_acc.hosts_list, map_get(ace_acc.idx_lists, "h"), "h", ace_host, MAX_UNIQUE_ITEMS)
+        set ace_acc.hosts_list to ace_added.values
+        set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "h", ace_added.indexes)
+        set ace_added to indexed_list_add(ace_acc.files_list, map_get(ace_acc.idx_lists, "f"), "f", ace_path, MAX_UNIQUE_ITEMS)
+        set ace_acc.files_list to ace_added.values
+        set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "f", ace_added.indexes)
         if ace_acc.first_date is "-" then
             set ace_acc.first_date to ace_entry.date
         else if date_key(ace_entry.date) < date_key(ace_acc.first_date) then
@@ -774,43 +1098,80 @@ module Goaccess
         else if date_key(ace_entry.date) > date_key(ace_acc.last_date) then
             set ace_acc.last_date to ace_entry.date
         end
-        set ace_acc.date_groups to group_visit(ace_acc.date_groups, ace_entry.date, ace_entry.bytes, ace_host)
-        set ace_acc.host_groups to group_visit(ace_acc.host_groups, ace_host, ace_entry.bytes, ace_host)
-        set ace_acc.file_groups to group_visit(ace_acc.file_groups, ace_path, ace_entry.bytes, ace_host)
-        set ace_acc.browser_groups to group_visit(ace_acc.browser_groups, ace_entry.browser, ace_entry.bytes, ace_host)
-        set ace_acc.os_groups to group_visit(ace_acc.os_groups, ace_entry.os, ace_entry.bytes, ace_host)
-        set ace_acc.status_groups to group_visit(ace_acc.status_groups, to_text(ace_entry.status), ace_entry.bytes, ace_host)
-        set ace_acc.method_groups to group_visit(ace_acc.method_groups, ace_entry.method, ace_entry.bytes, ace_host)
-        set ace_acc.mime_groups to group_visit(ace_acc.mime_groups, ace_entry.mime, ace_entry.bytes, ace_host)
-        set ace_acc.hour_groups to group_visit(ace_acc.hour_groups, ace_entry.hour, ace_entry.bytes, ace_host)
+        set ace_gv to group_visit_indexed(ace_acc.date_groups, ace_entry.date, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "date"), "date")
+        set ace_acc.date_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "date", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.host_groups, ace_host, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "host"), "host")
+        set ace_acc.host_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "host", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.file_groups, ace_path, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "file"), "file")
+        set ace_acc.file_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "file", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.browser_groups, ace_entry.browser, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "browser"), "browser")
+        set ace_acc.browser_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "browser", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.os_groups, ace_entry.os, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "os"), "os")
+        set ace_acc.os_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "os", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.status_groups, to_text(ace_entry.status), ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "status"), "status")
+        set ace_acc.status_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "status", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.method_groups, ace_entry.method, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "method"), "method")
+        set ace_acc.method_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "method", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.mime_groups, ace_entry.mime, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "mime"), "mime")
+        set ace_acc.mime_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "mime", ace_gv.indexes)
+        set ace_gv to group_visit_indexed(ace_acc.hour_groups, ace_entry.hour, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "hour"), "hour")
+        set ace_acc.hour_groups to ace_gv.groups
+        set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "hour", ace_gv.indexes)
         if ace_entry.is_static is yes then
-            set ace_acc.static_list to list_add(ace_acc.static_list, ace_path)
-            set ace_acc.static_groups to group_visit(ace_acc.static_groups, ace_path, ace_entry.bytes, ace_host)
+            set ace_added to indexed_list_add(ace_acc.static_list, map_get(ace_acc.idx_lists, "s"), "s", ace_path, MAX_UNIQUE_ITEMS)
+            set ace_acc.static_list to ace_added.values
+            set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "s", ace_added.indexes)
+            set ace_gv to group_visit_indexed(ace_acc.static_groups, ace_path, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "static"), "static")
+            set ace_acc.static_groups to ace_gv.groups
+            set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "static", ace_gv.indexes)
         end
         if ace_entry.status is 404 then
-            set ace_acc.missing_list to list_add(ace_acc.missing_list, ace_path)
-            set ace_acc.missing_groups to group_visit(ace_acc.missing_groups, ace_path, ace_entry.bytes, ace_host)
+            set ace_added to indexed_list_add(ace_acc.missing_list, map_get(ace_acc.idx_lists, "m"), "m", ace_path, MAX_UNIQUE_ITEMS)
+            set ace_acc.missing_list to ace_added.values
+            set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "m", ace_added.indexes)
+            set ace_gv to group_visit_indexed(ace_acc.missing_groups, ace_path, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "missing"), "missing")
+            set ace_acc.missing_groups to ace_gv.groups
+            set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "missing", ace_gv.indexes)
         end
         if ace_entry.referrer is not "-" and ace_entry.referrer is not "" then
-            set ace_acc.referrers_list to list_add(ace_acc.referrers_list, ace_entry.referrer)
-            set ace_acc.referrer_groups to group_visit(ace_acc.referrer_groups, ace_entry.referrer, ace_entry.bytes, ace_host)
+            set ace_added to indexed_list_add(ace_acc.referrers_list, map_get(ace_acc.idx_lists, "r"), "r", ace_entry.referrer, MAX_UNIQUE_ITEMS)
+            set ace_acc.referrers_list to ace_added.values
+            set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "r", ace_added.indexes)
+            set ace_gv to group_visit_indexed(ace_acc.referrer_groups, ace_entry.referrer, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "referrer"), "referrer")
+            set ace_acc.referrer_groups to ace_gv.groups
+            set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "referrer", ace_gv.indexes)
         end
         if ace_entry.referrer_site is not "-" and ace_entry.referrer_site is not "" then
-            set ace_acc.site_groups to group_visit(ace_acc.site_groups, ace_entry.referrer_site, ace_entry.bytes, ace_host)
+            set ace_gv to group_visit_indexed(ace_acc.site_groups, ace_entry.referrer_site, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "site"), "site")
+            set ace_acc.site_groups to ace_gv.groups
+            set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "site", ace_gv.indexes)
         end
         if ace_entry.user_agent is not "-" and ace_entry.user_agent is not "" then
-            set ace_acc.agents_list to list_add(ace_acc.agents_list, ace_entry.user_agent)
-            set ace_acc.agent_groups to group_visit(ace_acc.agent_groups, ace_entry.user_agent, ace_entry.bytes, ace_host)
+            set ace_added to indexed_list_add(ace_acc.agents_list, map_get(ace_acc.idx_lists, "a"), "a", ace_entry.user_agent, MAX_UNIQUE_ITEMS)
+            set ace_acc.agents_list to ace_added.values
+            set ace_acc.idx_lists to collections.put(ace_acc.idx_lists, "a", ace_added.indexes)
+            set ace_gv to group_visit_indexed(ace_acc.agent_groups, ace_entry.user_agent, ace_entry.bytes, ace_host, map_get(ace_acc.idx_groups, "agent"), "agent")
+            set ace_acc.agent_groups to ace_gv.groups
+            set ace_acc.idx_groups to collections.put(ace_acc.idx_groups, "agent", ace_gv.indexes)
         end
         give back ace_acc
     end
     to accumulate_line(acl_acc, acl_raw, acl_format)
+        set acl_acc.lines_consumed to saturated_add(acl_acc.lines_consumed, 1)
         set acl_parsed to parse_line(acl_raw, acl_format)
         if acl_parsed.ok is no then
             if is_text(acl_raw) and text.trim(acl_raw) is not "" then
-                set acl_acc.invalid to acl_acc.invalid + 1
+                set acl_acc.invalid to saturated_add(acl_acc.invalid, 1)
                 if length(acl_acc.errors) < 50 then
-                    set acl_acc.errors to push(acl_acc.errors, acl_parsed.message)
+                    set acl_acc.errors to push(acl_acc.errors, sanitize_display(acl_parsed.message, 300))
                 end
             end
             give back acl_acc
@@ -833,8 +1194,9 @@ module Goaccess
         set fac_stats.unique_referrers to length(fac_acc.referrers_list)
         set fac_stats.unique_user_agents to length(fac_acc.agents_list)
         set fac_stats.unique_hosts to length(fac_acc.hosts_list)
-        set fac_stats.visitors_by_date to sort(groups_to_rows(fac_acc.date_groups), "label")
-        set fac_stats.requests_by_date to fac_stats.visitors_by_date
+        set fac_date_rows to sort(groups_to_rows(fac_acc.date_groups), "label")
+        set fac_stats.visitors_by_date to clone_rows(fac_date_rows)
+        set fac_stats.requests_by_date to reverse(sort(clone_rows(fac_date_rows), "hits"))
         set fac_stats.hosts to groups_to_rows(fac_acc.host_groups)
         set fac_stats.files to groups_to_rows(fac_acc.file_groups)
         set fac_stats.static_files to groups_to_rows(fac_acc.static_groups)
@@ -1007,26 +1369,76 @@ module Goaccess
     end
     // ---- terminal state and rendering --------------------------------------
     to initial_state(ins_page_size)
-        set ins_size to ins_page_size
+        set ins_size to DEFAULT_PAGE_SIZE
+        if is_finite_number(ins_page_size) then
+            if ins_page_size >= 1 then
+                set ins_size to math.floor(ins_page_size)
+            end
+        end
         if ins_size < 1 then
             set ins_size to DEFAULT_PAGE_SIZE
+        end
+        if ins_size > 1000000 then
+            set ins_size to 1000000
         end
         give back {panel: "visitors", selected: 0, offset: 0, page_size: ins_size, sort_field: "hits", sort_desc: yes, show_help: no, paused: no, running: yes, message: ""}
     end
     to keep_visible(kpv_state, kpv_count)
-        if kpv_count <= 0 then
+        set kpv_total to 0
+        if is_finite_number(kpv_count) then
+            if kpv_count > 0 then
+                set kpv_total to math.floor(kpv_count)
+                if kpv_total > MAX_SAFE_INTEGER then
+                    set kpv_total to MAX_SAFE_INTEGER
+                end
+            end
+        end
+        set kpv_selected to 0
+        if is_finite_number(kpv_state.selected) then
+            set kpv_selected to math.floor(kpv_state.selected)
+            if kpv_selected > MAX_SAFE_INTEGER then
+                set kpv_selected to MAX_SAFE_INTEGER
+            end
+            if kpv_selected < 0 then
+                set kpv_selected to 0
+            end
+        end
+        set kpv_offset to 0
+        if is_finite_number(kpv_state.offset) then
+            set kpv_offset to math.floor(kpv_state.offset)
+            if kpv_offset > MAX_SAFE_INTEGER then
+                set kpv_offset to MAX_SAFE_INTEGER
+            end
+            if kpv_offset < 0 then
+                set kpv_offset to 0
+            end
+        end
+        set kpv_page to DEFAULT_PAGE_SIZE
+        if is_finite_number(kpv_state.page_size) then
+            if kpv_state.page_size >= 1 then
+                set kpv_page to math.floor(kpv_state.page_size)
+                if kpv_page > 1000000 then
+                    set kpv_page to 1000000
+                end
+            end
+        end
+        if kpv_total <= 0 then
             set kpv_state.selected to 0
             set kpv_state.offset to 0
+            set kpv_state.page_size to kpv_page
             give back kpv_state
         end
-        set kpv_state.selected to clamp(kpv_state.selected, 0, kpv_count - 1)
-        if kpv_state.selected < kpv_state.offset then
-            set kpv_state.offset to kpv_state.selected
+        set kpv_selected to clamp(kpv_selected, 0, kpv_total - 1)
+        if kpv_selected < kpv_offset then
+            set kpv_offset to kpv_selected
         end
-        if kpv_state.selected >= kpv_state.offset + kpv_state.page_size then
-            set kpv_state.offset to kpv_state.selected - kpv_state.page_size + 1
+        if kpv_selected >= kpv_offset + kpv_page then
+            set kpv_offset to kpv_selected - kpv_page + 1
         end
-        set kpv_state.offset to clamp(kpv_state.offset, 0, larger(0, kpv_count - kpv_state.page_size))
+        set kpv_offset to clamp(kpv_offset, 0, larger(0, kpv_total - kpv_page))
+        set kpv_state.selected to kpv_selected
+        set kpv_state.offset to kpv_offset
+        set kpv_state.page_size to kpv_page
         give back kpv_state
     end
     to cycle_sort(cys_state)
@@ -1113,16 +1525,44 @@ module Goaccess
         give back keep_visible(apk_state, apk_count)
     end
     to format_decimal(fdc_value, fdc_places)
-        set fdc_factor to 1
-        repeat fdc_places times
-            set fdc_factor to fdc_factor * 10
+        if is_finite_number(fdc_value) is no then
+            give back "0"
         end
-        give back to_text(math.round(fdc_value * fdc_factor) / fdc_factor)
+        set fdc_places_safe to 0
+        if is_finite_number(fdc_places) then
+            if fdc_places > 0 then
+                set fdc_places_safe to math.floor(fdc_places)
+                if fdc_places_safe > MAX_FORMAT_PLACES then
+                    set fdc_places_safe to MAX_FORMAT_PLACES
+                end
+            end
+        end
+        set fdc_factor to 1
+        set fdc_step to 0
+        while fdc_step < fdc_places_safe
+            set fdc_factor to fdc_factor * 10
+            set fdc_step to fdc_step + 1
+        end
+        set fdc_scaled to fdc_value * fdc_factor
+        if is_finite_number(fdc_scaled) is no then
+            give back "0"
+        end
+        set fdc_rounded to math.round(fdc_scaled) / fdc_factor
+        if is_finite_number(fdc_rounded) is no then
+            give back "0"
+        end
+        give back to_text(fdc_rounded)
     end
     to format_bytes(fby_value)
         set fby_amount to fby_value
+        if is_number(fby_amount) is no or fby_amount is not fby_amount then
+            set fby_amount to 0
+        end
         if fby_amount < 0 then
             set fby_amount to 0
+        end
+        if fby_amount > 1e18 then
+            set fby_amount to 1e18
         end
         if fby_amount < 1024 then
             give back to_text(math.floor(fby_amount)) + " B"
@@ -1162,7 +1602,7 @@ module Goaccess
         if pnl_selected is yes then
             set pnl_marker to ">"
         end
-        give back pnl_marker + " " + fit(pnl_row.label, 42) + " " + fit_right(to_text(pnl_row.hits), 8) + " " + fit_right(to_text(pnl_row.visitors), 10) + " " + fit_right(format_bytes(pnl_row.bandwidth), 12)
+        give back pnl_marker + " " + fit(sanitize_display(pnl_row.label, 0), 42) + " " + fit_right(to_text(pnl_row.hits), 8) + " " + fit_right(to_text(pnl_row.visitors), 10) + " " + fit_right(format_bytes(pnl_row.bandwidth), 12)
     end
     to ansi_clear(anc_marker)
         set anc_escape to bytes.text([27])
@@ -1182,9 +1622,9 @@ module Goaccess
     to render_screen(rsc_stats, rsc_state)
         set rsc_lines to []
         set rsc_lines to push(rsc_lines, ansi_clear(0))
-        set rsc_lines to push(rsc_lines, "GOACCESS  " + APP_NAME + " " + APP_VERSION + "  " + rsc_stats.generated_at)
+        set rsc_lines to push(rsc_lines, "GOACCESS  " + APP_NAME + " " + APP_VERSION + "  " + sanitize_display(rsc_stats.generated_at, 64))
         set rsc_lines to push(rsc_lines, "Requests " + to_text(rsc_stats.total) + "  Valid " + to_text(rsc_stats.valid) + "  Invalid " + to_text(rsc_stats.invalid) + "  Visitors " + to_text(rsc_stats.unique_visitors) + "  Files " + to_text(rsc_stats.unique_files) + "  Bandwidth " + format_bytes(rsc_stats.bandwidth))
-        set rsc_lines to push(rsc_lines, "Range " + rsc_stats.first_date + " to " + rsc_stats.last_date + "  404s " + to_text(rsc_stats.unique_404) + "  Referrers " + to_text(rsc_stats.unique_referrers) + "  Agents " + to_text(rsc_stats.unique_user_agents))
+        set rsc_lines to push(rsc_lines, "Range " + sanitize_display(rsc_stats.first_date, 32) + " to " + sanitize_display(rsc_stats.last_date, 32) + "  404s " + to_text(rsc_stats.unique_404) + "  Referrers " + to_text(rsc_stats.unique_referrers) + "  Agents " + to_text(rsc_stats.unique_user_agents))
         set rsc_lines to push(rsc_lines, "")
         set rsc_lines to push(rsc_lines, render_tabs(rsc_stats, rsc_state))
         set rsc_lines to push(rsc_lines, panel_title(rsc_state.panel) + "   sort=" + rsc_state.sort_field)
@@ -1209,7 +1649,7 @@ module Goaccess
         else
             set rsc_lines to push(rsc_lines, "Keys: tab panel  j/k move  next/prev page  s sort  p pause  h help  r refresh  q/blank quit")
         end
-        set rsc_lines to push(rsc_lines, "Selected " + to_text(rsc_state.selected + 1) + " of " + to_text(length(rsc_rows)) + "  " + rsc_state.message)
+        set rsc_lines to push(rsc_lines, "Selected " + to_text(rsc_state.selected + 1) + " of " + to_text(length(rsc_rows)) + "  " + sanitize_display(rsc_state.message, 120))
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
@@ -1218,16 +1658,34 @@ module Goaccess
     // ---- Prometheus metrics -------------------------------------------------
     to prom_escape_label(pel_value)
         set pel_text to to_text(pel_value)
-        set pel_text to text.replace(pel_text, "\\", "\\\\")
-        set pel_text to text.replace(pel_text, "\"", "\\\"")
-        set pel_text to text.replace(pel_text, "\n", "\\n")
-        give back pel_text
+        set pel_out to ""
+        set pel_index to 0
+        while pel_index < length(pel_text) and pel_index < MAX_PROM_LABEL_LENGTH
+            set pel_char to text.slice(pel_text, pel_index, 1)
+            if pel_char is "\\" then
+                set pel_out to pel_out + "\\\\"
+            else if pel_char is "\"" then
+                set pel_out to pel_out + "\\\""
+            else if pel_char is "\n" then
+                set pel_out to pel_out + "\\n"
+            else if is_unsafe_codepoint(char_codepoint(pel_char)) is yes then
+                set pel_out to pel_out + "?"
+            else
+                set pel_out to pel_out + pel_char
+            end
+            set pel_index to pel_index + 1
+        end
+        give back pel_out
     end
     to prom_value(pva_value)
-        if not is_number(pva_value) then
+        if is_finite_number(pva_value) is no then
             give back "0"
         end
-        give back to_text(math.round(pva_value * 1000000) / 1000000)
+        set pva_rounded to math.round(pva_value * 1000000) / 1000000
+        if is_finite_number(pva_rounded) is no then
+            give back "0"
+        end
+        give back to_text(pva_rounded)
     end
     to prom_labels(plb_pairs)
         if not is_list(plb_pairs) or length(plb_pairs) is 0 then
@@ -1246,11 +1704,15 @@ module Goaccess
         set ppl_lines to []
         for each ppl_panel in PANEL_ORDER
             set ppl_rows to sort_panel(panel_rows(ppl_stats, ppl_panel), "hits", yes)
-            for each ppl_row in ppl_rows
+            set ppl_limit to smaller(MAX_PROM_PANEL_ROWS, length(ppl_rows))
+            set ppl_index to 0
+            while ppl_index < ppl_limit
+                set ppl_row to ppl_rows[ppl_index]
                 set ppl_pairs to [["panel", ppl_panel], ["label", ppl_row.label]]
                 set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_hits", ppl_pairs, ppl_row.hits))
                 set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_visitors", ppl_pairs, ppl_row.visitors))
                 set ppl_lines to push(ppl_lines, prom_sample("goaccess_panel_bandwidth_bytes", ppl_pairs, ppl_row.bandwidth))
+                set ppl_index to ppl_index + 1
             end
         end
         give back ppl_lines
@@ -1311,54 +1773,617 @@ module Goaccess
         set rpm_lines to push(rpm_lines, prom_sample("goaccess_tailer_up", [], field_or(rpm_meta, "up", 1)))
         give back text.join(rpm_lines, "\n") + "\n"
     end
-    to write_metrics(wmt_path, wmt_stats, wmt_extra)
-        set wmt_text to render_prometheus(wmt_stats, wmt_extra)
+    to close_handle_quiet(chq_handle)
+        if chq_handle is nothing then
+            give back nothing
+        end
         try
-            files.write(wmt_path, wmt_text)
-        catch error of Error wmt_problem
-            give back {ok: no, message: "cannot write metrics " + wmt_path + ": " + wmt_problem.message}
+            files.close(chq_handle)
+        catch error
         end
-        give back {ok: yes, message: ""}
+        give back nothing
     end
-    // ---- plain text and HTML dashboards ------------------------------------
-    to render_report(rrp_stats, rrp_options)
-        set rrp_limit to rrp_options.limit
-        if rrp_limit < 1 then
-            set rrp_limit to DEFAULT_LIMIT
+    to live_fd_names(lfn_entries)
+        set lfn_out to []
+        if not is_list(lfn_entries) then
+            give back lfn_out
         end
-        set rrp_lines to []
-        set rrp_lines to push(rrp_lines, "GOACCESS  " + APP_NAME + " " + APP_VERSION)
-        set rrp_lines to push(rrp_lines, "Generated " + rrp_stats.generated_at)
-        set rrp_lines to push(rrp_lines, "Requests " + to_text(rrp_stats.total) + "  Valid " + to_text(rrp_stats.valid) + "  Invalid " + to_text(rrp_stats.invalid))
-        set rrp_lines to push(rrp_lines, "Unique visitors " + to_text(rrp_stats.unique_visitors) + "  Files " + to_text(rrp_stats.unique_files) + "  Static " + to_text(rrp_stats.unique_static_files) + "  404s " + to_text(rrp_stats.unique_404))
-        set rrp_lines to push(rrp_lines, "Referrers " + to_text(rrp_stats.unique_referrers) + "  User agents " + to_text(rrp_stats.unique_user_agents) + "  Hosts " + to_text(rrp_stats.unique_hosts))
-        set rrp_lines to push(rrp_lines, "Bandwidth " + format_bytes(rrp_stats.bandwidth) + "  Range " + rrp_stats.first_date + " to " + rrp_stats.last_date)
-        for each rrp_panel in PANEL_ORDER
-            set rrp_rows to sort_panel(panel_rows(rrp_stats, rrp_panel), "hits", yes)
-            set rrp_lines to push(rrp_lines, "")
-            set rrp_lines to push(rrp_lines, panel_title(rrp_panel))
-            set rrp_lines to push(rrp_lines, "  " + fit("LABEL", 42) + " " + fit_right("HITS", 8) + " " + fit_right("VISITORS", 10) + " " + fit_right("BANDWIDTH", 12))
-            if length(rrp_rows) is 0 then
-                set rrp_lines to push(rrp_lines, "  (no data)")
-            else
-                set rrp_last to smaller(rrp_limit - 1, length(rrp_rows) - 1)
-                for each rrp_index from 0 to rrp_last
-                    set rrp_lines to push(rrp_lines, panel_line(rrp_rows[rrp_index], no))
+        for each lfn_entry in lfn_entries
+            set lfn_text to to_text(lfn_entry)
+            if lfn_text is not "" then
+                try
+                    set lfn_link to to_text(path.readlink("/proc/self/fd/" + lfn_text))
+                    if lfn_link is not "" then
+                        set lfn_out to push(lfn_out, lfn_text)
+                    end
+                catch error
                 end
             end
         end
-        if length(rrp_stats.errors) > 0 then
-            set rrp_lines to push(rrp_lines, "")
-            set rrp_lines to push(rrp_lines, "Parse warnings:")
+        give back lfn_out
+    end
+    to new_fd_for_target(nft_before, nft_after, nft_target)
+        set nft_matches to []
+        for each nft_entry in nft_after
+            set nft_pre to no
+            for each nft_old in nft_before
+                if nft_old is nft_entry then
+                    set nft_pre to yes
+                    break
+                end
+            end
+            if nft_pre is no then
+                try
+                    if to_text(path.readlink("/proc/self/fd/" + to_text(nft_entry))) is nft_target then
+                        set nft_matches to push(nft_matches, to_text(nft_entry))
+                    end
+                catch error
+                end
+            end
+        end
+        if length(nft_matches) is not 1 then
+            give back ""
+        end
+        give back nft_matches[0]
+    end
+    to path_text_safe(pts_path)
+        if not is_text(pts_path) or pts_path is "" then
+            give back ""
+        end
+        if text.index_of(pts_path, "\n") is not nothing or text.index_of(pts_path, "\r") is not nothing then
+            give back ""
+        end
+        give back pts_path
+    end
+    to path_real_text(prt_path)
+        if path_text_safe(prt_path) is "" then
+            give back ""
+        end
+        try
+            set prt_real to to_text(path.realpath(prt_path))
+            if is_text(prt_real) and prt_real is not "" then
+                give back prt_real
+            end
+        catch error
+        end
+        give back ""
+    end
+    to path_is_special_pseudo(psp_path)
+        if not is_text(psp_path) or psp_path is "" then
+            give back yes
+        end
+        set psp_norm to psp_path
+        try
+            set psp_norm to to_text(path.resolve(psp_path))
+        catch error
+            set psp_norm to psp_path
+        end
+        if psp_norm is "/dev" or text.starts_with(psp_norm, "/dev/") then
+            give back yes
+        end
+        if psp_norm is "/proc" or text.starts_with(psp_norm, "/proc/") then
+            give back yes
+        end
+        if psp_norm is "/sys" or text.starts_with(psp_norm, "/sys/") then
+            give back yes
+        end
+        give back no
+    end
+    to same_file_safe_pst(sfs_left, sfs_right)
+        if not is_text(sfs_left) or not is_text(sfs_right) or sfs_left is "" or sfs_right is "" then
+            give back no
+        end
+        try
+            if path.same_file(sfs_left, sfs_right) is yes then
+                give back yes
+            end
+        catch error
+        end
+        if sfs_left is sfs_right then
+            give back yes
+        end
+        return no
+        give back no
+    end
+    to path_split_parent_leaf(psp_path)
+        set psp_safe to path_text_safe(psp_path)
+        if psp_safe is "" or psp_safe is "/" or text.ends_with(psp_safe, "/") then
+            give back {ok: no, parent: "", leaf: ""}
+        end
+        set psp_idx to text.last_index_of(psp_safe, "/")
+        if psp_idx is nothing then
+            if psp_safe is "." or psp_safe is ".." then
+                give back {ok: no, parent: "", leaf: ""}
+            end
+            give back {ok: yes, parent: ".", leaf: psp_safe}
+        end
+        set psp_cut to math.floor(psp_idx)
+        set psp_parent to text.slice(psp_safe, 0, psp_cut)
+        set psp_leaf to text.slice(psp_safe, psp_cut + 1, length(psp_safe) - psp_cut - 1)
+        if psp_parent is "" then
+            set psp_parent to "/"
+        end
+        if psp_leaf is "" or psp_leaf is "." or psp_leaf is ".." then
+            give back {ok: no, parent: "", leaf: ""}
+        end
+        give back {ok: yes, parent: psp_parent, leaf: psp_leaf}
+    end
+    to anchor_directory_open(ado_dir)
+        set ado_real to path_real_text(ado_dir)
+        if ado_real is "" or path_is_special_pseudo(ado_real) then
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_meta to checkpoint_lstat(ado_real)
+        if ado_meta is nothing or ado_meta.is_symlink is yes or ado_meta.kind is not "directory" then
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_before to []
+        set ado_proc_ok to no
+        try
+            set ado_before to live_fd_names(path.list("/proc/self/fd"))
+            set ado_proc_ok to yes
+        catch error
+            set ado_proc_ok to no
+        end
+        if ado_proc_ok is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        if path_real_text(ado_dir) is not ado_real then
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_handle to nothing
+        try
+            set ado_handle to files.open_lines(ado_real)
+        catch error
+            set ado_handle to nothing
+        end
+        if ado_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_after to []
+        try
+            set ado_after to live_fd_names(path.list("/proc/self/fd"))
+        catch error
+            close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_fd to new_fd_for_target(ado_before, ado_after, ado_real)
+        if ado_fd is "" then
+            close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        set ado_fd_path to "/proc/self/fd/" + ado_fd
+        if path_real_text(ado_fd_path) is not ado_real or same_file_safe_pst(ado_fd_path, ado_real) is no then
+            close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        if path_real_text(ado_dir) is not ado_real then
+            close_handle_quiet(ado_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: ""}
+        end
+        give back {ok: yes, handle: ado_handle, fd_path: ado_fd_path, real: ado_real}
+    end
+    to anchored_child_path(acp_anchor, acp_leaf)
+        if not is_record(acp_anchor) or acp_anchor.ok is not yes then
+            give back ""
+        end
+        if not is_text(acp_leaf) or acp_leaf is "" or text.index_of(acp_leaf, "/") is not nothing then
+            give back ""
+        end
+        give back acp_anchor.fd_path + "/" + acp_leaf
+    end
+    to path_parent_has_symlink(phs_path)
+        if not is_text(phs_path) then
+            give back no
+        end
+        set phs_index to 1
+        set phs_size to length(phs_path)
+        while phs_index < phs_size
+            if text.slice(phs_path, phs_index, 1) is "/" then
+                set phs_prefix to text.slice(phs_path, 0, phs_index)
+                set phs_stat to checkpoint_lstat(phs_prefix)
+                if phs_stat is not nothing then
+                    if phs_stat.is_symlink is yes or phs_stat.kind is "symlink" then
+                        give back yes
+                    end
+                end
+            end
+            set phs_index to phs_index + 1
+        end
+        give back no
+    end
+    to path_is_symlink_entry(pis_path)
+        set pis_stat to checkpoint_lstat(pis_path)
+        if pis_stat is nothing then
+            give back no
+        end
+        if pis_stat.is_symlink is yes or pis_stat.kind is "symlink" then
+            give back yes
+        end
+        give back no
+    end
+    // Safe bounded regular-file read: validates regular-file metadata, pins the
+    // parent directory descriptor, opens through the pinned parent, reads via a
+    // bounded line handle, and revalidates identity/size after reading.
+    to safe_read_regular(srr_path, srr_limit, srr_anchor_parent)
+        if path_text_safe(srr_path) is "" then
+            give back {ok: no, text: "", lines: [], code: "invalid_path", message: "invalid path"}
+        end
+        if path_parent_has_symlink(srr_path) is yes then
+            give back {ok: no, text: "", lines: [], code: "symlink", message: "path is a symbolic link"}
+        end
+        set srr_entry to checkpoint_lstat(srr_path)
+        if srr_entry is nothing then
+            if files.exists(srr_path) is no then
+                give back {ok: no, text: "", lines: [], code: "missing", message: "not found"}
+            end
+            give back {ok: no, text: "", lines: [], code: "io", message: "cannot inspect path"}
+        end
+        if srr_entry.is_symlink is yes or srr_entry.kind is "symlink" then
+            give back {ok: no, text: "", lines: [], code: "symlink", message: "path is a symbolic link"}
+        end
+        if not is_text(srr_entry.kind) or srr_entry.kind is not "file" then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        if not is_number(srr_entry.size) or srr_entry.size < 0 then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        if srr_entry.size > srr_limit then
+            give back {ok: no, text: "", lines: [], code: "too_large", message: "file is too large"}
+        end
+        set srr_real to path_real_text(srr_path)
+        if srr_real is "" or path_is_special_pseudo(srr_real) then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        set srr_real_meta to checkpoint_lstat(srr_real)
+        if srr_real_meta is nothing or srr_real_meta.is_symlink is yes or srr_real_meta.kind is not "file" then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        set srr_split to path_split_parent_leaf(srr_real)
+        if srr_split.ok is no then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        set srr_anchor to anchor_directory_open(srr_split.parent)
+        if srr_anchor.ok is no then
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "cannot anchor parent directory"}
+        end
+        set srr_open_path to srr_real
+        if srr_anchor_parent is yes then
+            set srr_open_path to anchored_child_path(srr_anchor, srr_split.leaf)
+        end
+        set srr_child_meta to checkpoint_lstat(srr_open_path)
+        if srr_child_meta is nothing or srr_child_meta.is_symlink is yes or srr_child_meta.kind is not "file" then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        if not is_number(srr_child_meta.size) or srr_child_meta.size > srr_limit then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "too_large", message: "file is too large"}
+        end
+        if path_real_text(srr_open_path) is not srr_real or same_file_safe_pst(srr_open_path, srr_real) is no then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path changed while opening"}
+        end
+        set srr_fds_before to []
+        set srr_proc_ok to yes
+        try
+            set srr_fds_before to live_fd_names(path.list("/proc/self/fd"))
+        catch error
+            set srr_proc_ok to no
+        end
+        set srr_handle to nothing
+        try
+            set srr_handle to files.open_lines(srr_open_path)
+        catch error
+            set srr_handle to nothing
+        end
+        if srr_handle is nothing then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "io", message: "cannot open file"}
+        end
+        if srr_proc_ok is yes then
+            set srr_fds_after to []
+            try
+                set srr_fds_after to live_fd_names(path.list("/proc/self/fd"))
+            catch error
+                set srr_fds_after to []
+            end
+            set srr_open_fd to new_fd_for_target(srr_fds_before, srr_fds_after, srr_real)
+            if srr_open_fd is "" then
+                close_handle_quiet(srr_handle)
+                close_handle_quiet(srr_anchor.handle)
+                give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
+            end
+            set srr_fd_path to "/proc/self/fd/" + srr_open_fd
+            if path_real_text(srr_fd_path) is not srr_real or same_file_safe_pst(srr_fd_path, srr_real) is no then
+                close_handle_quiet(srr_handle)
+                close_handle_quiet(srr_anchor.handle)
+                give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while opening"}
+            end
+        end
+        set srr_post_meta to checkpoint_lstat(srr_open_path)
+        if srr_post_meta is nothing or srr_post_meta.is_symlink is yes or srr_post_meta.kind is not "file" then
+            close_handle_quiet(srr_handle)
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "not_regular", message: "path is not a regular file"}
+        end
+        set srr_lines to []
+        set srr_bytes to 0
+        set srr_failed to ""
+        set srr_keep to yes
+        while srr_keep is yes
+            set srr_line to nothing
+            try
+                set srr_line to files.next_line(srr_handle)
+            catch error of Error srr_problem
+                set srr_failed to "cannot read line"
+                set srr_keep to no
+            end
+            if srr_failed is "" then
+                if srr_line is nothing then
+                    set srr_keep to no
+                else if not is_text(srr_line) then
+                    set srr_failed to "file is not valid text"
+                    set srr_keep to no
+                else
+                    set srr_line_bytes to length(bytes.from_text(srr_line))
+                    if srr_bytes + srr_line_bytes > srr_limit then
+                        set srr_failed to "file is too large"
+                        set srr_keep to no
+                    else
+                        set srr_bytes to srr_bytes + srr_line_bytes
+                        set srr_lines to push(srr_lines, srr_line)
+                    end
+                end
+            end
+        end
+        close_handle_quiet(srr_handle)
+        if srr_failed is not "" then
+            close_handle_quiet(srr_anchor.handle)
+            if srr_failed is "file is too large" then
+                give back {ok: no, text: "", lines: [], code: "too_large", message: srr_failed}
+            end
+            give back {ok: no, text: "", lines: [], code: "io", message: srr_failed}
+        end
+        set srr_final_meta to checkpoint_lstat(srr_real)
+        if srr_final_meta is nothing or srr_final_meta.is_symlink is yes or srr_final_meta.kind is not "file" or not is_number(srr_final_meta.size) or srr_final_meta.size is not srr_entry.size then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while reading"}
+        end
+        if path_real_text(srr_path) is not srr_real then
+            close_handle_quiet(srr_anchor.handle)
+            give back {ok: no, text: "", lines: [], code: "changed", message: "file changed while reading"}
+        end
+        close_handle_quiet(srr_anchor.handle)
+        set srr_count to length(srr_lines)
+        set srr_size to srr_entry.size
+        set srr_seps to srr_size - srr_bytes
+        set srr_text to ""
+        if srr_count > 0 then
+            set srr_text to text.join(srr_lines, "\n")
+            if srr_seps >= srr_count then
+                set srr_text to srr_text + "\n"
+            end
+        end
+        if length(bytes.from_text(srr_text)) > srr_limit then
+            give back {ok: no, text: "", lines: [], code: "too_large", message: "file is too large"}
+        end
+        give back {ok: yes, text: srr_text, lines: srr_lines, code: "", message: ""}
+    end
+    to write_text_atomic_limited(wta_path, wta_text, wta_label, wta_limit, wta_tag)
+        set wta_safe to sanitize_display(wta_path, 240)
+        if not is_text(wta_path) or text.trim(wta_path) is "" then
+            give back {ok: no, message: "cannot write " + wta_label + ": no path given"}
+        end
+        if not is_text(wta_text) then
+            set wta_text to ""
+        end
+        if length(bytes.from_text(wta_text)) > wta_limit then
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": " + wta_tag + " is too large"}
+        end
+        if path_parent_has_symlink(wta_path) is yes or path_is_symlink_entry(wta_path) is yes then
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is a symbolic link"}
+        end
+        if files.exists(wta_path) is yes then
+            set wta_target_stat to checkpoint_lstat(wta_path)
+            if wta_target_stat is nothing then
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": cannot inspect path"}
+            end
+            if wta_target_stat.is_symlink is yes or wta_target_stat.kind is "symlink" then
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is a symbolic link"}
+            end
+            if not is_text(wta_target_stat.kind) or wta_target_stat.kind is not "file" then
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is not a regular file"}
+            end
+        end
+        set wta_split to path_split_parent_leaf(wta_path)
+        if wta_split.ok is no then
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": invalid path"}
+        end
+        set wta_anchor to anchor_directory_open(wta_split.parent)
+        if wta_anchor.ok is no then
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": cannot anchor parent directory"}
+        end
+        set wta_target to anchored_child_path(wta_anchor, wta_split.leaf)
+        if files.exists(wta_target) is yes then
+            set wta_anchored_stat to checkpoint_lstat(wta_target)
+            if wta_anchored_stat is nothing or wta_anchored_stat.is_symlink is yes or wta_anchored_stat.kind is not "file" then
+                close_handle_quiet(wta_anchor.handle)
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is not a regular file"}
+            end
+        end
+        set wta_temp to ""
+        set wta_attempt to 0
+        set wta_last_problem to ""
+        while wta_attempt < 8 and wta_temp is ""
+            set wta_now to time.now()
+            set wta_candidate_name to wta_split.leaf + ".tmp-" + to_text(wta_now.seconds) + "-" + to_text(wta_now.nanoseconds) + "-" + to_text(math.floor(random() * 1000000000))
+            set wta_candidate to anchored_child_path(wta_anchor, wta_candidate_name)
+            set wta_created to no
+            try
+                set wta_created to files.create_exclusive(wta_candidate, wta_text)
+            catch error of Error wta_problem
+                set wta_created to no
+                set wta_last_problem to wta_problem.message
+            end
+            if wta_created is yes then
+                set wta_temp to wta_candidate
+            end
+            set wta_attempt to wta_attempt + 1
+        end
+        if wta_temp is "" then
+            close_handle_quiet(wta_anchor.handle)
+            if wta_last_problem is not "" then
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": " + sanitize_display(wta_last_problem, 240)}
+            end
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": cannot create a private temporary file"}
+        end
+        set wta_temp_stat to checkpoint_lstat(wta_temp)
+        if wta_temp_stat is nothing or wta_temp_stat.is_symlink is yes or wta_temp_stat.kind is not "file" then
+            checkpoint_delete_quiet(wta_temp)
+            close_handle_quiet(wta_anchor.handle)
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": temporary path is not a regular file"}
+        end
+        if is_number(wta_temp_stat.size) and wta_temp_stat.size is not length(bytes.from_text(wta_text)) then
+            checkpoint_delete_quiet(wta_temp)
+            close_handle_quiet(wta_anchor.handle)
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": temporary file size mismatch"}
+        end
+        if path_parent_has_symlink(wta_path) is yes or path_is_symlink_entry(wta_path) is yes then
+            checkpoint_delete_quiet(wta_temp)
+            close_handle_quiet(wta_anchor.handle)
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is a symbolic link"}
+        end
+        if files.exists(wta_target) is yes then
+            set wta_pre_rename to checkpoint_lstat(wta_target)
+            if wta_pre_rename is nothing or wta_pre_rename.is_symlink is yes or wta_pre_rename.kind is not "file" then
+                checkpoint_delete_quiet(wta_temp)
+                close_handle_quiet(wta_anchor.handle)
+                give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": path is not a regular file"}
+            end
+        end
+        try
+            files.rename(wta_temp, wta_target)
+        catch error of Error wta_rename_problem
+            checkpoint_delete_quiet(wta_temp)
+            close_handle_quiet(wta_anchor.handle)
+            give back {ok: no, message: "cannot write " + wta_label + wta_safe + ": " + sanitize_display(wta_rename_problem.message, 240)}
+        end
+        close_handle_quiet(wta_anchor.handle)
+        give back {ok: yes, message: ""}
+    end
+    to write_text_atomic(wta_path, wta_text, wta_label)
+        give back write_text_atomic_limited(wta_path, wta_text, wta_label, MAX_LOG_BYTES, "output")
+    end
+    to write_metrics(wmt_path, wmt_stats, wmt_extra)
+        set wmt_text to render_prometheus(wmt_stats, wmt_extra)
+        give back write_text_atomic(wmt_path, wmt_text, "metrics ")
+    end
+    // ---- plain text and HTML dashboards ------------------------------------
+    to bounded_lines_add(bla_lines, bla_used, bla_line, bla_limit)
+        set bla_text to to_text(bla_line)
+        set bla_size to length(bytes.from_text(bla_text))
+        set bla_extra to 0
+        if is_list(bla_lines) and length(bla_lines) > 0 then
+            set bla_extra to 1
+        end
+        if bla_used + bla_extra + bla_size > bla_limit then
+            give back {added: no, lines: bla_lines, used: bla_used}
+        end
+        give back {added: yes, lines: push(bla_lines, bla_text), used: bla_used + bla_extra + bla_size}
+    end
+    to render_report(rrp_stats, rrp_options)
+        set rrp_limit to DEFAULT_LIMIT
+        if is_record(rrp_options) then
+            set rrp_limit to number_or(rrp_options.limit, DEFAULT_LIMIT)
+        end
+        if is_finite_number(rrp_limit) is no or rrp_limit < 1 then
+            set rrp_limit to DEFAULT_LIMIT
+        end
+        set rrp_limit to smaller(math.floor(rrp_limit), 10000)
+        set rrp_lines to []
+        set rrp_used to 0
+        set rrp_truncated to no
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "GOACCESS  " + APP_NAME + " " + APP_VERSION, MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Generated " + sanitize_display(rrp_stats.generated_at, 64), MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Requests " + to_text(rrp_stats.total) + "  Valid " + to_text(rrp_stats.valid) + "  Invalid " + to_text(rrp_stats.invalid), MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Unique visitors " + to_text(rrp_stats.unique_visitors) + "  Files " + to_text(rrp_stats.unique_files) + "  Static " + to_text(rrp_stats.unique_static_files) + "  404s " + to_text(rrp_stats.unique_404), MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Referrers " + to_text(rrp_stats.unique_referrers) + "  User agents " + to_text(rrp_stats.unique_user_agents) + "  Hosts " + to_text(rrp_stats.unique_hosts), MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Bandwidth " + format_bytes(rrp_stats.bandwidth) + "  Range " + sanitize_display(rrp_stats.first_date, 32) + " to " + sanitize_display(rrp_stats.last_date, 32), MAX_REPORT_BYTES)
+        set rrp_lines to rrp_added.lines
+        set rrp_used to rrp_added.used
+        if rrp_truncated is no then
+            for each rrp_panel in PANEL_ORDER
+                if rrp_truncated is no then
+                    set rrp_rows to sort_panel(panel_rows(rrp_stats, rrp_panel), "hits", yes)
+                    set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "", MAX_REPORT_BYTES)
+                    set rrp_lines to rrp_added.lines
+                    set rrp_used to rrp_added.used
+                    set rrp_added to bounded_lines_add(rrp_lines, rrp_used, panel_title(rrp_panel), MAX_REPORT_BYTES)
+                    set rrp_lines to rrp_added.lines
+                    set rrp_used to rrp_added.used
+                    set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "  " + fit("LABEL", 42) + " " + fit_right("HITS", 8) + " " + fit_right("VISITORS", 10) + " " + fit_right("BANDWIDTH", 12), MAX_REPORT_BYTES)
+                    set rrp_lines to rrp_added.lines
+                    set rrp_used to rrp_added.used
+                    if length(rrp_rows) is 0 then
+                        set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "  (no data)", MAX_REPORT_BYTES)
+                        set rrp_lines to rrp_added.lines
+                        set rrp_used to rrp_added.used
+                        if rrp_added.added is no then
+                            set rrp_truncated to yes
+                        end
+                    else
+                        set rrp_last to smaller(rrp_limit - 1, length(rrp_rows) - 1)
+                        for each rrp_index from 0 to rrp_last
+                            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, panel_line(rrp_rows[rrp_index], no), MAX_REPORT_BYTES)
+                            set rrp_lines to rrp_added.lines
+                            set rrp_used to rrp_added.used
+                            if rrp_added.added is no then
+                                set rrp_truncated to yes
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if length(rrp_stats.errors) > 0 and rrp_truncated is no then
+            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "", MAX_REPORT_BYTES)
+            set rrp_lines to rrp_added.lines
+            set rrp_used to rrp_added.used
+            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "Parse warnings:", MAX_REPORT_BYTES)
+            set rrp_lines to rrp_added.lines
+            set rrp_used to rrp_added.used
             set rrp_error_limit to smaller(9, length(rrp_stats.errors) - 1)
             for each rrp_error_index from 0 to rrp_error_limit
-                set rrp_lines to push(rrp_lines, "  - " + rrp_stats.errors[rrp_error_index])
+                if rrp_truncated is no then
+                    set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "  - " + sanitize_display(rrp_stats.errors[rrp_error_index], 160), MAX_REPORT_BYTES)
+                    set rrp_lines to rrp_added.lines
+                    set rrp_used to rrp_added.used
+                    if rrp_added.added is no then
+                        set rrp_truncated to yes
+                    end
+                end
             end
+        end
+        if rrp_truncated is yes then
+            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "... output truncated ...", MAX_REPORT_BYTES)
+            set rrp_lines to rrp_added.lines
         end
         give back text.join(rrp_lines, "\n")
     end
     to html_escape(hte_value)
-        set hte_text to to_text(hte_value)
+        set hte_text to sanitize_display(hte_value, 4096)
         set hte_text to text.replace(hte_text, "&", "&amp;")
         set hte_text to text.replace(hte_text, "<", "&lt;")
         set hte_text to text.replace(hte_text, ">", "&gt;")
@@ -1375,83 +2400,276 @@ module Goaccess
         end
         give back pmh_max
     end
-    to render_panel_html(rph_stats, rph_panel, rph_limit)
+    to render_panel_minimal()
+        give back "<section class=\"panel\"><p class=\"empty\">No data.</p></section>"
+    end
+    to render_panel_html_bounded(rph_stats, rph_panel, rph_limit, rph_budget)
+        if rph_budget < 600 then
+            if rph_budget >= 65 then
+                give back render_panel_minimal()
+            end
+            give back ""
+        end
+        set rph_safe_limit to rph_limit
+        if is_finite_number(rph_safe_limit) is no then
+            set rph_safe_limit to DEFAULT_LIMIT
+        end
+        set rph_safe_limit to math.floor(rph_safe_limit)
+        if rph_safe_limit < 0 then
+            set rph_safe_limit to 0
+        end
+        if rph_safe_limit > 10000 then
+            set rph_safe_limit to 10000
+        end
         set rph_rows to sort_panel(panel_rows(rph_stats, rph_panel), "hits", yes)
         set rph_max to panel_max_hits(rph_rows)
         set rph_lines to []
-        set rph_lines to push(rph_lines, "<section class=\"panel\">")
-        set rph_lines to push(rph_lines, "<h2>" + html_escape(panel_title(rph_panel)) + "</h2>")
+        set rph_used to 0
+        set rph_truncated to no
+        set rph_row_budget to rph_budget - 140
+        set rph_add to bounded_lines_add(rph_lines, rph_used, "<section class=\"panel\">", rph_budget)
+        set rph_lines to rph_add.lines
+        set rph_used to rph_add.used
+        set rph_add to bounded_lines_add(rph_lines, rph_used, "<h2>" + html_escape(panel_title(rph_panel)) + "</h2>", rph_budget)
+        set rph_lines to rph_add.lines
+        set rph_used to rph_add.used
         if length(rph_rows) is 0 then
-            set rph_lines to push(rph_lines, "<p class=\"empty\">No data.</p>")
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "<p class=\"empty\">No data.</p>", rph_budget)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
         else
-            set rph_lines to push(rph_lines, "<table>")
-            set rph_lines to push(rph_lines, "<thead><tr><th>Label</th><th class=\"num\">Hits</th><th class=\"num\">Visitors</th><th class=\"num\">Bandwidth</th><th>Share</th></tr></thead>")
-            set rph_lines to push(rph_lines, "<tbody>")
-            set rph_last to smaller(rph_limit - 1, length(rph_rows) - 1)
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "<table>", rph_budget)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "<thead><tr><th>Label</th><th class=\"num\">Hits</th><th class=\"num\">Visitors</th><th class=\"num\">Bandwidth</th><th>Share</th></tr></thead>", rph_budget)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "<tbody>", rph_budget)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
+            set rph_last to smaller(rph_safe_limit - 1, length(rph_rows) - 1)
             for each rph_index from 0 to rph_last
-                set rph_row to rph_rows[rph_index]
-                set rph_pct to 0
-                if rph_max > 0 then
-                    set rph_pct to math.round(rph_row.hits * 100 / rph_max)
+                if rph_truncated is no then
+                    set rph_row to rph_rows[rph_index]
+                    set rph_pct to 0
+                    if rph_max > 0 then
+                        set rph_pct to math.round(rph_row.hits * 100 / rph_max)
+                    end
+                    set rph_row_html to "<tr><td class=\"label\">" + html_escape(rph_row.label) + "</td><td class=\"num\">" + to_text(rph_row.hits) + "</td><td class=\"num\">" + to_text(rph_row.visitors) + "</td><td class=\"num\">" + html_escape(format_bytes(rph_row.bandwidth)) + "</td><td><span class=\"bar\" style=\"width:" + to_text(rph_pct) + "%\"></span></td></tr>"
+                    set rph_add to bounded_lines_add(rph_lines, rph_used, rph_row_html, rph_row_budget)
+                    if rph_add.added is yes then
+                        set rph_lines to rph_add.lines
+                        set rph_used to rph_add.used
+                    else
+                        set rph_truncated to yes
+                    end
                 end
-                set rph_lines to push(rph_lines, "<tr><td class=\"label\">" + html_escape(rph_row.label) + "</td><td class=\"num\">" + to_text(rph_row.hits) + "</td><td class=\"num\">" + to_text(rph_row.visitors) + "</td><td class=\"num\">" + html_escape(format_bytes(rph_row.bandwidth)) + "</td><td><span class=\"bar\" style=\"width:" + to_text(rph_pct) + "%\"></span></td></tr>")
             end
-            set rph_lines to push(rph_lines, "</tbody>")
-            set rph_lines to push(rph_lines, "</table>")
+            if rph_truncated is yes then
+                set rph_add to bounded_lines_add(rph_lines, rph_used, "<tr><td class=\"label\" colspan=\"5\">Output truncated.</td></tr>", rph_budget - 40)
+                if rph_add.added is yes then
+                    set rph_lines to rph_add.lines
+                    set rph_used to rph_add.used
+                end
+            end
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "</tbody>", rph_budget - 40)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
+            set rph_add to bounded_lines_add(rph_lines, rph_used, "</table>", rph_budget - 30)
+            set rph_lines to rph_add.lines
+            set rph_used to rph_add.used
         end
-        set rph_lines to push(rph_lines, "</section>")
+        set rph_add to bounded_lines_add(rph_lines, rph_used, "</section>", rph_budget)
+        set rph_lines to rph_add.lines
+        set rph_used to rph_add.used
         give back text.join(rph_lines, "\n")
     end
+    to render_panel_html(rph_stats, rph_panel, rph_limit)
+        give back render_panel_html_bounded(rph_stats, rph_panel, rph_limit, MAX_PANEL_HTML_BYTES)
+    end
     to render_html(rht_stats, rht_options)
-        set rht_limit to rht_options.limit
-        if rht_limit < 1 then
+        set rht_limit to DEFAULT_LIMIT
+        set rht_interval to 0
+        if is_record(rht_options) then
+            set rht_limit to number_or(rht_options.limit, DEFAULT_LIMIT)
+            set rht_interval to number_or(rht_options.interval, 0)
+        end
+        if is_finite_number(rht_limit) is no or rht_limit < 1 then
             set rht_limit to DEFAULT_LIMIT
         end
+        set rht_limit to smaller(math.floor(rht_limit), 10000)
+        if is_finite_number(rht_interval) is no or rht_interval < 0 then
+            set rht_interval to 0
+        end
+        if rht_interval > 86400 then
+            set rht_interval to 86400
+        end
         set rht_lines to []
-        set rht_lines to push(rht_lines, "<!DOCTYPE html>")
-        set rht_lines to push(rht_lines, "<html lang=\"en\"><head><meta charset=\"utf-8\">")
-        if rht_options.interval > 0 then
-            set rht_lines to push(rht_lines, "<meta http-equiv=\"refresh\" content=\"" + to_text(math.floor(rht_options.interval)) + "\">")
+        set rht_used to 0
+        set rht_truncated to no
+        set rht_body_limit to MAX_HTML_BYTES - 120
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<!DOCTYPE html>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<html lang=\"en\"><head><meta charset=\"utf-8\">", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        if rht_interval > 0 then
+            set rht_add to bounded_lines_add(rht_lines, rht_used, "<meta http-equiv=\"refresh\" content=\"" + to_text(math.floor(rht_interval)) + "\">", rht_body_limit)
+            set rht_lines to rht_add.lines
+            set rht_used to rht_add.used
         end
-        set rht_lines to push(rht_lines, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-        set rht_lines to push(rht_lines, "<title>" + APP_NAME + " dashboard</title>")
-        set rht_lines to push(rht_lines, "<style>")
-        set rht_lines to push(rht_lines, ":root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:24px;background:#0f1419;color:#e6edf3;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px;color:#79c0ff}.meta{color:#8b949e;margin-bottom:18px}.cards{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:22px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 16px;min-width:150px}.card b{display:block;font-size:20px;color:#f0f6fc}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:18px}.panel{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px;overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #21262d;white-space:nowrap}.num{text-align:right}th{color:#8b949e;font-weight:600}.label{max-width:320px;overflow:hidden;text-overflow:ellipsis}.bar{display:block;height:8px;min-width:2px;background:linear-gradient(90deg,#1f6feb,#3fb950);border-radius:4px}.empty{color:#8b949e}</style>")
-        set rht_lines to push(rht_lines, "</head><body>")
-        set rht_lines to push(rht_lines, "<h1>" + APP_NAME + " dashboard</h1>")
-        set rht_lines to push(rht_lines, "<div class=\"meta\">Generated " + html_escape(rht_stats.generated_at) + " &middot; " + html_escape(rht_stats.first_date) + " to " + html_escape(rht_stats.last_date) + "</div>")
-        set rht_lines to push(rht_lines, "<div class=\"cards\">")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Requests<b>" + to_text(rht_stats.total) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Valid<b>" + to_text(rht_stats.valid) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Invalid<b>" + to_text(rht_stats.invalid) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Visitors<b>" + to_text(rht_stats.unique_visitors) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Files<b>" + to_text(rht_stats.unique_files) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">404s<b>" + to_text(rht_stats.unique_404) + "</b></div>")
-        set rht_lines to push(rht_lines, "<div class=\"card\">Bandwidth<b>" + html_escape(format_bytes(rht_stats.bandwidth)) + "</b></div>")
-        set rht_lines to push(rht_lines, "</div>")
-        set rht_lines to push(rht_lines, "<div class=\"grid\">")
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<title>" + APP_NAME + " dashboard</title>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<style>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, ":root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:24px;background:#0f1419;color:#e6edf3;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px;color:#79c0ff}.meta{color:#8b949e;margin-bottom:18px}.cards{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:22px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 16px;min-width:150px}.card b{display:block;font-size:20px;color:#f0f6fc}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:18px}.panel{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px;overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #21262d;white-space:nowrap}.num{text-align:right}th{color:#8b949e;font-weight:600}.label{max-width:320px;overflow:hidden;text-overflow:ellipsis}.bar{display:block;height:8px;min-width:2px;background:linear-gradient(90deg,#1f6feb,#3fb950);border-radius:4px}.empty{color:#8b949e}</style>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "</head><body>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<h1>" + APP_NAME + " dashboard</h1>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"meta\">Generated " + html_escape(rht_stats.generated_at) + " &middot; " + html_escape(rht_stats.first_date) + " to " + html_escape(rht_stats.last_date) + "</div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"cards\">", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Requests<b>" + to_text(rht_stats.total) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Valid<b>" + to_text(rht_stats.valid) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Invalid<b>" + to_text(rht_stats.invalid) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Visitors<b>" + to_text(rht_stats.unique_visitors) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Files<b>" + to_text(rht_stats.unique_files) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">404s<b>" + to_text(rht_stats.unique_404) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"card\">Bandwidth<b>" + html_escape(format_bytes(rht_stats.bandwidth)) + "</b></div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "</div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "<div class=\"grid\">", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
         for each rht_panel in PANEL_ORDER
-            set rht_lines to push(rht_lines, render_panel_html(rht_stats, rht_panel, rht_limit))
+            if rht_truncated is no then
+                set rht_remaining to rht_body_limit - rht_used - 1
+                if rht_remaining < 600 then
+                    set rht_truncated to yes
+                else
+                    set rht_panel_budget to smaller(MAX_PANEL_HTML_BYTES, rht_remaining)
+                    set rht_panel_html to render_panel_html_bounded(rht_stats, rht_panel, rht_limit, rht_panel_budget)
+                    set rht_add to bounded_lines_add(rht_lines, rht_used, rht_panel_html, rht_body_limit)
+                    if rht_add.added is yes then
+                        set rht_lines to rht_add.lines
+                        set rht_used to rht_add.used
+                    else
+                        set rht_truncated to yes
+                    end
+                end
+            end
         end
-        set rht_lines to push(rht_lines, "</div>")
-        if length(rht_stats.errors) > 0 then
-            set rht_lines to push(rht_lines, "<section class=\"panel\"><h2>Parse warnings</h2><ul>")
+        if rht_truncated is yes then
+            set rht_add to bounded_lines_add(rht_lines, rht_used, "<section class=\"panel\"><p class=\"empty\">Output truncated.</p></section>", rht_body_limit)
+            if rht_add.added is yes then
+                set rht_lines to rht_add.lines
+                set rht_used to rht_add.used
+            end
+        end
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "</div>", rht_body_limit)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        if length(rht_stats.errors) > 0 and rht_truncated is no then
+            set rht_add to bounded_lines_add(rht_lines, rht_used, "<section class=\"panel\"><h2>Parse warnings</h2><ul>", rht_body_limit)
+            set rht_lines to rht_add.lines
+            set rht_used to rht_add.used
             set rht_error_limit to smaller(9, length(rht_stats.errors) - 1)
             for each rht_error_index from 0 to rht_error_limit
-                set rht_lines to push(rht_lines, "<li>" + html_escape(rht_stats.errors[rht_error_index]) + "</li>")
+                set rht_add to bounded_lines_add(rht_lines, rht_used, "<li>" + html_escape(rht_stats.errors[rht_error_index]) + "</li>", rht_body_limit)
+                if rht_add.added is yes then
+                    set rht_lines to rht_add.lines
+                    set rht_used to rht_add.used
+                end
             end
-            set rht_lines to push(rht_lines, "</ul></section>")
+            set rht_add to bounded_lines_add(rht_lines, rht_used, "</ul></section>", rht_body_limit)
+            set rht_lines to rht_add.lines
+            set rht_used to rht_add.used
         end
-        set rht_lines to push(rht_lines, "</body></html>")
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "</body></html>", MAX_HTML_BYTES)
+        set rht_lines to rht_add.lines
+        set rht_used to rht_add.used
+        if rht_used > MAX_HTML_BYTES then
+            give back "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + APP_NAME + " dashboard</title></head><body><p>Output truncated.</p></body></html>"
+        end
         give back text.join(rht_lines, "\n")
     end
-    // ---- command line -------------------------------------------------------
+    to has_option_operand(hoo_arguments, hoo_index)
+        if hoo_index + 1 >= length(hoo_arguments) then
+            give back no
+        end
+        if text.starts_with(hoo_arguments[hoo_index + 1], "--") then
+            give back no
+        end
+        give back yes
+    end
+    to parse_cli_number(pcn_raw, pcn_low, pcn_high, pcn_whole)
+        if not is_finite_number(pcn_low) then
+            give back {ok: no, value: 0}
+        end
+        if not is_finite_number(pcn_high) then
+            give back {ok: no, value: 0}
+        end
+        if pcn_low > pcn_high then
+            give back {ok: no, value: 0}
+        end
+        if not is_text(pcn_raw) or not regex.is_match(pcn_raw, "^[+-]?[0-9]+(\\.[0-9]+)?$") then
+            give back {ok: no, value: 0}
+        end
+        set pcn_value to number_or(pcn_raw, nothing)
+        if pcn_value is nothing or is_finite_number(pcn_value) is no then
+            give back {ok: no, value: 0}
+        end
+        if pcn_whole is yes then
+            if math.floor(pcn_value) is not pcn_value then
+                give back {ok: no, value: 0}
+            end
+        end
+        if pcn_value < pcn_low or pcn_value > pcn_high then
+            give back {ok: no, value: 0}
+        end
+        give back {ok: yes, value: pcn_value}
+    end
     to parse_args(par_arguments)
         set par_options to {log: nothing, html: nothing, out: nothing, checkpoint: nothing, metrics: nothing, json: no, report: no, tui: no, serve: no, follow: no, help: no, format: "combined", interval: 1, page_size: DEFAULT_PAGE_SIZE, limit: DEFAULT_LIMIT, max_refreshes: 0, errors: []}
+        if not is_list(par_arguments) then
+            set par_options.errors to ["arguments must be a list"]
+            give back par_options
+        end
         set par_index to 0
         while par_index < length(par_arguments)
             set par_argument to par_arguments[par_index]
-            if par_argument is "--help" or par_argument is "-h" or par_argument is "help" then
+            if not is_text(par_argument) then
+                set par_options.errors to push(par_options.errors, "invalid non-text option")
+            else if par_argument is "--help" or par_argument is "-h" or par_argument is "help" then
                 set par_options.help to yes
             else if par_argument is "--json" then
                 set par_options.json to yes
@@ -1464,82 +2682,184 @@ module Goaccess
             else if par_argument is "--follow" or par_argument is "--tail" then
                 set par_options.follow to yes
             else if par_argument is "--log" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --log")
+                else
                     set par_index to par_index + 1
                     set par_options.log to par_arguments[par_index]
                 end
             else if text.starts_with(par_argument, "--log=") then
-                set par_options.log to slice_safe(par_argument, 6, length(par_argument) - 6)
+                set par_value to slice_safe(par_argument, 6, length(par_argument) - 6)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --log")
+                else
+                    set par_options.log to par_value
+                end
             else if par_argument is "--html" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --html")
+                else
                     set par_index to par_index + 1
                     set par_options.html to par_arguments[par_index]
                 end
             else if text.starts_with(par_argument, "--html=") then
-                set par_options.html to slice_safe(par_argument, 7, length(par_argument) - 7)
+                set par_value to slice_safe(par_argument, 7, length(par_argument) - 7)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --html")
+                else
+                    set par_options.html to par_value
+                end
             else if par_argument is "--out" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --out")
+                else
                     set par_index to par_index + 1
                     set par_options.out to par_arguments[par_index]
                 end
             else if text.starts_with(par_argument, "--out=") then
-                set par_options.out to slice_safe(par_argument, 6, length(par_argument) - 6)
+                set par_value to slice_safe(par_argument, 6, length(par_argument) - 6)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --out")
+                else
+                    set par_options.out to par_value
+                end
             else if par_argument is "--format" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --format")
+                else
                     set par_index to par_index + 1
                     set par_options.format to text.lowercase(par_arguments[par_index])
                 end
             else if text.starts_with(par_argument, "--format=") then
-                set par_options.format to text.lowercase(slice_safe(par_argument, 9, length(par_argument) - 9))
+                set par_value to slice_safe(par_argument, 9, length(par_argument) - 9)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --format")
+                else
+                    set par_options.format to text.lowercase(par_value)
+                end
             else if par_argument is "--interval" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --interval")
+                else
                     set par_index to par_index + 1
-                    set par_options.interval to larger(0, number_or(par_arguments[par_index], 1))
+                    set par_parsed to parse_cli_number(par_arguments[par_index], 0, 1000000000, no)
+                    if par_parsed.ok is no then
+                        set par_options.errors to push(par_options.errors, "invalid value for --interval: " + sanitize_display(par_arguments[par_index], 80))
+                    else
+                        set par_options.interval to par_parsed.value
+                    end
                 end
             else if text.starts_with(par_argument, "--interval=") then
-                set par_options.interval to larger(0, number_or(slice_safe(par_argument, 11, length(par_argument) - 11), 1))
+                set par_value to slice_safe(par_argument, 11, length(par_argument) - 11)
+                set par_parsed to parse_cli_number(par_value, 0, 1000000000, no)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --interval")
+                else if par_parsed.ok is no then
+                    set par_options.errors to push(par_options.errors, "invalid value for --interval: " + sanitize_display(par_value, 80))
+                else
+                    set par_options.interval to par_parsed.value
+                end
             else if par_argument is "--page-size" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --page-size")
+                else
                     set par_index to par_index + 1
-                    set par_options.page_size to larger(1, math.floor(number_or(par_arguments[par_index], DEFAULT_PAGE_SIZE)))
+                    set par_parsed to parse_cli_number(par_arguments[par_index], 0, 1000000000, yes)
+                    if par_parsed.ok is no then
+                        set par_options.errors to push(par_options.errors, "invalid value for --page-size: " + sanitize_display(par_arguments[par_index], 80))
+                    else
+                        set par_options.page_size to larger(1, math.floor(par_parsed.value))
+                    end
                 end
             else if text.starts_with(par_argument, "--page-size=") then
-                set par_options.page_size to larger(1, math.floor(number_or(slice_safe(par_argument, 12, length(par_argument) - 12), DEFAULT_PAGE_SIZE)))
+                set par_value to slice_safe(par_argument, 12, length(par_argument) - 12)
+                set par_parsed to parse_cli_number(par_value, 0, 1000000000, yes)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --page-size")
+                else if par_parsed.ok is no then
+                    set par_options.errors to push(par_options.errors, "invalid value for --page-size: " + sanitize_display(par_value, 80))
+                else
+                    set par_options.page_size to larger(1, math.floor(par_parsed.value))
+                end
             else if par_argument is "--limit" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --limit")
+                else
                     set par_index to par_index + 1
-                    set par_options.limit to larger(1, math.floor(number_or(par_arguments[par_index], DEFAULT_LIMIT)))
+                    set par_parsed to parse_cli_number(par_arguments[par_index], 0, 1000000000, yes)
+                    if par_parsed.ok is no then
+                        set par_options.errors to push(par_options.errors, "invalid value for --limit: " + sanitize_display(par_arguments[par_index], 80))
+                    else
+                        set par_options.limit to larger(1, math.floor(par_parsed.value))
+                    end
                 end
             else if text.starts_with(par_argument, "--limit=") then
-                set par_options.limit to larger(1, math.floor(number_or(slice_safe(par_argument, 8, length(par_argument) - 8), DEFAULT_LIMIT)))
+                set par_value to slice_safe(par_argument, 8, length(par_argument) - 8)
+                set par_parsed to parse_cli_number(par_value, 0, 1000000000, yes)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --limit")
+                else if par_parsed.ok is no then
+                    set par_options.errors to push(par_options.errors, "invalid value for --limit: " + sanitize_display(par_value, 80))
+                else
+                    set par_options.limit to larger(1, math.floor(par_parsed.value))
+                end
             else if par_argument is "--checkpoint" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --checkpoint")
+                else
                     set par_index to par_index + 1
                     set par_options.checkpoint to par_arguments[par_index]
                 end
             else if text.starts_with(par_argument, "--checkpoint=") then
-                set par_options.checkpoint to slice_safe(par_argument, 13, length(par_argument) - 13)
+                set par_value to slice_safe(par_argument, 13, length(par_argument) - 13)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --checkpoint")
+                else
+                    set par_options.checkpoint to par_value
+                end
             else if par_argument is "--metrics" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --metrics")
+                else
                     set par_index to par_index + 1
                     set par_options.metrics to par_arguments[par_index]
                 end
             else if text.starts_with(par_argument, "--metrics=") then
-                set par_options.metrics to slice_safe(par_argument, 10, length(par_argument) - 10)
+                set par_value to slice_safe(par_argument, 10, length(par_argument) - 10)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --metrics")
+                else
+                    set par_options.metrics to par_value
+                end
             else if par_argument is "--max-refreshes" then
-                if par_index + 1 < length(par_arguments) then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --max-refreshes")
+                else
                     set par_index to par_index + 1
-                    set par_options.max_refreshes to larger(0, math.floor(number_or(par_arguments[par_index], 0)))
+                    set par_parsed to parse_cli_number(par_arguments[par_index], 0, 1000000000, yes)
+                    if par_parsed.ok is no then
+                        set par_options.errors to push(par_options.errors, "invalid value for --max-refreshes: " + sanitize_display(par_arguments[par_index], 80))
+                    else
+                        set par_options.max_refreshes to math.floor(par_parsed.value)
+                    end
                 end
             else if text.starts_with(par_argument, "--max-refreshes=") then
-                set par_options.max_refreshes to larger(0, math.floor(number_or(slice_safe(par_argument, 16, length(par_argument) - 16), 0)))
+                set par_value to slice_safe(par_argument, 16, length(par_argument) - 16)
+                set par_parsed to parse_cli_number(par_value, 0, 1000000000, yes)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --max-refreshes")
+                else if par_parsed.ok is no then
+                    set par_options.errors to push(par_options.errors, "invalid value for --max-refreshes: " + sanitize_display(par_value, 80))
+                else
+                    set par_options.max_refreshes to math.floor(par_parsed.value)
+                end
             else
-                set par_options.errors to push(par_options.errors, "unknown option: " + par_argument)
+                set par_options.errors to push(par_options.errors, "unknown option: " + sanitize_display(par_argument, 120))
             end
             set par_index to par_index + 1
         end
         if par_options.format is not "combined" and par_options.format is not "common" and par_options.format is not "vhost" then
-            set par_options.errors to push(par_options.errors, "invalid --format: " + par_options.format + " (expected combined, common, or vhost)")
+            set par_options.errors to push(par_options.errors, "invalid --format: " + sanitize_display(par_options.format, 60) + " (expected combined, common, or vhost)")
         end
         give back par_options
     end
@@ -1547,16 +2867,24 @@ module Goaccess
         if not is_text(rll_path) or rll_path is "" then
             give back {ok: no, lines: [], message: "no log file given"}
         end
-        if files.exists(rll_path) is no then
-            give back {ok: no, lines: [], message: "log file not found: " + rll_path}
+        set rll_safe to sanitize_display(rll_path, 240)
+        set rll_read to safe_read_regular(rll_path, MAX_LOG_BYTES, yes)
+        if rll_read.ok is no then
+            if rll_read.code is "missing" then
+                give back {ok: no, lines: [], message: "log file not found: " + rll_safe}
+            end
+            if rll_read.code is "too_large" then
+                give back {ok: no, lines: [], message: "log file is too large: " + rll_safe}
+            end
+            if rll_read.code is "symlink" or rll_read.code is "not_regular" then
+                give back {ok: no, lines: [], message: "log file is not a regular file: " + rll_safe}
+            end
+            if rll_read.code is "changed" then
+                give back {ok: no, lines: [], message: "log file changed while reading: " + rll_safe}
+            end
+            give back {ok: no, lines: [], message: "cannot read " + rll_safe + ": " + sanitize_display(rll_read.message, 240)}
         end
-        set rll_text to ""
-        try
-            set rll_text to files.read(rll_path)
-        catch error of Error rll_problem
-            give back {ok: no, lines: [], message: "cannot read " + rll_path + ": " + rll_problem.message}
-        end
-        set rll_lines to text.split(rll_text, "\n")
+        set rll_lines to text.split(rll_read.text, "\n")
         give back {ok: yes, lines: rll_lines, message: ""}
     end
     to read_and_aggregate(raa_options)
@@ -1568,32 +2896,178 @@ module Goaccess
     end
     to write_html(wht_path, wht_stats, wht_options)
         set wht_html to render_html(wht_stats, wht_options)
-        try
-            files.write(wht_path, wht_html)
-        catch error of Error wht_problem
-            give back {ok: no, message: "cannot write " + wht_path + ": " + wht_problem.message}
-        end
-        give back {ok: yes, message: ""}
+        give back write_text_atomic_limited(wht_path, wht_html, "", MAX_HTML_BYTES, "HTML dashboard")
     end
     // ---- crash-safe checkpointing -----------------------------------------
     to checkpoint_payload(cpl_tailer)
-        give back {version: CHECKPOINT_VERSION, format: cpl_tailer.format, offset: cpl_tailer.offset, prefix_hash: cpl_tailer.prefix_hash, valid_total: cpl_tailer.valid_total, invalid_total: cpl_tailer.invalid_total, bandwidth_total: cpl_tailer.bandwidth_total, acc: cpl_tailer.acc, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+        set cpl_acc to cpl_tailer.acc
+        set cpl_public_acc to {total: cpl_acc.total, valid: cpl_acc.valid, invalid: cpl_acc.invalid, bandwidth: cpl_acc.bandwidth, lines_consumed: cpl_acc.lines_consumed, first_date: cpl_acc.first_date, last_date: cpl_acc.last_date, errors: cpl_acc.errors, visitors_list: cpl_acc.visitors_list, files_list: cpl_acc.files_list, static_list: cpl_acc.static_list, missing_list: cpl_acc.missing_list, referrers_list: cpl_acc.referrers_list, agents_list: cpl_acc.agents_list, hosts_list: cpl_acc.hosts_list, date_groups: cpl_acc.date_groups, host_groups: cpl_acc.host_groups, file_groups: cpl_acc.file_groups, static_groups: cpl_acc.static_groups, missing_groups: cpl_acc.missing_groups, referrer_groups: cpl_acc.referrer_groups, site_groups: cpl_acc.site_groups, agent_groups: cpl_acc.agent_groups, browser_groups: cpl_acc.browser_groups, os_groups: cpl_acc.os_groups, status_groups: cpl_acc.status_groups, method_groups: cpl_acc.method_groups, mime_groups: cpl_acc.mime_groups, hour_groups: cpl_acc.hour_groups}
+        set cpl_rebuilds to record_field_value(cpl_tailer, "rebuilds", 0)
+        give back {version: CHECKPOINT_VERSION, format: cpl_tailer.format, log_path: cpl_tailer.log_path, offset: cpl_tailer.offset, prefix_hash: cpl_tailer.prefix_hash, valid_total: cpl_tailer.valid_total, invalid_total: cpl_tailer.invalid_total, bandwidth_total: cpl_tailer.bandwidth_total, rebuilds: cpl_rebuilds, acc: cpl_public_acc, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
     end
     to format_checkpoint(fcp_payload)
         set fcp_body to json.stringify(fcp_payload)
         give back hash_sha256(fcp_body) + " " + fcp_body + "\n"
     end
+    to checkpoint_lstat_safe(cls_path)
+        if not is_text(cls_path) or cls_path is "" then
+            give back no
+        end
+        set cls_stat to checkpoint_lstat(cls_path)
+        if cls_stat is nothing then
+            give back no
+        end
+        if cls_stat.is_symlink is yes or cls_stat.kind is "symlink" then
+            give back no
+        end
+        if not is_text(cls_stat.kind) or cls_stat.kind is not "file" then
+            give back no
+        end
+        if is_number(cls_stat.size) and cls_stat.size > MAX_CHECKPOINT_BYTES then
+            give back no
+        end
+        give back yes
+    end
+    to checkpoint_delete_quiet(cdq_path)
+        if not is_text(cdq_path) or cdq_path is "" then
+            give back nothing
+        end
+        try
+            if files.exists(cdq_path) is yes then
+                files.delete(cdq_path)
+            end
+        catch error
+            give back nothing
+        end
+        give back nothing
+    end
     to save_checkpoint(scp_path, scp_tailer)
         if not is_text(scp_path) or scp_path is "" then
             give back {ok: no, message: "no checkpoint path given"}
         end
+        set scp_safe to sanitize_display(scp_path, 240)
+        if path_parent_has_symlink(scp_path) is yes then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
+        end
+        set scp_entry_stat to checkpoint_lstat(scp_path)
+        if scp_entry_stat is not nothing and checkpoint_lstat_safe(scp_path) is no then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": path is not a regular file"}
+        end
         set scp_content to format_checkpoint(checkpoint_payload(scp_tailer))
-        set scp_temporary to scp_path + ".tmp"
-        try
-            files.write(scp_temporary, scp_content)
-            files.rename(scp_temporary, scp_path)
-        catch error of Error scp_problem
-            give back {ok: no, message: "cannot write checkpoint " + scp_path + ": " + scp_problem.message}
+        if length(bytes.from_text(scp_content)) > MAX_CHECKPOINT_BYTES then
+            give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": checkpoint is too large"}
+        end
+        set scp_written to write_text_atomic_limited(scp_path, scp_content, "checkpoint ", MAX_CHECKPOINT_BYTES, "checkpoint")
+        if scp_written.ok is no then
+            if text.contains(scp_written.message, "symbolic link") then
+                set scp_written.message to text.replace(scp_written.message, "path is a symbolic link", "path is not a regular file")
+            end
+            give back {ok: no, message: scp_written.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to json_structure_valid(jsv_text)
+        if not is_text(jsv_text) then
+            give back {ok: no, message: "checkpoint is not valid JSON"}
+        end
+        set jsv_depth to 0
+        set jsv_nodes to 0
+        set jsv_stack to []
+        set jsv_i to 0
+        set jsv_size to length(jsv_text)
+        while jsv_i < jsv_size
+            set jsv_ch to char_at(jsv_text, jsv_i)
+            if jsv_ch is "\"" then
+                set jsv_start to jsv_i
+                set jsv_i to jsv_i + 1
+                set jsv_closed to no
+                while jsv_i < jsv_size
+                    set jsv_inner to char_at(jsv_text, jsv_i)
+                    if jsv_inner is "\\" and jsv_i + 1 < jsv_size then
+                        set jsv_i to jsv_i + 2
+                    else if jsv_inner is "\"" then
+                        set jsv_i to jsv_i + 1
+                        set jsv_closed to yes
+                        break
+                    else
+                        set jsv_i to jsv_i + 1
+                    end
+                end
+                if jsv_closed is no then
+                    give back {ok: no, message: "checkpoint is not valid JSON"}
+                end
+                set jsv_nodes to jsv_nodes + 1
+                if jsv_nodes > MAX_JSON_NODES then
+                    give back {ok: no, message: "checkpoint JSON has too many nodes"}
+                end
+                if length(jsv_stack) > 0 then
+                    set jsv_top_index to length(jsv_stack) - 1
+                    set jsv_top to jsv_stack[jsv_top_index]
+                    if jsv_top.kind is "obj" and jsv_top.expect_key is yes then
+                        set jsv_raw to slice_safe(jsv_text, jsv_start + 1, jsv_i - jsv_start - 2)
+                        set jsv_key to jsv_raw
+                        try
+                            set jsv_key to json.parse("\"" + jsv_raw + "\"")
+                        catch error
+                            set jsv_key to jsv_raw
+                        end
+                        if map_get(jsv_top.seen, jsv_key) is yes then
+                            give back {ok: no, message: "checkpoint JSON has a duplicate key"}
+                        end
+                        if jsv_top.key_count >= MAX_CHECKPOINT_ITEMS then
+                            give back {ok: no, message: "checkpoint JSON has too many keys"}
+                        end
+                        set jsv_top.seen to collections.put(jsv_top.seen, jsv_key, yes)
+                        set jsv_top.key_count to jsv_top.key_count + 1
+                        set jsv_top.expect_key to no
+                        set jsv_stack to list_set(jsv_stack, jsv_top_index, jsv_top)
+                    end
+                end
+            else if jsv_ch is "{" or jsv_ch is "[" then
+                set jsv_nodes to jsv_nodes + 1
+                if jsv_nodes > MAX_JSON_NODES then
+                    give back {ok: no, message: "checkpoint JSON has too many nodes"}
+                end
+                set jsv_depth to jsv_depth + 1
+                if jsv_depth > MAX_JSON_DEPTH then
+                    give back {ok: no, message: "checkpoint JSON is nested too deeply"}
+                end
+                if jsv_ch is "{" then
+                    set jsv_stack to push(jsv_stack, {kind: "obj", expect_key: yes, seen: collections.defaultdict(no), key_count: 0})
+                else
+                    set jsv_stack to push(jsv_stack, {kind: "arr", expect_key: no, seen: collections.defaultdict(no), key_count: 0})
+                end
+                set jsv_i to jsv_i + 1
+            else if jsv_ch is "}" or jsv_ch is "]" then
+                if length(jsv_stack) is 0 then
+                    give back {ok: no, message: "checkpoint is not valid JSON"}
+                end
+                set jsv_top to jsv_stack[length(jsv_stack) - 1]
+                if jsv_ch is "}" and jsv_top.kind is not "obj" then
+                    give back {ok: no, message: "checkpoint is not valid JSON"}
+                end
+                if jsv_ch is "]" and jsv_top.kind is not "arr" then
+                    give back {ok: no, message: "checkpoint is not valid JSON"}
+                end
+                set jsv_stack to take(jsv_stack, length(jsv_stack) - 1)
+                set jsv_depth to jsv_depth - 1
+                set jsv_i to jsv_i + 1
+            else if jsv_ch is "," then
+                if length(jsv_stack) > 0 then
+                    set jsv_top_index to length(jsv_stack) - 1
+                    set jsv_top to jsv_stack[jsv_top_index]
+                    if jsv_top.kind is "obj" then
+                        set jsv_top.expect_key to yes
+                        set jsv_stack to list_set(jsv_stack, jsv_top_index, jsv_top)
+                    end
+                end
+                set jsv_i to jsv_i + 1
+            else
+                set jsv_i to jsv_i + 1
+            end
+        end
+        if jsv_depth is not 0 or length(jsv_stack) is not 0 then
+            give back {ok: no, message: "checkpoint is not valid JSON"}
         end
         give back {ok: yes, message: ""}
     end
@@ -1606,9 +3080,16 @@ module Goaccess
             give back {ok: no, payload: nothing, message: "checkpoint has no checksum"}
         end
         set lpl_checksum to text.slice(lpl_line, 0, lpl_separator)
+        if length(lpl_checksum) is not 64 or not regex.is_match(lpl_checksum, "^[0-9a-f]+$") then
+            give back {ok: no, payload: nothing, message: "checkpoint checksum is invalid"}
+        end
         set lpl_body to text.slice(lpl_line, lpl_separator + 1, length(lpl_line) - lpl_separator - 1)
         if hash_sha256(lpl_body) is not lpl_checksum then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+        end
+        set lpl_structure to json_structure_valid(lpl_body)
+        if lpl_structure.ok is no then
+            give back {ok: no, payload: nothing, message: lpl_structure.message}
         end
         set lpl_payload to nothing
         try
@@ -1621,96 +3102,305 @@ module Goaccess
         end
         give back {ok: yes, payload: lpl_payload, message: ""}
     end
+    to text_list_valid(tlv_value, tlv_max)
+        if not is_list(tlv_value) or length(tlv_value) > tlv_max then
+            give back no
+        end
+        for each tlv_item in tlv_value
+            if not is_text(tlv_item) then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to group_map_valid(gmv_map)
+        if not is_record(gmv_map) or not is_list(gmv_map.entries) then
+            give back no
+        end
+        if length(gmv_map.entries) > MAX_CHECKPOINT_ITEMS then
+            give back no
+        end
+        set gmv_seen to collections.defaultdict(no)
+        for each gmv_pair in gmv_map.entries
+            if not is_list(gmv_pair) or length(gmv_pair) < 2 then
+                give back no
+            end
+            if not is_text(gmv_pair[0]) then
+                give back no
+            end
+            if map_get(gmv_seen, gmv_pair[0]) is yes then
+                give back no
+            end
+            set gmv_seen to collections.put(gmv_seen, gmv_pair[0], yes)
+            set gmv_record to gmv_pair[1]
+            if not is_record(gmv_record) then
+                give back no
+            end
+            if not is_text(gmv_record.key) then
+                give back no
+            end
+            if gmv_record.key is not gmv_pair[0] then
+                give back no
+            end
+            if is_safe_int(gmv_record.hits) is no or gmv_record.hits < 1 then
+                give back no
+            end
+            if is_safe_int(gmv_record.bandwidth) is no then
+                give back no
+            end
+            if unique_text_list_valid(gmv_record.visitors, MAX_CHECKPOINT_ITEMS) is no or length(gmv_record.visitors) < 1 then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to group_map_totals(gmt_map)
+        set gmt_hits to 0
+        set gmt_bandwidth to 0
+        if is_record(gmt_map) and is_list(gmt_map.entries) then
+            for each gmt_pair in gmt_map.entries
+                if is_list(gmt_pair) and length(gmt_pair) >= 2 and is_record(gmt_pair[1]) then
+                    set gmt_hits to saturated_add(gmt_hits, gmt_pair[1].hits)
+                    set gmt_bandwidth to saturated_add(gmt_bandwidth, gmt_pair[1].bandwidth)
+                end
+            end
+        end
+        give back {hits: gmt_hits, bandwidth: gmt_bandwidth}
+    end
+    to date_text_valid(dtv_text)
+        if not is_text(dtv_text) or length(dtv_text) is not 10 then
+            give back no
+        end
+        if char_at(dtv_text, 4) is not "-" or char_at(dtv_text, 7) is not "-" then
+            give back no
+        end
+        if is_digits(slice_safe(dtv_text, 0, 4)) is no or is_digits(slice_safe(dtv_text, 5, 2)) is no or is_digits(slice_safe(dtv_text, 8, 2)) is no then
+            give back no
+        end
+        give back yes
+    end
+    to unique_text_list_valid(utl_value, utl_max)
+        if text_list_valid(utl_value, utl_max) is no then
+            give back no
+        end
+        set utl_seen to collections.defaultdict(no)
+        for each utl_item in utl_value
+            if map_get(utl_seen, utl_item) is yes then
+                give back no
+            end
+            set utl_seen to collections.put(utl_seen, utl_item, yes)
+        end
+        give back yes
+    end
     to accumulator_valid(acv_acc)
         if not is_record(acv_acc) then
             give back no
         end
-        if not is_number(acv_acc.total) or not is_number(acv_acc.valid) or not is_number(acv_acc.invalid) or not is_number(acv_acc.bandwidth) then
+        if is_safe_int(acv_acc.total) is no or is_safe_int(acv_acc.valid) is no or is_safe_int(acv_acc.invalid) is no then
+            give back no
+        end
+        if acv_acc.total is not acv_acc.valid then
+            give back no
+        end
+        if is_safe_int(acv_acc.bandwidth) is no then
+            give back no
+        end
+        if is_safe_int(acv_acc.lines_consumed) is no then
+            give back no
+        end
+        if acv_acc.lines_consumed < saturated_add(acv_acc.valid, acv_acc.invalid) then
             give back no
         end
         if not is_text(acv_acc.first_date) or not is_text(acv_acc.last_date) then
             give back no
         end
-        if not is_list(acv_acc.errors) or not is_list(acv_acc.visitors_list) or not is_list(acv_acc.files_list) or not is_list(acv_acc.static_list) or not is_list(acv_acc.missing_list) or not is_list(acv_acc.referrers_list) or not is_list(acv_acc.agents_list) or not is_list(acv_acc.hosts_list) then
+        if acv_acc.valid is 0 then
+            if acv_acc.first_date is not "-" or acv_acc.last_date is not "-" then
+                give back no
+            end
+        else
+            if date_text_valid(acv_acc.first_date) is no or date_text_valid(acv_acc.last_date) is no then
+                give back no
+            end
+        end
+        if text_list_valid(acv_acc.errors, 1000) is no or unique_text_list_valid(acv_acc.visitors_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.files_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.static_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.missing_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.referrers_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.agents_list, MAX_CHECKPOINT_ITEMS) is no or unique_text_list_valid(acv_acc.hosts_list, MAX_CHECKPOINT_ITEMS) is no then
             give back no
         end
-        if not is_record(acv_acc.date_groups) or not is_record(acv_acc.host_groups) or not is_record(acv_acc.file_groups) or not is_record(acv_acc.static_groups) or not is_record(acv_acc.missing_groups) or not is_record(acv_acc.referrer_groups) or not is_record(acv_acc.site_groups) or not is_record(acv_acc.agent_groups) or not is_record(acv_acc.browser_groups) or not is_record(acv_acc.os_groups) or not is_record(acv_acc.status_groups) or not is_record(acv_acc.method_groups) or not is_record(acv_acc.mime_groups) or not is_record(acv_acc.hour_groups) then
+        if group_map_valid(acv_acc.date_groups) is no or group_map_valid(acv_acc.host_groups) is no or group_map_valid(acv_acc.file_groups) is no or group_map_valid(acv_acc.static_groups) is no or group_map_valid(acv_acc.missing_groups) is no or group_map_valid(acv_acc.referrer_groups) is no or group_map_valid(acv_acc.site_groups) is no or group_map_valid(acv_acc.agent_groups) is no or group_map_valid(acv_acc.browser_groups) is no or group_map_valid(acv_acc.os_groups) is no or group_map_valid(acv_acc.status_groups) is no or group_map_valid(acv_acc.method_groups) is no or group_map_valid(acv_acc.mime_groups) is no or group_map_valid(acv_acc.hour_groups) is no then
+            give back no
+        end
+        set acv_date_total to group_map_totals(acv_acc.date_groups)
+        set acv_host_total to group_map_totals(acv_acc.host_groups)
+        set acv_file_total to group_map_totals(acv_acc.file_groups)
+        set acv_browser_total to group_map_totals(acv_acc.browser_groups)
+        set acv_os_total to group_map_totals(acv_acc.os_groups)
+        set acv_status_total to group_map_totals(acv_acc.status_groups)
+        set acv_method_total to group_map_totals(acv_acc.method_groups)
+        set acv_mime_total to group_map_totals(acv_acc.mime_groups)
+        set acv_hour_total to group_map_totals(acv_acc.hour_groups)
+        if acv_date_total.hits is not acv_acc.valid or acv_host_total.hits is not acv_acc.valid or acv_file_total.hits is not acv_acc.valid or acv_browser_total.hits is not acv_acc.valid or acv_os_total.hits is not acv_acc.valid or acv_status_total.hits is not acv_acc.valid or acv_method_total.hits is not acv_acc.valid or acv_mime_total.hits is not acv_acc.valid or acv_hour_total.hits is not acv_acc.valid then
+            give back no
+        end
+        if acv_date_total.bandwidth is not acv_acc.bandwidth or acv_host_total.bandwidth is not acv_acc.bandwidth or acv_file_total.bandwidth is not acv_acc.bandwidth or acv_browser_total.bandwidth is not acv_acc.bandwidth or acv_os_total.bandwidth is not acv_acc.bandwidth or acv_status_total.bandwidth is not acv_acc.bandwidth or acv_method_total.bandwidth is not acv_acc.bandwidth or acv_mime_total.bandwidth is not acv_acc.bandwidth or acv_hour_total.bandwidth is not acv_acc.bandwidth then
+            give back no
+        end
+        set acv_static_total to group_map_totals(acv_acc.static_groups)
+        set acv_missing_total to group_map_totals(acv_acc.missing_groups)
+        set acv_referrer_total to group_map_totals(acv_acc.referrer_groups)
+        set acv_site_total to group_map_totals(acv_acc.site_groups)
+        set acv_agent_total to group_map_totals(acv_acc.agent_groups)
+        if acv_static_total.hits > acv_acc.valid or acv_missing_total.hits > acv_acc.valid or acv_referrer_total.hits > acv_acc.valid or acv_site_total.hits > acv_acc.valid or acv_agent_total.hits > acv_acc.valid then
+            give back no
+        end
+        if acv_static_total.bandwidth > acv_acc.bandwidth or acv_missing_total.bandwidth > acv_acc.bandwidth or acv_referrer_total.bandwidth > acv_acc.bandwidth or acv_site_total.bandwidth > acv_acc.bandwidth or acv_agent_total.bandwidth > acv_acc.bandwidth then
+            give back no
+        end
+        if length(acv_acc.visitors_list) is not length(acv_acc.hosts_list) or length(acv_acc.files_list) is not length(acv_acc.file_groups.entries) then
             give back no
         end
         give back yes
     end
-    to load_checkpoint(lcp_path)
-        if not is_text(lcp_path) or lcp_path is "" then
-            give back {ok: no, state: nothing, message: "no checkpoint path given"}
+    to rebuild_accumulator_indexes(rai_acc)
+        if not is_record(rai_acc) then
+            give back rai_acc
         end
-        if files.exists(lcp_path) is no then
-            give back {ok: no, state: nothing, message: "checkpoint not found: " + lcp_path}
+        set rai_lists to collections.defaultdict(nothing)
+        // Rebuild membership maps directly from the already-validated lists.
+        for each rai_item in rai_acc.visitors_list
+            set rai_lists to collections.put(rai_lists, index_key("v", rai_item, ""), yes)
         end
-        set lcp_lines to []
-        try
-            set lcp_lines to files.lines(lcp_path)
-        catch error of Error lcp_problem
-            give back {ok: no, state: nothing, message: "cannot read checkpoint: " + lcp_problem.message}
+        for each rai_item in rai_acc.hosts_list
+            set rai_lists to collections.put(rai_lists, index_key("h", rai_item, ""), yes)
         end
-        if length(lcp_lines) is 0 then
-            give back {ok: no, state: nothing, message: "checkpoint is empty"}
+        for each rai_item in rai_acc.files_list
+            set rai_lists to collections.put(rai_lists, index_key("f", rai_item, ""), yes)
         end
-        set lcp_loaded to load_payload(lcp_lines[0])
-        if lcp_loaded.ok is no then
-            give back {ok: no, state: nothing, message: lcp_loaded.message}
+        for each rai_item in rai_acc.static_list
+            set rai_lists to collections.put(rai_lists, index_key("s", rai_item, ""), yes)
         end
-        set lcp_state to lcp_loaded.payload
-        if not is_number(lcp_state.version) or lcp_state.version is not CHECKPOINT_VERSION then
-            give back {ok: no, state: nothing, message: "unsupported checkpoint version"}
+        for each rai_item in rai_acc.missing_list
+            set rai_lists to collections.put(rai_lists, index_key("m", rai_item, ""), yes)
         end
-        if not is_text(lcp_state.format) or not is_text(lcp_state.prefix_hash) then
-            give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+        for each rai_item in rai_acc.referrers_list
+            set rai_lists to collections.put(rai_lists, index_key("r", rai_item, ""), yes)
         end
-        if not is_number(lcp_state.offset) or lcp_state.offset < 0 then
-            give back {ok: no, state: nothing, message: "checkpoint offset is invalid"}
+        for each rai_item in rai_acc.agents_list
+            set rai_lists to collections.put(rai_lists, index_key("a", rai_item, ""), yes)
         end
-        if accumulator_valid(lcp_state.acc) is no then
-            give back {ok: no, state: nothing, message: "checkpoint accumulator is invalid"}
-        end
-        give back {ok: yes, state: lcp_state, message: ""}
+        set rai_groups to collections.defaultdict(nothing)
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.date_groups, "date")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.host_groups, "host")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.file_groups, "file")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.static_groups, "static")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.missing_groups, "missing")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.referrer_groups, "referrer")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.site_groups, "site")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.agent_groups, "agent")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.browser_groups, "browser")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.os_groups, "os")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.status_groups, "status")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.method_groups, "method")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.mime_groups, "mime")
+        set rai_groups to rebuild_group_index(rai_groups, rai_acc.hour_groups, "hour")
+        set rai_acc.idx_lists to rai_lists
+        set rai_acc.idx_groups to rai_groups
+        give back rai_acc
     end
-    // ---- incremental file tailer ------------------------------------------
-    to new_tailer(nwt_format, nwt_log, nwt_checkpoint)
-        give back {format: nwt_format, log_path: nwt_log, checkpoint_path: nwt_checkpoint, offset: 0, prefix_hash: hash_sha256(""), acc: empty_accumulator(0), stats: empty_stats(0), ingested: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, valid_total: 0, invalid_total: 0, bandwidth_total: 0, up: 1, last_error: "", last_refresh: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+    to rebuild_group_index(rgi_indexes, rgi_map, rgi_domain)
+        if not is_record(rgi_indexes) then
+            set rgi_indexes to collections.defaultdict(nothing)
+        end
+        if not is_record(rgi_map) or not is_list(rgi_map.entries) then
+            give back rgi_indexes
+        end
+        for each rgi_pair in rgi_map.entries
+            if is_list(rgi_pair) and length(rgi_pair) >= 2 and is_record(rgi_pair[1]) and is_list(rgi_pair[1].visitors) then
+                set rgi_key to rgi_pair[0]
+                for each rgi_visitor in rgi_pair[1].visitors
+                    set rgi_domain_item to rgi_key
+                    set rgi_vkey to index_key(rgi_domain, rgi_key, to_text(rgi_visitor))
+                    set rgi_indexes to collections.put(rgi_indexes, rgi_vkey, yes)
+                end
+            end
+        end
+        give back rgi_indexes
     end
-    to open_tailer(opt_log, opt_format, opt_checkpoint)
-        set opt_tailer to new_tailer(opt_format, opt_log, opt_checkpoint)
-        if not is_text(opt_checkpoint) or opt_checkpoint is "" then
-            give back {ok: yes, tailer: opt_tailer, resumed: no, message: ""}
+
+    to prefix_lanes_init()
+        give back [911382323, 972663749, 100000003, 100000019, 100000043, 100000057, 100000069, 100000079]
+    end
+    to prefix_hex32(phx_value)
+        set phx_working to math.floor(phx_value)
+        set phx_chars to []
+        set phx_i to 0
+        while phx_i < 8
+            set phx_digit to phx_working % 16
+            set phx_chars to push(phx_chars, slice_safe("0123456789abcdef", phx_digit, 1))
+            set phx_working to math.floor(phx_working / 16)
+            set phx_i to phx_i + 1
         end
-        set opt_loaded to load_checkpoint(opt_checkpoint)
-        if opt_loaded.ok is no then
-            give back {ok: yes, tailer: opt_tailer, resumed: no, message: opt_loaded.message}
+        give back text.join(reverse(phx_chars), "")
+    end
+    to prefix_lanes_encode(ple_lanes)
+        if not is_list(ple_lanes) or length(ple_lanes) < 8 then
+            give back "0000000000000000000000000000000000000000000000000000000000000000"
         end
-        if opt_loaded.state.format is not opt_format then
-            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "checkpoint format does not match " + opt_format}
+        set ple_parts to []
+        set ple_i to 0
+        while ple_i < 8
+            set ple_parts to push(ple_parts, prefix_hex32(ple_lanes[ple_i]))
+            set ple_i to ple_i + 1
         end
-        set opt_tailer.offset to math.floor(opt_loaded.state.offset)
-        set opt_tailer.prefix_hash to opt_loaded.state.prefix_hash
-        set opt_tailer.acc to opt_loaded.state.acc
-        set opt_tailer.ingested to opt_tailer.offset
-        set opt_tailer.stats to finalize_accumulator(opt_tailer.acc)
-        if is_number(opt_loaded.state.valid_total) then
-            set opt_tailer.valid_total to opt_loaded.state.valid_total
-        else
-            set opt_tailer.valid_total to opt_tailer.acc.valid
+        give back text.join(ple_parts, "")
+    end
+    to prefix_lanes_decode(pld_hash)
+        if not is_text(pld_hash) or length(pld_hash) is not 64 or not regex.is_match(pld_hash, "^[0-9a-f]+$") then
+            give back nothing
         end
-        if is_number(opt_loaded.state.invalid_total) then
-            set opt_tailer.invalid_total to opt_loaded.state.invalid_total
-        else
-            set opt_tailer.invalid_total to opt_tailer.acc.invalid
+        set pld_lanes to []
+        set pld_i to 0
+        while pld_i < 8
+            set pld_lane to hex_to_number(slice_safe(pld_hash, pld_i * 8, 8))
+            if pld_lane is nothing or pld_lane >= PREFIX_MOD then
+                give back nothing
+            end
+            set pld_lanes to push(pld_lanes, pld_lane)
+            set pld_i to pld_i + 1
         end
-        if is_number(opt_loaded.state.bandwidth_total) then
-            set opt_tailer.bandwidth_total to opt_loaded.state.bandwidth_total
-        else
-            set opt_tailer.bandwidth_total to opt_tailer.acc.bandwidth
+        give back pld_lanes
+    end
+    to prefix_lanes_update(plu_lanes, plu_line)
+        set plu_current to prefix_lanes_init()
+        if is_list(plu_lanes) and length(plu_lanes) >= 8 then
+            set plu_current to plu_lanes
         end
-        give back {ok: yes, tailer: opt_tailer, resumed: yes, message: ""}
+        set plu_raw to bytes.from_text(to_text(plu_line))
+        set plu_out to []
+        set plu_i to 0
+        while plu_i < 8
+            set plu_value to plu_current[plu_i]
+            set plu_base to PREFIX_BASES[plu_i]
+            for each plu_byte in plu_raw
+                set plu_value to (plu_value * plu_base + plu_byte + 1) % PREFIX_MOD
+            end
+            set plu_value to (plu_value * plu_base + 10) % PREFIX_MOD
+            set plu_out to push(plu_out, plu_value)
+            set plu_i to plu_i + 1
+        end
+        give back plu_out
+    end
+    to prefix_lanes_apply(pla_lines, pla_count, pla_start)
+        set pla_lanes to prefix_lanes_init()
+        if not is_list(pla_lines) then
+            give back pla_lanes
+        end
+        set pla_index to pla_start
+        set pla_end to smaller(pla_count, length(pla_lines))
+        while pla_index < pla_end
+            set pla_lanes to prefix_lanes_update(pla_lanes, pla_lines[pla_index])
+            set pla_index to pla_index + 1
+        end
+        give back pla_lanes
     end
     to complete_lines(cml_text)
         if not is_text(cml_text) or cml_text is "" then
@@ -1724,6 +3414,9 @@ module Goaccess
     end
     to list_prefix(lpf_values, lpf_count)
         set lpf_result to []
+        if not is_list(lpf_values) then
+            give back lpf_result
+        end
         set lpf_index to 0
         set lpf_end to smaller(lpf_count, length(lpf_values))
         while lpf_index < lpf_end
@@ -1733,47 +3426,337 @@ module Goaccess
         give back lpf_result
     end
     to lines_prefix_hash(lph_lines, lph_count)
-        if lph_count <= 0 then
-            give back hash_sha256("")
+        if not is_list(lph_lines) or lph_count <= 0 then
+            give back prefix_lanes_encode(prefix_lanes_init())
         end
-        give back hash_sha256(text.join(list_prefix(lph_lines, lph_count), "\n"))
+        set lph_lanes to prefix_lanes_apply(lph_lines, lph_count, 0)
+        give back prefix_lanes_encode(lph_lanes)
+    end
+    to prefix_signature(psg_tailer, psg_lines, psg_count)
+        set psg_total to 0
+        if is_list(psg_lines) then
+            set psg_total to length(psg_lines)
+        end
+        set psg_samples to []
+        if psg_count <= 0 or psg_total is 0 then
+            set psg_tailer.prefix_samples to []
+            set psg_tailer.prefix_sig_count to 0
+            set psg_tailer.prefix_first to ""
+            set psg_tailer.prefix_q1 to ""
+            set psg_tailer.prefix_mid to ""
+            set psg_tailer.prefix_q3 to ""
+            set psg_tailer.prefix_last to ""
+            give back psg_tailer
+        end
+        set psg_end to smaller(psg_count, psg_total)
+        if psg_end <= MAX_PREFIX_SAMPLES then
+            set psg_index to 0
+            while psg_index < psg_end
+                set psg_samples to push(psg_samples, psg_lines[psg_index])
+                set psg_index to psg_index + 1
+            end
+        else
+            set psg_slot to 0
+            set psg_prev to -1
+            while psg_slot < MAX_PREFIX_SAMPLES
+                set psg_pos to math.floor((psg_slot * (psg_end - 1)) / (MAX_PREFIX_SAMPLES - 1))
+                if psg_pos is not psg_prev then
+                    set psg_samples to push(psg_samples, psg_lines[psg_pos])
+                    set psg_prev to psg_pos
+                end
+                set psg_slot to psg_slot + 1
+            end
+        end
+        set psg_tailer.prefix_samples to psg_samples
+        set psg_tailer.prefix_sig_count to psg_end
+        set psg_tailer.prefix_first to psg_lines[0]
+        set psg_tailer.prefix_q1 to psg_lines[math.floor((psg_end - 1) / 4)]
+        set psg_tailer.prefix_mid to psg_lines[math.floor((psg_end - 1) / 2)]
+        set psg_tailer.prefix_q3 to psg_lines[math.floor(((psg_end - 1) * 3) / 4)]
+        set psg_tailer.prefix_last to psg_lines[psg_end - 1]
+        give back psg_tailer
+    end
+    to prefix_signature_matches(psm_tailer, psm_lines, psm_count)
+        if not is_list(psm_lines) or length(psm_lines) < psm_count or psm_count <= 0 then
+            give back no
+        end
+        if psm_tailer.prefix_sig_count is not psm_count then
+            give back no
+        end
+        set psm_samples to record_field_value(psm_tailer, "prefix_samples", [])
+        if not is_list(psm_samples) or length(psm_samples) is 0 then
+            give back no
+        end
+        if psm_count <= MAX_PREFIX_SAMPLES then
+            if length(psm_samples) is not psm_count then
+                give back no
+            end
+            set psm_index to 0
+            while psm_index < psm_count
+                if psm_lines[psm_index] is not psm_samples[psm_index] then
+                    give back no
+                end
+                set psm_index to psm_index + 1
+            end
+        else
+            set psm_slot to 0
+            set psm_prev to -1
+            while psm_slot < length(psm_samples) and psm_slot < MAX_PREFIX_SAMPLES
+                set psm_pos to math.floor((psm_slot * (psm_count - 1)) / (MAX_PREFIX_SAMPLES - 1))
+                if psm_pos is not psm_prev then
+                    if psm_pos >= length(psm_lines) or psm_lines[psm_pos] is not psm_samples[psm_slot] then
+                        give back no
+                    end
+                    set psm_prev to psm_pos
+                end
+                set psm_slot to psm_slot + 1
+            end
+            if psm_samples[0] is not psm_lines[0] or psm_samples[length(psm_samples) - 1] is not psm_lines[psm_count - 1] then
+                give back no
+            end
+        end
+        give back yes
+    end
+    to tailer_reset_prefix(trp_tailer)
+        set trp_tailer.prefix_lanes to prefix_lanes_init()
+        set trp_tailer.prefix_hash to prefix_lanes_encode(prefix_lanes_init())
+        set trp_tailer.prefix_verified to yes
+        set trp_tailer to prefix_signature(trp_tailer, [], 0)
+        give back trp_tailer
+    end
+    to load_checkpoint(lcp_path)
+        if not is_text(lcp_path) or lcp_path is "" then
+            give back {ok: no, state: nothing, message: "no checkpoint path given"}
+        end
+        set lcp_safe to sanitize_display(lcp_path, 240)
+        if path_parent_has_symlink(lcp_path) is yes then
+            give back {ok: no, state: nothing, message: "checkpoint path is a symbolic link"}
+        end
+        set lcp_read to safe_read_regular(lcp_path, MAX_CHECKPOINT_BYTES, yes)
+        if lcp_read.ok is no then
+            if lcp_read.code is "missing" then
+                give back {ok: no, state: nothing, message: "checkpoint not found: " + lcp_safe}
+            end
+            if lcp_read.code is "symlink" then
+                give back {ok: no, state: nothing, message: "checkpoint path is a symbolic link"}
+            end
+            if lcp_read.code is "not_regular" then
+                give back {ok: no, state: nothing, message: "checkpoint path is not a regular file"}
+            end
+            if lcp_read.code is "too_large" then
+                give back {ok: no, state: nothing, message: "checkpoint is too large"}
+            end
+            if lcp_read.code is "changed" then
+                give back {ok: no, state: nothing, message: "checkpoint changed while reading"}
+            end
+            give back {ok: no, state: nothing, message: "cannot read checkpoint: " + sanitize_display(lcp_read.message, 240)}
+        end
+        set lcp_text to lcp_read.text
+        if lcp_text is "" then
+            give back {ok: no, state: nothing, message: "checkpoint is empty"}
+        end
+        set lcp_lines to text.split(lcp_text, "\n")
+        set lcp_index to 1
+        while lcp_index < length(lcp_lines)
+            if text.trim(lcp_lines[lcp_index]) is not "" then
+                give back {ok: no, state: nothing, message: "checkpoint has trailing data"}
+            end
+            set lcp_index to lcp_index + 1
+        end
+        set lcp_loaded to load_payload(lcp_lines[0])
+        if lcp_loaded.ok is no then
+            give back {ok: no, state: nothing, message: lcp_loaded.message}
+        end
+        set lcp_state to lcp_loaded.payload
+        if is_safe_int(record_field_value(lcp_state, "version", nothing)) is no or record_field_value(lcp_state, "version", nothing) is not CHECKPOINT_VERSION then
+            give back {ok: no, state: nothing, message: "unsupported checkpoint version"}
+        end
+        set lcp_format to record_field_value(lcp_state, "format", nothing)
+        if not is_text(lcp_format) or (lcp_format is not "combined" and lcp_format is not "common" and lcp_format is not "vhost") then
+            give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+        end
+        set lcp_log_path to record_field_value(lcp_state, "log_path", nothing)
+        if lcp_log_path is not nothing then
+            if not is_text(lcp_log_path) or length(lcp_log_path) > 2048 then
+                give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+            end
+        end
+        set lcp_offset to record_field_value(lcp_state, "offset", nothing)
+        if is_safe_int(lcp_offset) is no then
+            give back {ok: no, state: nothing, message: "checkpoint offset is invalid"}
+        end
+        set lcp_acc to record_field_value(lcp_state, "acc", nothing)
+        if accumulator_valid(lcp_acc) is no then
+            give back {ok: no, state: nothing, message: "checkpoint accumulator is invalid"}
+        end
+        set lcp_valid_total to record_field_value(lcp_state, "valid_total", nothing)
+        set lcp_invalid_total to record_field_value(lcp_state, "invalid_total", nothing)
+        set lcp_bandwidth_total to record_field_value(lcp_state, "bandwidth_total", nothing)
+        set lcp_rebuilds to record_field_value(lcp_state, "rebuilds", 0)
+        if is_safe_int(lcp_valid_total) is no or is_safe_int(lcp_invalid_total) is no or is_safe_int(lcp_bandwidth_total) is no or is_safe_int(lcp_rebuilds) is no then
+            give back {ok: no, state: nothing, message: "checkpoint totals are invalid"}
+        end
+        if lcp_acc.lines_consumed is not lcp_offset then
+            give back {ok: no, state: nothing, message: "checkpoint offset is inconsistent with accumulator"}
+        end
+        if lcp_rebuilds is 0 then
+            if lcp_valid_total is not lcp_acc.valid or lcp_invalid_total is not lcp_acc.invalid or lcp_bandwidth_total is not lcp_acc.bandwidth then
+                give back {ok: no, state: nothing, message: "checkpoint totals are inconsistent with accumulator"}
+            end
+        else if lcp_valid_total < lcp_acc.valid or lcp_invalid_total < lcp_acc.invalid or lcp_bandwidth_total < lcp_acc.bandwidth then
+            give back {ok: no, state: nothing, message: "checkpoint totals are inconsistent with accumulator"}
+        end
+        set lcp_prefix_hash to record_field_value(lcp_state, "prefix_hash", nothing)
+        if not is_text(lcp_prefix_hash) or length(lcp_prefix_hash) is not 64 or not regex.is_match(lcp_prefix_hash, "^[0-9a-f]+$") then
+            give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+        end
+        set lcp_empty_hash to lines_prefix_hash([], 0)
+        if lcp_offset is 0 and lcp_prefix_hash is not lcp_empty_hash then
+            give back {ok: no, state: nothing, message: "checkpoint prefix hash is inconsistent with offset"}
+        end
+        if lcp_offset > 0 and lcp_prefix_hash is lcp_empty_hash then
+            give back {ok: no, state: nothing, message: "checkpoint prefix hash is inconsistent with offset"}
+        end
+        set lcp_acc to rebuild_accumulator_indexes(lcp_acc)
+        set lcp_state.acc to lcp_acc
+        give back {ok: yes, state: lcp_state, message: ""}
+    end
+    // ---- incremental file tailer ------------------------------------------
+    to new_tailer(nwt_format, nwt_log, nwt_checkpoint)
+        set nwt_empty_hash to lines_prefix_hash([], 0)
+        give back {format: nwt_format, log_path: nwt_log, checkpoint_path: nwt_checkpoint, offset: 0, prefix_hash: nwt_empty_hash, prefix_lanes: prefix_lanes_init(), prefix_verified: yes, prefix_samples: [], prefix_first: "", prefix_q1: "", prefix_mid: "", prefix_q3: "", prefix_last: "", prefix_sig_count: 0, acc: empty_accumulator(0), stats: empty_stats(0), ingested: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, valid_total: 0, invalid_total: 0, bandwidth_total: 0, up: 1, last_error: "", last_refresh: "", started_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")}
+    end
+    to open_tailer(opt_log, opt_format, opt_checkpoint)
+        set opt_tailer to new_tailer(opt_format, opt_log, opt_checkpoint)
+        if not is_text(opt_checkpoint) or opt_checkpoint is "" then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: ""}
+        end
+        set opt_loaded to load_checkpoint(opt_checkpoint)
+        if opt_loaded.ok is no then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: opt_loaded.message}
+        end
+        if opt_loaded.state.format is not opt_format then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "checkpoint format does not match " + sanitize_display(opt_format, 40)}
+        end
+        set opt_loaded_log to record_field_value(opt_loaded.state, "log_path", nothing)
+        if opt_loaded_log is not nothing and opt_loaded_log is not opt_log then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "checkpoint log path does not match " + sanitize_display(opt_log, 200)}
+        end
+        set opt_lanes to prefix_lanes_decode(opt_loaded.state.prefix_hash)
+        if opt_lanes is nothing then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "checkpoint metadata is invalid"}
+        end
+        set opt_tailer.offset to math.floor(opt_loaded.state.offset)
+        set opt_tailer.prefix_hash to opt_loaded.state.prefix_hash
+        set opt_tailer.prefix_lanes to opt_lanes
+        set opt_tailer.acc to rebuild_accumulator_indexes(opt_loaded.state.acc)
+        set opt_tailer.ingested to opt_tailer.offset
+        set opt_tailer.valid_total to opt_loaded.state.valid_total
+        set opt_tailer.invalid_total to opt_loaded.state.invalid_total
+        set opt_tailer.bandwidth_total to opt_loaded.state.bandwidth_total
+        set opt_tailer.rebuilds to record_field_value(opt_loaded.state, "rebuilds", 0)
+        // Verify the checkpointed prefix against the current log before
+        // exposing a resumed state; a mismatch is treated as a fresh start.
+        if is_text(opt_log) and opt_log is not "" then
+            set opt_read to safe_read_regular(opt_log, MAX_LOG_BYTES, yes)
+            if opt_read.ok is yes then
+                set opt_lines to complete_lines(opt_read.text)
+                if opt_tailer.offset > length(opt_lines) then
+                    give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint offset is beyond the current log"}
+                end
+                set opt_prefix_check to lines_prefix_hash(opt_lines, opt_tailer.offset)
+                if opt_prefix_check is not opt_tailer.prefix_hash then
+                    give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint does not match the current log"}
+                end
+                set opt_tailer.prefix_verified to yes
+                set opt_tailer to prefix_signature(opt_tailer, opt_lines, opt_tailer.offset)
+            else
+                give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "cannot verify checkpoint against log: " + opt_read.message}
+            end
+        end
+        set opt_tailer.stats to finalize_accumulator(opt_tailer.acc)
+        give back {ok: yes, tailer: opt_tailer, resumed: yes, message: ""}
     end
     to tailer_refresh(trf_tailer, trf_text)
         set trf_lines to complete_lines(trf_text)
         set trf_total to length(trf_lines)
         set trf_rebuilt to no
         set trf_processed to 0
-        if trf_total < trf_tailer.offset then
+        set trf_invariant_ok to no
+        set trf_acc_consumed to record_field_value(trf_tailer.acc, "lines_consumed", nothing)
+        if is_safe_int(trf_acc_consumed) and trf_acc_consumed is trf_tailer.offset then
+            set trf_invariant_ok to yes
+        end
+        if trf_invariant_ok is no then
             set trf_tailer.acc to empty_accumulator(0)
             set trf_tailer.offset to 0
-            set trf_tailer.prefix_hash to hash_sha256("")
+            set trf_tailer to tailer_reset_prefix(trf_tailer)
+            set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
+            set trf_rebuilt to yes
+        else if trf_total < trf_tailer.offset then
+            set trf_tailer.acc to empty_accumulator(0)
+            set trf_tailer.offset to 0
+            set trf_tailer to tailer_reset_prefix(trf_tailer)
             set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
             set trf_rebuilt to yes
         else if trf_tailer.offset > 0 then
-            if lines_prefix_hash(trf_lines, trf_tailer.offset) is not trf_tailer.prefix_hash then
+            if trf_tailer.prefix_verified is not yes then
+                set trf_check_hash to lines_prefix_hash(trf_lines, trf_tailer.offset)
+                if trf_check_hash is not trf_tailer.prefix_hash then
+                    set trf_tailer.acc to empty_accumulator(0)
+                    set trf_tailer.offset to 0
+                    set trf_tailer to tailer_reset_prefix(trf_tailer)
+                    set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
+                    set trf_rebuilt to yes
+                else
+                    set trf_tailer.prefix_verified to yes
+                    set trf_tailer to prefix_signature(trf_tailer, trf_lines, trf_tailer.offset)
+                end
+            else if prefix_signature_matches(trf_tailer, trf_lines, trf_tailer.offset) is no then
                 set trf_tailer.acc to empty_accumulator(0)
                 set trf_tailer.offset to 0
-                set trf_tailer.prefix_hash to hash_sha256("")
+                set trf_tailer to tailer_reset_prefix(trf_tailer)
                 set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
                 set trf_rebuilt to yes
             end
         end
+        if trf_tailer.offset is 0 and trf_tailer.prefix_verified is not yes then
+            set trf_tailer to tailer_reset_prefix(trf_tailer)
+        end
         set trf_before_valid to trf_tailer.acc.valid
         set trf_before_invalid to trf_tailer.acc.invalid
         set trf_before_bandwidth to trf_tailer.acc.bandwidth
+        set trf_lanes to trf_tailer.prefix_lanes
         set trf_index to trf_tailer.offset
         while trf_index < trf_total
             set trf_tailer.acc to accumulate_line(trf_tailer.acc, trf_lines[trf_index], trf_tailer.format)
-            set trf_tailer.ingested to trf_tailer.ingested + 1
+            set trf_lanes to prefix_lanes_update(trf_lanes, trf_lines[trf_index])
+            set trf_tailer.ingested to saturated_add(trf_tailer.ingested, 1)
             set trf_processed to trf_processed + 1
             set trf_index to trf_index + 1
         end
+        set trf_tailer.prefix_lanes to trf_lanes
+        set trf_tailer.prefix_hash to prefix_lanes_encode(trf_lanes)
+        set trf_tailer.prefix_verified to yes
+        set trf_tailer to prefix_signature(trf_tailer, trf_lines, trf_total)
         set trf_tailer.offset to trf_total
-        set trf_tailer.prefix_hash to lines_prefix_hash(trf_lines, trf_total)
-        set trf_tailer.appended to trf_tailer.appended + trf_processed
-        set trf_tailer.valid_total to trf_tailer.valid_total + (trf_tailer.acc.valid - trf_before_valid)
-        set trf_tailer.invalid_total to trf_tailer.invalid_total + (trf_tailer.acc.invalid - trf_before_invalid)
-        set trf_tailer.bandwidth_total to trf_tailer.bandwidth_total + (trf_tailer.acc.bandwidth - trf_before_bandwidth)
+        set trf_tailer.appended to saturated_add(trf_tailer.appended, trf_processed)
+        // A rebuild re-parses the surviving file/rotation snapshot. Those lines
+        // were already represented in lifetime counters; only genuinely new
+        // appended lines advance lifetime totals, so multi-line truncation
+        // replay cannot double count.
+        set trf_added_valid to trf_tailer.acc.valid - trf_before_valid
+        set trf_added_invalid to trf_tailer.acc.invalid - trf_before_invalid
+        set trf_added_bandwidth to trf_tailer.acc.bandwidth - trf_before_bandwidth
+        if trf_added_valid > 0 then
+            set trf_tailer.valid_total to saturated_add(trf_tailer.valid_total, trf_added_valid)
+        end
+        if trf_added_invalid > 0 then
+            set trf_tailer.invalid_total to saturated_add(trf_tailer.invalid_total, trf_added_invalid)
+        end
+        if trf_added_bandwidth > 0 then
+            set trf_tailer.bandwidth_total to saturated_add(trf_tailer.bandwidth_total, trf_added_bandwidth)
+        end
         set trf_tailer.stats to finalize_accumulator(trf_tailer.acc)
         set trf_tailer.last_refresh to time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S")
         give back {tailer: trf_tailer, appended: trf_processed, rebuilt: trf_rebuilt}
@@ -1782,16 +3765,24 @@ module Goaccess
         if not is_text(txt_tailer.log_path) or txt_tailer.log_path is "" then
             give back {ok: no, text: "", message: "no log file given"}
         end
-        if files.exists(txt_tailer.log_path) is no then
-            give back {ok: no, text: "", message: "log file not found: " + txt_tailer.log_path}
+        set txt_safe to sanitize_display(txt_tailer.log_path, 240)
+        set txt_read to safe_read_regular(txt_tailer.log_path, MAX_LOG_BYTES, yes)
+        if txt_read.ok is no then
+            if txt_read.code is "missing" then
+                give back {ok: no, text: "", message: "log file not found: " + txt_safe}
+            end
+            if txt_read.code is "too_large" then
+                give back {ok: no, text: "", message: "log file is too large: " + txt_safe}
+            end
+            if txt_read.code is "symlink" or txt_read.code is "not_regular" then
+                give back {ok: no, text: "", message: "log file is not a regular file: " + txt_safe}
+            end
+            if txt_read.code is "changed" then
+                give back {ok: no, text: "", message: "log file changed while reading: " + txt_safe}
+            end
+            give back {ok: no, text: "", message: "cannot read " + txt_safe + ": " + sanitize_display(txt_read.message, 240)}
         end
-        set txt_text to ""
-        try
-            set txt_text to files.read(txt_tailer.log_path)
-        catch error of Error txt_problem
-            give back {ok: no, text: "", message: "cannot read " + txt_tailer.log_path + ": " + txt_problem.message}
-        end
-        give back {ok: yes, text: txt_text, message: ""}
+        give back {ok: yes, text: txt_read.text, message: ""}
     end
     to tailer_read(tlr_tailer)
         set tlr_read to tailer_text(tlr_tailer)
@@ -1891,10 +3882,19 @@ module Goaccess
             end
             set rtu_saved to tailer_checkpoint(rtu_tailer)
             set rtu_tailer to rtu_saved.tailer
+            if rtu_saved.ok is no and rtu_saved.message is not "no checkpoint path" then
+                if text.contains(rtu_saved.message, "checkpoint is too large") then
+                    console.error("Warning: " + rtu_saved.message + " (continuing without checkpoint updates)")
+                else
+                    console.error("Error: " + rtu_saved.message)
+                    give back {ok: no, message: rtu_saved.message}
+                end
+            end
             if rtu_options.metrics is not nothing then
                 set rtu_metrics to write_metrics(rtu_options.metrics, rtu_tailer.stats, rtu_tailer)
                 if rtu_metrics.ok is no then
                     console.error("Error: " + rtu_metrics.message)
+                    give back {ok: no, message: rtu_metrics.message}
                 end
             end
             set rtu_stats to rtu_tailer.stats
@@ -1923,13 +3923,15 @@ module Goaccess
             set rsv_seed to read_log_lines(rsv_options.log)
             if rsv_seed.ok is no then
                 console.error("Error: " + rsv_seed.message)
-                give back nothing
+                give back {ok: no, message: rsv_seed.message}
             end
             for each rsv_seed_line in rsv_seed.lines
                 set rsv_acc to accumulate_line(rsv_acc, rsv_seed_line, rsv_options.format)
             end
         end
         if rsv_options.out is nothing then
+            set rsv_failed to no
+            set rsv_fail_message to ""
             while yes
                 set rsv_line to ""
                 set rsv_more to yes
@@ -1951,24 +3953,34 @@ module Goaccess
                 set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
                 if rsv_metrics.ok is no then
                     console.error("Error: " + rsv_metrics.message)
+                    set rsv_failed to yes
+                    set rsv_fail_message to rsv_metrics.message
                 end
             end
             say render_html(rsv_stats, rsv_options)
-            give back nothing
+            if rsv_failed is yes then
+                give back {ok: no, message: rsv_fail_message}
+            end
+            give back {ok: yes, message: ""}
         end
         set rsv_stats to finalize_accumulator(rsv_acc)
         set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
         if rsv_write.ok is no then
             console.error("Error: " + rsv_write.message)
-            give back nothing
+            give back {ok: no, message: rsv_write.message}
         end
         if rsv_options.metrics is not nothing then
             set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
             if rsv_metrics.ok is no then
                 console.error("Error: " + rsv_metrics.message)
+                give back {ok: no, message: rsv_metrics.message}
             end
         end
         say "Serving dashboard to " + rsv_options.out + " (stdin line stream; Ctrl-D to stop)."
+        set rsv_failed to no
+        set rsv_fail_message to ""
+        set rsv_pending to 0
+        set rsv_last_flush to time.now().seconds
         while yes
             set rsv_line to ""
             set rsv_more to yes
@@ -1985,30 +3997,74 @@ module Goaccess
             end
             if text.trim(rsv_line) is not "" then
                 set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
-                set rsv_stats to finalize_accumulator(rsv_acc)
-                set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
-                if rsv_write.ok is no then
-                    console.error("Error: " + rsv_write.message)
+                set rsv_pending to rsv_pending + 1
+                set rsv_now to time.now().seconds
+                if rsv_pending >= SERVE_FLUSH_LINES or rsv_now - rsv_last_flush >= SERVE_FLUSH_SECONDS then
+                    set rsv_stats to finalize_accumulator(rsv_acc)
+                    set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+                    if rsv_write.ok is no then
+                        console.error("Error: " + rsv_write.message)
+                        if rsv_failed is no then
+                            set rsv_failed to yes
+                            set rsv_fail_message to rsv_write.message
+                        end
+                    end
+                    if rsv_options.metrics is not nothing then
+                        set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+                        if rsv_metrics.ok is no then
+                            console.error("Error: " + rsv_metrics.message)
+                            if rsv_failed is no then
+                                set rsv_failed to yes
+                                set rsv_fail_message to rsv_metrics.message
+                            end
+                        end
+                    end
+                    set rsv_pending to 0
+                    set rsv_last_flush to rsv_now
                 end
-                if rsv_options.metrics is not nothing then
-                    set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
-                    if rsv_metrics.ok is no then
-                        console.error("Error: " + rsv_metrics.message)
+            end
+        end
+        if rsv_pending > 0 and rsv_failed is no then
+            set rsv_stats to finalize_accumulator(rsv_acc)
+            set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+            if rsv_write.ok is no then
+                console.error("Error: " + rsv_write.message)
+                set rsv_failed to yes
+                set rsv_fail_message to rsv_write.message
+            end
+            if rsv_options.metrics is not nothing then
+                set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+                if rsv_metrics.ok is no then
+                    console.error("Error: " + rsv_metrics.message)
+                    if rsv_failed is no then
+                        set rsv_failed to yes
+                        set rsv_fail_message to rsv_metrics.message
                     end
                 end
             end
         end
-        give back nothing
+        if rsv_failed is yes then
+            give back {ok: no, message: rsv_fail_message}
+        end
+        give back {ok: yes, message: ""}
     end
     to follow_interval(fiv_options)
-        set fiv_interval to fiv_options.interval
-        if not is_number(fiv_interval) then
+        set fiv_interval to 1
+        set fiv_max to 0
+        if is_record(fiv_options) then
+            set fiv_interval to number_or(fiv_options.interval, 1)
+            set fiv_max to number_or(fiv_options.max_refreshes, 0)
+        end
+        if is_finite_number(fiv_interval) is no then
             set fiv_interval to 1
         end
         if fiv_interval < 0 then
             set fiv_interval to 0
         end
-        if fiv_interval < 1 and fiv_options.max_refreshes is 0 then
+        if fiv_interval > 86400 then
+            set fiv_interval to 86400
+        end
+        if fiv_interval < 1 and fiv_max is 0 then
             set fiv_interval to 1
         end
         give back fiv_interval
@@ -2053,22 +4109,33 @@ module Goaccess
             set rfl_saved to tailer_checkpoint(rfl_tailer)
             set rfl_tailer to rfl_saved.tailer
             if rfl_saved.ok is no and rfl_saved.message is not "no checkpoint path" then
-                console.error("Warning: " + rfl_saved.message)
+                if text.contains(rfl_saved.message, "checkpoint is too large") then
+                    if rfl_warned is no then
+                        console.error("Warning: " + rfl_saved.message + " (continuing without checkpoint updates)")
+                        set rfl_warned to yes
+                    end
+                else
+                    console.error("Error: " + rfl_saved.message)
+                    give back {ok: no, message: rfl_saved.message}
+                end
             end
             if rfl_options.html is not nothing then
                 set rfl_write to write_html(rfl_options.html, rfl_tailer.stats, rfl_options)
                 if rfl_write.ok is no then
                     console.error("Error: " + rfl_write.message)
+                    give back {ok: no, message: rfl_write.message}
                 end
             end
             if rfl_options.metrics is not nothing then
                 set rfl_metrics to write_metrics(rfl_options.metrics, rfl_tailer.stats, rfl_tailer)
                 if rfl_metrics.ok is no then
                     console.error("Error: " + rfl_metrics.message)
+                    give back {ok: no, message: rfl_metrics.message}
                 end
             end
             set rfl_rounds to rfl_rounds + 1
-            if rfl_options.max_refreshes > 0 and rfl_rounds >= rfl_options.max_refreshes then
+            set rfl_max to number_or(rfl_options.max_refreshes, 0)
+            if rfl_max > 0 and rfl_rounds >= rfl_max then
                 break
             end
             if rfl_interval > 0 then
@@ -2090,8 +4157,7 @@ module Goaccess
             give back {ok: no, message: text.join(mna_options.errors, "; ")}
         end
         if mna_options.serve is yes then
-            run_server(mna_options)
-            give back {ok: yes, message: ""}
+            give back run_server(mna_options)
         end
         if mna_options.follow is yes then
             give back run_follow(mna_options)
