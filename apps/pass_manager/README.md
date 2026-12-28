@@ -66,7 +66,7 @@ intact and a good backup available.
 token, entry labels, and blobs, including canonical base64 (no surrounding
 whitespace or non-canonical forms) and minimum sealed-token sizes. Saved vaults
 also carry an `integrity` field computed as
-`sha256` over the canonical vault fields; a changed check token, label, or blob
+`hmac-sha256` keyed by the vault check token over the canonical vault fields; a changed check token, label, or blob
 is rejected as `kind: "integrity"`. The integrity field is mandatory; vaults
 without it are rejected as `kind: "integrity"` rather than loaded unsigned. It
 is an unkeyed structural check: actual tamper protection comes from the keyed

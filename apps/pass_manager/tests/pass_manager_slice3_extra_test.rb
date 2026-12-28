@@ -223,14 +223,12 @@ test "recovery fails cleanly when both primary and backup are corrupt"
     set t_recovered to PassManager.load_vault_with_recovery(t_path)
     expect t_recovered.ok to be no
     expect t_recovered.recovered to be no
-    expect t_recovered.quarantine is not "" to be yes
-    expect files.exists(t_recovered.quarantine) to be yes
-    expect files.read(t_recovered.quarantine) to be "{bad"
-    expect files.exists(t_path) to be no
+    expect t_recovered.quarantine to be ""
+    expect files.exists(t_path) to be yes
+    expect files.read(t_path) to be "{bad"
     expect files.exists(t_backup) to be yes
-    if files.exists(t_recovered.quarantine) then
-        files.delete(t_recovered.quarantine)
-    end
+    expect files.read(t_backup) to be "{also bad"
+    files.delete(t_path)
     if files.exists(t_backup) then
         files.delete(t_backup)
     end
@@ -565,9 +563,12 @@ test "run_command_locked detects a stolen lock session after save"
     expect PassManager.acquire_lock(t_lock, t_pid, "session-a", "/proc").ok to be yes
     files.write(t_lock, json.stringify({pid: t_pid, session: "session-b", epoch: time.now().seconds, app: "pass_manager", version: "0.3.0"}))
     set t_options to {file: t_path, password: "master", password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, url: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes, lock_session: "session-a"}
+    set t_before to files.read(t_path)
     set t_result to PassManager.run_command_locked(t_path, ["add", "alpha", "a", "1"], 1800000401, t_options)
     expect t_result.ok to be no
     expect contains(t_result.message, "lock was lost") to be yes
+    expect t_result.changed to be no
+    expect files.read(t_path) to be t_before
     expect PassManager.release_lock(t_lock, t_pid).ok to be yes
     for each t_file in [t_path, t_backup, t_lock]
         if files.exists(t_file) then

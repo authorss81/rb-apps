@@ -25,7 +25,7 @@ structured load errors, entry rename/update/stats/export helpers, complete CLI
 dispatch, dry-run validation, strict integer parsing, end-of-options handling,
 JSON output, cross-process persistence tests, HMAC-SHA256 DRBG password
 generation, rejection sampling, control-character rejection and output
-sanitisation, random nonces and salts, SHA-256 vault integrity checks,
+sanitisation, random nonces and salts, HMAC-SHA256 vault integrity checks keyed by the check token,
 authenticated backup recovery, and bounded iteration/password lengths all use
 existing Redblue text, record, JSON, time, math, and file APIs.
 

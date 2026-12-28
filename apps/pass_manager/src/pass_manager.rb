@@ -21,10 +21,19 @@ module PassManager
     constant MAX_ENTRY_FIELD_CHARS to 65536
     constant MAX_MASTER_PASSWORD_CHARS to 4096
     constant MAX_VAULT_CHARS to 8388608
+    constant MAX_SEAL_PLAINTEXT_CHARS to 393168
     constant MAX_VAULT_TOTAL_TOKEN_CHARS to 4194304
     constant MAX_SEARCH_CHARS to 4096
     constant MAX_PASSWORD_FILE_CHARS to 4098
     constant MAX_LOCK_CHARS to 65536
+    constant MAX_LOCK_PID to 4194304
+    constant MAX_SESSION_CHARS to 256
+    constant MAX_JSON_DEPTH to 64
+    constant MAX_JSON_NODES to 600000
+    constant MAX_LOCK_JSON_DEPTH to 24
+    constant MAX_LOCK_JSON_NODES to 4096
+    constant MAX_ENTRY_JSON_DEPTH to 32
+    constant MAX_ENTRY_JSON_NODES to 65536
     constant SYMBOL_CHARS to "!@#$%^&*()-_=+[]{};:,.<>?"
     constant AMBIGUOUS_CHARS to "0Oo1lI"
     constant WEAK_BITS to 60
@@ -88,7 +97,100 @@ module PassManager
         end
         give back cve_out
     end
+    to valid_byte_value(vbv_value)
+        if is_finite_integer(vbv_value) is no then
+            give back no
+        end
+        if vbv_value < 0 or vbv_value > 255 then
+            give back no
+        end
+        give back yes
+    end
+    to valid_byte_list(vbl_items)
+        if not is_list(vbl_items) then
+            give back no
+        end
+        try
+            hex.encode(vbl_items)
+        catch error
+            give back no
+        end
+        give back yes
+    end
+    to json_within_budget(jb_text, jb_depth_limit, jb_nodes_limit)
+        if not is_text(jb_text) then
+            give back no
+        end
+        if is_finite_integer(jb_depth_limit) is no or is_finite_integer(jb_nodes_limit) is no then
+            give back no
+        end
+        if jb_depth_limit <= 0 or jb_nodes_limit <= 0 then
+            give back no
+        end
+        if length(jb_text) > jb_nodes_limit * 16 + 1024 then
+            give back no
+        end
+        set jb_bytes to []
+        try
+            set jb_bytes to bytes.from_text(jb_text)
+        catch error
+            give back no
+        end
+        set jb_total to length(jb_bytes)
+        set jb_i to 0
+        set jb_depth to 0
+        set jb_nodes to 0
+        set jb_in_string to no
+        set jb_escaped to no
+        while jb_i < jb_total
+            set jb_ch to jb_bytes[jb_i]
+            if jb_in_string is yes then
+                if jb_escaped is yes then
+                    set jb_escaped to no
+                else if jb_ch is 92 then
+                    set jb_escaped to yes
+                else if jb_ch is 34 then
+                    set jb_in_string to no
+                end
+            else
+                if jb_ch is 34 then
+                    set jb_in_string to yes
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
+                else if jb_ch is 123 or jb_ch is 91 then
+                    set jb_depth to jb_depth + 1
+                    if jb_depth > jb_depth_limit then
+                        give back no
+                    end
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
+                else if jb_ch is 125 or jb_ch is 93 then
+                    set jb_depth to jb_depth - 1
+                    if jb_depth < 0 then
+                        give back no
+                    end
+                else if jb_ch is 44 or jb_ch is 58 then
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > jb_nodes_limit then
+                        give back no
+                    end
+                end
+            end
+            set jb_i to jb_i + 1
+        end
+        if jb_in_string is yes or jb_depth is not 0 then
+            give back no
+        end
+        give back yes
+    end
     to xor_byte(xb_a, xb_b)
+        if valid_byte_value(xb_a) is no or valid_byte_value(xb_b) is no then
+            give back -1
+        end
         set xb_result to 0
         set xb_bit to 1
         set xb_i to 0
@@ -383,10 +485,16 @@ module PassManager
         give back yes
     end
     to token_status(value, minimum, maximum)
+        if is_finite_integer(minimum) is no or is_finite_integer(maximum) is no then
+            give back {ok: no, bytes: [], error: "token limit is invalid"}
+        end
+        if minimum < 0 or maximum < 0 or maximum < minimum then
+            give back {ok: no, bytes: [], error: "token limit is invalid"}
+        end
         if not is_text(value) then
             give back {ok: no, bytes: [], error: "token must be text"}
         end
-        if is_number(maximum) and length(value) > maximum then
+        if length(value) > maximum then
             give back {ok: no, bytes: [], error: "token is too large"}
         end
         set ts_clean to trim(value)
@@ -410,6 +518,66 @@ module PassManager
         end
         give back {ok: yes, bytes: ts_bytes, error: ""}
     end
+    to hmac_pads(hp_key)
+        if valid_byte_list(hp_key) is no then
+            give back {ok: no, ipad: [], opad: [], error: "key must be a byte list"}
+        end
+        set hp_k to []
+        if length(hp_key) > 64 then
+            set hp_k to hex.decode(hash.sha256(hp_key))
+        else
+            set hp_copy_i to 0
+            while hp_copy_i < length(hp_key)
+                append("hp_k", hp_key[hp_copy_i])
+                set hp_copy_i to hp_copy_i + 1
+            end
+        end
+        while length(hp_k) < 64
+            append("hp_k", 0)
+        end
+        set hp_ipad to []
+        set hp_opad to []
+        set hp_i to 0
+        while hp_i < 64
+            append("hp_ipad", xor_byte(hp_k[hp_i], 54))
+            append("hp_opad", xor_byte(hp_k[hp_i], 92))
+            set hp_i to hp_i + 1
+        end
+        give back {ok: yes, ipad: hp_ipad, opad: hp_opad, error: ""}
+    end
+    to hmac_prepared(hp_pads, hp_message)
+        if not is_record(hp_pads) then
+            give back []
+        end
+        if not is_list(hp_pads.ipad) or not is_list(hp_pads.opad) then
+            give back []
+        end
+        if valid_byte_list(hp_pads.ipad) is no or valid_byte_list(hp_pads.opad) is no then
+            give back []
+        end
+        if valid_byte_list(hp_message) is no then
+            give back []
+        end
+        set hp_inner to hex.decode(hash.sha256(chain(hp_pads.ipad, hp_message)))
+        give back hex.decode(hash.sha256(chain(hp_pads.opad, hp_inner)))
+    end
+    to hmac_bytes(hm_key, hm_message)
+        set hm_pads to hmac_pads(hm_key)
+        if hm_pads.ok is no then
+            give back []
+        end
+        give back hmac_prepared(hm_pads, hm_message)
+    end
+    to hmac_hex(hh_key, hh_message)
+        set hh_bytes to hmac_bytes(hh_key, hh_message)
+        if length(hh_bytes) is not 32 then
+            give back ""
+        end
+        give back hex.encode(hh_bytes)
+    end
+    to hmac_text(ht_key, ht_message)
+        give back hmac_hex(bytes.from_text(ht_key), bytes.from_text(ht_message))
+    end
     to canonical_entries(entries)
         set ce_out to []
         for each ce_entry in entries
@@ -419,11 +587,77 @@ module PassManager
     end
     to vault_integrity_value(version, salt, iterations, check, entries)
         set vi_body to json.stringify({version: version, salt: salt, iterations: iterations, check: check, entries: canonical_entries(entries)})
-        give back "sha256:" + hash.sha256(vi_body)
+        give back "hmac-sha256:" + hmac_hex(bytes.from_text(check), bytes.from_text(vi_body))
+    end
+    to vault_integrity_value_gen(version, salt, iterations, check, generation, entries)
+        set vig_body to json.stringify({version: version, salt: salt, iterations: iterations, check: check, generation: generation, entries: canonical_entries(entries)})
+        give back "hmac-sha256:" + hmac_hex(bytes.from_text(check), bytes.from_text(vig_body))
+    end
+    to vault_mac_body(vault)
+        if not is_record(vault) then
+            give back ""
+        end
+        set vmb_body to {version: vault.version, salt: vault.salt, iterations: vault.iterations, check: vault.check}
+        if "generation" is in keys(vault) then
+            set vmb_body.generation to vault.generation
+        end
+        set vmb_body.entries to canonical_entries(vault.entries)
+        set vmb_body.integrity to vault.integrity
+        give back json.stringify(vmb_body)
+    end
+    to vault_mac_value(vault, key_hex)
+        if not is_record(vault) then
+            give back ""
+        end
+        if not is_text(key_hex) or length(key_hex) is not 64 or is_hex_text(key_hex) is no then
+            give back ""
+        end
+        set vmv_key to hex.decode(key_hex)
+        set vmv_body to vault_mac_body(vault)
+        if vmv_body is "" then
+            give back ""
+        end
+        give back "hmac-sha256:" + hmac_hex(vmv_key, bytes.from_text(vmv_body))
+    end
+    to vault_with_mac(vault, key_hex)
+        set vwm_out to clone_value(vault)
+        set vwm_mac to vault_mac_value(vwm_out, key_hex)
+        if vwm_mac is "" then
+            give back vwm_out
+        end
+        set vwm_out.mac to vwm_mac
+        give back vwm_out
+    end
+    to vault_generation_of(vault)
+        if is_record(vault) is no then
+            give back 0
+        end
+        if "generation" is in keys(vault) is no then
+            give back 0
+        end
+        if is_finite_integer(vault.generation) is no or vault.generation < 0 then
+            give back 0
+        end
+        give back vault.generation
+    end
+    to entry_unknown_field(entry)
+        if not is_record(entry) then
+            give back ""
+        end
+        for each euf_key in keys(entry)
+            if euf_key is not "name" and euf_key is not "username" and euf_key is not "password" and euf_key is not "notes" and euf_key is not "url" then
+                give back to_text(euf_key)
+            end
+        end
+        give back ""
     end
     to entry_shape_error(entry)
         if not is_record(entry) then
             give back "entry must be an object"
+        end
+        set es_unknown to entry_unknown_field(entry)
+        if es_unknown is not "" then
+            give back "entry contains an unknown field: " + sanitize_text(es_unknown)
         end
         if not is_text(entry.name) then
             give back "entry name is required"
@@ -486,6 +720,11 @@ module PassManager
     to vault_shape(raw)
         if not is_record(raw) then
             give back {ok: no, kind: "schema", error: "vault must be a JSON object", vault: nothing}
+        end
+        for each vs_unknown_key in keys(raw)
+            if vs_unknown_key is not "version" and vs_unknown_key is not "salt" and vs_unknown_key is not "iterations" and vs_unknown_key is not "check" and vs_unknown_key is not "entries" and vs_unknown_key is not "integrity" then
+                give back {ok: no, kind: "schema", error: "vault contains an unknown field: " + sanitize_text(to_text(vs_unknown_key)), vault: nothing}
+            end
         end
         if not is_number(raw.version) then
             give back {ok: no, kind: "schema", error: "vault version is required", vault: nothing}
@@ -556,6 +795,11 @@ module PassManager
             if not is_record(vs_entry) then
                 give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": entry must be an object", vault: nothing}
             end
+            for each vs_entry_key in keys(vs_entry)
+                if vs_entry_key is not "label" and vs_entry_key is not "blob" then
+                    give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": unknown field " + sanitize_text(to_text(vs_entry_key)), vault: nothing}
+                end
+            end
             if not is_text(vs_entry.label) then
                 give back {ok: no, kind: "schema", error: "entry " + to_text(vs_index) + ": label is required", vault: nothing}
             end
@@ -620,47 +864,6 @@ module PassManager
         end
         give back bs_out
     end
-    to hmac_pads(hp_key)
-        set hp_k to []
-        if not is_list(hp_key) then
-            while length(hp_k) < 64
-                append("hp_k", 0)
-            end
-        else if length(hp_key) > 64 then
-            set hp_k to hex.decode(hash.sha256(hp_key))
-        else
-            set hp_copy_i to 0
-            while hp_copy_i < length(hp_key)
-                append("hp_k", hp_key[hp_copy_i])
-                set hp_copy_i to hp_copy_i + 1
-            end
-        end
-        while length(hp_k) < 64
-            append("hp_k", 0)
-        end
-        set hp_ipad to []
-        set hp_opad to []
-        set hp_i to 0
-        while hp_i < 64
-            append("hp_ipad", xor_byte(hp_k[hp_i], 54))
-            append("hp_opad", xor_byte(hp_k[hp_i], 92))
-            set hp_i to hp_i + 1
-        end
-        give back {ipad: hp_ipad, opad: hp_opad}
-    end
-    to hmac_prepared(hp_pads, hp_message)
-        set hp_inner to hex.decode(hash.sha256(chain(hp_pads.ipad, hp_message)))
-        give back hex.decode(hash.sha256(chain(hp_pads.opad, hp_inner)))
-    end
-    to hmac_bytes(hm_key, hm_message)
-        give back hmac_prepared(hmac_pads(hm_key), hm_message)
-    end
-    to hmac_hex(hh_key, hh_message)
-        give back hex.encode(hmac_bytes(hh_key, hh_message))
-    end
-    to hmac_text(ht_key, ht_message)
-        give back hmac_hex(bytes.from_text(ht_key), bytes.from_text(ht_message))
-    end
     to counter_bytes(cb_counter)
         give back [floor(cb_counter / 16777216) % 256, floor(cb_counter / 65536) % 256, floor(cb_counter / 256) % 256, cb_counter % 256]
     end
@@ -695,7 +898,7 @@ module PassManager
         if not is_text(sn_plaintext) then
             give back {ok: no, error: "plaintext must be text"}
         end
-        if text_too_long(sn_plaintext, MAX_VAULT_CHARS) is yes then
+        if text_too_long(sn_plaintext, MAX_SEAL_PLAINTEXT_CHARS) is yes then
             give back {ok: no, error: "plaintext is too large"}
         end
         set sn_key to hex.decode(sn_key_hex)
@@ -1091,6 +1294,11 @@ module PassManager
         if not is_record(vu_fields) then
             give back {ok: no, error: "entry updates must be an object"}
         end
+        for each vu_field_key in keys(vu_fields)
+            if vu_field_key is not "username" and vu_field_key is not "password" and vu_field_key is not "notes" and vu_field_key is not "url" then
+                give back {ok: no, error: "unsupported field: " + sanitize_text(to_text(vu_field_key))}
+            end
+        end
         set vu_entries to []
         set vu_found to no
         set vu_updated_entry to nothing
@@ -1444,6 +1652,10 @@ module PassManager
         if not is_record(raw) then
             give back {ok: no, entry: nothing, error: "entry must be an object"}
         end
+        set ni_unknown to entry_unknown_field(raw)
+        if ni_unknown is not "" then
+            give back {ok: no, entry: nothing, error: "entry contains an unknown field: " + sanitize_text(ni_unknown)}
+        end
         if not ("name" is in keys(raw)) then
             give back {ok: no, entry: nothing, error: "entry name is required"}
         end
@@ -1604,9 +1816,6 @@ module PassManager
         set php_guard to 0
         while php_parent is not nothing and php_guard < 256
             set php_guard to php_guard + 1
-            if not is_text(php_parent) then
-                give back no
-            end
             set php_text to to_text(php_parent)
             if php_text is "" or php_text is "." then
                 give back no
@@ -1634,10 +1843,8 @@ module PassManager
             if php_next is nothing then
                 give back no
             end
-            if not is_text(php_next) then
-                give back no
-            end
-            if to_text(php_next) is php_text then
+            set php_next_text to to_text(php_next)
+            if php_next_text is php_text then
                 give back no
             end
             set php_parent to php_next
@@ -1800,11 +2007,26 @@ module PassManager
         give back files.exists(proc_file(root, to_text(math.floor(pa_number))))
     end
     to path_is_directory(path)
-        if not is_text(path) then
+        if not is_text(path) or trim(path) is "" then
+            give back no
+        end
+        if path_has_symlink_component(path) is yes then
             give back no
         end
         if files.exists(path) is no then
             give back no
+        end
+        try
+            set pid_meta to path.lstat(path)
+            if is_record(pid_meta) then
+                if pid_meta.is_symlink is yes then
+                    give back no
+                end
+                if is_text(pid_meta.kind) then
+                    give back pid_meta.kind is "directory"
+                end
+            end
+        catch error
         end
         try
             path.list(path)
@@ -2148,20 +2370,24 @@ module PassManager
         if lvwr_primary.kind is not "parse" and lvwr_primary.kind is not "schema" and lvwr_primary.kind is not "integrity" then
             give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lvwr_primary.error}
         end
-        set lvwr_quarantine to quarantine_vault(path)
-        if lvwr_quarantine is "" then
-            give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: "", backup: path + BACKUP_SUFFIX, message: lvwr_primary.error + " (cannot quarantine the corrupt vault)"}
-        end
         set lvwr_backup_path to path + BACKUP_SUFFIX
         set lvwr_backup to load_vault(lvwr_backup_path)
-        if lvwr_backup.ok is yes then
-            set lvwr_restored to save_vault(lvwr_backup.vault, path)
-            if lvwr_restored.ok is yes then
-                give back {ok: yes, vault: lvwr_backup.vault, recovered: yes, source: "backup", quarantine: lvwr_quarantine, backup: lvwr_backup_path, message: "recovered from backup"}
-            end
-            give back {ok: no, vault: nothing, recovered: no, source: "backup", quarantine: lvwr_quarantine, backup: lvwr_backup_path, message: "recovered a backup but cannot restore the vault: " + lvwr_restored.error}
+        if lvwr_backup.ok is no then
+            give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: "", backup: lvwr_backup_path, message: lvwr_primary.error}
         end
-        give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: lvwr_quarantine, backup: lvwr_backup_path, message: lvwr_primary.error}
+        set lvwr_quarantine to quarantine_vault(path)
+        if lvwr_quarantine is "" then
+            give back {ok: no, vault: nothing, recovered: no, source: "", quarantine: "", backup: lvwr_backup_path, message: lvwr_primary.error + " (cannot quarantine the corrupt vault)"}
+        end
+        set lvwr_restored to save_vault(lvwr_backup.vault, path)
+        if lvwr_restored.ok is yes then
+            give back {ok: yes, vault: lvwr_backup.vault, recovered: yes, source: "backup", quarantine: lvwr_quarantine, backup: lvwr_backup_path, message: "recovered from backup"}
+        end
+        try
+            files.rename(lvwr_quarantine, path)
+        catch error
+        end
+        give back {ok: no, vault: nothing, recovered: no, source: "backup", quarantine: "", backup: lvwr_backup_path, message: "recovered a backup but cannot restore the vault: " + lvwr_restored.error}
     end
     to vault_auth_status(vas_vault, vas_password)
         set vas_checked to check_vault(vas_vault, vas_password)
@@ -2234,24 +2460,25 @@ module PassManager
         if same_path(source, destination) is yes then
             give back {ok: no, path: "", error: "cannot restore: backup and vault paths are the same"}
         end
+        if password is nothing then
+            give back {ok: no, path: "", error: "cannot restore: master password is required"}
+        end
+        if not is_text(password) then
+            give back {ok: no, path: "", error: "cannot restore: master password must be text"}
+        end
+        if trim(password) is "" then
+            give back {ok: no, path: "", error: "cannot restore: master password must not be empty"}
+        end
+        if text_too_long(password, MAX_MASTER_PASSWORD_CHARS) is yes then
+            give back {ok: no, path: "", error: "cannot restore: master password is too long"}
+        end
         set rvf_loaded to load_vault(source)
         if rvf_loaded.ok is no then
             give back {ok: no, path: "", error: "cannot restore: " + rvf_loaded.error}
         end
-        if password is not nothing then
-            if not is_text(password) then
-                give back {ok: no, path: "", error: "cannot restore: master password must be text"}
-            end
-            if trim(password) is "" then
-                give back {ok: no, path: "", error: "cannot restore: master password must not be empty"}
-            end
-            if text_too_long(password, MAX_MASTER_PASSWORD_CHARS) is yes then
-                give back {ok: no, path: "", error: "cannot restore: master password is too long"}
-            end
-            set rvf_auth to vault_auth_error(rvf_loaded.vault, password)
-            if rvf_auth is not "" then
-                give back {ok: no, path: "", error: "cannot restore: " + rvf_auth}
-            end
+        set rvf_auth to vault_auth_error(rvf_loaded.vault, password)
+        if rvf_auth is not "" then
+            give back {ok: no, path: "", error: "cannot restore: " + rvf_auth}
         end
         set rvf_saved to save_vault(rvf_loaded.vault, destination)
         if rvf_saved.ok is no then
@@ -2453,8 +2680,30 @@ module PassManager
                 set al_guard_ok to no
             end
             if al_guard_ok is no then
-                // Another process is reclaiming; retry and re-evaluate the owner.
-                set al_attempt to al_attempt
+                // A crashed reclaimer may leave a stale guard; recover it only
+                // when its owner is dead or its metadata is malformed/old.
+                set al_guard_stale to yes
+                if files.exists(al_guard_path) is yes then
+                    set al_guard_read to read_lock(al_guard_path)
+                    if al_guard_read.ok is yes then
+                        set al_guard_pid to numeric_or(al_guard_read.owner.pid, 0)
+                        if al_guard_pid > 0 then
+                            if pid_alive(al_guard_pid, root) is yes then
+                                set al_guard_stale to no
+                            end
+                        else
+                            set al_guard_epoch to numeric_or(al_guard_read.owner.epoch, 0)
+                            if lock_epoch_recent(al_guard_epoch, time.now().seconds) is yes then
+                                set al_guard_stale to no
+                            end
+                        end
+                    end
+                end
+                if al_guard_stale is yes then
+                    remove_file_quiet(al_guard_path)
+                else
+                    give back {ok: no, acquired: no, stale: no, owner: al_payload, message: "another pass_manager command is currently reclaiming " + path}
+                end
             else
                 set al_reread to read_lock(path)
                 set al_reread_fresh to no
@@ -3238,13 +3487,14 @@ module PassManager
         if length(arguments) > 1 then
             give back command_error(nothing, "recover takes no arguments")
         end
-        if options.password is not nothing then
-            if not is_text(options.password) then
-                give back command_error(nothing, "recover: master password must be text")
-            end
-            if trim(options.password) is "" then
-                give back command_error(nothing, "recover: master password must not be empty")
-            end
+        if options.password is nothing then
+            give back command_error(nothing, "recover: master password is required")
+        end
+        if not is_text(options.password) then
+            give back command_error(nothing, "recover: master password must be text")
+        end
+        if trim(options.password) is "" then
+            give back command_error(nothing, "recover: master password must not be empty")
         end
         if options.dry_run is yes then
             set hr_primary to load_vault(path)
@@ -3311,17 +3561,18 @@ module PassManager
             if hres_loaded.ok is no then
                 give back command_error(nothing, "cannot restore: " + hres_loaded.error)
             end
-            if options.password is not nothing then
-                if not is_text(options.password) then
-                    give back command_error(nothing, "cannot restore: master password must be text")
-                end
-                if trim(options.password) is "" then
-                    give back command_error(nothing, "cannot restore: master password must not be empty")
-                end
-                set hres_auth to vault_auth_error(hres_loaded.vault, options.password)
-                if hres_auth is not "" then
-                    give back command_error(nothing, "cannot restore: " + hres_auth)
-                end
+            if options.password is nothing then
+                give back command_error(nothing, "cannot restore: master password is required")
+            end
+            if not is_text(options.password) then
+                give back command_error(nothing, "cannot restore: master password must be text")
+            end
+            if trim(options.password) is "" then
+                give back command_error(nothing, "cannot restore: master password must not be empty")
+            end
+            set hres_auth to vault_auth_error(hres_loaded.vault, options.password)
+            if hres_auth is not "" then
+                give back command_error(nothing, "cannot restore: " + hres_auth)
             end
             give back command_success(hres_loaded.vault, "Would restore vault from " + hres_source + " to " + path, no)
         end
@@ -3818,9 +4069,25 @@ module PassManager
         end
         set rcl_result to dispatch_loaded(rcl_loaded.vault, path, arguments, now, options)
         if rcl_result.ok is yes and rcl_result.changed is yes and options.dry_run is no then
+            if options.lock is yes then
+                if "lock_session" is in keys(options) then
+                    set rcl_pre_lock to read_lock(default_lock_path(path))
+                    set rcl_pre_session to ""
+                    if rcl_pre_lock.ok is yes then
+                        if is_record(rcl_pre_lock.owner) then
+                            if is_text(rcl_pre_lock.owner.session) then
+                                set rcl_pre_session to rcl_pre_lock.owner.session
+                            end
+                        end
+                    end
+                    if rcl_pre_session is not options.lock_session then
+                        give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: no, warnings: rcl_warnings, message: "lock was lost before save completed"}
+                    end
+                end
+            end
             set rcl_saved to save_vault_with_backup(rcl_result.vault, path)
             if rcl_saved.ok is no then
-                give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: yes, warnings: rcl_warnings, message: rcl_saved.error}
+                give back {ok: no, vault: rcl_result.vault, output: rcl_result.output, changed: no, warnings: rcl_warnings, message: rcl_saved.error}
             end
             if options.lock is yes then
                 if "lock_session" is in keys(options) then
