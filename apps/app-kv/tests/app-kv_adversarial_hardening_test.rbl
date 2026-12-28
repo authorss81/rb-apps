@@ -1,0 +1,248 @@
+test "adversarial: PID parsing tolerates unusual process names"
+    import AppKv
+    set pid to AppKv.current_pid("/proc")
+    expect pid > 0 to be yes
+    expect AppKv.current_pid("tests/.app_kv_missing_proc_root") to be 0
+    expect AppKv.current_pid(nothing) to be 0
+end
+test "adversarial: duplicate JSON keys are rejected in records locks and manifests"
+    import AppKv
+    set path to "tests/.app_kv_adv_duplicate.wal"
+    set lock_path to path + ".lock"
+    set backup_path to path + ".bak"
+    for each cleanup in [path, lock_path, backup_path]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+    set payload to "{\"v\":1,\"op\":\"put\",\"seq\":1,\"key\":\"a\",\"key\":\"b\",\"value\":\"1\"}"
+    expect AppKv.json_has_duplicate_keys(payload) to be yes
+    expect AppKv.json_has_duplicate_keys("{\"a\":{\"x\":1,\"x\":2}}") to be yes
+    expect AppKv.json_has_duplicate_keys("{\"a\":{\"x\":1},\"b\":{\"x\":2}}") to be no
+    set line to AppKv.checksum_text(payload) + " " + payload + "\n"
+    files.write(path, line)
+    set checked to AppKv.check_store(path)
+    expect checked.ok to be yes
+    expect checked.records to be 0
+    expect checked.dropped to be 1
+    expect contains(AppKv.parse_record_line(AppKv.checksum_text(payload) + " " + payload).message, "duplicate") to be yes
+    set opened to AppKv.open_store(path)
+    expect opened.ok to be yes
+    expect opened.dropped to be 1
+    expect AppKv.key_exists(opened.state, "a") to be no
+    expect AppKv.key_exists(opened.state, "b") to be no
+
+    set now to time.now().seconds
+    set dup_lock to "{\"pid\":" + to_text(AppKv.current_pid("/proc")) + ",\"pid\":1,\"session\":\"s\",\"app\":\"app-kv\",\"version\":\"0.1.0\",\"started_epoch\":" + to_text(now) + ",\"heartbeat\":" + to_text(now) + ",\"beats\":0}"
+    files.write(lock_path, dup_lock + "\n")
+    set lock_read to AppKv.read_lock(lock_path)
+    expect lock_read.ok to be no
+    expect contains(lock_read.message, "duplicate") to be yes
+    set reclaimed to AppKv.acquire_lock(lock_path, AppKv.current_pid("/proc"), "dup-recovery", "/proc")
+    expect reclaimed.ok to be yes
+    expect reclaimed.stale to be yes
+    expect AppKv.release_lock_session(lock_path, AppKv.current_pid("/proc"), "dup-recovery").ok to be yes
+
+    set header to "{\"format\":\"app-kv-backup\",\"format\":\"app-kv-backup\",\"v\":1,\"source\":\"" + path + "\",\"seq\":0,\"records\":0,\"keys\":0,\"created\":0,\"body_sha256\":\"" + AppKv.checksum_text("") + "\",\"gapped\":false}"
+    files.write(backup_path, header + "\n")
+    set backup_read to AppKv.read_backup(backup_path)
+    expect backup_read.ok to be no
+    expect contains(backup_read.message, "duplicate") to be yes
+    for each cleanup in [path, lock_path, backup_path]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+end
+test "adversarial: sequence and epoch overflow fails closed"
+    import AppKv
+    set path to "tests/.app_kv_adv_overflow.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set last_line to AppKv.format_record({v: 1, op: "put", seq: 9007199254740990, key: "a", value: "1", gen: 0})
+    files.write(path, last_line)
+    set before to files.read(path)
+    set full to AppKv.open_store(path).state
+    expect full.next_seq to be 9007199254740991
+    expect AppKv.valid_store_state(full) to be yes
+    set pu to AppKv.put(full, "b", "2")
+    expect pu.ok to be no
+    expect contains(pu.message, "exhausted") to be yes
+    expect AppKv.delete(full, "a").ok to be no
+    expect AppKv.write_batch(full, [{op: "put", key: "b", value: "2"}]).ok to be no
+    expect AppKv.commit_apply(full, [{op: "put", key: "b", value: "2"}]).ok to be no
+    expect files.read(path) to be before
+
+    set epoch_line to AppKv.format_record({v: 1, op: "put", seq: 1, key: "a", value: "1", gen: 9007199254740991})
+    files.write(path, epoch_line)
+    set old_epoch to AppKv.open_store(path).state
+    expect old_epoch.epoch to be 9007199254740991
+    expect AppKv.valid_store_state(old_epoch) to be yes
+    set compacted to AppKv.compact(old_epoch)
+    expect compacted.ok to be no
+    expect contains(compacted.message, "epoch") to be yes
+    expect files.read(path) to be epoch_line
+    expect AppKv.record_valid({v: 1, op: "put", seq: 1, key: "k", value: "v", gen: 9007199254740992}).ok to be no
+    expect AppKv.record_valid({v: 1, op: "put", seq: 9007199254740991, key: "k", value: "v", gen: 0}).ok to be no
+    files.delete(path)
+end
+test "adversarial: version tables and nested entries reject malformed keys"
+    import AppKv
+    set path to "tests/.app_kv_adv_versions.wal"
+    set base to AppKv.empty_state(path)
+    expect AppKv.valid_store_state(base) to be yes
+    set bad_key_versions to collections.put(AppKv.empty_versions(), "bad\nkey", [])
+    set bad_key_state to {path: base.path, entries: base.entries, versions: bad_key_versions, history: base.history, next_seq: base.next_seq, records: base.records, repaired: base.repaired, dropped: base.dropped, recovered: base.recovered, epoch: base.epoch}
+    expect AppKv.valid_store_state(bad_key_state) to be no
+    set bad_nested_versions to collections.put(AppKv.empty_versions(), "ok", [{seq: 1, op: "put", value: "x"}, 5])
+    set bad_nested_state to {path: base.path, entries: base.entries, versions: bad_nested_versions, history: base.history, next_seq: base.next_seq, records: base.records, repaired: base.repaired, dropped: base.dropped, recovered: base.recovered, epoch: base.epoch}
+    expect AppKv.valid_store_state(bad_nested_state) to be no
+    set bad_op_versions to collections.put(AppKv.empty_versions(), "ok", [{seq: 1, op: "unknown", value: "x"}])
+    set bad_op_state to {path: base.path, entries: base.entries, versions: bad_op_versions, history: base.history, next_seq: base.next_seq, records: base.records, repaired: base.repaired, dropped: base.dropped, recovered: base.recovered, epoch: base.epoch}
+    expect AppKv.valid_store_state(bad_op_state) to be no
+    set good_versions to collections.put(AppKv.empty_versions(), "ok", [{seq: 1, op: "put", value: "x"}])
+    set good_history to [{v: 1, op: "put", seq: 1, key: "ok", value: "x", gen: 0}]
+    set good_state to {path: base.path, entries: collections.put(AppKv.empty_entries(), "ok", "x"), versions: good_versions, history: good_history, next_seq: 2, records: 1, repaired: base.repaired, dropped: base.dropped, recovered: base.recovered, epoch: base.epoch}
+    expect AppKv.valid_store_state(good_state) to be yes
+end
+test "adversarial: batch operation and total value bounds are enforced"
+    import AppKv
+    set path to "tests/.app_kv_adv_batch.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set ops to []
+    set i to 0
+    while i <= 4096
+        set ops to push(ops, {op: "put", key: "k" + to_text(i), value: "v"})
+        set i to i + 1
+    end
+    set too_many to AppKv.write_batch(state, ops)
+    expect too_many.ok to be no
+    expect too_many.applied to be 0
+    expect contains(too_many.message, "too many") to be yes
+    expect files.exists(path) to be no
+    set big to ""
+    set j to 0
+    while j < 65536
+        set big to big + "x"
+        set j to j + 1
+    end
+    set fat_ops to []
+    set k to 0
+    while k < 17
+        set fat_ops to push(fat_ops, {op: "put", key: "k" + to_text(k), value: big})
+        set k to k + 1
+    end
+    set fat to AppKv.write_batch(state, fat_ops)
+    expect fat.ok to be no
+    expect fat.applied to be 0
+    expect contains(fat.message, "total value size") to be yes
+    expect files.exists(path) to be no
+    set tx to AppKv.begin_transaction(state).tx
+    set j2 to 0
+    while j2 < 17
+        set tx to AppKv.tx_put(tx, "k" + to_text(j2), big).tx
+        set j2 to j2 + 1
+    end
+    expect AppKv.commit(tx).ok to be no
+    expect files.exists(path) to be no
+end
+test "adversarial: symlink parents and canonical aliases are rejected"
+    import AppKv
+    set parent_link_path to "../markdown_ide/modules/MarkdownStore.rb"
+    expect AppKv.path_has_symlink_parent(parent_link_path) to be yes
+    expect AppKv.open_store(parent_link_path).ok to be no
+    expect contains(AppKv.open_store(parent_link_path).message, "symlink") to be yes
+    expect AppKv.check_store(parent_link_path).ok to be no
+    expect AppKv.read_backup(parent_link_path).ok to be no
+    expect contains(AppKv.read_backup(parent_link_path).message, "symlink") to be yes
+    expect AppKv.read_lock(parent_link_path).ok to be no
+    expect AppKv.acquire_lock(parent_link_path, AppKv.current_pid("/proc"), "s", "/proc").ok to be no
+    expect AppKv.paths_alias("modules/AppKv.rbl", "src/app-kv.rb") to be yes
+    expect AppKv.paths_alias("modules/AppKv.rbl", "src/app-kv.rbl") to be no
+end
+test "adversarial: lock stale-session reclaim guard cleanup and retry"
+    import AppKv
+    set path to "tests/.app_kv_adv_lock.wal"
+    set lock_path to path + ".lock"
+    set guard_path to lock_path + ".reclaim"
+    for each cleanup in [path, lock_path, guard_path]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+    set pid to AppKv.current_pid("/proc")
+    set now to time.now().seconds
+    set old_owner to {pid: pid, session: "old-session", app: "app-kv", version: "0.1.0", started_epoch: now - 100, heartbeat: now - 100, beats: 0}
+    files.write(lock_path, json.stringify(old_owner) + "\n")
+    set old_text to files.read(lock_path)
+    set no_age to AppKv.acquire_lock_internal(lock_path, pid, "new-session", "/proc", 0)
+    expect no_age.ok to be no
+    expect files.read(lock_path) to be old_text
+    set aged to AppKv.acquire_lock_internal(lock_path, pid, "new-session", "/proc", 1)
+    expect aged.ok to be yes
+    expect aged.stale to be yes
+    expect AppKv.read_lock(lock_path).owner.session to be "new-session"
+    expect AppKv.release_lock_session(lock_path, pid, "new-session").ok to be yes
+
+    set dead_lock to {pid: 999999, session: "dead", app: "app-kv", version: "0.1.0", started_epoch: now, heartbeat: now, beats: 0}
+    set dead_guard to {pid: 999998, session: "dead-guard", app: "app-kv", version: "0.1.0", started_epoch: now, heartbeat: now, beats: 0}
+    files.write(lock_path, json.stringify(dead_lock) + "\n")
+    files.write(guard_path, json.stringify(dead_guard) + "\n")
+    set recovered to AppKv.acquire_lock(lock_path, pid, "guard-recovery", "/proc")
+    expect recovered.ok to be yes
+    expect recovered.stale to be yes
+    expect files.exists(guard_path) to be no
+    expect AppKv.release_lock_session(lock_path, pid, "guard-recovery").ok to be yes
+
+    files.write(lock_path, json.stringify(dead_lock) + "\n")
+    files.write(guard_path, "live-or-corrupt-guard\n")
+    set blocked to AppKv.acquire_lock(lock_path, pid, "blocked", "/proc")
+    expect blocked.ok to be no
+    expect contains(blocked.message, "reclaiming") to be yes
+    expect files.exists(guard_path) to be yes
+    expect files.read(lock_path) to be json.stringify(dead_lock) + "\n"
+    files.delete(guard_path)
+    files.delete(lock_path)
+    if files.exists(path) then
+        files.delete(path)
+    end
+end
+test "adversarial: restore command rejects extra arguments and honors writer lease"
+    import AppKv
+    set source to "tests/.app_kv_adv_restore_src.wal"
+    set backup_path to "tests/.app_kv_adv_restore.bak"
+    set target to "tests/.app_kv_adv_restore_target.wal"
+    set lock_path to target + ".lock"
+    for each cleanup in [source, backup_path, target, lock_path, lock_path + ".reclaim"]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+    set state to AppKv.open_store(source).state
+    set state to AppKv.put(state, "a", "1").state
+    expect AppKv.backup(state, backup_path).ok to be yes
+    expect AppKv.run_command(target, ["restore", backup_path, "extra"]).ok to be no
+    expect contains(AppKv.run_command(target, ["restore", backup_path, "extra"]).message, "exactly one") to be yes
+    expect files.exists(target) to be no
+    set restored to AppKv.run_command_locked(target, ["restore", backup_path], lock_path, 0)
+    expect restored.ok to be yes
+    expect restored.changed to be yes
+    expect AppKv.run_command(target, ["get", "a"]).output to be "1"
+    expect files.exists(lock_path) to be no
+    expect files.exists(lock_path + ".reclaim") to be no
+    for each cleanup in [source, backup_path, target, lock_path, lock_path + ".reclaim"]
+        if files.exists(cleanup) then
+            files.delete(cleanup)
+        end
+    end
+end
+test "adversarial: control characters are fully escaped in output"
+    import AppKv
+    expect AppKv.escape_output("a\u0001b\u0007c\u0008d\u000Be\u000Cf\u001Bg\u007Fh") to be "a\\u0001b\\u0007c\\u0008d\\u000Be\\u000Cf\\u001Bg\\u007Fh"
+    expect AppKv.format_entry({key: "k\u001B[31m", value: "v\u0001"}) to be "k\\u001B[31m = v\\u0001"
+    expect AppKv.escape_output("line\nnext\ttab\\slash") to be "line\\nnext\\ttab\\\\slash"
+end

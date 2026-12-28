@@ -304,8 +304,9 @@ test "hardening: writer lease rejects malformed payloads and invalid paths"
     expect AppKv.release_lock(lock_path, pid).ok to be no
     expect files.exists(lock_path) to be yes
     files.write(lock_path, "not json\n")
-    expect AppKv.release_lock(lock_path, pid).ok to be yes
-    expect files.exists(lock_path) to be no
+    expect AppKv.release_lock(lock_path, pid).ok to be no
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
     if files.exists(path) then
         files.delete(path)
     end

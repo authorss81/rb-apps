@@ -1,0 +1,139 @@
+test "review: structural validators reject malformed nested records"
+    import AppKv
+    set path to "tests/.app_kv_review_struct.wal"
+    set base to AppKv.empty_state(path)
+    expect AppKv.valid_store_state(base) to be yes
+    expect AppKv.valid_store_state({path: path, next_seq: 1, entries: {}, versions: AppKv.empty_versions(), history: []}) to be no
+    expect AppKv.valid_store_state({path: path, next_seq: 1, entries: AppKv.empty_entries(), versions: {}, history: []}) to be no
+    expect AppKv.valid_store_state({path: path, next_seq: 0, entries: AppKv.empty_entries(), versions: AppKv.empty_versions(), history: []}) to be no
+    expect AppKv.valid_store_state({path: path, next_seq: 1.5, entries: AppKv.empty_entries(), versions: AppKv.empty_versions(), history: []}) to be no
+    expect AppKv.valid_store_state({path: "   ", next_seq: 1, entries: AppKv.empty_entries(), versions: AppKv.empty_versions(), history: []}) to be no
+    expect AppKv.valid_store_state({path: path, next_seq: 1, entries: AppKv.empty_entries(), versions: AppKv.empty_versions(), history: "bad"}) to be no
+
+    expect AppKv.valid_snapshot({seq: 0, entries: {entries: []}}) to be yes
+    expect AppKv.valid_snapshot(nothing) to be no
+    expect AppKv.valid_snapshot({seq: -1, entries: {entries: []}}) to be no
+    expect AppKv.valid_snapshot({seq: 1.5, entries: {entries: []}}) to be no
+    expect AppKv.valid_snapshot({seq: "1", entries: {entries: []}}) to be no
+    expect AppKv.valid_snapshot({seq: 1, entries: {}}) to be no
+    expect AppKv.valid_snapshot({seq: 1, entries: {entries: "bad"}}) to be no
+
+    set tx to AppKv.begin_transaction(base).tx
+    expect AppKv.valid_transaction(tx) to be yes
+    expect AppKv.valid_transaction_view(tx) to be yes
+    set valid_snapshot to tx.snapshot
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "put", key: "a", value: "1"}]}) to be yes
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "delete", key: "a"}]}) to be yes
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [5]}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "put", key: "a"}]}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "put", key: "", value: "1"}]}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "put", key: "a", value: 5}]}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "delete", key: ""}]}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: valid_snapshot, ops: [{op: "move", key: "a"}]}) to be no
+    expect AppKv.valid_transaction({state: 5, snapshot: valid_snapshot, ops: []}) to be no
+    expect AppKv.valid_transaction({state: base, snapshot: {seq: -1, entries: {entries: []}}, ops: []}) to be no
+    set malformed to {state: base, snapshot: valid_snapshot, ops: [5], read_seq: 0, epoch: 0}
+    expect AppKv.check_conflicts(malformed, base).conflict to be yes
+    expect AppKv.commit(malformed).ok to be no
+    expect AppKv.tx_put(malformed, "a", "1").ok to be no
+    expect AppKv.tx_delete(malformed, "a").ok to be no
+    expect AppKv.tx_get(malformed, "a").ok to be no
+    expect AppKv.tx_effective(malformed, "a").found to be no
+end
+test "review: snapshot helper boundaries and malformed operation helpers are safe"
+    import AppKv
+    set state to AppKv.empty_state("tests/.app_kv_review_helpers.wal")
+    expect AppKv.make_snapshot(state, -1).ok to be no
+    expect AppKv.make_snapshot(state, "x").ok to be no
+    expect AppKv.make_snapshot(state, 0).ok to be yes
+    set clamped to AppKv.snapshot_at(state, -9)
+    expect clamped.ok to be yes
+    expect clamped.snapshot.seq to be 0
+    expect AppKv.paths_alias(5, "") to be no
+    expect AppKv.paths_alias("", nothing) to be no
+    expect AppKv.paths_alias("", "") to be yes
+
+    expect AppKv.write_keys([5, {key: "a"}, {key: " "}, {key: ""}, {key: 5}, {key: "a"}]) to be ["a"]
+    expect AppKv.write_keys("bad") to be []
+    set entries to AppKv.empty_entries()
+    set entries to AppKv.put_entry(entries, "a", "1")
+    expect length(AppKv.empty_entries().entries) to be 0
+    expect length(AppKv.apply_op(entries, 5).entries) to be 1
+    expect length(AppKv.apply_op(entries, {op: "put", key: "", value: "x"}).entries) to be 1
+    expect length(AppKv.apply_op(entries, {op: "put", key: "b", value: 5}).entries) to be 1
+    expect length(AppKv.apply_op(entries, {op: "wat", key: "b"}).entries) to be 1
+    expect AppKv.lookup(AppKv.apply_op(entries, {op: "put", key: "b", value: "2"}), "b").value to be "2"
+    set batch to {op: "batch", seq: 1, ops: [5, {op: "put", key: "", value: "x"}, {op: "put", key: "b", value: "2"}]}
+    set batched to AppKv.apply_record(entries, batch)
+    expect AppKv.lookup(batched, "a").value to be "1"
+    expect AppKv.lookup(batched, "b").value to be "2"
+    expect AppKv.delete_entry(5, "a").entries to be []
+    expect AppKv.sorted_keys(5) to be []
+
+    set versions to AppKv.empty_versions()
+    set versions to AppKv.version_add(versions, "a", {seq: 1, op: "put", value: "1"})
+    expect length(AppKv.versions_of(AppKv.versions_apply_op(versions, 5, 2), "a")) to be 1
+    expect length(AppKv.versions_of(AppKv.versions_apply_op(versions, {op: "put", key: "a", value: 5}, 2), "a")) to be 1
+    expect length(AppKv.versions_of(AppKv.versions_apply_op(versions, {op: "delete", key: ""}, 2), "a")) to be 1
+    expect length(AppKv.versions_of(AppKv.versions_apply_op(versions, {op: "wat", key: "a"}, 2), "a")) to be 1
+    expect length(AppKv.versions_of(AppKv.versions_apply_op(versions, {op: "delete", key: "a"}, 2), "a")) to be 2
+
+    expect AppKv.parse_txn_args(5).ok to be no
+    expect AppKv.parse_txn_args(["--put", "", "x"]).ok to be no
+    expect AppKv.parse_txn_args(["--put", "a", 5]).ok to be no
+    expect AppKv.parse_txn_args(["--delete", ""]).ok to be no
+    expect AppKv.parse_txn_args(["--delete", 5]).ok to be no
+    expect AppKv.parse_txn_args(["--put", "a", ""]).ok to be yes
+    expect AppKv.lock_valid(AppKv.lock_payload(0, "")) to be no
+    expect AppKv.lock_payload(5, "").session to be ""
+    expect contains(AppKv.usage(), "app-kv") to be yes
+end
+test "review: rewrite_wal validates arguments and rewrites atomically"
+    import AppKv
+    set path to "tests/.app_kv_review_rewrite.wal"
+    set temp_path to path + ".tmp"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    if files.exists(temp_path) then
+        files.delete(temp_path)
+    end
+    expect AppKv.rewrite_wal(5, []).ok to be no
+    expect AppKv.rewrite_wal("", []).ok to be no
+    expect AppKv.rewrite_wal("   ", []).ok to be no
+    expect AppKv.rewrite_wal(path, "bad").ok to be no
+    expect files.exists(path) to be no
+    expect files.exists(temp_path) to be no
+    set written to AppKv.rewrite_wal(path, ["one", "two"])
+    expect written.ok to be yes
+    expect files.read(path) to be "one\ntwo\n"
+    expect files.exists(temp_path) to be no
+    set cleared to AppKv.rewrite_wal(path, [])
+    expect cleared.ok to be yes
+    expect files.read(path) to be ""
+    files.delete(path)
+end
+test "review: malformed transaction records never mutate a live store"
+    import AppKv
+    set path to "tests/.app_kv_review_tx.wal"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set state to AppKv.open_store(path).state
+    set state to AppKv.put(state, "a", "1").state
+    set before to files.read(path)
+    set tx to AppKv.begin_transaction(state).tx
+    set malformed to {state: state, snapshot: tx.snapshot, ops: [5], read_seq: tx.read_seq, epoch: tx.epoch}
+    set committed to AppKv.commit(malformed)
+    expect committed.ok to be no
+    expect committed.applied to be 0
+    expect files.read(path) to be before
+    set malformed_put to {state: state, snapshot: tx.snapshot, ops: [{op: "put", key: "", value: "x"}], read_seq: tx.read_seq, epoch: tx.epoch}
+    expect AppKv.commit(malformed_put).ok to be no
+    expect files.read(path) to be before
+    set good to AppKv.tx_put(tx, "b", "2").tx
+    set good_commit to AppKv.commit(good)
+    expect good_commit.ok to be yes
+    expect AppKv.get(good_commit.state, "b").value to be "2"
+    files.delete(path)
+end

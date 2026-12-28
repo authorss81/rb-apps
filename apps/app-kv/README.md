@@ -4,32 +4,48 @@ An embedded, single-process ACID key-value store written in pure Redblue. Every
 mutation is appended to a checksummed write-ahead log (WAL) before it is applied
 in memory, so a process crash can be recovered by replaying the log. Committed
 versions are retained in memory for MVCC snapshots, and a validated online
-backup can be taken while writes continue.
+backup can be taken while writes continue. Checksums are unkeyed SHA-256 by
+default (corruption and optimistic protection, not authentication); setting the
+`APP_KV_HMAC_KEY` environment variable switches record, backup-body, and backup
+manifest checksums to HMAC-SHA256.
 
 ## Features
 
 - Text keys and text values, including empty values and values containing
   newlines, tabs, quotes, and Unicode.
-- Append-only WAL with one SHA-256 checksum per record.
+- Append-only WAL with one checksum per record; checksums are SHA-256 unless
+  `APP_KV_HMAC_KEY` is set, in which case domain-separated HMAC-SHA256 is used.
 - Atomic multi-key transactions committed as one checksummed batch record.
-- Crash recovery that stops at the first torn, corrupt, or out-of-sequence
-  record and repairs the log so later appends remain recoverable. A UTF-8 BOM
-  on the first record and CRLF line endings are normalized during replay.
-- Read-only WAL integrity inspection (`check`) that never repairs or truncates.
+- Crash recovery that parses each nonblank line independently, drops torn,
+  corrupt, unsupported, or non-increasing records with a `dropped` count, and
+  salvages later valid records. Valid sequence gaps are preserved without
+  rewriting; repair is triggered only when invalid lines, a UTF-8 BOM, CRLF line
+  endings, or an unterminated tail are observed. Repair rewrites only the valid
+  lines atomically. A UTF-8 BOM and CRLF line endings are also normalized during
+  replay.
+- Read-only WAL integrity inspection (`check`) that never repairs or truncates,
+  and read-only CLI commands that open without repair.
 - Automatic prefix scans and deterministic, key-sorted listings.
 - Atomic `append` and `rename` operations, prefix counts, and aliases for common
   commands (`set`, `exists`, `move`, `info`).
-- Optional cooperative writer lease with PID liveness, heartbeat age, stale
-  owner reclamation, and session-checked release.
+- Optional cooperative writer lease with bounded PID/session/heartbeat fields,
+  PID liveness, heartbeat age, stale-owner reclamation, and session-checked
+  release. Corrupt, symlinked, oversized, or foreign locks are rejected rather
+  than silently deleted.
 - MVCC version chains with immutable, consistent snapshots and historical reads
   by committed sequence number.
-- Snapshot-isolated transactions with first-committer-wins write conflict
-  detection.
+- Snapshot-isolated transactions with read-your-own-write views and
+  first-committer-wins write conflict detection revalidated immediately before
+  append.
 - WAL compaction that rewrites only the live key set and preserves MVCC
   visibility through a monotonically increasing compaction epoch.
-- Online backup with a self-describing, checksummed manifest, backup inspection,
-  and atomic restore.
-- Line-oriented CLI for scripting and manual inspection.
+- Online backup with a self-describing manifest (`gapped` flag and optional
+  `manifest_mac` under a key), backup inspection, and atomic restore.
+- Atomic file replacement via unique exclusive-created temporary siblings,
+  readback verification, and rename; internal fixed `.tmp`/`.compact` names are
+  never used as working files, and symlink targets are refused.
+- Line-oriented CLI for scripting and manual inspection, with non-zero process
+  exit status on command or argument failure.
 
 ## Layout
 
@@ -70,6 +86,15 @@ backup can be taken while writes continue.
   store/snapshot/transaction records fail closed, record and operation shape
   validation, blank CLI identifiers and unreadable stores, corrupt lease
   recovery, and path/manifest helper boundaries.
+- `tests/app-kv_review_hardening_test.rbl` - structural validator rejection,
+  snapshot/operation helper boundaries, atomic rewrite validation, and malformed
+  transaction non-mutation.
+- `tests/app-kv_review_round2_hardening_test.rbl` - mid-WAL corruption salvage,
+  read-only CLI non-repair, symlink refusal, unique atomic temp writes, stale
+  backup synchronization, gapped backup histories and manifest tamper checks,
+  HMAC/constant-time primitives, lease bounds/future timestamp/corrupt-file
+  handling, read-your-own-write transactions, commit revalidation, structural
+  validators, and CLI lease/exit-code lifecycle.
 - `redblue.manifest` / `rb.toml` - project metadata.
 
 ## Run
@@ -139,9 +164,14 @@ OS-level file locking.
 
 `help`, `version`, `check`, `lock-info`, `backup-info`, unknown commands, and
 commands with missing or malformed arguments are handled without opening the
-live store, so they cannot repair or truncate a corrupt WAL. `check` inspects
-the WAL read-only and reports `needs_repair`; `restore` validates its backup
-before replacing the target.
+live store, so they cannot repair or truncate a corrupt WAL. Read-only commands
+(`get`, `has`/`exists`, `count`, `keys`, `scan`, `list`, `stats`/`info`,
+`versions`, `snapshot`, `getat`/`get-at`) use a non-repairing open; they report
+salvaged records from a corrupt WAL without modifying it. `check` inspects the
+WAL read-only and reports `needs_repair`; write/recover/compact/transaction
+paths use the repairing open. The CLI entry points return exit code `0` on
+success and `1` on argument/command failure via `sys.exit`, and `main` /
+`main_result` expose the same outcome for in-process callers.
 
 ## Module API
 
@@ -186,8 +216,18 @@ Important functions:
 | Function | Result |
 | --- | --- |
 | `version()` | app-kv version string. |
-| `open_store(path)` | `{ok, state, repaired, dropped, records, message}` |
+| `open_store(path)` | repairing open: `{ok, state, repaired, dropped, records, needs_repair, message}` |
+| `open_store_readonly(path)` | non-repairing open with the same result shape |
+| `load_store(path, allow_repair)` | internal open implementation used by both opens |
 | `check_store(path)` | read-only `{ok, exists, records, next_seq, dropped, epoch, keys, bytes, terminated, normalized, needs_repair, message}` |
+| `rewrite_wal(path, lines)` | atomically replace the WAL with canonical LF-terminated lines |
+| `write_atomic_file(path, content, tag)` | unique exclusive temp + readback + rename writer; refuses symlink targets |
+| `integrity_key()` / `process_env(name)` | optional `APP_KV_HMAC_KEY` from `/proc/self/environ` |
+| `checksum_text(text)` / `hmac_sha256_hex(key, message)` | keyed HMAC-SHA256 or unkeyed SHA-256 integrity helper |
+| `constant_time_equal(left, right)` | pure-Redblue fixed-length-safe comparison for digests |
+| `is_finite_number(value)` / `is_whole_number(value)` | numeric shape guards |
+| `command_exit_code(result)` | `0` for `ok: yes`, otherwise `1` |
+| `main_result(arguments)` / `main(arguments)` | CLI result record / printing-compatible wrapper |
 | `put(state, key, value)` | `{ok, state, message}` |
 | `append_value(state, key, suffix)` | `{ok, state, existed, value, message}` |
 | `get(state, key)` | `{ok, found, value, message}` |
@@ -247,11 +287,14 @@ broadening the scan to every key.
 Each line is:
 
 ```text
-<sha256-hex> <json-record>
+<checksum-hex> <json-record>
 ```
 
-The checksum covers the exact JSON payload that follows the single space. A
-record is one of:
+The checksum covers the exact JSON payload that follows the single space. With
+no `APP_KV_HMAC_KEY` it is `hash_sha256(payload)`; with a key it is
+`HMAC-SHA256(key, "app-kv:v1:" + payload)`. Unkeyed checksums detect accidental
+corruption and optimistic tampering but are not authentication because anyone
+who can write the file can recompute them. A record is one of:
 
 ```json
 {"v": 1, "op": "put", "seq": 1, "key": "a", "value": "1", "gen": 0}
@@ -260,12 +303,14 @@ record is one of:
 ```
 
 A batch is one WAL line, so a transaction is either completely present and valid
-or completely absent. Sequence numbers are contiguous from `1` in the current
-file. The optional `gen` field records the compaction epoch; when present it
-must be a non-negative whole number, and replay keeps the largest value it sees,
-which lets a transaction detect that the WAL was compacted after it began.
-Compaction resets the sequence because it rewrites a self-contained snapshot as
-one batch record.
+or completely absent. Sequence numbers are strictly increasing; normally they
+are contiguous from `1`, but recovery preserves valid gaps left by dropped
+corruption and sets `next_seq` to the last valid sequence plus one. A new WAL
+starts at sequence `1`. The optional `gen` field records the compaction epoch;
+when present it must be a non-negative whole number, and replay keeps the
+largest value it sees, which lets a transaction detect that the WAL was
+compacted after it began. Compaction resets the sequence because it rewrites a
+self-contained snapshot as one batch record.
 
 ## MVCC and snapshots
 
@@ -280,98 +325,126 @@ chains; a sequence below `0` is clamped to empty and a sequence past the end is
 clamped to the latest commit. A snapshot reads never observe uncommitted work.
 
 Transactions also capture a read snapshot and a read sequence. Reads through
-`tx_get`, `tx_has`, `tx_keys`, `tx_entries`, and `tx_scan` use that fixed view.
-On commit the store reopens the current WAL, rejects the commit if the store was
-compacted after the transaction began, and rejects it with `conflict: yes` if
-any key in the write set changed after the transaction's read sequence. This is
+`tx_get`, `tx_has`, `tx_keys`, `tx_entries`, and `tx_scan` reflect the
+transaction's pending operations (read-your-own-write) over that fixed view;
+`tx_append` and `tx_rename` likewise see pending writes. On commit the store
+reopens the current WAL, rejects the commit if the store was compacted or reset
+after the transaction began, rejects it with `conflict: yes` if any key in the
+write set changed after the transaction's read sequence, and revalidates
+conflicts immediately before appending the batch record. This is
 first-committer-wins snapshot isolation: non-overlapping transactions can commit
 without losing each other's writes.
 
 ## Online backup and restore
 
-`backup(state, path)` serializes the retained committed history behind a
-manifest. Writes to the live store continue normally, and the source WAL is
-never modified or truncated. The backup is written to a temporary file and
-renamed into place, so a crash during backup leaves any previous backup intact.
+`backup(state, path)` first synchronizes the supplied state against the WAL so
+a stale handle cannot capture an older committed view, then serializes the
+retained committed history behind a manifest. Writes to the live store continue
+normally, and the source WAL is never modified or truncated. The backup is
+written to a unique exclusive-created temporary sibling, read back for
+verification, and renamed into place, so a crash during backup leaves any
+previous backup intact.
 
 The first line is a JSON manifest:
 
 ```json
-{"format": "app-kv-backup", "v": 1, "source": "data.wal", "seq": 4, "records": 4, "keys": 2, "created": 1700000000, "body_sha256": "..."}
+{"format": "app-kv-backup", "v": 1, "source": "data.wal", "seq": 4, "records": 4, "keys": 2, "created": 1700000000, "body_sha256": "...", "gapped": false}
 ```
 
+When `APP_KV_HMAC_KEY` is set, the manifest also carries `manifest_mac` over the
+canonical manifest fields; a keyed reader rejects a missing or mismatching MAC.
 The rest of the file is the normal checksummed WAL history through the captured
-sequence. `read_backup` validates the manifest shape, the body checksum, every
-record checksum, contiguous sequence numbers, and the manifest's record and key
-counts before returning any records. `backup_info` exposes the validated summary
-without restoring.
+sequence. `read_backup` validates the manifest shape, non-negative whole-number
+sequence/counts/creation time, body checksum (and MAC when keyed), every record
+checksum, sequence order (`gapped: true` permits strictly increasing gaps while
+`gapped: false` requires contiguous numbering from `1`), the final sequence, and
+the manifest's record and key counts before returning any records. Symlink and
+non-regular backup paths are rejected. `backup_info` exposes the validated
+summary without restoring.
 
 `restore(backup_path, target_path)` validates the backup, writes the WAL history
-to a temporary file, and atomically renames it over the target. The restored
-store keeps the original version history, so historical snapshots and
+through the same unique-temp atomic writer, and reopens the restored store. The
+restored store keeps the original version history, so historical snapshots and
 `snapshot_at` continue to work. Restoring over an existing target replaces it.
 
 Both `backup` and `restore` compare lexically normalized paths and reject a
 backup path that aliases the live WAL, or a restore source that aliases the
 target, including `.`/`..` segments, duplicate separators, and trailing slashes.
-They also reject paths that collide with the internal `.tmp`/`.compact` working
-files used by repair, compaction, backup, and restore, so a backup can never
-overwrite a pending store temp file. Canonical symlink and hardlink identity
-requires a core API (see ledger KV-004), so only lexical aliases are detected.
+They also reject legacy `.tmp`/`.compact` alias collisions for compatibility;
+actual temporary writer names are unique and exclusive-created. Direct symlink
+targets are rejected via `path.lstat` before reads, writes, and renames, but
+canonical hardlink/parent-symlink identity still depends on core no-follow APIs
+(see ledger KV-004/KV-005).
 
 ## Recovery and compaction
 
-On open, the store replays records in order. It applies a record only after its
-checksum and shape are valid. At the first blank-free invalid record, sequence
-gap, or checksum mismatch, replay stops and the invalid suffix is dropped. The
-repaired WAL always ends with a newline: if the file is non-empty but its final
-byte is not `\n` (for example after an export stripped it, or a crash persisted
-all bytes but not the terminator), the valid prefix is rewritten with a trailing
-newline. A whitespace-only tail without a newline is normalized the same way, so
-the next append can never concatenate two records onto one line. A UTF-8 BOM at
-the start of the file and CRLF line endings are stripped before checksum
-validation and the WAL is rewritten with canonical LF records. Whenever anything
-was dropped or normalized, the valid prefix is written to a temporary file and
-atomically renamed over the WAL, so the next append cannot sit behind a corrupt
-record.
+On open, the store parses every nonblank line independently with BOM/CRLF
+normalization. A line is applied only after its checksum and shape are valid and
+its sequence number is strictly greater than the last applied sequence. Invalid,
+checksum-bad, unsupported, or non-increasing records are dropped and counted in
+`dropped`; valid later records are still salvaged, and valid gaps in the sequence
+are preserved without rewriting. A whitespace-only line is ignored. The repaired
+WAL always ends with a newline: if the file is non-empty but its final byte is
+not `\n` (for example after an export stripped it, or a crash persisted all
+bytes but not the terminator), the valid lines are rewritten with a trailing
+newline. A UTF-8 BOM at the start of the file and CRLF line endings are stripped
+before checksum validation and the WAL is rewritten with canonical LF records.
+Whenever anything was dropped or normalized, the valid lines are written to a
+unique exclusive temp file, verified by readback, and atomically renamed over the
+WAL, so the next append cannot sit behind a corrupt record.
 
-`check_store(path)` (CLI `check`) performs the same replay inspection without
-writing, so operators can detect a torn tail, BOM/CRLF normalization, dropped
-records, or a sequence gap before opening the store. `open_store` then repairs
-the same condition atomically.
+Read-only opens (`open_store_readonly`), `check_store(path)`, and read-only CLI
+commands never repair or rewrite the WAL, so inspection and reads leave corrupt
+files byte-for-byte intact. `open_store(path)` and write/recover CLI paths
+repair when needed and report `repaired`/`dropped`/`records`.
 
-`compact` writes the live key set as one batch record to a temporary file and
-renames it over the WAL. It also collapses the version chains to the live values
-and increments the compaction epoch. When the live store is empty but history or
-an epoch still needs to be preserved, compaction writes an empty batch marker so
-the epoch survives a reopen; a pristine empty store compacts to an empty file. A
-crash before the rename leaves the old WAL intact. Existing materialized
-snapshots remain readable after compaction, while transactions begun before the
-compaction are rejected on commit.
+`compact` writes the live key set as one batch record through the unique-temp
+atomic writer and renames it over the WAL. It also collapses the version chains
+to the live values and increments the compaction epoch. When the live store is
+empty but history or an epoch still needs to be preserved, compaction writes an
+empty batch marker so the epoch survives a reopen; a pristine empty store
+compacts to an empty file. A crash before the rename leaves the old WAL intact.
+Existing materialized snapshots remain readable after compaction, while
+transactions begun before the compaction are rejected on commit.
 
 ## ACID notes
 
 - **Atomicity**: a single mutation is one record; a transaction is one batch
-  record. Recovery never applies half a record or half a transaction.
-- **Consistency**: every replayed record is validated before it is applied, and
-  keys must be non-empty text while values must be text.
-- **Isolation**: transactions read a fixed MVCC snapshot, buffer operations
-  until `commit`, and use first-committer-wins conflict detection. A commit also
-  detects a WAL that was truncated or reset after the transaction read its
-  snapshot. The store is designed for one writer per process.
+  record. Recovery never applies half a record or half a transaction. Rewrites,
+  compaction, backup, restore, and lock heartbeat/atomic updates stage a unique
+  `files.create_exclusive` temporary sibling, verify its content, and use
+  `files.rename` so readers see old or new contents, never a partial file; failed
+  staged writes are cleaned up.
+- **Consistency**: every replayed record is validated before it is applied, keys
+  must be non-empty text, values must be text, and numeric fields must be finite
+  non-negative whole numbers within the safe range. Unkeyed SHA-256 detects
+  corruption/tampering; set `APP_KV_HMAC_KEY` for HMAC-SHA256 authenticated
+  records, backup bodies, and manifest MACs (unkeyed mode is not authentication).
+- **Isolation**: transactions read a fixed MVCC snapshot with
+  read-your-own-write views over pending operations, buffer operations until
+  `commit`, and use first-committer-wins conflict detection. A commit reopens
+  the WAL, detects compaction/reset/history changes, and revalidates conflicts
+  immediately before appending. The store is designed for one writer per
+  process.
 - **Concurrency**: `--lock PATH` enables an advisory cooperative writer lease.
-  A lease records the owner PID, session, heartbeat, and heartbeat count; a
-  stale owner (dead PID, invalid payload, or aged heartbeat) can be reclaimed,
-  and `heartbeat_lock` refreshes the matching session without changing owners.
-  Mutating calls reconcile their state against the WAL before appending, so a
-  stale handle rebases onto the latest committed sequence instead of writing a
-  duplicate record. Because Redblue has no atomic exclusive-create or OS file
-  lock, a small check-then-rename race remains for cross-process writers.
+  A lease records bounded owner PID, session, heartbeat, and heartbeat count
+  fields; future timestamps, oversized/symlinked/corrupt files, and foreign
+  owners are rejected. Stale owners (dead PID, invalid payload, or aged
+  heartbeat) are reclaimed under an exclusive `.reclaim` guard using a unique
+  tombstone and revalidation; `heartbeat_lock` updates only the matching session
+  atomically; release detaches and revalidates ownership, restoring the lock if
+  it changed instead of deleting a foreign/corrupt lock. Mutating calls
+  reconcile their state against the WAL before appending, so a stale handle
+  rebases onto the latest committed sequence instead of writing a duplicate
+  record. Because Redblue exposes no OS advisory lock, no-replace rename, or
+  atomic conditional append, a small check-then-rename/append race remains for
+  cross-process writers.
 - **Durability**: the WAL is appended before the in-memory state changes. The
-  Redblue standard library does not expose `fsync`/`fdatasync`, so durability
-  against sudden power loss relies on the operating system's writeback policy.
-  This and the absence of cross-process file locking are recorded in
-  `docs/ledger/app-kv.md` and the shared findings ledger.
+  Redblue standard library does not expose `fsync`/`fdatasync` or directory
+  flush, so durability against sudden power loss relies on the operating system's
+  writeback policy even though staged rewrites use readback verification and
+  atomic rename. This and the remaining no-follow/conditional-append gaps are
+  recorded in `docs/ledger/app-kv.md` and the shared findings ledger.
 
 ## Tests
 
@@ -405,7 +478,7 @@ without partial files.
 
 The Slice 3 hardening suite adds rejection of malformed compaction epochs
 (non-numeric, negative, fractional) while still accepting absent/null epochs,
-backup/restore collisions with internal `.tmp`/`.compact` working files, delete
+backup/restore collisions with legacy `.tmp`/`.compact` path aliases, delete
 of missing keys, empty append suffixes, Unicode and spaced keys, snapshot and
 version clamping at zero and past the end, BOM-only and duplicate-sequence WALs,
 unsupported versions and zero sequences, read-only command argument coverage,

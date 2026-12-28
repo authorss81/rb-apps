@@ -194,8 +194,9 @@ test "slice9: lease helpers recover corrupt locks and reject invalid identifiers
     expect AppKv.heartbeat_lock(lock_path, pid, "session").ok to be no
     expect AppKv.release_lock_session(lock_path, pid, "session").ok to be no
     expect files.exists(lock_path) to be yes
-    expect AppKv.release_lock(lock_path, pid).ok to be yes
-    expect files.exists(lock_path) to be no
+    expect AppKv.release_lock(lock_path, pid).ok to be no
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
     if files.exists(path) then
         files.delete(path)
     end

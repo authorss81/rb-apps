@@ -243,13 +243,16 @@ test "slice3: cooperative writer lease blocks concurrent writers and reclaims st
     expect acquired.stale to be no
     expect files.exists(lock_path) to be yes
     set reentrant to AppKv.acquire_lock(lock_path, pid, "session-b", "/proc")
-    expect reentrant.ok to be yes
+    expect reentrant.ok to be no
+    expect reentrant.acquired to be no
+    set reentrant_same to AppKv.acquire_lock(lock_path, pid, "session-a", "/proc")
+    expect reentrant_same.ok to be yes
     set status to AppKv.lock_status(lock_path, "/proc")
     expect status.ok to be yes
     expect status.locked to be yes
     expect status.stale to be no
     expect status.owner.pid to be pid
-    expect status.owner.session to be "session-b"
+    expect status.owner.session to be "session-a"
 
     if files.exists("/proc/1") and pid is not 1 then
         set blocked to AppKv.acquire_lock(lock_path, 1, "other", "/proc")
@@ -259,7 +262,7 @@ test "slice3: cooperative writer lease blocks concurrent writers and reclaims st
     end
     set wrong_release to AppKv.release_lock_session(lock_path, 1, "other")
     expect wrong_release.ok to be no
-    set released to AppKv.release_lock_session(lock_path, pid, "session-b")
+    set released to AppKv.release_lock_session(lock_path, pid, "session-a")
     expect released.ok to be yes
     expect released.released to be yes
     expect files.exists(lock_path) to be no

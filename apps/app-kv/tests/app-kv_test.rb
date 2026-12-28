@@ -311,7 +311,7 @@ test "a whitespace-only WAL tail without a newline is normalized"
     expect AppKv.get(reopened.state, "b").value to be "2"
     files.delete(path)
 end
-test "a corrupt middle record stops replay and preserves the valid prefix"
+test "a corrupt middle record is dropped and later valid records are salvaged"
     import AppKv
     set path to "tests/.app_kv_corrupt_middle.wal"
     if files.exists(path) then
@@ -325,14 +325,16 @@ test "a corrupt middle record stops replay and preserves the valid prefix"
     set opened to AppKv.open_store(path)
     expect opened.ok to be yes
     expect opened.repaired to be yes
-    expect opened.dropped to be 2
+    expect opened.dropped to be 1
+    expect opened.records to be 2
+    expect opened.state.next_seq to be 4
     expect AppKv.get(opened.state, "a").value to be "1"
     expect AppKv.key_exists(opened.state, "b") to be no
-    expect AppKv.key_exists(opened.state, "c") to be no
-    expect files.read(path) to be first
+    expect AppKv.get(opened.state, "c").value to be "3"
+    expect files.read(path) to be first + third
     files.delete(path)
 end
-test "a sequence gap is treated as a corrupt tail"
+test "a sequence gap is preserved while replaying later valid records"
     import AppKv
     set path to "tests/.app_kv_sequence_gap.wal"
     if files.exists(path) then
@@ -342,14 +344,17 @@ test "a sequence gap is treated as a corrupt tail"
     set third to AppKv.format_record({v: 1, op: "put", seq: 3, key: "c", value: "3"})
     files.write(path, first + third)
     set opened to AppKv.open_store(path)
-    expect opened.repaired to be yes
-    expect opened.dropped to be 1
+    expect opened.ok to be yes
+    expect opened.repaired to be no
+    expect opened.dropped to be 0
+    expect opened.records to be 2
+    expect opened.state.next_seq to be 4
     expect AppKv.get(opened.state, "a").value to be "1"
-    expect AppKv.key_exists(opened.state, "c") to be no
-    expect files.read(path) to be first
+    expect AppKv.get(opened.state, "c").value to be "3"
+    expect files.read(path) to be first + third
     files.delete(path)
 end
-test "a WAL whose first record does not start at sequence one is repaired"
+test "a WAL whose first record starts after sequence one is salvaged"
     import AppKv
     set path to "tests/.app_kv_seq_start.wal"
     if files.exists(path) then
@@ -359,13 +364,14 @@ test "a WAL whose first record does not start at sequence one is repaired"
     files.write(path, second)
     set opened to AppKv.open_store(path)
     expect opened.ok to be yes
-    expect opened.repaired to be yes
-    expect opened.dropped to be 1
-    expect opened.state.next_seq to be 1
-    expect AppKv.key_exists(opened.state, "b") to be no
-    expect files.read(path) to be ""
+    expect opened.repaired to be no
+    expect opened.dropped to be 0
+    expect opened.state.next_seq to be 3
+    expect AppKv.get(opened.state, "b").value to be "2"
+    expect files.read(path) to be second
     set state to AppKv.put(opened.state, "c", "3").state
     set reopened to AppKv.open_store(path)
+    expect AppKv.get(reopened.state, "b").value to be "2"
     expect AppKv.get(reopened.state, "c").value to be "3"
     files.delete(path)
 end

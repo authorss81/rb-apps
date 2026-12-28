@@ -1,3 +1,4 @@
+import sys
 module AppKv
     constant FORMAT_VERSION to 1
     constant DEFAULT_PATH to ".app-kv.wal"
@@ -8,11 +9,37 @@ module AppKv
     constant APP_NAME to "app-kv"
     constant APP_VERSION to "0.1.0"
     constant LOCK_SUFFIX to ".lock"
-    to default_path()
-        give back DEFAULT_PATH
+    constant MAX_SAFE_INTEGER to 9007199254740991
+    constant MAX_CLOCK_SKEW_SECONDS to 0
+    constant MAX_LOCK_PID to 2147483647
+    constant MAX_LOCK_BEATS to 1000000000
+    constant MAX_LOCK_BYTES to 65536
+    constant MAX_KEY_LENGTH to 1024
+    constant MAX_VALUE_LENGTH to 65536
+    constant MAX_BATCH_OPS to 4096
+    constant MAX_BATCH_TOTAL_BYTES to 1048576
+    constant MAX_RECORD_BYTES to 1048576
+    constant MAX_WAL_RECORDS to 262144
+    constant MAX_WAL_BYTES to 67108864
+    constant MAX_BACKUP_BYTES to 67108864
+    constant HMAC_ENV_NAME to "APP_KV_HMAC_KEY"
+    to is_finite_number(ifn_value)
+        if not is_number(ifn_value) then
+            give back no
+        end
+        if ifn_value != ifn_value then
+            give back no
+        end
+        if ifn_value > MAX_SAFE_INTEGER or ifn_value < -MAX_SAFE_INTEGER then
+            give back no
+        end
+        give back yes
     end
-    to version()
-        give back APP_VERSION
+    to is_whole_number(iwn_value)
+        if not is_finite_number(iwn_value) then
+            give back no
+        end
+        give back floor(iwn_value) is iwn_value
     end
     to value_or(vo_value, vo_fallback)
         if is_number(vo_value) then
@@ -35,23 +62,150 @@ module AppKv
         end
         give back fo_fallback
     end
-    to strip_bom(sbm_text)
-        if not is_text(sbm_text) then
-            give back ""
+    to is_key(ik_key)
+        if not is_text(ik_key) then
+            give back no
         end
-        if starts_with(sbm_text, "\uFEFF") then
-            give back text.slice(sbm_text, 1, length(sbm_text) - 1)
+        if trim(ik_key) is "" then
+            give back no
         end
-        give back sbm_text
+        if length(ik_key) > MAX_KEY_LENGTH then
+            give back no
+        end
+        if regex.is_match(ik_key, "[\u0000-\u001F\u007F]") then
+            give back no
+        end
+        give back yes
     end
-    to normalize_line(nml_line)
-        if not is_text(nml_line) then
+    to is_value(iv_value)
+        if not is_text(iv_value) then
+            give back no
+        end
+        if length(iv_value) > MAX_VALUE_LENGTH then
+            give back no
+        end
+        give back yes
+    end
+    to escape_output(eo_text)
+        if not is_text(eo_text) then
             give back ""
         end
-        if ends_with(nml_line, "\r") then
-            give back text.slice(nml_line, 0, length(nml_line) - 1)
+        set eo_out to text.replace(eo_text, "\\", "\\\\")
+        set eo_out to text.replace(eo_out, "\n", "\\n")
+        set eo_out to text.replace(eo_out, "\r", "\\r")
+        set eo_out to text.replace(eo_out, "\t", "\\t")
+        set eo_out to text.replace(eo_out, "\u0000", "\\0")
+        set eo_controls to [["\u0001", "\\u0001"], ["\u0002", "\\u0002"], ["\u0003", "\\u0003"], ["\u0004", "\\u0004"], ["\u0005", "\\u0005"], ["\u0006", "\\u0006"], ["\u0007", "\\u0007"], ["\u0008", "\\u0008"], ["\u000B", "\\u000B"], ["\u000C", "\\u000C"], ["\u000E", "\\u000E"], ["\u000F", "\\u000F"], ["\u0010", "\\u0010"], ["\u0011", "\\u0011"], ["\u0012", "\\u0012"], ["\u0013", "\\u0013"], ["\u0014", "\\u0014"], ["\u0015", "\\u0015"], ["\u0016", "\\u0016"], ["\u0017", "\\u0017"], ["\u0018", "\\u0018"], ["\u0019", "\\u0019"], ["\u001A", "\\u001A"], ["\u001B", "\\u001B"], ["\u001C", "\\u001C"], ["\u001D", "\\u001D"], ["\u001E", "\\u001E"], ["\u001F", "\\u001F"], ["\u007F", "\\u007F"]]
+        for each eo_pair in eo_controls
+            set eo_out to text.replace(eo_out, eo_pair[0], eo_pair[1])
         end
-        give back nml_line
+        give back eo_out
+    end
+    to op_valid(ov_op)
+        if not is_record(ov_op) then
+            give back {ok: no, message: "operation is not an object"}
+        end
+        if not is_text(ov_op.op) then
+            give back {ok: no, message: "operation has no op field"}
+        end
+        if ov_op.op is OP_PUT then
+            if not is_key(ov_op.key) then
+                give back {ok: no, message: "put operation has an invalid key"}
+            end
+            if not is_value(ov_op.value) then
+                give back {ok: no, message: "put operation has an invalid value"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if ov_op.op is OP_DELETE then
+            if not is_key(ov_op.key) then
+                give back {ok: no, message: "delete operation has an invalid key"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        give back {ok: no, message: "unknown operation: " + to_text(ov_op.op)}
+    end
+    to ops_valid(os_ops)
+        if not is_list(os_ops) then
+            give back {ok: no, message: "batch operations are not a list"}
+        end
+        if length(os_ops) > MAX_BATCH_OPS then
+            give back {ok: no, message: "batch has too many operations (max " + to_text(MAX_BATCH_OPS) + ")"}
+        end
+        set os_value_bytes to 0
+        for each os_op in os_ops
+            set os_checked to op_valid(os_op)
+            if os_checked.ok is no then
+                give back os_checked
+            end
+            if os_op.op is OP_PUT then
+                set os_value_bytes to os_value_bytes + length(bytes.from_text(os_op.value))
+                if os_value_bytes > MAX_BATCH_TOTAL_BYTES then
+                    give back {ok: no, message: "batch total value size is too large (max " + to_text(MAX_BATCH_TOTAL_BYTES) + " bytes)"}
+                end
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+    to record_valid(rv_record)
+        if not is_record(rv_record) then
+            give back {ok: no, message: "record is not an object"}
+        end
+        set rv_v to field_or(rv_record, "v", nothing)
+        if not is_whole_number(rv_v) then
+            give back {ok: no, message: "record has no format version"}
+        end
+        if rv_v is not FORMAT_VERSION then
+            give back {ok: no, message: "unsupported format version: " + to_text(rv_v)}
+        end
+        set rv_seq to field_or(rv_record, "seq", nothing)
+        if not is_whole_number(rv_seq) then
+            give back {ok: no, message: "record has no sequence number"}
+        end
+        if rv_seq < 1 then
+            give back {ok: no, message: "record sequence must be positive"}
+        end
+        if rv_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, message: "record sequence is out of range"}
+        end
+        set rv_gen to field_or(rv_record, "gen", nothing)
+        if rv_gen is not nothing then
+            if not is_finite_number(rv_gen) then
+                give back {ok: no, message: "record compaction epoch must be a number"}
+            end
+            if rv_gen < 0 then
+                give back {ok: no, message: "record compaction epoch must not be negative"}
+            end
+            if floor(rv_gen) is not rv_gen then
+                give back {ok: no, message: "record compaction epoch must be a whole number"}
+            end
+            if rv_gen > MAX_SAFE_INTEGER then
+                give back {ok: no, message: "record compaction epoch is out of range"}
+            end
+        end
+        set rv_op to field_or(rv_record, "op", nothing)
+        if not is_text(rv_op) then
+            give back {ok: no, message: "record has no operation"}
+        end
+        if rv_op is OP_PUT then
+            if not is_key(field_or(rv_record, "key", nothing)) then
+                give back {ok: no, message: "put record has an invalid key"}
+            end
+            if not is_value(field_or(rv_record, "value", nothing)) then
+                give back {ok: no, message: "put record has an invalid value"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if rv_op is OP_DELETE then
+            if not is_key(field_or(rv_record, "key", nothing)) then
+                give back {ok: no, message: "delete record has an invalid key"}
+            end
+            give back {ok: yes, message: ""}
+        end
+        if rv_op is OP_BATCH then
+            give back ops_valid(field_or(rv_record, "ops", nothing))
+        end
+        give back {ok: no, message: "unknown record operation: " + to_text(rv_op)}
     end
     to current_pid(cp_root)
         set cp_text to ""
@@ -60,20 +214,34 @@ module AppKv
         catch error of Error cp_problem
             give back 0
         end
-        set cp_space to text.index_of(cp_text, " ")
-        if cp_space is nothing then
+        if starts_with(cp_text, "\uFEFF") then
+            set cp_text to text.slice(cp_text, 1, length(cp_text) - 1)
+        end
+        set cp_text to trim(cp_text)
+        set cp_prefix to ""
+        set cp_open to text.index_of(cp_text, "(")
+        if cp_open is not nothing and cp_open > 0 then
+            set cp_prefix to trim(text.slice(cp_text, 0, cp_open))
+        else
+            set cp_space to text.index_of(cp_text, " ")
+            if cp_space is nothing then
+                give back 0
+            end
+            set cp_prefix to trim(text.slice(cp_text, 0, cp_space))
+        end
+        if cp_prefix is "" then
             give back 0
         end
         set cp_value to 0
         try
-            set cp_value to to_number(text.slice(cp_text, 0, cp_space))
+            set cp_value to to_number(cp_prefix)
         catch error of Error cp_error
             give back 0
         end
-        if floor(cp_value) is not cp_value then
+        if not is_whole_number(cp_value) then
             give back 0
         end
-        if cp_value <= 0 then
+        if cp_value <= 0 or cp_value > MAX_LOCK_PID then
             give back 0
         end
         give back cp_value
@@ -114,6 +282,361 @@ module AppKv
         end
         give back nothing
     end
+    to xor_byte(xb_a, xb_b)
+        set xb_left_a to xb_a
+        set xb_left_b to xb_b
+        set xb_result to 0
+        set xb_bit to 1
+        while xb_bit <= 128
+            set xb_bit_a to xb_left_a % 2
+            set xb_bit_b to xb_left_b % 2
+            if xb_bit_a is not xb_bit_b then
+                set xb_result to xb_result + xb_bit
+            end
+            set xb_left_a to floor(xb_left_a / 2)
+            set xb_left_b to floor(xb_left_b / 2)
+            set xb_bit to xb_bit * 2
+        end
+        give back xb_result
+    end
+    to hmac_sha256_hex(hm_key, hm_message)
+        set hm_block to 64
+        set hm_key_bytes to bytes.from_text(hm_key)
+        if length(hm_key_bytes) > hm_block then
+            set hm_key_bytes to hex.decode(hash.sha256(hm_key_bytes))
+        end
+        set hm_i to 0
+        set hm_ipad to []
+        set hm_opad to []
+        while hm_i < hm_block
+            set hm_byte to 0
+            if hm_i < length(hm_key_bytes) then
+                set hm_byte to hm_key_bytes[hm_i]
+            end
+            set hm_ipad to push(hm_ipad, xor_byte(hm_byte, 54))
+            set hm_opad to push(hm_opad, xor_byte(hm_byte, 92))
+            set hm_i to hm_i + 1
+        end
+        set hm_msg_bytes to bytes.from_text(hm_message)
+        set hm_j to 0
+        while hm_j < length(hm_msg_bytes)
+            set hm_ipad to push(hm_ipad, hm_msg_bytes[hm_j])
+            set hm_j to hm_j + 1
+        end
+        set hm_inner_bytes to hex.decode(hash.sha256(hm_ipad))
+        set hm_k to 0
+        while hm_k < length(hm_inner_bytes)
+            set hm_opad to push(hm_opad, hm_inner_bytes[hm_k])
+            set hm_k to hm_k + 1
+        end
+        give back hash.sha256(hm_opad)
+    end
+    to process_env(pe_name)
+        if not is_text(pe_name) or pe_name is "" then
+            give back ""
+        end
+        set pe_raw to ""
+        try
+            set pe_raw to files.read("/proc/self/environ")
+        catch error
+            give back ""
+        end
+        for each pe_entry in text.split(pe_raw, "\u0000")
+            if starts_with(pe_entry, pe_name + "=") then
+                set pe_value to text.slice(pe_entry, length(pe_name) + 1, length(pe_entry) - length(pe_name) - 1)
+                if text.index_of(pe_value, "\u0000") is nothing then
+                    give back pe_value
+                end
+                give back ""
+            end
+        end
+        give back ""
+    end
+    to integrity_key()
+        set ik_value to process_env(HMAC_ENV_NAME)
+        if not is_text(ik_value) then
+            give back ""
+        end
+        give back ik_value
+    end
+    to checksum_text(cst_text)
+        if not is_text(cst_text) then
+            give back ""
+        end
+        set cst_key to integrity_key()
+        if cst_key is not "" then
+            give back hmac_sha256_hex(cst_key, "app-kv:v1:" + cst_text)
+        end
+        give back hash_sha256(cst_text)
+    end
+    to constant_time_equal(cte_left, cte_right)
+        if not is_text(cte_left) or not is_text(cte_right) then
+            give back no
+        end
+        set cte_left_len to length(cte_left)
+        set cte_right_len to length(cte_right)
+        set cte_limit to cte_left_len
+        if cte_right_len > cte_limit then
+            set cte_limit to cte_right_len
+        end
+        set cte_diff to 0
+        if cte_left_len is not cte_right_len then
+            set cte_diff to 1
+        end
+        set cte_i to 0
+        while cte_i < cte_limit
+            set cte_lch to ""
+            if cte_i < cte_left_len then
+                set cte_lch to text.slice(cte_left, cte_i, 1)
+            end
+            set cte_rch to ""
+            if cte_i < cte_right_len then
+                set cte_rch to text.slice(cte_right, cte_i, 1)
+            end
+            if cte_lch is not cte_rch then
+                set cte_diff to 1
+            end
+            set cte_i to cte_i + 1
+        end
+        give back cte_diff is 0
+    end
+    to safe_lstat(slst_path)
+        if not is_text(slst_path) then
+            give back nothing
+        end
+        if trim(slst_path) is "" then
+            give back nothing
+        end
+        try
+            set slst_meta to path.lstat(slst_path)
+            if is_record(slst_meta) then
+                give back slst_meta
+            end
+        catch error
+        end
+        give back nothing
+    end
+    to regular_file_meta(rfm_meta)
+        if not is_record(rfm_meta) then
+            give back no
+        end
+        if field_or(rfm_meta, "is_symlink", no) is yes then
+            give back no
+        end
+        if field_or(rfm_meta, "kind", "") is not "file" then
+            give back no
+        end
+        give back yes
+    end
+    to canonical_path_for_alias(cpa_path)
+        if not is_text(cpa_path) or trim(cpa_path) is "" then
+            give back ""
+        end
+        try
+            if files.exists(cpa_path) then
+                give back to_text(path.realpath(cpa_path))
+            end
+        catch error
+        end
+        set cpa_norm to normalize_path(cpa_path)
+        if cpa_norm is "" or cpa_norm is "." then
+            try
+                give back to_text(path.realpath(".")) + "/."
+            catch error
+                give back ""
+            end
+        end
+        set cpa_slash to text.last_index_of(cpa_norm, "/")
+        set cpa_parent to "."
+        set cpa_base to cpa_norm
+        if cpa_slash is not nothing then
+            if cpa_slash is 0 then
+                set cpa_parent to "/"
+            else
+                set cpa_parent to text.slice(cpa_norm, 0, cpa_slash)
+            end
+            set cpa_base to text.slice(cpa_norm, cpa_slash + 1, length(cpa_norm) - cpa_slash - 1)
+        end
+        try
+            set cpa_real_parent to to_text(path.realpath(cpa_parent))
+            if cpa_real_parent is "/" then
+                give back "/" + cpa_base
+            end
+            give back cpa_real_parent + "/" + cpa_base
+        catch error
+            give back ""
+        end
+    end
+    to path_has_symlink_parent(phsp_path)
+        if not is_text(phsp_path) or trim(phsp_path) is "" then
+            give back no
+        end
+        set phsp_value to text.replace(phsp_path, "\\", "/")
+        set phsp_absolute to starts_with(phsp_value, "/")
+        set phsp_tokens to []
+        for each phsp_part in text.split(phsp_value, "/")
+            if phsp_part is not "" and phsp_part is not "." then
+                set phsp_tokens to push(phsp_tokens, phsp_part)
+            end
+        end
+        if length(phsp_tokens) <= 1 then
+            give back no
+        end
+        set phsp_prefix to ""
+        if phsp_absolute is yes then
+            set phsp_prefix to "/"
+        end
+        set phsp_index to 0
+        while phsp_index < length(phsp_tokens) - 1
+            set phsp_part to phsp_tokens[phsp_index]
+            if phsp_prefix is "" then
+                set phsp_prefix to phsp_part
+            else if phsp_prefix is "/" then
+                set phsp_prefix to "/" + phsp_part
+            else
+                set phsp_prefix to phsp_prefix + "/" + phsp_part
+            end
+            set phsp_meta to safe_lstat(phsp_prefix)
+            if phsp_meta is nothing then
+                give back no
+            end
+            if field_or(phsp_meta, "is_symlink", no) is yes then
+                give back yes
+            end
+            set phsp_index to phsp_index + 1
+        end
+        give back no
+    end
+    to path_has_symlink_component(phsc_path)
+        if not is_text(phsc_path) or trim(phsc_path) is "" then
+            give back no
+        end
+        set phsc_value to text.replace(phsc_path, "\\", "/")
+        set phsc_absolute to starts_with(phsc_value, "/")
+        set phsc_parts to text.split(phsc_value, "/")
+        set phsc_prefix to ""
+        if phsc_absolute is yes then
+            set phsc_prefix to "/"
+        end
+        set phsc_seen to 0
+        for each phsc_part in phsc_parts
+            if phsc_part is "" or phsc_part is "." then
+                // skip
+            else
+                if phsc_prefix is "" then
+                    set phsc_prefix to phsc_part
+                else if phsc_prefix is "/" then
+                    set phsc_prefix to "/" + phsc_part
+                else
+                    set phsc_prefix to phsc_prefix + "/" + phsc_part
+                end
+                set phsc_meta to safe_lstat(phsc_prefix)
+                if phsc_meta is nothing then
+                    give back no
+                end
+                if field_or(phsc_meta, "is_symlink", no) is yes then
+                    give back yes
+                end
+                set phsc_seen to phsc_seen + 1
+            end
+        end
+        give back no
+    end
+    to reject_symlink_target(rst_path)
+        if not is_text(rst_path) or trim(rst_path) is "" then
+            give back no
+        end
+        if path_has_symlink_component(rst_path) then
+            give back no
+        end
+        set rst_meta to safe_lstat(rst_path)
+        if rst_meta is nothing then
+            give back yes
+        end
+        if field_or(rst_meta, "is_symlink", no) is yes then
+            give back no
+        end
+        give back yes
+    end
+    to write_atomic_file(waf_path, waf_content, waf_tag)
+        if not is_text(waf_path) then
+            give back {ok: no, message: "invalid path"}
+        end
+        if trim(waf_path) is "" then
+            give back {ok: no, message: "invalid path"}
+        end
+        if not is_text(waf_content) then
+            give back {ok: no, message: "content must be text"}
+        end
+        if not reject_symlink_target(waf_path) then
+            give back {ok: no, message: "refusing to replace symlink " + waf_path}
+        end
+        set waf_temp to ""
+        set waf_attempt to 0
+        set waf_created to no
+        while waf_created is no and waf_attempt < 32
+            set waf_attempt to waf_attempt + 1
+            set waf_candidate to unique_temp_path(waf_path, waf_tag)
+            if waf_candidate is "" then
+                give back {ok: no, message: "cannot choose temporary path for " + waf_path}
+            end
+            try
+                set waf_created to files.create_exclusive(waf_candidate, waf_content)
+            catch error
+                set waf_created to no
+            end
+            if waf_created is yes then
+                set waf_temp to waf_candidate
+            end
+        end
+        if waf_created is no or waf_temp is "" then
+            give back {ok: no, message: "cannot create exclusive temporary file for " + waf_path}
+        end
+        if not regular_file_meta(safe_lstat(waf_temp)) then
+            remove_file_quiet(waf_temp)
+            give back {ok: no, message: "temporary path is not a regular file: " + waf_temp}
+        end
+        try
+            if files.read(waf_temp) is not waf_content then
+                remove_file_quiet(waf_temp)
+                give back {ok: no, message: "temporary file readback mismatch"}
+            end
+        catch error
+            remove_file_quiet(waf_temp)
+            give back {ok: no, message: "cannot verify temporary file"}
+        end
+        try
+            files.rename(waf_temp, waf_path)
+        catch error of Error waf_problem
+            remove_file_quiet(waf_temp)
+            give back {ok: no, message: waf_problem.message}
+        end
+        give back {ok: yes, message: ""}
+    end
+    to default_path()
+        give back DEFAULT_PATH
+    end
+    to version()
+        give back APP_VERSION
+    end
+    to strip_bom(sbm_text)
+        if not is_text(sbm_text) then
+            give back ""
+        end
+        if starts_with(sbm_text, "\uFEFF") then
+            give back text.slice(sbm_text, 1, length(sbm_text) - 1)
+        end
+        give back sbm_text
+    end
+    to normalize_line(nml_line)
+        if not is_text(nml_line) then
+            give back ""
+        end
+        if ends_with(nml_line, "\r") then
+            give back text.slice(nml_line, 0, length(nml_line) - 1)
+        end
+        give back nml_line
+    end
     to new_session(ns_pid)
         set ns_now to time.now()
         give back to_text(ns_pid) + "-" + to_text(ns_now.seconds) + "-" + to_text(ns_now.nanoseconds)
@@ -153,7 +676,12 @@ module AppKv
             give back wk_keys
         end
         for each wk_op in wk_ops
-            set wk_keys to list_add_unique(wk_keys, wk_op.key)
+            if is_record(wk_op) then
+                set wk_key to field_or(wk_op, "key", nothing)
+                if is_key(wk_key) then
+                    set wk_keys to list_add_unique(wk_keys, wk_key)
+                end
+            end
         end
         give back wk_keys
     end
@@ -191,13 +719,50 @@ module AppKv
         give back join(np_stack, "/")
     end
     to paths_alias(pa_left, pa_right)
-        give back normalize_path(pa_left) is normalize_path(pa_right)
-    end
-    to is_key(ik_key)
-        if not is_text(ik_key) then
+        if not is_text(pa_left) or not is_text(pa_right) then
             give back no
         end
-        give back trim(ik_key) is not ""
+        if normalize_path(pa_left) is normalize_path(pa_right) then
+            give back yes
+        end
+        try
+            if files.exists(pa_left) and files.exists(pa_right) then
+                if path.same_file(pa_left, pa_right) is yes then
+                    give back yes
+                end
+            end
+        catch error
+        end
+        set pa_left_canon to canonical_path_for_alias(pa_left)
+        set pa_right_canon to canonical_path_for_alias(pa_right)
+        if pa_left_canon is not "" and pa_right_canon is not "" then
+            give back pa_left_canon is pa_right_canon
+        end
+        give back no
+    end
+    to entries_shape_ok(esok_entries)
+        if not is_record(esok_entries) then
+            give back no
+        end
+        set esok_list to field_or(esok_entries, "entries", nothing)
+        if not is_list(esok_list) then
+            give back no
+        end
+        for each esok_pair in esok_list
+            if not is_list(esok_pair) then
+                give back no
+            end
+            if length(esok_pair) is not 2 then
+                give back no
+            end
+            if not is_key(esok_pair[0]) then
+                give back no
+            end
+            if not is_value(esok_pair[1]) then
+                give back no
+            end
+        end
+        give back yes
     end
     to valid_store_state(vs_state)
         if not is_record(vs_state) then
@@ -210,19 +775,105 @@ module AppKv
             give back no
         end
         set vs_seq to field_or(vs_state, "next_seq", nothing)
-        if not is_number(vs_seq) then
+        if not is_whole_number(vs_seq) then
             give back no
         end
-        if vs_seq < 1 or floor(vs_seq) is not vs_seq then
+        if vs_seq < 1 or vs_seq > MAX_SAFE_INTEGER then
             give back no
         end
-        if not is_record(field_or(vs_state, "entries", nothing)) then
+        set vs_entries to field_or(vs_state, "entries", nothing)
+        if not entries_shape_ok(vs_entries) then
             give back no
         end
-        if not is_record(field_or(vs_state, "versions", nothing)) then
+        set vs_versions to field_or(vs_state, "versions", nothing)
+        if not is_record(vs_versions) then
             give back no
         end
-        if not is_list(field_or(vs_state, "history", nothing)) then
+        if not is_list(field_or(vs_versions, "entries", nothing)) then
+            give back no
+        end
+        for each vs_vpair in vs_versions.entries
+            if not is_list(vs_vpair) then
+                give back no
+            end
+            if length(vs_vpair) is not 2 then
+                give back no
+            end
+            if not is_key(vs_vpair[0]) then
+                give back no
+            end
+            if not is_list(vs_vpair[1]) then
+                give back no
+            end
+            for each vs_ver in vs_vpair[1]
+                if not is_record(vs_ver) then
+                    give back no
+                end
+                if not is_whole_number(field_or(vs_ver, "seq", nothing)) then
+                    give back no
+                end
+                if field_or(vs_ver, "seq", 0) < 1 then
+                    give back no
+                end
+                if field_or(vs_ver, "seq", 0) >= MAX_SAFE_INTEGER then
+                    give back no
+                end
+                set vs_vop to field_or(vs_ver, "op", nothing)
+                if vs_vop is not OP_PUT and vs_vop is not OP_DELETE then
+                    give back no
+                end
+                if vs_vop is OP_PUT then
+                    if not is_value(field_or(vs_ver, "value", nothing)) then
+                        give back no
+                    end
+                end
+            end
+        end
+        set vs_history to field_or(vs_state, "history", nothing)
+        if not is_list(vs_history) then
+            give back no
+        end
+        set vs_last_seq to 0
+        for each vs_record in vs_history
+            if record_valid(vs_record).ok is no then
+                give back no
+            end
+            set vs_rec_seq to field_or(vs_record, "seq", 0)
+            if vs_rec_seq <= vs_last_seq then
+                give back no
+            end
+            set vs_last_seq to vs_rec_seq
+        end
+        if vs_last_seq + 1 is not vs_seq then
+            give back no
+        end
+        set vs_epoch to field_or(vs_state, "epoch", 0)
+        if not is_whole_number(vs_epoch) then
+            give back no
+        end
+        if vs_epoch < 0 or vs_epoch > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vs_records to field_or(vs_state, "records", 0)
+        if not is_whole_number(vs_records) then
+            give back no
+        end
+        if vs_records < 0 or vs_records > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vs_dropped to field_or(vs_state, "dropped", 0)
+        if not is_whole_number(vs_dropped) then
+            give back no
+        end
+        if vs_dropped < 0 or vs_dropped > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vs_repaired to field_or(vs_state, "repaired", no)
+        if vs_repaired is not yes and vs_repaired is not no then
+            give back no
+        end
+        set vs_recovered to field_or(vs_state, "recovered", no)
+        if vs_recovered is not yes and vs_recovered is not no then
             give back no
         end
         give back yes
@@ -231,10 +882,32 @@ module AppKv
         if not is_record(vs_snapshot) then
             give back no
         end
-        if not is_number(field_or(vs_snapshot, "seq", nothing)) then
+        set vs_seq to field_or(vs_snapshot, "seq", nothing)
+        if not is_whole_number(vs_seq) then
             give back no
         end
-        if not is_record(field_or(vs_snapshot, "entries", nothing)) then
+        if vs_seq < 0 or vs_seq > MAX_SAFE_INTEGER then
+            give back no
+        end
+        if not entries_shape_ok(field_or(vs_snapshot, "entries", nothing)) then
+            give back no
+        end
+        set vs_epoch to field_or(vs_snapshot, "epoch", 0)
+        if not is_whole_number(vs_epoch) then
+            give back no
+        end
+        if vs_epoch < 0 or vs_epoch > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vs_created to field_or(vs_snapshot, "created", 0)
+        if not is_whole_number(vs_created) then
+            give back no
+        end
+        if vs_created < 0 or vs_created > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vs_path to field_or(vs_snapshot, "path", "")
+        if not is_text(vs_path) then
             give back no
         end
         give back yes
@@ -243,13 +916,46 @@ module AppKv
         if not is_record(vt_tx) then
             give back no
         end
-        if not is_record(field_or(vt_tx, "snapshot", nothing)) then
+        if not valid_snapshot(field_or(vt_tx, "snapshot", nothing)) then
             give back no
         end
-        if not is_list(field_or(vt_tx, "ops", nothing)) then
+        set vt_ops to field_or(vt_tx, "ops", nothing)
+        if not is_list(vt_ops) then
             give back no
         end
-        if not is_record(field_or(vt_tx, "state", nothing)) then
+        for each vt_op in vt_ops
+            if not is_record(vt_op) then
+                give back no
+            end
+            if not is_text(field_or(vt_op, "op", nothing)) then
+                give back no
+            end
+            if not is_key(field_or(vt_op, "key", nothing)) then
+                give back no
+            end
+            if field_or(vt_op, "op", nothing) is OP_PUT then
+                if not is_value(field_or(vt_op, "value", nothing)) then
+                    give back no
+                end
+            else if field_or(vt_op, "op", nothing) is not OP_DELETE then
+                give back no
+            end
+        end
+        if not valid_store_state(field_or(vt_tx, "state", nothing)) then
+            give back no
+        end
+        set vt_read_seq to field_or(vt_tx, "read_seq", 0)
+        if not is_whole_number(vt_read_seq) then
+            give back no
+        end
+        if vt_read_seq < 0 or vt_read_seq > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set vt_epoch to field_or(vt_tx, "epoch", 0)
+        if not is_whole_number(vt_epoch) then
+            give back no
+        end
+        if vt_epoch < 0 or vt_epoch > MAX_SAFE_INTEGER then
             give back no
         end
         give back yes
@@ -301,7 +1007,13 @@ module AppKv
         if not is_record(vao_op) then
             give back vao_versions
         end
+        if not is_key(field_or(vao_op, "key", nothing)) then
+            give back vao_versions
+        end
         if vao_op.op is OP_PUT then
+            if not is_text(field_or(vao_op, "value", nothing)) then
+                give back vao_versions
+            end
             give back version_add(vao_versions, vao_op.key, {seq: vao_seq, op: OP_PUT, value: vao_op.value})
         end
         if vao_op.op is OP_DELETE then
@@ -409,96 +1121,6 @@ module AppKv
         end
         give back sort(se_result, "key")
     end
-    to op_valid(ov_op)
-        if not is_record(ov_op) then
-            give back {ok: no, message: "operation is not an object"}
-        end
-        if not is_text(ov_op.op) then
-            give back {ok: no, message: "operation has no op field"}
-        end
-        if ov_op.op is OP_PUT then
-            if not is_key(ov_op.key) then
-                give back {ok: no, message: "put operation has an invalid key"}
-            end
-            if not is_text(ov_op.value) then
-                give back {ok: no, message: "put operation has a non-text value"}
-            end
-            give back {ok: yes, message: ""}
-        end
-        if ov_op.op is OP_DELETE then
-            if not is_key(ov_op.key) then
-                give back {ok: no, message: "delete operation has an invalid key"}
-            end
-            give back {ok: yes, message: ""}
-        end
-        give back {ok: no, message: "unknown operation: " + to_text(ov_op.op)}
-    end
-    to ops_valid(os_ops)
-        if not is_list(os_ops) then
-            give back {ok: no, message: "batch operations are not a list"}
-        end
-        for each os_op in os_ops
-            set os_checked to op_valid(os_op)
-            if os_checked.ok is no then
-                give back os_checked
-            end
-        end
-        give back {ok: yes, message: ""}
-    end
-    to record_valid(rv_record)
-        if not is_record(rv_record) then
-            give back {ok: no, message: "record is not an object"}
-        end
-        if not is_number(rv_record.v) then
-            give back {ok: no, message: "record has no format version"}
-        end
-        if rv_record.v is not FORMAT_VERSION then
-            give back {ok: no, message: "unsupported format version: " + to_text(rv_record.v)}
-        end
-        if not is_number(rv_record.seq) then
-            give back {ok: no, message: "record has no sequence number"}
-        end
-        if rv_record.seq < 1 then
-            give back {ok: no, message: "record sequence must be positive"}
-        end
-        if floor(rv_record.seq) is not rv_record.seq then
-            give back {ok: no, message: "record sequence must be a whole number"}
-        end
-        set rv_gen to field_or(rv_record, "gen", nothing)
-        if rv_gen is not nothing then
-            if not is_number(rv_gen) then
-                give back {ok: no, message: "record compaction epoch must be a number"}
-            end
-            if rv_gen < 0 then
-                give back {ok: no, message: "record compaction epoch must not be negative"}
-            end
-            if floor(rv_gen) is not rv_gen then
-                give back {ok: no, message: "record compaction epoch must be a whole number"}
-            end
-        end
-        if not is_text(rv_record.op) then
-            give back {ok: no, message: "record has no operation"}
-        end
-        if rv_record.op is OP_PUT then
-            if not is_key(rv_record.key) then
-                give back {ok: no, message: "put record has an invalid key"}
-            end
-            if not is_text(rv_record.value) then
-                give back {ok: no, message: "put record has a non-text value"}
-            end
-            give back {ok: yes, message: ""}
-        end
-        if rv_record.op is OP_DELETE then
-            if not is_key(rv_record.key) then
-                give back {ok: no, message: "delete record has an invalid key"}
-            end
-            give back {ok: yes, message: ""}
-        end
-        if rv_record.op is OP_BATCH then
-            give back ops_valid(rv_record.ops)
-        end
-        give back {ok: no, message: "unknown record operation: " + to_text(rv_record.op)}
-    end
     to apply_op(ao_entries, ao_op)
         if not is_record(ao_entries) then
             give back empty_entries()
@@ -506,7 +1128,13 @@ module AppKv
         if not is_record(ao_op) then
             give back ao_entries
         end
+        if not is_key(field_or(ao_op, "key", nothing)) then
+            give back ao_entries
+        end
         if ao_op.op is OP_PUT then
+            if not is_text(field_or(ao_op, "value", nothing)) then
+                give back ao_entries
+            end
             give back put_entry(ao_entries, ao_op.key, ao_op.value)
         end
         if ao_op.op is OP_DELETE then
@@ -536,9 +1164,82 @@ module AppKv
         end
         give back ar_updated
     end
+    to json_has_duplicate_keys(jhd_text)
+        if not is_text(jhd_text) then
+            give back yes
+        end
+        set jhd_i to 0
+        set jhd_len to length(jhd_text)
+        set jhd_stack to []
+        set jhd_next_object to 0
+        set jhd_seen to []
+        while jhd_i < jhd_len
+            set jhd_ch to text.slice(jhd_text, jhd_i, 1)
+            if jhd_ch is "{" then
+                set jhd_next_object to jhd_next_object + 1
+                set jhd_stack to push(jhd_stack, jhd_next_object)
+                set jhd_i to jhd_i + 1
+            else if jhd_ch is "[" then
+                set jhd_stack to push(jhd_stack, 0)
+                set jhd_i to jhd_i + 1
+            else if jhd_ch is "}" or jhd_ch is "]" then
+                if length(jhd_stack) > 0 then
+                    set jhd_stack to take(jhd_stack, length(jhd_stack) - 1)
+                end
+                set jhd_i to jhd_i + 1
+            else if jhd_ch is "\"" then
+                set jhd_start to jhd_i
+                set jhd_i to jhd_i + 1
+                set jhd_done to no
+                while jhd_i < jhd_len and jhd_done is no
+                    set jhd_ich to text.slice(jhd_text, jhd_i, 1)
+                    if jhd_ich is "\\" then
+                        set jhd_i to jhd_i + 2
+                    else if jhd_ich is "\"" then
+                        set jhd_i to jhd_i + 1
+                        set jhd_done to yes
+                    else
+                        set jhd_i to jhd_i + 1
+                    end
+                end
+                set jhd_token to text.slice(jhd_text, jhd_start, jhd_i - jhd_start)
+                set jhd_look to jhd_i
+                while jhd_look < jhd_len
+                    set jhd_lch to text.slice(jhd_text, jhd_look, 1)
+                    if jhd_lch is " " or jhd_lch is "\n" or jhd_lch is "\r" or jhd_lch is "\t" then
+                        set jhd_look to jhd_look + 1
+                    else
+                        break
+                    end
+                end
+                if jhd_look < jhd_len then
+                    if text.slice(jhd_text, jhd_look, 1) is ":" then
+                        if length(jhd_stack) > 0 then
+                            set jhd_top to jhd_stack[length(jhd_stack) - 1]
+                            if jhd_top > 0 then
+                                set jhd_decoded to jhd_token
+                                try
+                                    set jhd_decoded to to_text(json.parse(jhd_token))
+                                catch error
+                                end
+                                set jhd_marker to to_text(jhd_top) + "\u0000" + jhd_decoded
+                                if list_contains(jhd_seen, jhd_marker) then
+                                    give back yes
+                                end
+                                set jhd_seen to push(jhd_seen, jhd_marker)
+                            end
+                        end
+                    end
+                end
+            else
+                set jhd_i to jhd_i + 1
+            end
+        end
+        give back no
+    end
     to format_record(fr_record)
         set fr_payload to json.stringify(fr_record)
-        give back hash_sha256(fr_payload) + " " + fr_payload + "\n"
+        give back checksum_text(fr_payload) + " " + fr_payload + "\n"
     end
     to parse_record_line(pl_line)
         if not is_text(pl_line) then
@@ -546,6 +1247,9 @@ module AppKv
         end
         if trim(pl_line) is "" then
             give back {ok: no, record: nothing, message: "blank line"}
+        end
+        if length(bytes.from_text(pl_line)) > MAX_RECORD_BYTES then
+            give back {ok: no, record: nothing, message: "record line is too large"}
         end
         set pl_separator to text.index_of(pl_line, " ")
         if pl_separator is nothing then
@@ -556,8 +1260,14 @@ module AppKv
         end
         set pl_checksum to text.slice(pl_line, 0, pl_separator)
         set pl_payload to text.slice(pl_line, pl_separator + 1, length(pl_line) - pl_separator - 1)
-        if hash_sha256(pl_payload) is not pl_checksum then
+        if length(pl_checksum) is not 64 then
+            give back {ok: no, record: nothing, message: "record checksum has an invalid length"}
+        end
+        if constant_time_equal(checksum_text(pl_payload), pl_checksum) is no then
             give back {ok: no, record: nothing, message: "record checksum does not match"}
+        end
+        if json_has_duplicate_keys(pl_payload) is yes then
+            give back {ok: no, record: nothing, message: "record has duplicate JSON fields"}
         end
         set pl_record to nothing
         try
@@ -572,6 +1282,27 @@ module AppKv
         give back {ok: yes, record: pl_record, message: ""}
     end
     to append_line(al_path, al_line)
+        if not is_text(al_path) or not is_text(al_line) then
+            give back {ok: no, message: "invalid append arguments"}
+        end
+        set al_line_bytes to length(bytes.from_text(al_line))
+        if al_line_bytes > MAX_RECORD_BYTES then
+            give back {ok: no, message: "record line is too large"}
+        end
+        if path_has_symlink_component(al_path) then
+            give back {ok: no, message: "refusing to append through symlink " + al_path}
+        end
+        set al_meta to safe_lstat(al_path)
+        set al_size to 0
+        if al_meta is not nothing then
+            if not regular_file_meta(al_meta) then
+                give back {ok: no, message: "store path is not a regular file"}
+            end
+            set al_size to field_or(al_meta, "size", 0)
+            if is_number(al_size) and al_size + al_line_bytes > MAX_WAL_BYTES then
+                give back {ok: no, message: "WAL is too large (max " + to_text(MAX_WAL_BYTES) + " bytes)"}
+            end
+        end
         try
             files.append(al_path, al_line)
             give back {ok: yes, message: ""}
@@ -590,18 +1321,20 @@ module AppKv
             give back {ok: no, message: "WAL lines must be a list."}
         end
         set rw_content to ""
+        if length(rw_lines) > MAX_WAL_RECORDS then
+            give back {ok: no, message: "WAL has too many records."}
+        end
         if length(rw_lines) > 0 then
             set rw_content to join(rw_lines, "\n") + "\n"
         end
-        set rw_temporary to rw_path + ".tmp"
-        try
-            files.write(rw_temporary, rw_content)
-            files.rename(rw_temporary, rw_path)
-            give back {ok: yes, message: ""}
-        catch error of Error rw_problem
-            remove_file_quiet(rw_temporary)
-            give back {ok: no, message: rw_problem.message}
+        if length(bytes.from_text(rw_content)) > MAX_WAL_BYTES then
+            give back {ok: no, message: "WAL content is too large."}
         end
+        set rw_written to write_atomic_file(rw_path, rw_content, "wal")
+        if rw_written.ok is no then
+            give back {ok: no, message: rw_written.message}
+        end
+        give back {ok: yes, message: ""}
     end
     to wal_terminated(wt_path)
         try
@@ -614,22 +1347,39 @@ module AppKv
             give back yes
         end
     end
-    to open_store(op_path)
+    to load_store(op_path, op_allow_repair)
         if not is_text(op_path) then
-            give back {ok: no, state: empty_state(""), repaired: no, dropped: 0, records: 0, message: "Store path must be text."}
+            give back {ok: no, state: empty_state(""), repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Store path must be text."}
         end
         if trim(op_path) is "" then
-            give back {ok: no, state: empty_state(op_path), repaired: no, dropped: 0, records: 0, message: "Store path must not be empty."}
+            give back {ok: no, state: empty_state(op_path), repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Store path must not be empty."}
         end
         set op_state to empty_state(op_path)
-        if not files.exists(op_path) then
-            give back {ok: yes, state: op_state, repaired: no, dropped: 0, records: 0, message: ""}
+        if path_has_symlink_parent(op_path) then
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: path contains a symlink"}
+        end
+        set op_meta to safe_lstat(op_path)
+        if op_meta is nothing then
+            if files.exists(op_path) then
+                give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: path is not accessible"}
+            end
+            give back {ok: yes, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: ""}
+        end
+        if not regular_file_meta(op_meta) then
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: path is not a regular file"}
+        end
+        set op_size to field_or(op_meta, "size", 0)
+        if is_number(op_size) and op_size > MAX_WAL_BYTES then
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: WAL is too large (max " + to_text(MAX_WAL_BYTES) + " bytes)"}
         end
         set op_raw to ""
         try
             set op_raw to files.read(op_path)
         catch error of Error op_problem
-            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, message: "Cannot read store: " + op_problem.message}
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: " + op_problem.message}
+        end
+        if length(bytes.from_text(op_raw)) > MAX_WAL_BYTES then
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: WAL is too large (max " + to_text(MAX_WAL_BYTES) + " bytes)"}
         end
         set op_text to strip_bom(op_raw)
         set op_normalized to no
@@ -637,11 +1387,14 @@ module AppKv
             set op_normalized to yes
         end
         set op_lines to text.split(op_text, "\n")
+        if length(op_lines) > MAX_WAL_RECORDS + 1 then
+            give back {ok: no, state: op_state, repaired: no, dropped: 0, records: 0, needs_repair: no, message: "Cannot read store: WAL has too many lines."}
+        end
         set op_entries to empty_entries()
         set op_versions to empty_versions()
         set op_history to []
         set op_valid_lines to []
-        set op_expected to 1
+        set op_last_seq to 0
         set op_records to 0
         set op_dropped to 0
         set op_broken to no
@@ -652,53 +1405,62 @@ module AppKv
                 set op_normalized to yes
             end
             if trim(op_clean_line) is not "" then
-                if op_broken is yes then
+                set op_parsed to parse_record_line(op_clean_line)
+                if op_parsed.ok is no then
+                    set op_broken to yes
+                    set op_dropped to op_dropped + 1
+                else if op_parsed.record.seq <= op_last_seq then
+                    set op_broken to yes
+                    set op_dropped to op_dropped + 1
+                else if integrity_key() is not "" and op_parsed.record.seq is not op_last_seq + 1 then
+                    set op_broken to yes
                     set op_dropped to op_dropped + 1
                 else
-                    set op_parsed to parse_record_line(op_clean_line)
-                    if op_parsed.ok is no then
-                        set op_broken to yes
-                        set op_dropped to op_dropped + 1
-                    else if op_parsed.record.seq is not op_expected then
-                        set op_broken to yes
-                        set op_dropped to op_dropped + 1
-                    else
-                        set op_entries to apply_record(op_entries, op_parsed.record)
-                        set op_versions to versions_apply_record(op_versions, op_parsed.record)
-                        set op_history to push(op_history, op_parsed.record)
-                        if is_number(op_parsed.record.gen) then
-                            if op_parsed.record.gen > op_epoch then
-                                set op_epoch to op_parsed.record.gen
-                            end
+                    set op_entries to apply_record(op_entries, op_parsed.record)
+                    set op_versions to versions_apply_record(op_versions, op_parsed.record)
+                    set op_history to push(op_history, op_parsed.record)
+                    if is_number(op_parsed.record.gen) then
+                        if op_parsed.record.gen > op_epoch then
+                            set op_epoch to op_parsed.record.gen
                         end
-                        set op_valid_lines to push(op_valid_lines, op_clean_line)
-                        set op_records to op_records + 1
-                        set op_expected to op_expected + 1
                     end
+                    set op_valid_lines to push(op_valid_lines, op_clean_line)
+                    set op_records to op_records + 1
+                    set op_last_seq to op_parsed.record.seq
                 end
             end
         end
-        set op_repaired to no
-        set op_needs_repair to op_broken
+        set op_expected to op_last_seq + 1
+        set op_needs_repair to no
+        if op_broken is yes then
+            set op_needs_repair to yes
+        end
         if op_normalized is yes then
             set op_needs_repair to yes
         end
-        if op_broken is no then
+        if op_broken is no and op_normalized is no then
             if op_raw is not "" then
                 if ends_with(op_raw, "\n") is no then
                     set op_needs_repair to yes
                 end
             end
         end
-        if op_needs_repair is yes then
+        set op_repaired to no
+        if op_needs_repair is yes and op_allow_repair is yes then
             set op_rewritten to rewrite_wal(op_path, op_valid_lines)
             if op_rewritten.ok is no then
-                give back {ok: no, state: op_state, repaired: no, dropped: op_dropped, records: op_records, message: "Cannot repair store: " + op_rewritten.message}
+                give back {ok: no, state: op_state, repaired: no, dropped: op_dropped, records: op_records, needs_repair: yes, message: "Cannot repair store: " + op_rewritten.message}
             end
             set op_repaired to yes
         end
         set op_state to {path: op_path, entries: op_entries, versions: op_versions, history: op_history, next_seq: op_expected, records: op_records, repaired: op_repaired, dropped: op_dropped, recovered: op_records > 0, epoch: op_epoch}
-        give back {ok: yes, state: op_state, repaired: op_repaired, dropped: op_dropped, records: op_records, message: ""}
+        give back {ok: yes, state: op_state, repaired: op_repaired, dropped: op_dropped, records: op_records, needs_repair: op_needs_repair, message: ""}
+    end
+    to open_store(op_path)
+        give back load_store(op_path, yes)
+    end
+    to open_store_readonly(op_path)
+        give back load_store(op_path, no)
     end
     to check_store(ck_path)
         if not is_text(ck_path) then
@@ -707,14 +1469,31 @@ module AppKv
         if trim(ck_path) is "" then
             give back {ok: no, path: ck_path, exists: no, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Store path must not be empty."}
         end
-        if not files.exists(ck_path) then
+        if path_has_symlink_parent(ck_path) then
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: path contains a symlink"}
+        end
+        set ck_meta to safe_lstat(ck_path)
+        if ck_meta is nothing then
+            if files.exists(ck_path) then
+                give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: path is not accessible"}
+            end
             give back {ok: yes, path: ck_path, exists: no, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: ""}
+        end
+        if not regular_file_meta(ck_meta) then
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: path is not a regular file"}
+        end
+        set ck_size to field_or(ck_meta, "size", 0)
+        if is_number(ck_size) and ck_size > MAX_WAL_BYTES then
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: WAL is too large (max " + to_text(MAX_WAL_BYTES) + " bytes)"}
         end
         set ck_raw to ""
         try
             set ck_raw to files.read(ck_path)
         catch error of Error ck_problem
             give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: " + ck_problem.message}
+        end
+        if length(bytes.from_text(ck_raw)) > MAX_WAL_BYTES then
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: WAL is too large (max " + to_text(MAX_WAL_BYTES) + " bytes)"}
         end
         set ck_text to strip_bom(ck_raw)
         set ck_normalized to no
@@ -727,41 +1506,45 @@ module AppKv
                 set ck_terminated to no
             end
         end
+        set ck_lines to text.split(ck_text, "\n")
+        if length(ck_lines) > MAX_WAL_RECORDS + 1 then
+            give back {ok: no, path: ck_path, exists: yes, records: 0, next_seq: 1, dropped: 0, epoch: 0, keys: 0, bytes: 0, terminated: yes, normalized: no, needs_repair: no, message: "Cannot read store: WAL has too many lines."}
+        end
         set ck_entries to empty_entries()
-        set ck_expected to 1
+        set ck_last_seq to 0
         set ck_records to 0
         set ck_dropped to 0
         set ck_broken to no
         set ck_epoch to 0
-        for each ck_line in text.split(ck_text, "\n")
+        for each ck_line in ck_lines
             set ck_clean_line to normalize_line(ck_line)
             if ck_clean_line is not ck_line then
                 set ck_normalized to yes
             end
             if trim(ck_clean_line) is not "" then
-                if ck_broken is yes then
+                set ck_parsed to parse_record_line(ck_clean_line)
+                if ck_parsed.ok is no then
+                    set ck_broken to yes
+                    set ck_dropped to ck_dropped + 1
+                else if ck_parsed.record.seq <= ck_last_seq then
+                    set ck_broken to yes
+                    set ck_dropped to ck_dropped + 1
+                else if integrity_key() is not "" and ck_parsed.record.seq is not ck_last_seq + 1 then
+                    set ck_broken to yes
                     set ck_dropped to ck_dropped + 1
                 else
-                    set ck_parsed to parse_record_line(ck_clean_line)
-                    if ck_parsed.ok is no then
-                        set ck_broken to yes
-                        set ck_dropped to ck_dropped + 1
-                    else if ck_parsed.record.seq is not ck_expected then
-                        set ck_broken to yes
-                        set ck_dropped to ck_dropped + 1
-                    else
-                        set ck_entries to apply_record(ck_entries, ck_parsed.record)
-                        if is_number(ck_parsed.record.gen) then
-                            if ck_parsed.record.gen > ck_epoch then
-                                set ck_epoch to ck_parsed.record.gen
-                            end
+                    set ck_entries to apply_record(ck_entries, ck_parsed.record)
+                    if is_number(ck_parsed.record.gen) then
+                        if ck_parsed.record.gen > ck_epoch then
+                            set ck_epoch to ck_parsed.record.gen
                         end
-                        set ck_records to ck_records + 1
-                        set ck_expected to ck_expected + 1
                     end
+                    set ck_records to ck_records + 1
+                    set ck_last_seq to ck_parsed.record.seq
                 end
             end
         end
+        set ck_expected to ck_last_seq + 1
         set ck_needs_repair to no
         if ck_broken is yes then
             set ck_needs_repair to yes
@@ -829,11 +1612,17 @@ module AppKv
         if not is_text(pu_value) then
             give back {ok: no, state: pu_state, message: "Value must be text."}
         end
+        if not is_value(pu_value) then
+            give back {ok: no, state: pu_state, message: "Value is too large."}
+        end
         set pu_synced to synchronize_state(pu_state)
         if pu_synced.ok is no then
             give back {ok: no, state: pu_state, message: "Cannot append to store: " + pu_synced.message}
         end
         set pu_state to pu_synced.state
+        if pu_state.next_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: pu_state, message: "Store sequence space is exhausted."}
+        end
         set pu_record to {v: FORMAT_VERSION, op: OP_PUT, seq: pu_state.next_seq, key: pu_key, value: pu_value, gen: pu_state.epoch}
         set pu_appended to append_line(pu_state.path, format_record(pu_record))
         if pu_appended.ok is no then
@@ -854,6 +1643,9 @@ module AppKv
             give back {ok: no, state: dl_state, existed: no, message: "Cannot append to store: " + dl_synced.message}
         end
         set dl_state to dl_synced.state
+        if dl_state.next_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: dl_state, existed: no, message: "Store sequence space is exhausted."}
+        end
         set dl_existing to lookup(dl_state.entries, dl_key)
         set dl_record to {v: FORMAT_VERSION, op: OP_DELETE, seq: dl_state.next_seq, key: dl_key, gen: dl_state.epoch}
         set dl_appended to append_line(dl_state.path, format_record(dl_record))
@@ -928,8 +1720,15 @@ module AppKv
             give back {ok: no, state: wb_state, applied: 0, message: "Cannot append to store: " + wb_synced.message}
         end
         set wb_state to wb_synced.state
+        if wb_state.next_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: wb_state, applied: 0, message: "Store sequence space is exhausted."}
+        end
         set wb_record to {v: FORMAT_VERSION, op: OP_BATCH, seq: wb_state.next_seq, ops: wb_ops, gen: wb_state.epoch}
-        set wb_appended to append_line(wb_state.path, format_record(wb_record))
+        set wb_line to format_record(wb_record)
+        if length(bytes.from_text(wb_line)) > MAX_RECORD_BYTES then
+            give back {ok: no, state: wb_state, applied: 0, message: "batch record is too large"}
+        end
+        set wb_appended to append_line(wb_state.path, wb_line)
         if wb_appended.ok is no then
             give back {ok: no, state: wb_state, applied: 0, message: "Cannot append to store: " + wb_appended.message}
         end
@@ -945,6 +1744,9 @@ module AppKv
         end
         if not is_text(av_suffix) then
             give back {ok: no, state: av_state, existed: no, value: nothing, message: "Value must be text."}
+        end
+        if length(av_suffix) > MAX_VALUE_LENGTH then
+            give back {ok: no, state: av_state, existed: no, value: nothing, message: "Value is too large."}
         end
         set av_synced to synchronize_state(av_state)
         if av_synced.ok is no then
@@ -996,11 +1798,11 @@ module AppKv
         if not valid_store_state(ms_state) then
             give back {ok: no, snapshot: nothing, message: "State must be a valid store record."}
         end
-        if not is_number(ms_seq) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
-        end
-        if floor(ms_seq) is not ms_seq then
+        if not is_whole_number(ms_seq) then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a whole number."}
+        end
+        if ms_seq < 0 then
+            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must not be negative."}
         end
         set ms_entries to entries_at(ms_state.versions, ms_seq)
         give back {ok: yes, snapshot: {seq: ms_seq, epoch: ms_state.epoch, entries: ms_entries, path: ms_state.path, created: time.now().seconds}, message: ""}
@@ -1015,10 +1817,7 @@ module AppKv
         if not valid_store_state(sa_state) then
             give back {ok: no, snapshot: nothing, message: "State must be a valid store record."}
         end
-        if not is_number(sa_seq) then
-            give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a number."}
-        end
-        if floor(sa_seq) is not sa_seq then
+        if not is_whole_number(sa_seq) then
             give back {ok: no, snapshot: nothing, message: "Snapshot sequence must be a whole number."}
         end
         set sa_clean to sa_seq
@@ -1099,6 +1898,20 @@ module AppKv
         set bt_snapshot to {seq: bt_seq, epoch: bt_state.epoch, entries: entries_at(bt_state.versions, bt_seq), path: bt_state.path, created: time.now().seconds}
         give back {ok: yes, tx: {state: bt_state, ops: [], snapshot: bt_snapshot, read_seq: bt_seq, epoch: bt_state.epoch}, message: ""}
     end
+    to tx_view_entries(tve_tx)
+        set tve_entries to empty_entries()
+        for each tve_pair in tve_tx.snapshot.entries.entries
+            set tve_entries to put_entry(tve_entries, tve_pair[0], tve_pair[1])
+        end
+        for each tve_op in tve_tx.ops
+            if tve_op.op is OP_PUT then
+                set tve_entries to put_entry(tve_entries, tve_op.key, tve_op.value)
+            else if tve_op.op is OP_DELETE then
+                set tve_entries to delete_entry(tve_entries, tve_op.key)
+            end
+        end
+        give back tve_entries
+    end
     to tx_get(tg_tx, tg_key)
         if not valid_transaction_view(tg_tx) then
             give back {ok: no, found: no, value: nothing, message: "Transaction must be a valid transaction record."}
@@ -1106,7 +1919,7 @@ module AppKv
         if not is_key(tg_key) then
             give back {ok: no, found: no, value: nothing, message: "Key must be non-empty text."}
         end
-        set tg_existing to lookup(tg_tx.snapshot.entries, tg_key)
+        set tg_existing to lookup(tx_view_entries(tg_tx), tg_key)
         give back {ok: yes, found: tg_existing.found, value: tg_existing.value, message: ""}
     end
     to tx_has(th_tx, th_key)
@@ -1116,19 +1929,19 @@ module AppKv
         if not is_key(th_key) then
             give back no
         end
-        give back lookup(th_tx.snapshot.entries, th_key).found
+        give back lookup(tx_view_entries(th_tx), th_key).found
     end
     to tx_keys(tk_tx)
         if not valid_transaction_view(tk_tx) then
             give back []
         end
-        give back sorted_keys(tk_tx.snapshot.entries)
+        give back sorted_keys(tx_view_entries(tk_tx))
     end
     to tx_entries(te_tx)
         if not valid_transaction_view(te_tx) then
             give back []
         end
-        give back sorted_entries(te_tx.snapshot.entries)
+        give back sorted_entries(tx_view_entries(te_tx))
     end
     to tx_scan(ts_tx, ts_prefix)
         if not valid_transaction_view(ts_tx) then
@@ -1138,7 +1951,7 @@ module AppKv
             give back []
         end
         set ts_result to []
-        for each ts_entry in sorted_entries(ts_tx.snapshot.entries)
+        for each ts_entry in sorted_entries(tx_view_entries(ts_tx))
             if starts_with(ts_entry.key, ts_prefix) then
                 set ts_result to push(ts_result, ts_entry)
             end
@@ -1154,6 +1967,9 @@ module AppKv
         end
         if not is_text(tp_value) then
             give back {ok: no, tx: tp_tx, message: "Value must be text."}
+        end
+        if not is_value(tp_value) then
+            give back {ok: no, tx: tp_tx, message: "Value is too large."}
         end
         set tp_op to {op: OP_PUT, key: tp_key, value: tp_value}
         give back {ok: yes, tx: {state: tp_tx.state, ops: push(tp_tx.ops, tp_op), snapshot: tp_tx.snapshot, read_seq: tp_tx.read_seq, epoch: tp_tx.epoch}, message: ""}
@@ -1197,6 +2013,9 @@ module AppKv
         end
         if not is_text(ta_suffix) then
             give back {ok: no, tx: ta_tx, existed: no, message: "Value must be text."}
+        end
+        if length(ta_suffix) > MAX_VALUE_LENGTH then
+            give back {ok: no, tx: ta_tx, existed: no, message: "Value is too large."}
         end
         set ta_existing to tx_effective(ta_tx, ta_key)
         set ta_base to ""
@@ -1265,12 +2084,44 @@ module AppKv
         end
         give back {conflict: no, message: ""}
     end
+    to commit_apply(ca_state, ca_ops)
+        if not valid_store_state(ca_state) then
+            give back {ok: no, state: ca_state, applied: 0, message: "State must be a valid store record."}
+        end
+        set ca_checked to ops_valid(ca_ops)
+        if ca_checked.ok is no then
+            give back {ok: no, state: ca_state, applied: 0, message: ca_checked.message}
+        end
+        set ca_synced to synchronize_state(ca_state)
+        if ca_synced.ok is no then
+            give back {ok: no, state: ca_state, applied: 0, message: "Cannot append to store: " + ca_synced.message}
+        end
+        set ca_state to ca_synced.state
+        if ca_state.next_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: ca_state, applied: 0, message: "Store sequence space is exhausted."}
+        end
+        set ca_record to {v: FORMAT_VERSION, op: OP_BATCH, seq: ca_state.next_seq, ops: ca_ops, gen: ca_state.epoch}
+        set ca_line to format_record(ca_record)
+        if length(bytes.from_text(ca_line)) > MAX_RECORD_BYTES then
+            give back {ok: no, state: ca_state, applied: 0, message: "batch record is too large"}
+        end
+        set ca_appended to append_line(ca_state.path, ca_line)
+        if ca_appended.ok is no then
+            give back {ok: no, state: ca_state, applied: 0, message: "Cannot append to store: " + ca_appended.message}
+        end
+        set ca_next_state to {path: ca_state.path, entries: apply_record(ca_state.entries, ca_record), versions: versions_apply_record(ca_state.versions, ca_record), history: push(ca_state.history, ca_record), next_seq: ca_state.next_seq + 1, records: ca_state.records + 1, repaired: ca_state.repaired, dropped: ca_state.dropped, recovered: ca_state.recovered, epoch: ca_state.epoch}
+        give back {ok: yes, state: ca_next_state, applied: length(ca_ops), message: ""}
+    end
     to commit(cm_tx)
         if not valid_transaction(cm_tx) then
             give back {ok: no, state: cm_tx, applied: 0, conflict: no, message: "Transaction must be a valid transaction record."}
         end
         if length(cm_tx.ops) is 0 then
             give back {ok: yes, state: cm_tx.state, applied: 0, conflict: no, message: ""}
+        end
+        set cm_ops_checked to ops_valid(cm_tx.ops)
+        if cm_ops_checked.ok is no then
+            give back {ok: no, state: cm_tx.state, applied: 0, conflict: no, message: cm_ops_checked.message}
         end
         set cm_opened to open_store(cm_tx.state.path)
         if cm_opened.ok is no then
@@ -1281,8 +2132,29 @@ module AppKv
         if cm_checked.conflict is yes then
             give back {ok: no, state: cm_current, applied: 0, conflict: yes, message: cm_checked.message}
         end
-        set cm_result to write_batch(cm_current, cm_tx.ops)
-        give back {ok: cm_result.ok, state: cm_result.state, applied: cm_result.applied, conflict: no, message: cm_result.message}
+        set cm_synced to synchronize_state(cm_current)
+        if cm_synced.ok is no then
+            give back {ok: no, state: cm_current, applied: 0, conflict: no, message: "Cannot append to store: " + cm_synced.message}
+        end
+        set cm_current to cm_synced.state
+        set cm_rechecked to check_conflicts(cm_tx, cm_current)
+        if cm_rechecked.conflict is yes then
+            give back {ok: no, state: cm_current, applied: 0, conflict: yes, message: cm_rechecked.message}
+        end
+        if cm_current.next_seq >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: cm_current, applied: 0, conflict: no, message: "Store sequence space is exhausted."}
+        end
+        set cm_record to {v: FORMAT_VERSION, op: OP_BATCH, seq: cm_current.next_seq, ops: cm_tx.ops, gen: cm_current.epoch}
+        set cm_line to format_record(cm_record)
+        if length(bytes.from_text(cm_line)) > MAX_RECORD_BYTES then
+            give back {ok: no, state: cm_current, applied: 0, conflict: no, message: "batch record is too large"}
+        end
+        set cm_appended to append_line(cm_current.path, cm_line)
+        if cm_appended.ok is no then
+            give back {ok: no, state: cm_current, applied: 0, conflict: no, message: "Cannot append to store: " + cm_appended.message}
+        end
+        set cm_next_state to {path: cm_current.path, entries: apply_record(cm_current.entries, cm_record), versions: versions_apply_record(cm_current.versions, cm_record), history: push(cm_current.history, cm_record), next_seq: cm_current.next_seq + 1, records: cm_current.records + 1, repaired: cm_current.repaired, dropped: cm_current.dropped, recovered: cm_current.recovered, epoch: cm_current.epoch}
+        give back {ok: yes, state: cm_next_state, applied: length(cm_tx.ops), conflict: no, message: ""}
     end
     to rollback(rb_tx)
         if not valid_transaction(rb_tx) then
@@ -1310,6 +2182,9 @@ module AppKv
         if cp_synced.ok is yes then
             set cp_state to cp_synced.state
         end
+        if cp_state.epoch >= MAX_SAFE_INTEGER then
+            give back {ok: no, state: cp_state, before_records: cp_state.records, after_records: cp_state.records, message: "Cannot compact store: compaction epoch is exhausted."}
+        end
         set cp_before to cp_state.records
         set cp_ops to []
         for each cp_entry in sorted_entries(cp_state.entries)
@@ -1321,6 +2196,9 @@ module AppKv
         set cp_next_seq to 1
         set cp_versions to empty_versions()
         set cp_history to []
+        if length(cp_ops) > MAX_BATCH_OPS then
+            give back {ok: no, state: cp_state, before_records: cp_before, after_records: cp_before, message: "Cannot compact store: too many keys for a single compaction record."}
+        end
         if length(cp_ops) > 0 then
             set cp_epoch to cp_state.epoch + 1
             set cp_record to {v: FORMAT_VERSION, op: OP_BATCH, seq: 1, ops: cp_ops, gen: cp_epoch}
@@ -1337,13 +2215,9 @@ module AppKv
             set cp_next_seq to 2
             set cp_history to [cp_record]
         end
-        set cp_temporary to cp_state.path + ".compact"
-        try
-            files.write(cp_temporary, cp_content)
-            files.rename(cp_temporary, cp_state.path)
-        catch error of Error cp_problem
-            remove_file_quiet(cp_temporary)
-            give back {ok: no, state: cp_state, before_records: cp_before, after_records: cp_before, message: "Cannot compact store: " + cp_problem.message}
+        set cp_written to write_atomic_file(cp_state.path, cp_content, "compact")
+        if cp_written.ok is no then
+            give back {ok: no, state: cp_state, before_records: cp_before, after_records: cp_before, message: "Cannot compact store: " + cp_written.message}
         end
         set cp_next_state to {path: cp_state.path, entries: cp_state.entries, versions: cp_versions, history: cp_history, next_seq: cp_next_seq, records: cp_after, repaired: no, dropped: 0, recovered: cp_state.recovered, epoch: cp_epoch}
         give back {ok: yes, state: cp_next_state, before_records: cp_before, after_records: cp_after, message: ""}
@@ -1391,13 +2265,13 @@ module AppKv
             give back no
         end
         set lv_pid to field_or(lv_owner, "pid", nothing)
-        if not is_number(lv_pid) then
+        if not is_whole_number(lv_pid) then
             give back no
         end
         if lv_pid <= 0 then
             give back no
         end
-        if floor(lv_pid) is not lv_pid then
+        if lv_pid > MAX_LOCK_PID then
             give back no
         end
         set lv_session to field_or(lv_owner, "session", nothing)
@@ -1405,6 +2279,12 @@ module AppKv
             give back no
         end
         if trim(lv_session) is "" then
+            give back no
+        end
+        if length(lv_session) > 4096 then
+            give back no
+        end
+        if regex.is_match(lv_session, "[\u0000-\u001F\u007F]") then
             give back no
         end
         set lv_app to field_or(lv_owner, "app", APP_NAME)
@@ -1415,33 +2295,33 @@ module AppKv
             give back no
         end
         set lv_beats to field_or(lv_owner, "beats", 0)
-        if not is_number(lv_beats) then
+        if not is_whole_number(lv_beats) then
             give back no
         end
         if lv_beats < 0 then
             give back no
         end
-        if floor(lv_beats) is not lv_beats then
+        if lv_beats > MAX_LOCK_BEATS then
             give back no
         end
         set lv_heartbeat to field_or(lv_owner, "heartbeat", 0)
-        if not is_number(lv_heartbeat) then
+        if not is_whole_number(lv_heartbeat) then
             give back no
         end
         if lv_heartbeat < 0 then
             give back no
         end
-        if floor(lv_heartbeat) is not lv_heartbeat then
+        if lv_heartbeat > time.now().seconds + MAX_CLOCK_SKEW_SECONDS then
             give back no
         end
         set lv_started to field_or(lv_owner, "started_epoch", 0)
-        if not is_number(lv_started) then
+        if not is_whole_number(lv_started) then
             give back no
         end
         if lv_started < 0 then
             give back no
         end
-        if floor(lv_started) is not lv_started then
+        if lv_started > time.now().seconds + MAX_CLOCK_SKEW_SECONDS then
             give back no
         end
         set lv_version to field_or(lv_owner, "version", "")
@@ -1457,8 +2337,22 @@ module AppKv
         if trim(rl_path) is "" then
             give back {ok: no, owner: nothing, message: "no lock path given"}
         end
-        if files.exists(rl_path) is no then
+        if path_has_symlink_parent(rl_path) then
+            give back {ok: no, owner: nothing, message: "lock path contains a symlink: " + rl_path}
+        end
+        set rl_meta to safe_lstat(rl_path)
+        if rl_meta is nothing then
+            if files.exists(rl_path) then
+                give back {ok: no, owner: nothing, message: "lock is not accessible: " + rl_path}
+            end
             give back {ok: no, owner: nothing, message: "lock not found: " + rl_path}
+        end
+        if not regular_file_meta(rl_meta) then
+            give back {ok: no, owner: nothing, message: "lock is not a regular file: " + rl_path}
+        end
+        set rl_size to field_or(rl_meta, "size", 0)
+        if is_number(rl_size) and rl_size > MAX_LOCK_BYTES then
+            give back {ok: no, owner: nothing, message: "lock file is too large: " + rl_path}
         end
         set rl_text to ""
         try
@@ -1466,9 +2360,16 @@ module AppKv
         catch error of Error rl_problem
             give back {ok: no, owner: nothing, message: "cannot read lock " + rl_path + ": " + rl_problem.message}
         end
+        if length(bytes.from_text(rl_text)) > MAX_LOCK_BYTES then
+            give back {ok: no, owner: nothing, message: "lock file is too large: " + rl_path}
+        end
+        set rl_trimmed to text.trim(strip_bom(rl_text))
+        if json_has_duplicate_keys(rl_trimmed) is yes then
+            give back {ok: no, owner: nothing, message: "lock has duplicate JSON fields"}
+        end
         set rl_owner to nothing
         try
-            set rl_owner to json.parse(text.trim(strip_bom(rl_text)))
+            set rl_owner to json.parse(rl_trimmed)
         catch error of Error rl_parse_problem
             give back {ok: no, owner: nothing, message: "lock is not valid JSON"}
         end
@@ -1481,11 +2382,13 @@ module AppKv
         give back {ok: yes, owner: rl_owner, message: ""}
     end
     to pid_alive(pa_pid, pa_root)
-        set pa_number to value_or(pa_pid, 0)
-        if pa_number <= 0 then
+        if not is_whole_number(pa_pid) then
             give back no
         end
-        if floor(pa_number) is not pa_number then
+        if pa_pid <= 0 then
+            give back no
+        end
+        if pa_pid > MAX_LOCK_PID then
             give back no
         end
         if not is_text(pa_root) then
@@ -1494,7 +2397,7 @@ module AppKv
         if trim(pa_root) is "" then
             give back no
         end
-        give back files.exists(pa_root + "/" + to_text(pa_number))
+        give back files.exists(pa_root + "/" + to_text(pa_pid))
     end
     to lock_status(ls_path, ls_root)
         if not is_text(ls_path) then
@@ -1516,6 +2419,125 @@ module AppKv
         end
         give back {ok: yes, path: ls_path, locked: yes, stale: yes, owner: ls_read.owner, message: ""}
     end
+    to lock_heartbeat_stale(lhs_owner, lhs_max_age)
+        if not is_number(lhs_max_age) or lhs_max_age <= 0 then
+            give back no
+        end
+        set lhs_hb to field_or(lhs_owner, "heartbeat", nothing)
+        if not is_whole_number(lhs_hb) then
+            give back no
+        end
+        set lhs_now to time.now().seconds
+        if lhs_hb <= lhs_now and lhs_now - lhs_hb > lhs_max_age then
+            give back yes
+        end
+        give back no
+    end
+    to lock_reclaimable(lr_path, lr_root, lr_max_age)
+        set lr_read to read_lock(lr_path)
+        if lr_read.ok is no then
+            if files.exists(lr_path) then
+                set lr_meta to safe_lstat(lr_path)
+                if lr_meta is nothing then
+                    give back no
+                end
+                if not regular_file_meta(lr_meta) then
+                    give back no
+                end
+                set lr_size to field_or(lr_meta, "size", 0)
+                if is_number(lr_size) and lr_size > MAX_LOCK_BYTES then
+                    give back no
+                end
+                give back yes
+            end
+            give back no
+        end
+        set lr_pid to field_or(lr_read.owner, "pid", 0)
+        if pid_alive(lr_pid, lr_root) is no then
+            give back yes
+        end
+        if lock_heartbeat_stale(lr_read.owner, lr_max_age) is yes then
+            give back yes
+        end
+        give back no
+    end
+    to reclaim_lock(rcl_path, rcl_payload, rcl_root, rcl_max_age)
+        set rcl_guard to rcl_path + ".reclaim"
+        if files.exists(rcl_guard) then
+            set rcl_guard_read to read_lock(rcl_guard)
+            if rcl_guard_read.ok is yes then
+                if pid_alive(field_or(rcl_guard_read.owner, "pid", 0), rcl_root) is no then
+                    remove_file_quiet(rcl_guard)
+                end
+            end
+        end
+        set rcl_guard_created to no
+        try
+            set rcl_guard_created to files.create_exclusive(rcl_guard, rcl_payload)
+        catch error
+            set rcl_guard_created to no
+        end
+        if rcl_guard_created is no then
+            give back no
+        end
+        if lock_reclaimable(rcl_path, rcl_root, rcl_max_age) is no then
+            remove_file_quiet(rcl_guard)
+            give back no
+        end
+        set rcl_before to ""
+        try
+            set rcl_before to files.read(rcl_path)
+        catch error
+            remove_file_quiet(rcl_guard)
+            give back no
+        end
+        set rcl_tomb to unique_temp_path(rcl_path, "stale")
+        if rcl_tomb is "" then
+            remove_file_quiet(rcl_guard)
+            give back no
+        end
+        try
+            files.rename(rcl_path, rcl_tomb)
+        catch error
+            remove_file_quiet(rcl_guard)
+            give back no
+        end
+        set rcl_tomb_read to read_lock(rcl_tomb)
+        if rcl_tomb_read.ok is yes then
+            if lock_reclaimable(rcl_tomb, rcl_root, rcl_max_age) is no then
+                try
+                    files.rename(rcl_tomb, rcl_path)
+                catch error
+                end
+                remove_file_quiet(rcl_guard)
+                give back no
+            end
+        else
+            set rcl_after to ""
+            try
+                set rcl_after to files.read(rcl_tomb)
+            catch error
+                set rcl_after to "\u0000-sentinel"
+            end
+            if rcl_after is not rcl_before then
+                try
+                    files.rename(rcl_tomb, rcl_path)
+                catch error
+                end
+                remove_file_quiet(rcl_guard)
+                give back no
+            end
+        end
+        set rcl_created to no
+        try
+            set rcl_created to files.create_exclusive(rcl_path, rcl_payload)
+        catch error
+            set rcl_created to no
+        end
+        remove_file_quiet(rcl_tomb)
+        remove_file_quiet(rcl_guard)
+        give back rcl_created
+    end
     to acquire_lock_internal(ali_path, ali_pid, ali_session, ali_root, ali_max_age)
         if not is_text(ali_path) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
@@ -1523,13 +2545,13 @@ module AppKv
         if trim(ali_path) is "" then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
-        if not is_number(ali_pid) then
+        if path_has_symlink_component(ali_path) then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock path contains a symlink: " + ali_path}
+        end
+        if not is_whole_number(ali_pid) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
         end
         if ali_pid <= 0 then
-            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
-        end
-        if floor(ali_pid) is not ali_pid then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock pid must be a whole number"}
         end
         if not is_text(ali_session) then
@@ -1538,54 +2560,70 @@ module AppKv
         if trim(ali_session) is "" then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock session must not be empty"}
         end
-        if not is_number(ali_max_age) then
+        if not is_whole_number(ali_max_age) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
         end
         if ali_max_age < 0 then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
         end
-        if floor(ali_max_age) is not ali_max_age then
-            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "lock stale age must be a whole non-negative number"}
-        end
+        set ali_payload to lock_payload(ali_pid, ali_session)
+        set ali_payload_text to json.stringify(ali_payload) + "\n"
         set ali_stale to no
         if files.exists(ali_path) is yes then
-            set ali_current to lock_status(ali_path, ali_root)
-            if ali_current.locked is yes then
+            set ali_current to read_lock(ali_path)
+            if ali_current.ok is yes then
                 set ali_owner_pid to value_or(field_or(ali_current.owner, "pid", 0), 0)
-                if ali_owner_pid is not ali_pid then
-                    set ali_reclaim to no
-                    if ali_current.stale is yes then
-                        set ali_reclaim to yes
-                    else if value_or(ali_max_age, 0) > 0 then
-                        set ali_heartbeat to field_or(ali_current.owner, "heartbeat", nothing)
-                        if is_number(ali_heartbeat) then
-                            if time.now().seconds - ali_heartbeat > ali_max_age then
-                                set ali_reclaim to yes
-                            end
+                if ali_owner_pid is ali_pid then
+                    if field_or(ali_current.owner, "session", "") is ali_session then
+                        set ali_replaced to write_atomic_file(ali_path, ali_payload_text, "lock")
+                        if ali_replaced.ok is no then
+                            give back {ok: no, acquired: no, stale: no, owner: ali_current.owner, message: "cannot write lock " + ali_path + ": " + ali_replaced.message}
                         end
+                        give back {ok: yes, acquired: yes, stale: no, owner: ali_payload, message: ""}
                     end
-                    if ali_reclaim is no then
+                    if lock_heartbeat_stale(ali_current.owner, ali_max_age) is no then
                         give back {ok: no, acquired: no, stale: no, owner: ali_current.owner, message: "another app-kv writer holds the lock (pid " + to_text(ali_owner_pid) + ")"}
                     end
-                    set ali_stale to yes
                 end
-            else
-                set ali_stale to yes
+            end
+            if lock_reclaimable(ali_path, ali_root, ali_max_age) is no then
+                set ali_holder to nothing
+                if ali_current.ok is yes then
+                    set ali_holder to ali_current.owner
+                end
+                set ali_holder_pid to value_or(field_or(ali_holder, "pid", 0), 0)
+                give back {ok: no, acquired: no, stale: no, owner: ali_holder, message: "another app-kv writer holds the lock (pid " + to_text(ali_holder_pid) + ")"}
+            end
+            set ali_stale to yes
+            set ali_reclaimed to reclaim_lock(ali_path, ali_payload_text, ali_root, ali_max_age)
+            if ali_reclaimed is no then
+                give back {ok: no, acquired: no, stale: yes, owner: nothing, message: "another app-kv writer is reclaiming the lock"}
+            end
+            give back {ok: yes, acquired: yes, stale: yes, owner: ali_payload, message: ""}
+        end
+        if files.exists(ali_path + ".reclaim") is yes then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "another app-kv writer is reclaiming the lock"}
+        end
+        set ali_created to no
+        try
+            set ali_created to files.create_exclusive(ali_path, ali_payload_text)
+        catch error
+            set ali_created to no
+        end
+        if ali_created is no then
+            set ali_retry to read_lock(ali_path)
+            give back {ok: no, acquired: no, stale: no, owner: ali_retry.owner, message: "another app-kv writer holds the lock"}
+        end
+        set ali_verified to read_lock(ali_path)
+        if ali_verified.ok is yes then
+            if field_or(ali_verified.owner, "pid", 0) is ali_pid then
+                if field_or(ali_verified.owner, "session", "") is ali_session then
+                    give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
+                end
             end
         end
-        set ali_payload to lock_payload(ali_pid, ali_session)
-        set ali_temporary to unique_temp_path(ali_path, "lock")
-        if ali_temporary is "" then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot choose a lock temporary path for " + ali_path}
-        end
-        try
-            files.write(ali_temporary, json.stringify(ali_payload) + "\n")
-            files.rename(ali_temporary, ali_path)
-        catch error of Error ali_problem
-            remove_file_quiet(ali_temporary)
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + ali_path + ": " + ali_problem.message}
-        end
-        give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_payload, message: ""}
+        remove_file_quiet(ali_path)
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot verify lock " + ali_path}
     end
     to acquire_lock(al_path, al_pid, al_session, al_root)
         give back acquire_lock_internal(al_path, al_pid, al_session, al_root, 0)
@@ -1593,46 +2631,100 @@ module AppKv
     to acquire_lock_aged(ala_path, ala_pid, ala_session, ala_root, ala_max_age)
         give back acquire_lock_internal(ala_path, ala_pid, ala_session, ala_root, ala_max_age)
     end
+    to release_lock_checked(rc_path, rc_pid, rc_session, rc_need_session)
+        if not is_text(rc_path) then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if trim(rc_path) is "" then
+            give back {ok: no, released: no, message: "no lock path given"}
+        end
+        if path_has_symlink_component(rc_path) then
+            give back {ok: no, released: no, message: "lock path contains a symlink: " + rc_path}
+        end
+        if not is_whole_number(rc_pid) then
+            give back {ok: no, released: no, message: "lock pid must be a whole number"}
+        end
+        if rc_pid <= 0 then
+            give back {ok: no, released: no, message: "lock pid must be a whole number"}
+        end
+        if rc_need_session is yes then
+            if not is_text(rc_session) then
+                give back {ok: no, released: no, message: "lock session must not be empty"}
+            end
+            if trim(rc_session) is "" then
+                give back {ok: no, released: no, message: "lock session must not be empty"}
+            end
+        end
+        set rc_meta to safe_lstat(rc_path)
+        if rc_meta is nothing then
+            if files.exists(rc_path) is no then
+                give back {ok: yes, released: no, message: ""}
+            end
+        end
+        if files.exists(rc_path) is no then
+            give back {ok: no, released: no, message: "lock is not accessible: " + rc_path}
+        end
+        set rc_current to read_lock(rc_path)
+        if rc_current.ok is no then
+            give back {ok: no, released: no, message: "lock is not valid: " + rc_current.message}
+        end
+        set rc_owner_pid to value_or(field_or(rc_current.owner, "pid", 0), 0)
+        set rc_owner_session to to_text(field_or(rc_current.owner, "session", ""))
+        if rc_owner_pid is not rc_pid then
+            give back {ok: no, released: no, message: "lock is owned by pid " + to_text(rc_owner_pid)}
+        end
+        if rc_need_session is yes and rc_owner_session is not rc_session then
+            give back {ok: no, released: no, message: "lock is owned by another session"}
+        end
+        set rc_tomb to unique_temp_path(rc_path, "release")
+        if rc_tomb is "" then
+            give back {ok: no, released: no, message: "cannot choose lock release path for " + rc_path}
+        end
+        try
+            files.rename(rc_path, rc_tomb)
+        catch error of Error rc_problem
+            give back {ok: no, released: no, message: "cannot remove lock " + rc_path + ": " + rc_problem.message}
+        end
+        set rc_detached to read_lock(rc_tomb)
+        set rc_match to no
+        if rc_detached.ok is yes then
+            if field_or(rc_detached.owner, "pid", 0) is rc_pid then
+                if rc_need_session is no or field_or(rc_detached.owner, "session", "") is rc_session then
+                    set rc_match to yes
+                end
+            end
+        end
+        if rc_match is no then
+            set rc_restore_text to ""
+            try
+                set rc_restore_text to files.read(rc_tomb)
+            catch error
+                set rc_restore_text to ""
+            end
+            remove_file_quiet(rc_tomb)
+            if rc_restore_text is not "" and files.exists(rc_path) is no then
+                try
+                    files.create_exclusive(rc_path, rc_restore_text)
+                catch error
+                end
+            end
+            give back {ok: no, released: no, message: "lock changed during release"}
+        end
+        try
+            files.delete(rc_tomb)
+        catch error of Error rc_delete_problem
+            give back {ok: no, released: no, message: "cannot remove lock " + rc_path + ": " + rc_delete_problem.message}
+        end
+        give back {ok: yes, released: yes, message: ""}
+    end
     to release_lock_session(rls_path, rls_pid, rls_session)
-        if not is_text(rls_path) then
-            give back {ok: no, released: no, message: "no lock path given"}
-        end
-        if trim(rls_path) is "" then
-            give back {ok: no, released: no, message: "no lock path given"}
-        end
-        if not is_number(rls_pid) then
-            give back {ok: no, released: no, message: "lock pid must be a whole number"}
-        end
-        if rls_pid <= 0 then
-            give back {ok: no, released: no, message: "lock pid must be a whole number"}
-        end
-        if floor(rls_pid) is not rls_pid then
-            give back {ok: no, released: no, message: "lock pid must be a whole number"}
-        end
         if not is_text(rls_session) then
             give back {ok: no, released: no, message: "lock session must not be empty"}
         end
         if trim(rls_session) is "" then
             give back {ok: no, released: no, message: "lock session must not be empty"}
         end
-        if files.exists(rls_path) is no then
-            give back {ok: yes, released: no, message: ""}
-        end
-        set rls_current to read_lock(rls_path)
-        if rls_current.ok is no then
-            give back {ok: no, released: no, message: "lock is not valid: " + rls_current.message}
-        end
-        set rls_owner_pid to value_or(field_or(rls_current.owner, "pid", 0), 0)
-        set rls_owner_session to to_text(field_or(rls_current.owner, "session", ""))
-        if rls_owner_pid is not rls_pid or rls_owner_session is not rls_session then
-            give back {ok: no, released: no, message: "lock is owned by another session"}
-        end
-        try
-            files.delete(rls_path)
-        catch error of Error rls_problem
-            give back {ok: no, released: no, message: "cannot remove lock " + rls_path + ": " + rls_problem.message}
-        end
-        give back {ok: yes, released: yes, message: ""}
+        give back release_lock_checked(rls_path, rls_pid, rls_session, yes)
     end
     to heartbeat_lock(hb_path, hb_pid, hb_session)
         if not is_text(hb_path) then
@@ -1641,13 +2733,13 @@ module AppKv
         if trim(hb_path) is "" then
             give back {ok: no, refreshed: no, owner: nothing, message: "no lock path given"}
         end
-        if not is_number(hb_pid) then
+        if path_has_symlink_component(hb_path) then
+            give back {ok: no, refreshed: no, owner: nothing, message: "lock path contains a symlink: " + hb_path}
+        end
+        if not is_whole_number(hb_pid) then
             give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
         end
         if hb_pid <= 0 then
-            give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
-        end
-        if floor(hb_pid) is not hb_pid then
             give back {ok: no, refreshed: no, owner: nothing, message: "lock pid must be a whole number"}
         end
         if not is_text(hb_session) then
@@ -1670,52 +2762,18 @@ module AppKv
         end
         set hb_now to time.now().seconds
         set hb_beats to value_or(field_or(hb_current.owner, "beats", 0), 0)
-        set hb_next to {pid: hb_pid, session: hb_session, app: field_or(hb_current.owner, "app", APP_NAME), version: field_or(hb_current.owner, "version", APP_VERSION), started_epoch: field_or(hb_current.owner, "started_epoch", hb_now), heartbeat: hb_now, beats: hb_beats + 1}
-        set hb_temporary to unique_temp_path(hb_path, "lock")
-        if hb_temporary is "" then
-            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "cannot choose a lock temporary path for " + hb_path}
+        if hb_beats >= MAX_LOCK_BEATS then
+            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "lock heartbeat counter is exhausted"}
         end
-        try
-            files.write(hb_temporary, json.stringify(hb_next) + "\n")
-            files.rename(hb_temporary, hb_path)
-        catch error of Error hb_problem
-            remove_file_quiet(hb_temporary)
-            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "cannot write lock " + hb_path + ": " + hb_problem.message}
+        set hb_next to {pid: hb_pid, session: hb_session, app: field_or(hb_current.owner, "app", APP_NAME), version: field_or(hb_current.owner, "version", APP_VERSION), started_epoch: field_or(hb_current.owner, "started_epoch", hb_now), heartbeat: hb_now, beats: hb_beats + 1}
+        set hb_written to write_atomic_file(hb_path, json.stringify(hb_next) + "\n", "lock")
+        if hb_written.ok is no then
+            give back {ok: no, refreshed: no, owner: hb_current.owner, message: "cannot write lock " + hb_path + ": " + hb_written.message}
         end
         give back {ok: yes, refreshed: yes, owner: hb_next, message: ""}
     end
     to release_lock(rl_path, rl_pid)
-        if not is_text(rl_path) then
-            give back {ok: no, message: "no lock path given"}
-        end
-        if trim(rl_path) is "" then
-            give back {ok: no, message: "no lock path given"}
-        end
-        if not is_number(rl_pid) then
-            give back {ok: no, message: "lock pid must be a whole number"}
-        end
-        if rl_pid <= 0 then
-            give back {ok: no, message: "lock pid must be a whole number"}
-        end
-        if floor(rl_pid) is not rl_pid then
-            give back {ok: no, message: "lock pid must be a whole number"}
-        end
-        if files.exists(rl_path) is no then
-            give back {ok: yes, message: ""}
-        end
-        set rl_current to read_lock(rl_path)
-        if rl_current.ok is yes then
-            set rl_owner_pid to value_or(field_or(rl_current.owner, "pid", 0), 0)
-            if rl_owner_pid is not rl_pid then
-                give back {ok: no, message: "lock is owned by pid " + to_text(rl_owner_pid)}
-            end
-        end
-        try
-            files.delete(rl_path)
-        catch error of Error rl_problem
-            give back {ok: no, message: "cannot remove lock " + rl_path + ": " + rl_problem.message}
-        end
-        give back {ok: yes, message: ""}
+        give back release_lock_checked(rl_path, rl_pid, "", no)
     end
     to default_lock_path(dlp_db)
         if not is_text(dlp_db) then
@@ -1755,7 +2813,31 @@ module AppKv
             end
         end
         set bh_seq to value_or(field_or(bh_state, "next_seq", 1), 1) - 1
-        give back {format: BACKUP_FORMAT, v: FORMAT_VERSION, source: field_or(bh_state, "path", ""), seq: bh_seq, records: length(bh_history), keys: bh_keys, created: time.now().seconds, body_sha256: hash_sha256(bh_body)}
+        set bh_gapped to no
+        set bh_expected to 1
+        for each bh_record in bh_history
+            if not is_record(bh_record) then
+                set bh_gapped to yes
+            end
+            if is_record(bh_record) then
+                set bh_rec_seq to field_or(bh_record, "seq", 0)
+                if not is_whole_number(bh_rec_seq) then
+                    set bh_gapped to yes
+                else if bh_rec_seq is not bh_expected then
+                    set bh_gapped to yes
+                    set bh_expected to bh_rec_seq + 1
+                else
+                    set bh_expected to bh_expected + 1
+                end
+            end
+        end
+        give back {format: BACKUP_FORMAT, v: FORMAT_VERSION, source: field_or(bh_state, "path", ""), seq: bh_seq, records: length(bh_history), keys: bh_keys, created: time.now().seconds, body_sha256: checksum_text(bh_body), gapped: bh_gapped}
+    end
+    to backup_manifest_payload(bmp_header)
+        give back {format: field_or(bmp_header, "format", ""), v: field_or(bmp_header, "v", 0), source: field_or(bmp_header, "source", ""), seq: field_or(bmp_header, "seq", 0), records: field_or(bmp_header, "records", 0), keys: field_or(bmp_header, "keys", 0), created: field_or(bmp_header, "created", 0), body_sha256: field_or(bmp_header, "body_sha256", ""), gapped: field_or(bmp_header, "gapped", no)}
+    end
+    to backup_manifest_mac(bmm_header)
+        give back checksum_text("manifest:" + json.stringify(backup_manifest_payload(bmm_header)))
     end
     to backup(bk_state, bk_path)
         if not valid_store_state(bk_state) then
@@ -1770,6 +2852,11 @@ module AppKv
         if not is_record(bk_state) then
             give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Store state is not valid."}
         end
+        set bk_synced to synchronize_state(bk_state)
+        if bk_synced.ok is no then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Cannot synchronize store for backup: " + bk_synced.message}
+        end
+        set bk_state to bk_synced.state
         set bk_source to field_or(bk_state, "path", nothing)
         set bk_history to field_or(bk_state, "history", nothing)
         set bk_entries to field_or(bk_state, "entries", nothing)
@@ -1784,14 +2871,16 @@ module AppKv
             set bk_body to bk_body + format_record(bk_record)
         end
         set bk_header to backup_header(bk_state, bk_body)
+        if integrity_key() is not "" then
+            set bk_header to {format: bk_header.format, v: bk_header.v, source: bk_header.source, seq: bk_header.seq, records: bk_header.records, keys: bk_header.keys, created: bk_header.created, body_sha256: bk_header.body_sha256, gapped: bk_header.gapped, manifest_mac: backup_manifest_mac(bk_header)}
+        end
         set bk_content to json.stringify(bk_header) + "\n" + bk_body
-        set bk_temporary to bk_path + ".tmp"
-        try
-            files.write(bk_temporary, bk_content)
-            files.rename(bk_temporary, bk_path)
-        catch error of Error bk_problem
-            remove_file_quiet(bk_temporary)
-            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Cannot write backup: " + bk_problem.message}
+        if length(bytes.from_text(bk_content)) > MAX_BACKUP_BYTES then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Backup is too large (max " + to_text(MAX_BACKUP_BYTES) + " bytes)."}
+        end
+        set bk_written to write_atomic_file(bk_path, bk_content, "backup")
+        if bk_written.ok is no then
+            give back {ok: no, backup_path: bk_path, seq: 0, records: 0, keys: 0, bytes: 0, checksum: "", message: "Cannot write backup: " + bk_written.message}
         end
         give back {ok: yes, backup_path: bk_path, seq: bk_header.seq, records: bk_header.records, keys: bk_header.keys, bytes: length(bk_content), checksum: bk_header.body_sha256, message: ""}
     end
@@ -1805,8 +2894,22 @@ module AppKv
         if trim(rb_path) is "" then
             give back backup_failure("Backup path must not be empty.")
         end
-        if not files.exists(rb_path) then
+        if path_has_symlink_parent(rb_path) then
+            give back backup_failure("Cannot read backup: path contains a symlink")
+        end
+        set rb_meta to safe_lstat(rb_path)
+        if rb_meta is nothing then
+            if files.exists(rb_path) then
+                give back backup_failure("Cannot read backup: path is not accessible")
+            end
             give back backup_failure("Backup not found: " + rb_path)
+        end
+        if not regular_file_meta(rb_meta) then
+            give back backup_failure("Cannot read backup: path is not a regular file")
+        end
+        set rb_size to field_or(rb_meta, "size", 0)
+        if is_number(rb_size) and rb_size > MAX_BACKUP_BYTES then
+            give back backup_failure("Cannot read backup: backup is too large (max " + to_text(MAX_BACKUP_BYTES) + " bytes)")
         end
         set rb_text to ""
         try
@@ -1814,14 +2917,21 @@ module AppKv
         catch error of Error rb_problem
             give back backup_failure("Cannot read backup: " + rb_problem.message)
         end
+        if length(bytes.from_text(rb_text)) > MAX_BACKUP_BYTES then
+            give back backup_failure("Cannot read backup: backup is too large (max " + to_text(MAX_BACKUP_BYTES) + " bytes)")
+        end
         set rb_text to strip_bom(rb_text)
         set rb_split to split_header(rb_text)
         if trim(rb_split.header_text) is "" then
             give back backup_failure("Backup has no manifest.")
         end
+        set rb_header_text to text.trim(rb_split.header_text)
+        if json_has_duplicate_keys(rb_header_text) is yes then
+            give back backup_failure("Backup manifest has duplicate JSON fields.")
+        end
         set rb_header to nothing
         try
-            set rb_header to json.parse(text.trim(rb_split.header_text))
+            set rb_header to json.parse(rb_header_text)
         catch error of Error rb_parse_error
             give back backup_failure("Backup manifest is not valid JSON.")
         end
@@ -1834,38 +2944,53 @@ module AppKv
         if rb_header.v is not FORMAT_VERSION then
             give back backup_failure("Backup manifest has an unsupported version.")
         end
-        if not is_number(rb_header.seq) then
-            give back backup_failure("Backup manifest has no sequence.")
+        if not is_whole_number(rb_header.seq) then
+            give back backup_failure("Backup manifest sequence must be a non-negative whole number.")
         end
-        if not is_number(rb_header.records) then
-            give back backup_failure("Backup manifest has no record count.")
+        if not is_whole_number(rb_header.records) then
+            give back backup_failure("Backup manifest record count must be a non-negative whole number.")
         end
-        if not is_number(rb_header.keys) then
-            give back backup_failure("Backup manifest has no key count.")
+        if not is_whole_number(rb_header.keys) then
+            give back backup_failure("Backup manifest key count must be a non-negative whole number.")
         end
         if not is_text(rb_header.body_sha256) then
             give back backup_failure("Backup manifest has no body checksum.")
+        end
+        if length(rb_header.body_sha256) is not 64 then
+            give back backup_failure("Backup manifest body checksum has an invalid length.")
         end
         if not is_text(field_or(rb_header, "source", nothing)) then
             give back backup_failure("Backup manifest has no source.")
         end
         set rb_created to field_or(rb_header, "created", nothing)
-        if not is_number(rb_created) then
-            give back backup_failure("Backup manifest has no creation time.")
-        end
-        if rb_created < 0 or floor(rb_created) is not rb_created then
+        if not is_whole_number(rb_created) then
             give back backup_failure("Backup manifest creation time must be a non-negative whole number.")
         end
-        if rb_header.seq < 0 or floor(rb_header.seq) is not rb_header.seq then
+        if rb_created < 0 then
+            give back backup_failure("Backup manifest creation time must be a non-negative whole number.")
+        end
+        if rb_header.seq < 0 then
             give back backup_failure("Backup manifest sequence must be a non-negative whole number.")
         end
-        if rb_header.records < 0 or floor(rb_header.records) is not rb_header.records then
+        if rb_header.records < 0 then
             give back backup_failure("Backup manifest record count must be a non-negative whole number.")
         end
-        if rb_header.keys < 0 or floor(rb_header.keys) is not rb_header.keys then
+        if rb_header.keys < 0 then
             give back backup_failure("Backup manifest key count must be a non-negative whole number.")
         end
-        if hash_sha256(rb_split.body) is not rb_header.body_sha256 then
+        set rb_gapped to field_or(rb_header, "gapped", no)
+        if rb_gapped is not yes and rb_gapped is not no then
+            give back backup_failure("Backup manifest gapped flag must be yes or no.")
+        end
+        if integrity_key() is not "" then
+            if not is_text(field_or(rb_header, "manifest_mac", nothing)) then
+                give back backup_failure("Backup manifest is not authenticated.")
+            end
+            if constant_time_equal(backup_manifest_mac(rb_header), rb_header.manifest_mac) is no then
+                give back backup_failure("Backup manifest authentication does not match.")
+            end
+        end
+        if constant_time_equal(checksum_text(rb_split.body), rb_header.body_sha256) is no then
             give back backup_failure("Backup body checksum does not match its manifest.")
         end
         set rb_entries to empty_entries()
@@ -1873,6 +2998,7 @@ module AppKv
         set rb_records to []
         set rb_lines to []
         set rb_expected to 1
+        set rb_last_seq to 0
         if rb_split.body is not "" then
             for each rb_line in text.split(rb_split.body, "\n")
                 set rb_clean_line to normalize_line(rb_line)
@@ -1881,14 +3007,21 @@ module AppKv
                     if rb_parsed.ok is no then
                         give back backup_failure("Backup record is invalid: " + rb_parsed.message)
                     end
-                    if rb_parsed.record.seq is not rb_expected then
-                        give back backup_failure("Backup sequence gap at " + to_text(rb_expected) + ".")
+                    if rb_gapped is yes then
+                        if rb_parsed.record.seq <= rb_last_seq then
+                            give back backup_failure("Backup sequence gap is not increasing at " + to_text(rb_parsed.record.seq) + ".")
+                        end
+                    else
+                        if rb_parsed.record.seq is not rb_expected then
+                            give back backup_failure("Backup sequence gap at " + to_text(rb_expected) + ".")
+                        end
                     end
                     set rb_entries to apply_record(rb_entries, rb_parsed.record)
                     set rb_versions to versions_apply_record(rb_versions, rb_parsed.record)
                     set rb_records to push(rb_records, rb_parsed.record)
                     set rb_lines to push(rb_lines, rb_clean_line)
-                    set rb_expected to rb_expected + 1
+                    set rb_last_seq to rb_parsed.record.seq
+                    set rb_expected to rb_last_seq + 1
                 end
             end
         end
@@ -1898,7 +3031,7 @@ module AppKv
         if length(rb_entries.entries) is not rb_header.keys then
             give back backup_failure("Backup key count does not match its manifest.")
         end
-        if rb_header.seq is not length(rb_records) then
+        if rb_header.seq is not rb_last_seq then
             give back backup_failure("Backup sequence does not match its manifest.")
         end
         give back {ok: yes, header: rb_header, records: rb_records, lines: rb_lines, entries: rb_entries, versions: rb_versions, message: ""}
@@ -1932,19 +3065,41 @@ module AppKv
         if paths_alias(rs_path, rs_target) or paths_alias(rs_path, rs_target + ".tmp") or paths_alias(rs_path, rs_target + ".compact") or paths_alias(rs_target, rs_path + ".tmp") or paths_alias(rs_target, rs_path + ".compact") then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Restore target must differ from the backup path."}
         end
+        if not reject_symlink_target(rs_target) then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot restore backup: refusing to replace symlink " + rs_target}
+        end
         set rs_read to read_backup(rs_path)
         if rs_read.ok is no then
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: rs_read.message}
         end
-        set rs_rewritten to rewrite_wal(rs_target, rs_read.lines)
+        set rs_temp to unique_temp_path(rs_target, "restore")
+        if rs_temp is "" then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot restore backup: cannot choose temporary path."}
+        end
+        set rs_rewritten to rewrite_wal(rs_temp, rs_read.lines)
         if rs_rewritten.ok is no then
+            remove_file_quiet(rs_temp)
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot restore backup: " + rs_rewritten.message}
         end
-        set rs_opened to open_store(rs_target)
+        set rs_opened to open_store(rs_temp)
         if rs_opened.ok is no then
+            remove_file_quiet(rs_temp)
             give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot open restored store: " + rs_opened.message}
         end
-        give back {ok: yes, state: rs_opened.state, restored: yes, seq: rs_read.header.seq, records: rs_read.header.records, keys: rs_read.header.keys, message: ""}
+        set rs_content to ""
+        try
+            set rs_content to files.read(rs_temp)
+        catch error of Error rs_read_problem
+            remove_file_quiet(rs_temp)
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot restore backup: " + rs_read_problem.message}
+        end
+        remove_file_quiet(rs_temp)
+        set rs_committed to write_atomic_file(rs_target, rs_content, "restore")
+        if rs_committed.ok is no then
+            give back {ok: no, state: empty_state(rs_target), restored: no, seq: 0, records: 0, keys: 0, message: "Cannot restore backup: " + rs_committed.message}
+        end
+        set rs_state to {path: rs_target, entries: rs_opened.state.entries, versions: rs_opened.state.versions, history: rs_opened.state.history, next_seq: rs_opened.state.next_seq, records: rs_opened.state.records, repaired: rs_opened.state.repaired, dropped: rs_opened.state.dropped, recovered: rs_opened.state.recovered, epoch: rs_opened.state.epoch}
+        give back {ok: yes, state: rs_state, restored: yes, seq: rs_read.header.seq, records: rs_read.header.records, keys: rs_read.header.keys, message: ""}
     end
     to format_entry(fe_entry)
         if not is_record(fe_entry) then
@@ -1955,7 +3110,7 @@ module AppKv
         if not is_text(fe_key) or not is_text(fe_value) then
             give back ""
         end
-        give back fe_key + " = " + fe_value
+        give back escape_output(fe_key) + " = " + escape_output(fe_value)
     end
     to usage()
         give back "app-kv - embedded ACID key-value store with an append-only WAL\n\nUsage:\n  rb run src/app-kv.rb [--db PATH] [--lock PATH] <command> [options]\n\nGlobal options:\n  --db PATH, -f PATH        Select the store WAL (also --db=PATH, -f=PATH)\n  --lock PATH               Cooperative writer lease (also --lock=PATH)\n  --lock-stale-age SECONDS  Reclaim a heartbeat lease older than SECONDS\n  --no-lock                 Disable the writer lease\n\nCommands:\n  put KEY VALUE...            Store a value (alias: set)\n  append KEY VALUE...         Append text to a value, creating it if needed\n  get KEY                     Print a value\n  getat KEY SEQ               Print a key as of a committed sequence\n  delete KEY                  Delete a key\n  rename OLD NEW              Atomically move a value (alias: move)\n  has KEY                     Print yes or no (alias: exists)\n  keys [PREFIX]               List keys, optionally by prefix\n  list [PREFIX]               List key = value entries\n  scan PREFIX                 List entries under a prefix\n  count [PREFIX]              Print the number of matching keys\n  versions KEY                Show the MVCC versions of a key\n  snapshot                    Show the current MVCC snapshot\n  stats                       Show store statistics (alias: info)\n  check                       Validate the WAL without repairing it\n  compact                     Rewrite the WAL with only live keys\n  recover                     Open the store and report recovery\n  backup PATH                 Write a consistent online backup\n  backup-info PATH            Validate and describe a backup\n  restore PATH                Restore a backup into the configured store\n  lock-info [PATH]            Show the cooperative writer lease state\n  version                     Print the app-kv version\n  txn [--put KEY VALUE]... [--delete KEY]...\n                              Commit a batch atomically\n  help                        Show this help\n\nThe default store is .app-kv.wal. Every mutation is appended to the WAL\nbefore it is applied in memory, and every record carries a SHA-256 checksum.\nTorn or corrupt tails are dropped and repaired on open. BOM and CRLF line\nendings are normalized while replaying. MVCC snapshots read a consistent\ncommitted view, and backups are validated by a manifest checksum."
@@ -1965,6 +3120,32 @@ module AppKv
     end
     to command_success(csu_output, csu_changed)
         give back {ok: yes, output: csu_output, message: "", changed: csu_changed}
+    end
+    to finalize_locked_result(flr_command, flr_release)
+        if not is_record(flr_command) then
+            give back flr_command
+        end
+        if field_or(flr_command, "ok", no) is not yes then
+            give back flr_command
+        end
+        if is_record(flr_release) and field_or(flr_release, "ok", no) is yes then
+            give back flr_command
+        end
+        set flr_detail to ""
+        if is_record(flr_release) then
+            set flr_detail to to_text(field_or(flr_release, "message", ""))
+        end
+        set flr_warning to "Command succeeded, but the writer lease could not be released"
+        if flr_detail is not "" then
+            set flr_warning to flr_warning + ": " + flr_detail
+        end
+        give back {ok: yes, output: field_or(flr_command, "output", ""), message: flr_warning, changed: field_or(flr_command, "changed", no)}
+    end
+    to command_exit_code(cec_result)
+        if is_record(cec_result) and field_or(cec_result, "ok", no) is yes then
+            give back 0
+        end
+        give back 1
     end
     to parse_txn_args(pt_arguments)
         set pt_ops to []
@@ -1981,11 +3162,17 @@ module AppKv
                 if pt_index + 2 >= length(pt_arguments) then
                     give back {ok: no, ops: [], message: "--put needs a key and a value."}
                 end
+                if not is_key(pt_arguments[pt_index + 1]) or not is_text(pt_arguments[pt_index + 2]) then
+                    give back {ok: no, ops: [], message: "--put needs a non-empty key and a text value."}
+                end
                 set pt_ops to push(pt_ops, {op: OP_PUT, key: pt_arguments[pt_index + 1], value: pt_arguments[pt_index + 2]})
                 set pt_index to pt_index + 3
             else if pt_token is "--delete" then
                 if pt_index + 1 >= length(pt_arguments) then
                     give back {ok: no, ops: [], message: "--delete needs a key."}
+                end
+                if not is_key(pt_arguments[pt_index + 1]) then
+                    give back {ok: no, ops: [], message: "--delete needs a non-empty key."}
                 end
                 set pt_ops to push(pt_ops, {op: OP_DELETE, key: pt_arguments[pt_index + 1]})
                 set pt_index to pt_index + 2
@@ -2128,9 +3315,8 @@ module AppKv
             if length(rc_rest) < 1 then
                 give back command_error("restore needs a path.")
             end
-            set rc_read to read_backup(rc_rest[0])
-            if rc_read.ok is no then
-                give back command_error(rc_read.message)
+            if length(rc_rest) > 1 then
+                give back command_error("restore accepts exactly one path.")
             end
             set rc_result to restore(rc_rest[0], rc_path)
             if rc_result.ok is no then
@@ -2142,7 +3328,16 @@ module AppKv
         if rc_valid.ok is no then
             give back command_error(rc_valid.message)
         end
-        set rc_opened to open_store(rc_path)
+        set rc_readonly to no
+        if list_contains(["get", "has", "exists", "count", "keys", "scan", "list", "stats", "info", "versions", "snapshot", "getat", "get-at"], rc_command) then
+            set rc_readonly to yes
+        end
+        set rc_opened to nothing
+        if rc_readonly is yes then
+            set rc_opened to open_store_readonly(rc_path)
+        else
+            set rc_opened to open_store(rc_path)
+        end
         if rc_opened.ok is no then
             give back command_error(rc_opened.message)
         end
@@ -2231,7 +3426,7 @@ module AppKv
             end
             set rc_names to []
             for each rc_entry in rc_found
-                set rc_names to push(rc_names, rc_entry.key)
+                set rc_names to push(rc_names, escape_output(rc_entry.key))
             end
             give back command_success(join(rc_names, "\n"), no)
         end
@@ -2341,7 +3536,7 @@ module AppKv
             set rc_lines to []
             for each rc_version in rc_versions
                 if rc_version.op is OP_PUT then
-                    set rc_lines to push(rc_lines, to_text(rc_version.seq) + " " + rc_version.op + " " + rc_version.value)
+                    set rc_lines to push(rc_lines, to_text(rc_version.seq) + " " + rc_version.op + " " + escape_output(rc_version.value))
                 else
                     set rc_lines to push(rc_lines, to_text(rc_version.seq) + " " + rc_version.op)
                 end
@@ -2376,7 +3571,7 @@ module AppKv
         catch error of Error pla_problem
             give back {ok: no, value: 0, message: "Lock stale age must be a whole non-negative number."}
         end
-        if floor(pla_age) is not pla_age then
+        if not is_whole_number(pla_age) then
             give back {ok: no, value: 0, message: "Lock stale age must be a whole non-negative number."}
         end
         if pla_age < 0 then
@@ -2498,27 +3693,31 @@ module AppKv
         end
         set rcl_result to run_command(rcl_path, rcl_arguments)
         set rcl_released to release_lock_session(rcl_lock, rcl_pid, rcl_session)
-        if rcl_released.ok is no then
-            give back command_error(rcl_released.message)
-        end
-        give back rcl_result
+        give back finalize_locked_result(rcl_result, rcl_released)
     end
-    to main(mn_arguments)
+    to main_result(mn_arguments)
         set mn_parsed to parse_store_args(mn_arguments)
         if mn_parsed.ok is no then
             console.error("Error: " + mn_parsed.message)
-            give back nothing
+            give back {ok: no, exit_code: 1, output: "", message: mn_parsed.message, result: nothing}
         end
         set mn_result to run_command_locked(mn_parsed.path, mn_parsed.args, mn_parsed.lock, mn_parsed.lock_stale_age)
         if mn_result.ok is yes then
             if mn_result.output is not "" then
                 say mn_result.output
             end
-        else
-            console.error("Error: " + mn_result.message)
+            give back {ok: yes, exit_code: 0, output: mn_result.output, message: "", result: mn_result}
         end
+        console.error("Error: " + mn_result.message)
+        give back {ok: no, exit_code: 1, output: mn_result.output, message: mn_result.message, result: mn_result}
+    end
+    to main(mn_arguments)
+        set mn_outcome to main_result(mn_arguments)
         give back nothing
     end
     export all
 end
-AppKv.main(sys.argv())
+set app_kv_cli_result to AppKv.main_result(sys.argv())
+if app_kv_cli_result.ok is not yes then
+    sys.exit(app_kv_cli_result.exit_code)
+end
