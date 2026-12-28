@@ -52,20 +52,41 @@ module Goaccess
         give back nothing
     end
     // ---- small text and number helpers --------------------------------------
+    to is_finite_number(ifn_value)
+        if not is_number(ifn_value) then
+            give back no
+        end
+        if ifn_value is not ifn_value then
+            give back no
+        end
+        if ifn_value > 1e308 or ifn_value < -1e308 then
+            give back no
+        end
+        give back yes
+    end
     to slice_safe(ssv_value, ssv_start, ssv_count)
         if not is_text(ssv_value) then
             give back ""
         end
-        set ssv_from to ssv_start
+        set ssv_from to 0
+        if is_finite_number(ssv_start) then
+            set ssv_from to math.floor(ssv_start)
+        end
         if ssv_from < 0 then
             set ssv_from to 0
         end
         if ssv_from > length(ssv_value) then
             set ssv_from to length(ssv_value)
         end
-        set ssv_size to ssv_count
+        set ssv_size to 0
+        if is_finite_number(ssv_count) then
+            set ssv_size to math.floor(ssv_count)
+        end
         if ssv_size < 0 then
             set ssv_size to 0
+        end
+        if ssv_size > MAX_LOG_LINE_BYTES then
+            set ssv_size to MAX_LOG_LINE_BYTES
         end
         set ssv_to to ssv_from + ssv_size
         if ssv_to > length(ssv_value) then
@@ -93,13 +114,14 @@ module Goaccess
         give back lts_out
     end
     to char_at(cav_value, cav_index)
-        if not is_text(cav_value) then
+        if not is_text(cav_value) or not is_finite_number(cav_index) then
             give back ""
         end
-        if cav_index < 0 or cav_index >= length(cav_value) then
+        set cav_position to math.floor(cav_index)
+        if cav_position < 0 or cav_position >= length(cav_value) then
             give back ""
         end
-        give back text.slice(cav_value, cav_index, 1)
+        give back text.slice(cav_value, cav_position, 1)
     end
     to is_blank(ibv_value)
         if not is_text(ibv_value) then
@@ -115,18 +137,6 @@ module Goaccess
             give back no
         end
         give back regex.is_match(idg_value, "^[0-9]+$")
-    end
-    to is_finite_number(ifn_value)
-        if not is_number(ifn_value) then
-            give back no
-        end
-        if ifn_value is not ifn_value then
-            give back no
-        end
-        if ifn_value > 1e308 or ifn_value < -1e308 then
-            give back no
-        end
-        give back yes
     end
     to number_or(nor_value, nor_fallback)
         if is_number(nor_value) then
@@ -162,30 +172,93 @@ module Goaccess
         give back yes
     end
     to char_codepoint(chr_value)
+        if not is_text(chr_value) then
+            give back 65533
+        end
         set chr_bytes to bytes.from_text(chr_value)
         set chr_len to length(chr_bytes)
         if chr_len is 0 then
             give back 0
         end
         if chr_len is 1 then
+            if chr_bytes[0] > 127 then
+                give back 65533
+            end
             give back chr_bytes[0]
         end
         if chr_len is 2 then
+            if chr_bytes[0] < 194 or chr_bytes[0] > 223 or chr_bytes[1] < 128 or chr_bytes[1] > 191 then
+                give back 65533
+            end
             give back (chr_bytes[0] - 192) * 64 + (chr_bytes[1] - 128)
         end
         if chr_len is 3 then
-            give back (chr_bytes[0] - 224) * 4096 + (chr_bytes[1] - 128) * 64 + (chr_bytes[2] - 128)
+            set chr_b1 to chr_bytes[1]
+            set chr_b2 to chr_bytes[2]
+            if chr_b1 < 128 or chr_b1 > 191 or chr_b2 < 128 or chr_b2 > 191 then
+                give back 65533
+            end
+            set chr_b0 to chr_bytes[0]
+            if chr_b0 is 224 then
+                if chr_b1 < 160 then
+                    give back 65533
+                end
+            else if chr_b0 is 237 then
+                if chr_b1 > 159 then
+                    give back 65533
+                end
+            else if chr_b0 < 225 or chr_b0 > 239 then
+                give back 65533
+            end
+            give back (chr_b0 - 224) * 4096 + (chr_b1 - 128) * 64 + (chr_b2 - 128)
         end
         if chr_len is 4 then
-            give back (chr_bytes[0] - 240) * 262144 + (chr_bytes[1] - 128) * 4096 + (chr_bytes[2] - 128) * 64 + (chr_bytes[3] - 128)
+            set chr_b1 to chr_bytes[1]
+            set chr_b2 to chr_bytes[2]
+            set chr_b3 to chr_bytes[3]
+            if chr_b1 < 128 or chr_b1 > 191 or chr_b2 < 128 or chr_b2 > 191 or chr_b3 < 128 or chr_b3 > 191 then
+                give back 65533
+            end
+            set chr_b0 to chr_bytes[0]
+            if chr_b0 is 240 then
+                if chr_b1 < 144 then
+                    give back 65533
+                end
+            else if chr_b0 is 244 then
+                if chr_b1 > 143 then
+                    give back 65533
+                end
+            else if chr_b0 < 241 or chr_b0 > 243 then
+                give back 65533
+            end
+            give back (chr_b0 - 240) * 262144 + (chr_b1 - 128) * 4096 + (chr_b2 - 128) * 64 + (chr_b3 - 128)
         end
         give back 65533
     end
     to is_unsafe_codepoint(iuc_cp)
+        if is_finite_number(iuc_cp) is no then
+            give back yes
+        end
+        set iuc_cp to math.floor(iuc_cp)
         if iuc_cp < 32 or iuc_cp is 127 then
             give back yes
         end
         if iuc_cp >= 128 and iuc_cp <= 159 then
+            give back yes
+        end
+        if iuc_cp >= 55296 and iuc_cp <= 57343 then
+            give back yes
+        end
+        if iuc_cp % 65536 is 65534 or iuc_cp % 65536 is 65535 then
+            give back yes
+        end
+        if iuc_cp >= 64976 and iuc_cp <= 65007 then
+            give back yes
+        end
+        if iuc_cp >= 65024 and iuc_cp <= 65039 then
+            give back yes
+        end
+        if iuc_cp is 6158 then
             give back yes
         end
         if iuc_cp is 1564 then
@@ -241,6 +314,27 @@ module Goaccess
     end
     to safe_text(sft_value, sft_max)
         give back sanitize_display(sft_value, sft_max)
+    end
+    to safe_text_value(stv_value, stv_max)
+        set stv_text to ""
+        try
+            set stv_text to to_text(stv_value)
+        catch error
+            set stv_text to ""
+        end
+        give back sanitize_display(stv_text, stv_max)
+    end
+    to safe_stat_count(ssc_value)
+        if is_finite_number(ssc_value) is no then
+            give back 0
+        end
+        if ssc_value <= 0 then
+            give back 0
+        end
+        if ssc_value >= MAX_SAFE_INTEGER then
+            give back MAX_SAFE_INTEGER
+        end
+        give back math.floor(ssc_value)
     end
     to saturated_add(sad_left, sad_right)
         set sad_l to 0
@@ -310,33 +404,143 @@ module Goaccess
         give back number_or(text.replace(dtk_date, "-", ""), 0)
     end
     to hex_value(hxv_char)
-        if length(hxv_char) is not 1 then
+        if not is_text(hxv_char) or length(hxv_char) is not 1 then
             give back nothing
         end
         give back text.index_of("0123456789abcdef", text.lowercase(hxv_char))
     end
-    to hex_to_number(hxn_text)
-        if not is_text(hxn_text) then
+    to hex_number_exact(hnx_text, hnx_length)
+        if not is_text(hnx_text) or not is_finite_number(hnx_length) then
             give back nothing
         end
-        set hxn_clean to text.trim(hxn_text)
-        if hxn_clean is "" then
+        set hnx_expect to math.floor(hnx_length)
+        if hnx_expect < 1 or length(hnx_text) is not hnx_expect then
             give back nothing
         end
-        set hxn_result to 0
-        set hxn_index to 0
-        while hxn_index < length(hxn_clean)
-            set hxn_digit to hex_value(char_at(hxn_clean, hxn_index))
-            if hxn_digit is nothing then
+        set hnx_result to 0
+        set hnx_index to 0
+        while hnx_index < length(hnx_text)
+            set hnx_digit to hex_value(char_at(hnx_text, hnx_index))
+            if hnx_digit is nothing then
                 give back nothing
             end
-            set hxn_result to hxn_result * 16 + hxn_digit
-            set hxn_index to hxn_index + 1
+            set hnx_result to hnx_result * 16 + hnx_digit
+            set hnx_index to hnx_index + 1
         end
-        give back hxn_result
+        give back hnx_result
+    end
+    to hex_to_number(hxn_text)
+        give back hex_number_exact(hxn_text, 2)
+    end
+    to utf8_sanitize_bytes(usb_bytes)
+        if not is_list(usb_bytes) then
+            give back ""
+        end
+        set usb_out to []
+        set usb_i to 0
+        set usb_size to length(usb_bytes)
+        while usb_i < usb_size
+            set usb_b0 to usb_bytes[usb_i]
+            if not is_finite_number(usb_b0) or usb_b0 < 0 or usb_b0 > 255 then
+                set usb_b0 to 63
+            end
+            if usb_b0 < 128 then
+                set usb_out to push(usb_out, usb_b0)
+                set usb_i to usb_i + 1
+            else if usb_b0 >= 194 and usb_b0 <= 223 then
+                if usb_i + 1 < usb_size then
+                    set usb_b1 to usb_bytes[usb_i + 1]
+                    if usb_b1 >= 128 and usb_b1 <= 191 then
+                        set usb_out to push(usb_out, usb_b0)
+                        set usb_out to push(usb_out, usb_b1)
+                        set usb_i to usb_i + 2
+                    else
+                        set usb_out to push(usb_out, 63)
+                        set usb_i to usb_i + 1
+                    end
+                else
+                    set usb_out to push(usb_out, 63)
+                    set usb_i to usb_i + 1
+                end
+            else if usb_b0 >= 224 and usb_b0 <= 239 then
+                set usb_ok to no
+                set usb_b1 to 0
+                set usb_b2 to 0
+                if usb_i + 2 < usb_size then
+                    set usb_b1 to usb_bytes[usb_i + 1]
+                    set usb_b2 to usb_bytes[usb_i + 2]
+                    if usb_b1 >= 128 and usb_b1 <= 191 and usb_b2 >= 128 and usb_b2 <= 191 then
+                        if usb_b0 is 224 then
+                            if usb_b1 >= 160 then
+                                set usb_ok to yes
+                            end
+                        else if usb_b0 is 237 then
+                            if usb_b1 <= 159 then
+                                set usb_ok to yes
+                            end
+                        else
+                            set usb_ok to yes
+                        end
+                    end
+                end
+                if usb_ok is yes then
+                    set usb_out to push(usb_out, usb_b0)
+                    set usb_out to push(usb_out, usb_b1)
+                    set usb_out to push(usb_out, usb_b2)
+                    set usb_i to usb_i + 3
+                else
+                    set usb_out to push(usb_out, 63)
+                    set usb_i to usb_i + 1
+                end
+            else if usb_b0 >= 240 and usb_b0 <= 244 then
+                set usb_ok to no
+                set usb_b1 to 0
+                set usb_b2 to 0
+                set usb_b3 to 0
+                if usb_i + 3 < usb_size then
+                    set usb_b1 to usb_bytes[usb_i + 1]
+                    set usb_b2 to usb_bytes[usb_i + 2]
+                    set usb_b3 to usb_bytes[usb_i + 3]
+                    if usb_b1 >= 128 and usb_b1 <= 191 and usb_b2 >= 128 and usb_b2 <= 191 and usb_b3 >= 128 and usb_b3 <= 191 then
+                        if usb_b0 is 240 then
+                            if usb_b1 >= 144 then
+                                set usb_ok to yes
+                            end
+                        else if usb_b0 is 244 then
+                            if usb_b1 <= 143 then
+                                set usb_ok to yes
+                            end
+                        else
+                            set usb_ok to yes
+                        end
+                    end
+                end
+                if usb_ok is yes then
+                    set usb_out to push(usb_out, usb_b0)
+                    set usb_out to push(usb_out, usb_b1)
+                    set usb_out to push(usb_out, usb_b2)
+                    set usb_out to push(usb_out, usb_b3)
+                    set usb_i to usb_i + 4
+                else
+                    set usb_out to push(usb_out, 63)
+                    set usb_i to usb_i + 1
+                end
+            else
+                set usb_out to push(usb_out, 63)
+                set usb_i to usb_i + 1
+            end
+        end
+        try
+            give back bytes.text(usb_out)
+        catch error
+            give back ""
+        end
     end
     to percent_decode(pdc_text, pdc_plus)
         if not is_text(pdc_text) then
+            give back ""
+        end
+        if length(bytes.from_text(pdc_text)) > MAX_LOG_LINE_BYTES then
             give back ""
         end
         set pdc_bytes to []
@@ -364,17 +568,14 @@ module Goaccess
                 set pdc_index to pdc_index + 1
             end
         end
-        set pdc_result to ""
-        try
-            set pdc_result to bytes.text(pdc_bytes)
-        catch error
-            give back pdc_text
-        end
-        give back pdc_result
+        give back utf8_sanitize_bytes(pdc_bytes)
     end
     to normalize_path(npp_path)
         set npp_value to npp_path
         if not is_text(npp_value) or npp_value is "" then
+            give back "/"
+        end
+        if length(bytes.from_text(npp_value)) > MAX_LOG_LINE_BYTES then
             give back "/"
         end
         set npp_value to text.replace(npp_value, "\\", "/")
@@ -515,14 +716,23 @@ module Goaccess
         if not is_text(prq_value) or prq_value is "-" or prq_value is "" then
             give back {method: "-", target: "-", protocol: "-", path: "-", query: ""}
         end
+        if length(bytes.from_text(prq_value)) > MAX_LOG_LINE_BYTES then
+            give back {method: "-", target: "-", protocol: "-", path: "-", query: ""}
+        end
         set prq_words to filter(text.split(prq_value, " "), is_not_blank)
         set prq_method to "-"
         set prq_target to prq_value
         set prq_protocol to "-"
         if length(prq_words) >= 3 then
             set prq_method to text.uppercase(prq_words[0])
-            set prq_target to prq_words[1]
-            set prq_protocol to prq_words[2]
+            set prq_protocol to prq_words[length(prq_words) - 1]
+            set prq_target_parts to []
+            set prq_target_index to 1
+            while prq_target_index < length(prq_words) - 1
+                set prq_target_parts to push(prq_target_parts, prq_words[prq_target_index])
+                set prq_target_index to prq_target_index + 1
+            end
+            set prq_target to text.join(prq_target_parts, " ")
         else if length(prq_words) is 2 then
             set prq_method to text.uppercase(prq_words[0])
             set prq_target to prq_words[1]
@@ -569,6 +779,12 @@ module Goaccess
     end
     to split_log_tokens(slt_line)
         set slt_tokens to []
+        if not is_text(slt_line) then
+            give back slt_tokens
+        end
+        if length(bytes.from_text(slt_line)) > MAX_LOG_LINE_BYTES then
+            give back slt_tokens
+        end
         set slt_index to 0
         set slt_size to length(slt_line)
         while slt_index < slt_size and length(slt_tokens) < MAX_LOG_TOKENS
@@ -1019,7 +1235,11 @@ module Goaccess
         give back {groups: collections.put(gvi_groups, gvi_safe_key, gvi_record), indexes: gvi_indexes}
     end
     to group_visit(gvs_groups, gvs_key, gvs_bytes, gvs_visitor)
-        set gvs_existing to map_get(gvs_groups, gvs_key)
+        // Normalize the key once before both lookup and storage so control
+        // characters, unsafe code points, and over-long keys aggregate into the
+        // same sanitized bucket instead of resetting or overwriting a group.
+        set gvs_safe_key to sanitize_display(gvs_key, 2048)
+        set gvs_existing to map_get(gvs_groups, gvs_safe_key)
         set gvs_hits to 1
         set gvs_bandwidth to safe_bytes_value(gvs_bytes)
         set gvs_visitors to []
@@ -1031,7 +1251,6 @@ module Goaccess
         if gvs_visitor is not nothing and length(gvs_visitors) < MAX_UNIQUE_ITEMS then
             set gvs_visitors to list_add(gvs_visitors, gvs_visitor)
         end
-        set gvs_safe_key to sanitize_display(gvs_key, 2048)
         set gvs_record to {key: gvs_safe_key, hits: gvs_hits, visitors: gvs_visitors, bandwidth: gvs_bandwidth}
         if gvs_existing is nothing and length(gvs_groups.entries) >= MAX_GROUP_KEYS then
             give back gvs_groups
@@ -1062,6 +1281,87 @@ module Goaccess
     // ---- aggregation --------------------------------------------------------
     to empty_stats(ems_marker)
         give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, unique_visitors: 0, unique_files: 0, unique_static_files: 0, unique_404: 0, unique_referrers: 0, unique_user_agents: 0, unique_hosts: 0, visitors_by_date: [], requests_by_date: [], hosts: [], files: [], static_files: [], not_found: [], referrers: [], referrer_sites: [], user_agents: [], browsers: [], operating_systems: [], status_codes: [], methods: [], mime_types: [], hours: [], errors: [], first_date: "-", last_date: "-", generated_at: ""}
+    end
+    to stats_row_normalize(srn_row)
+        if not is_record(srn_row) then
+            give back {label: "", key: "", hits: 0, visitors: 0, bandwidth: 0}
+        end
+        set srn_label to safe_text_value(record_field_value(srn_row, "label", ""), 2048)
+        set srn_key to safe_text_value(record_field_value(srn_row, "key", srn_label), 2048)
+        give back {label: srn_label, key: srn_key, hits: safe_stat_count(record_field_value(srn_row, "hits", 0)), visitors: safe_stat_count(record_field_value(srn_row, "visitors", 0)), bandwidth: safe_stat_count(record_field_value(srn_row, "bandwidth", 0))}
+    end
+    to stats_rows_normalize(srs_rows)
+        set srs_out to []
+        if not is_list(srs_rows) then
+            give back srs_out
+        end
+        set srs_limit to length(srs_rows)
+        if srs_limit > MAX_UNIQUE_ITEMS then
+            set srs_limit to MAX_UNIQUE_ITEMS
+        end
+        set srs_i to 0
+        while srs_i < srs_limit
+            set srs_out to push(srs_out, stats_row_normalize(srs_rows[srs_i]))
+            set srs_i to srs_i + 1
+        end
+        give back srs_out
+    end
+    to stats_normalize(sts_stats)
+        set sts_out to empty_stats(0)
+        if not is_record(sts_stats) then
+            give back sts_out
+        end
+        set sts_out.total to safe_stat_count(record_field_value(sts_stats, "total", 0))
+        set sts_out.valid to safe_stat_count(record_field_value(sts_stats, "valid", 0))
+        set sts_out.invalid to safe_stat_count(record_field_value(sts_stats, "invalid", 0))
+        set sts_out.bandwidth to safe_stat_count(record_field_value(sts_stats, "bandwidth", 0))
+        set sts_out.unique_visitors to safe_stat_count(record_field_value(sts_stats, "unique_visitors", 0))
+        set sts_out.unique_files to safe_stat_count(record_field_value(sts_stats, "unique_files", 0))
+        set sts_out.unique_static_files to safe_stat_count(record_field_value(sts_stats, "unique_static_files", 0))
+        set sts_out.unique_404 to safe_stat_count(record_field_value(sts_stats, "unique_404", 0))
+        set sts_out.unique_referrers to safe_stat_count(record_field_value(sts_stats, "unique_referrers", 0))
+        set sts_out.unique_user_agents to safe_stat_count(record_field_value(sts_stats, "unique_user_agents", 0))
+        set sts_out.unique_hosts to safe_stat_count(record_field_value(sts_stats, "unique_hosts", 0))
+        set sts_first_raw to record_field_value(sts_stats, "first_date", "-")
+        if is_text(sts_first_raw) then
+            set sts_out.first_date to sanitize_display(sts_first_raw, 32)
+        end
+        set sts_last_raw to record_field_value(sts_stats, "last_date", "-")
+        if is_text(sts_last_raw) then
+            set sts_out.last_date to sanitize_display(sts_last_raw, 32)
+        end
+        set sts_gen_raw to record_field_value(sts_stats, "generated_at", "")
+        if is_text(sts_gen_raw) then
+            set sts_out.generated_at to sanitize_display(sts_gen_raw, 64)
+        end
+        set sts_errors_raw to record_field_value(sts_stats, "errors", [])
+        if is_list(sts_errors_raw) then
+            set sts_error_limit to length(sts_errors_raw)
+            if sts_error_limit > 1000 then
+                set sts_error_limit to 1000
+            end
+            set sts_error_i to 0
+            while sts_error_i < sts_error_limit
+                set sts_out.errors to push(sts_out.errors, safe_text_value(sts_errors_raw[sts_error_i], 300))
+                set sts_error_i to sts_error_i + 1
+            end
+        end
+        set sts_out.visitors_by_date to stats_rows_normalize(record_field_value(sts_stats, "visitors_by_date", []))
+        set sts_out.requests_by_date to stats_rows_normalize(record_field_value(sts_stats, "requests_by_date", []))
+        set sts_out.hosts to stats_rows_normalize(record_field_value(sts_stats, "hosts", []))
+        set sts_out.files to stats_rows_normalize(record_field_value(sts_stats, "files", []))
+        set sts_out.static_files to stats_rows_normalize(record_field_value(sts_stats, "static_files", []))
+        set sts_out.not_found to stats_rows_normalize(record_field_value(sts_stats, "not_found", []))
+        set sts_out.referrers to stats_rows_normalize(record_field_value(sts_stats, "referrers", []))
+        set sts_out.referrer_sites to stats_rows_normalize(record_field_value(sts_stats, "referrer_sites", []))
+        set sts_out.user_agents to stats_rows_normalize(record_field_value(sts_stats, "user_agents", []))
+        set sts_out.browsers to stats_rows_normalize(record_field_value(sts_stats, "browsers", []))
+        set sts_out.operating_systems to stats_rows_normalize(record_field_value(sts_stats, "operating_systems", []))
+        set sts_out.status_codes to stats_rows_normalize(record_field_value(sts_stats, "status_codes", []))
+        set sts_out.methods to stats_rows_normalize(record_field_value(sts_stats, "methods", []))
+        set sts_out.mime_types to stats_rows_normalize(record_field_value(sts_stats, "mime_types", []))
+        set sts_out.hours to stats_rows_normalize(record_field_value(sts_stats, "hours", []))
+        give back sts_out
     end
     to empty_accumulator(eac_marker)
         give back {total: 0, valid: 0, invalid: 0, bandwidth: 0, lines_consumed: 0, first_date: "-", last_date: "-", errors: [], visitors_list: [], files_list: [], static_list: [], missing_list: [], referrers_list: [], agents_list: [], hosts_list: [], date_groups: collections.defaultdict(nothing), host_groups: collections.defaultdict(nothing), file_groups: collections.defaultdict(nothing), static_groups: collections.defaultdict(nothing), missing_groups: collections.defaultdict(nothing), referrer_groups: collections.defaultdict(nothing), site_groups: collections.defaultdict(nothing), agent_groups: collections.defaultdict(nothing), browser_groups: collections.defaultdict(nothing), os_groups: collections.defaultdict(nothing), status_groups: collections.defaultdict(nothing), method_groups: collections.defaultdict(nothing), mime_groups: collections.defaultdict(nothing), hour_groups: collections.defaultdict(nothing), idx_lists: collections.defaultdict(nothing), idx_groups: collections.defaultdict(nothing)}
@@ -1292,6 +1592,9 @@ module Goaccess
         give back pns_panel
     end
     to panel_rows(pnr_stats, pnr_panel)
+        if not is_record(pnr_stats) then
+            give back []
+        end
         if pnr_panel is "visitors" then
             give back pnr_stats.visitors_by_date
         else if pnr_panel is "requests" then
@@ -1345,7 +1648,22 @@ module Goaccess
         give back sop_sorted
     end
     to rows_for(rwf_stats, rwf_state)
-        give back sort_panel(panel_rows(rwf_stats, rwf_state.panel), rwf_state.sort_field, rwf_state.sort_desc)
+        if not is_record(rwf_state) then
+            give back sort_panel(panel_rows(rwf_stats, "visitors"), "hits", yes)
+        end
+        set rwf_panel to record_field_value(rwf_state, "panel", "visitors")
+        if not is_text(rwf_panel) or list_has(PANEL_ORDER, rwf_panel) is no then
+            set rwf_panel to "visitors"
+        end
+        set rwf_sort to record_field_value(rwf_state, "sort_field", "hits")
+        if not is_text(rwf_sort) or (rwf_sort is not "hits" and rwf_sort is not "visitors" and rwf_sort is not "bandwidth" and rwf_sort is not "label") then
+            set rwf_sort to "hits"
+        end
+        set rwf_desc to record_field_value(rwf_state, "sort_desc", yes)
+        if rwf_desc is not yes then
+            set rwf_desc to no
+        end
+        give back sort_panel(panel_rows(rwf_stats, rwf_panel), rwf_sort, rwf_desc)
     end
     to panel_index(pni_panel)
         set pni_index to 0
@@ -1383,7 +1701,59 @@ module Goaccess
         end
         give back {panel: "visitors", selected: 0, offset: 0, page_size: ins_size, sort_field: "hits", sort_desc: yes, show_help: no, paused: no, running: yes, message: ""}
     end
+    to state_normalize(sts_state)
+        set sts_out to initial_state(DEFAULT_PAGE_SIZE)
+        if not is_record(sts_state) then
+            give back sts_out
+        end
+        set sts_panel to record_field_value(sts_state, "panel", "visitors")
+        if is_text(sts_panel) and list_has(PANEL_ORDER, sts_panel) then
+            set sts_out.panel to sts_panel
+        end
+        set sts_sort to record_field_value(sts_state, "sort_field", "hits")
+        if is_text(sts_sort) and (sts_sort is "hits" or sts_sort is "visitors" or sts_sort is "bandwidth" or sts_sort is "label") then
+            set sts_out.sort_field to sts_sort
+        end
+        set sts_selected_raw to record_field_value(sts_state, "selected", 0)
+        if is_finite_number(sts_selected_raw) and sts_selected_raw >= 0 then
+            set sts_out.selected to math.floor(smaller(sts_selected_raw, MAX_SAFE_INTEGER))
+        end
+        set sts_offset_raw to record_field_value(sts_state, "offset", 0)
+        if is_finite_number(sts_offset_raw) and sts_offset_raw >= 0 then
+            set sts_out.offset to math.floor(smaller(sts_offset_raw, MAX_SAFE_INTEGER))
+        end
+        set sts_page_raw to record_field_value(sts_state, "page_size", DEFAULT_PAGE_SIZE)
+        if is_finite_number(sts_page_raw) and sts_page_raw >= 1 then
+            set sts_out.page_size to math.floor(smaller(sts_page_raw, 1000000))
+        end
+        if record_field_value(sts_state, "sort_desc", yes) is not yes then
+            set sts_out.sort_desc to no
+        end
+        if record_field_value(sts_state, "show_help", no) is yes then
+            set sts_out.show_help to yes
+        end
+        if record_field_value(sts_state, "paused", no) is yes then
+            set sts_out.paused to yes
+        end
+        if record_field_value(sts_state, "running", yes) is not yes then
+            set sts_out.running to no
+        end
+        set sts_out.message to safe_text_value(record_field_value(sts_state, "message", ""), 120)
+        give back sts_out
+    end
     to keep_visible(kpv_state, kpv_count)
+        if not is_record(kpv_state) then
+            give back initial_state(DEFAULT_PAGE_SIZE)
+        end
+        if record_field_value(kpv_state, "selected", nothing) is nothing then
+            set kpv_state.selected to 0
+        end
+        if record_field_value(kpv_state, "offset", nothing) is nothing then
+            set kpv_state.offset to 0
+        end
+        if record_field_value(kpv_state, "page_size", nothing) is nothing then
+            set kpv_state.page_size to DEFAULT_PAGE_SIZE
+        end
         set kpv_total to 0
         if is_finite_number(kpv_count) then
             if kpv_count > 0 then
@@ -1452,6 +1822,11 @@ module Goaccess
         give back {field: "hits", desc: yes}
     end
     to apply_key(apk_state, apk_key, apk_count)
+        set apk_state to state_normalize(apk_state)
+        if not is_text(apk_key) then
+            set apk_state.message to "Unknown key: ?"
+            give back keep_visible(apk_state, apk_count)
+        end
         set apk_command to text.lowercase(text.trim(apk_key))
         if apk_command is "q" or apk_command is "quit" or apk_command is "exit" then
             set apk_state.running to no
@@ -1531,9 +1906,9 @@ module Goaccess
         set fdc_places_safe to 0
         if is_finite_number(fdc_places) then
             if fdc_places > 0 then
-                set fdc_places_safe to math.floor(fdc_places)
-                if fdc_places_safe > MAX_FORMAT_PLACES then
-                    set fdc_places_safe to MAX_FORMAT_PLACES
+                set fdc_requested to math.floor(fdc_places)
+                if fdc_requested <= MAX_FORMAT_PLACES then
+                    set fdc_places_safe to fdc_requested
                 end
             end
         end
@@ -1543,15 +1918,48 @@ module Goaccess
             set fdc_factor to fdc_factor * 10
             set fdc_step to fdc_step + 1
         end
+        // Invalid or out-of-range place counts intentionally fall back to
+        // zero decimal places (documented compatibility behavior). Extreme
+        // finite values that overflow scaling are rendered at integer
+        // precision instead of silently turning into "0".
         set fdc_scaled to fdc_value * fdc_factor
         if is_finite_number(fdc_scaled) is no then
-            give back "0"
+            give back to_text(fdc_value)
         end
-        set fdc_rounded to math.round(fdc_scaled) / fdc_factor
-        if is_finite_number(fdc_rounded) is no then
-            give back "0"
+        if fdc_scaled < 1e15 and fdc_scaled > -1e15 then
+            if fdc_scaled >= 0 then
+                set fdc_scaled to fdc_scaled + 1e-9
+            else
+                set fdc_scaled to fdc_scaled - 1e-9
+            end
         end
-        give back to_text(fdc_rounded)
+        set fdc_units to math.round(fdc_scaled)
+        if is_finite_number(fdc_units) is no then
+            give back to_text(fdc_value)
+        end
+        if fdc_places_safe is 0 then
+            give back to_text(fdc_units)
+        end
+        set fdc_sign to ""
+        set fdc_abs to fdc_units
+        if fdc_abs < 0 then
+            set fdc_sign to "-"
+            set fdc_abs to 0 - fdc_abs
+        end
+        set fdc_whole to math.floor(fdc_abs / fdc_factor)
+        set fdc_frac to fdc_abs - fdc_whole * fdc_factor
+        set fdc_frac_text to to_text(fdc_frac)
+        while length(fdc_frac_text) < fdc_places_safe
+            set fdc_frac_text to "0" + fdc_frac_text
+        end
+        give back fdc_sign + to_text(fdc_whole) + "." + fdc_frac_text
+    end
+    to format_bytes_decimal(fbd_value)
+        set fbd_text to format_decimal(fbd_value, 1)
+        if text.ends_with(fbd_text, ".0") then
+            give back slice_safe(fbd_text, 0, length(fbd_text) - 2)
+        end
+        give back fbd_text
     end
     to format_bytes(fby_value)
         set fby_amount to fby_value
@@ -1568,19 +1976,29 @@ module Goaccess
             give back to_text(math.floor(fby_amount)) + " B"
         end
         if fby_amount < 1048576 then
-            give back format_decimal(fby_amount / 1024, 1) + " kB"
+            give back format_bytes_decimal(fby_amount / 1024) + " kB"
         end
         if fby_amount < 1073741824 then
-            give back format_decimal(fby_amount / 1048576, 1) + " MB"
+            give back format_bytes_decimal(fby_amount / 1048576) + " MB"
         end
         if fby_amount < 1099511627776 then
-            give back format_decimal(fby_amount / 1073741824, 1) + " GB"
+            give back format_bytes_decimal(fby_amount / 1073741824) + " GB"
         end
-        give back format_decimal(fby_amount / 1099511627776, 1) + " TB"
+        give back format_bytes_decimal(fby_amount / 1099511627776) + " TB"
     end
     to fit(fit_value, fit_width)
+        if not is_text(fit_value) then
+            set fit_value to ""
+        end
+        if is_finite_number(fit_width) is no then
+            give back ""
+        end
+        set fit_width to math.floor(fit_width)
         if fit_width <= 0 then
             give back ""
+        end
+        if fit_width > MAX_LOG_LINE_BYTES then
+            set fit_width to MAX_LOG_LINE_BYTES
         end
         if length(fit_value) > fit_width then
             give back text.slice(fit_value, 0, fit_width)
@@ -1588,8 +2006,18 @@ module Goaccess
         give back text.pad(fit_value, fit_width, " ")
     end
     to fit_right(fgr_value, fgr_width)
+        if not is_text(fgr_value) then
+            set fgr_value to ""
+        end
+        if is_finite_number(fgr_width) is no then
+            give back ""
+        end
+        set fgr_width to math.floor(fgr_width)
         if fgr_width <= 0 then
             give back ""
+        end
+        if fgr_width > MAX_LOG_LINE_BYTES then
+            set fgr_width to MAX_LOG_LINE_BYTES
         end
         set fgr_shortened to fgr_value
         if length(fgr_value) > fgr_width then
@@ -1602,7 +2030,17 @@ module Goaccess
         if pnl_selected is yes then
             set pnl_marker to ">"
         end
-        give back pnl_marker + " " + fit(sanitize_display(pnl_row.label, 0), 42) + " " + fit_right(to_text(pnl_row.hits), 8) + " " + fit_right(to_text(pnl_row.visitors), 10) + " " + fit_right(format_bytes(pnl_row.bandwidth), 12)
+        set pnl_label to ""
+        set pnl_hits to 0
+        set pnl_visitors to 0
+        set pnl_bandwidth to 0
+        if is_record(pnl_row) then
+            set pnl_label to sanitize_display(record_field_value(pnl_row, "label", ""), 0)
+            set pnl_hits to safe_stat_count(record_field_value(pnl_row, "hits", 0))
+            set pnl_visitors to safe_stat_count(record_field_value(pnl_row, "visitors", 0))
+            set pnl_bandwidth to safe_stat_count(record_field_value(pnl_row, "bandwidth", 0))
+        end
+        give back pnl_marker + " " + fit(pnl_label, 42) + " " + fit_right(to_text(pnl_hits), 8) + " " + fit_right(to_text(pnl_visitors), 10) + " " + fit_right(format_bytes(pnl_bandwidth), 12)
     end
     to ansi_clear(anc_marker)
         set anc_escape to bytes.text([27])
@@ -1620,6 +2058,10 @@ module Goaccess
         give back text.join(rts_parts, "")
     end
     to render_screen(rsc_stats, rsc_state)
+        set rsc_stats to stats_normalize(rsc_stats)
+        set rsc_state to state_normalize(rsc_state)
+        set rsc_rows to rows_for(rsc_stats, rsc_state)
+        set rsc_state to keep_visible(rsc_state, length(rsc_rows))
         set rsc_lines to []
         set rsc_lines to push(rsc_lines, ansi_clear(0))
         set rsc_lines to push(rsc_lines, "GOACCESS  " + APP_NAME + " " + APP_VERSION + "  " + sanitize_display(rsc_stats.generated_at, 64))
@@ -1627,18 +2069,19 @@ module Goaccess
         set rsc_lines to push(rsc_lines, "Range " + sanitize_display(rsc_stats.first_date, 32) + " to " + sanitize_display(rsc_stats.last_date, 32) + "  404s " + to_text(rsc_stats.unique_404) + "  Referrers " + to_text(rsc_stats.unique_referrers) + "  Agents " + to_text(rsc_stats.unique_user_agents))
         set rsc_lines to push(rsc_lines, "")
         set rsc_lines to push(rsc_lines, render_tabs(rsc_stats, rsc_state))
-        set rsc_lines to push(rsc_lines, panel_title(rsc_state.panel) + "   sort=" + rsc_state.sort_field)
+        set rsc_lines to push(rsc_lines, sanitize_display(panel_title(rsc_state.panel), 80) + "   sort=" + sanitize_display(rsc_state.sort_field, 32))
         if rsc_state.paused is yes then
             set rsc_lines to push(rsc_lines, "PAUSED")
         end
         set rsc_lines to push(rsc_lines, "  " + fit("LABEL", 42) + " " + fit_right("HITS", 8) + " " + fit_right("VISITORS", 10) + " " + fit_right("BANDWIDTH", 12))
-        set rsc_rows to rows_for(rsc_stats, rsc_state)
         if length(rsc_rows) is 0 then
             set rsc_lines to push(rsc_lines, "  (no data for this panel)")
         else
             set rsc_last to smaller(rsc_state.offset + rsc_state.page_size - 1, length(rsc_rows) - 1)
-            for each rsc_index from rsc_state.offset to rsc_last
-                set rsc_lines to push(rsc_lines, panel_line(rsc_rows[rsc_index], rsc_index is rsc_state.selected))
+            if rsc_last >= rsc_state.offset then
+                for each rsc_index from rsc_state.offset to rsc_last
+                    set rsc_lines to push(rsc_lines, panel_line(rsc_rows[rsc_index], rsc_index is rsc_state.selected))
+                end
             end
         end
         set rsc_lines to push(rsc_lines, "")
@@ -2377,7 +2820,21 @@ module Goaccess
             end
         end
         if rrp_truncated is yes then
-            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, "... output truncated ...", MAX_REPORT_BYTES)
+            set rrp_marker to "... output truncated ..."
+            set rrp_marker_size to length(bytes.from_text(rrp_marker))
+            // Always make room for the truncation marker instead of silently
+            // dropping it when the report budget is already exhausted.
+            while length(rrp_lines) > 0 and rrp_used + 1 + rrp_marker_size > MAX_REPORT_BYTES
+                set rrp_last_index to length(rrp_lines) - 1
+                set rrp_last_text to rrp_lines[rrp_last_index]
+                set rrp_lines to take(rrp_lines, rrp_last_index)
+                if length(rrp_lines) > 0 then
+                    set rrp_used to rrp_used - length(bytes.from_text(rrp_last_text)) - 1
+                else
+                    set rrp_used to 0
+                end
+            end
+            set rrp_added to bounded_lines_add(rrp_lines, rrp_used, rrp_marker, MAX_REPORT_BYTES)
             set rrp_lines to rrp_added.lines
         end
         give back text.join(rrp_lines, "\n")
@@ -2423,65 +2880,96 @@ module Goaccess
         end
         set rph_rows to sort_panel(panel_rows(rph_stats, rph_panel), "hits", yes)
         set rph_max to panel_max_hits(rph_rows)
-        set rph_lines to []
-        set rph_used to 0
-        set rph_truncated to no
-        set rph_row_budget to rph_budget - 140
-        set rph_add to bounded_lines_add(rph_lines, rph_used, "<section class=\"panel\">", rph_budget)
-        set rph_lines to rph_add.lines
-        set rph_used to rph_add.used
-        set rph_add to bounded_lines_add(rph_lines, rph_used, "<h2>" + html_escape(panel_title(rph_panel)) + "</h2>", rph_budget)
-        set rph_lines to rph_add.lines
-        set rph_used to rph_add.used
+        set rph_prefix to ["<section class=\"panel\">", "<h2>" + html_escape(panel_title(rph_panel)) + "</h2>"]
+        set rph_closing to ["</section>"]
+        set rph_row_lines to []
         if length(rph_rows) is 0 then
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "<p class=\"empty\">No data.</p>", rph_budget)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
+            set rph_prefix to push(rph_prefix, "<p class=\"empty\">No data.</p>")
         else
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "<table>", rph_budget)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "<thead><tr><th>Label</th><th class=\"num\">Hits</th><th class=\"num\">Visitors</th><th class=\"num\">Bandwidth</th><th>Share</th></tr></thead>", rph_budget)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "<tbody>", rph_budget)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
-            set rph_last to smaller(rph_safe_limit - 1, length(rph_rows) - 1)
-            for each rph_index from 0 to rph_last
-                if rph_truncated is no then
-                    set rph_row to rph_rows[rph_index]
-                    set rph_pct to 0
-                    if rph_max > 0 then
-                        set rph_pct to math.round(rph_row.hits * 100 / rph_max)
-                    end
-                    set rph_row_html to "<tr><td class=\"label\">" + html_escape(rph_row.label) + "</td><td class=\"num\">" + to_text(rph_row.hits) + "</td><td class=\"num\">" + to_text(rph_row.visitors) + "</td><td class=\"num\">" + html_escape(format_bytes(rph_row.bandwidth)) + "</td><td><span class=\"bar\" style=\"width:" + to_text(rph_pct) + "%\"></span></td></tr>"
-                    set rph_add to bounded_lines_add(rph_lines, rph_used, rph_row_html, rph_row_budget)
-                    if rph_add.added is yes then
-                        set rph_lines to rph_add.lines
-                        set rph_used to rph_add.used
-                    else
-                        set rph_truncated to yes
-                    end
+            set rph_prefix to push(rph_prefix, "<table>")
+            set rph_prefix to push(rph_prefix, "<thead><tr><th>Label</th><th class=\"num\">Hits</th><th class=\"num\">Visitors</th><th class=\"num\">Bandwidth</th><th>Share</th></tr></thead>")
+            set rph_prefix to push(rph_prefix, "<tbody>")
+            set rph_closing to ["</tbody>", "</table>", "</section>"]
+            set rph_last to smaller(rph_safe_limit, length(rph_rows))
+            set rph_index to 0
+            while rph_index < rph_last
+                set rph_row to rph_rows[rph_index]
+                set rph_pct to 0
+                if rph_max > 0 then
+                    set rph_pct to math.round(rph_row.hits * 100 / rph_max)
+                end
+                set rph_row_html to "<tr><td class=\"label\">" + html_escape(rph_row.label) + "</td><td class=\"num\">" + to_text(rph_row.hits) + "</td><td class=\"num\">" + to_text(rph_row.visitors) + "</td><td class=\"num\">" + html_escape(format_bytes(rph_row.bandwidth)) + "</td><td><span class=\"bar\" style=\"width:" + to_text(rph_pct) + "%\"></span></td></tr>"
+                set rph_row_lines to push(rph_row_lines, rph_row_html)
+                set rph_index to rph_index + 1
+            end
+        end
+        set rph_marker to "<tr><td class=\"label\" colspan=\"5\">Output truncated.</td></tr>"
+        set rph_prefix_size to 0
+        set rph_prefix_count to 0
+        for each rph_line in rph_prefix
+            if rph_prefix_count > 0 then
+                set rph_prefix_size to rph_prefix_size + 1
+            end
+            set rph_prefix_size to rph_prefix_size + length(bytes.from_text(rph_line))
+            set rph_prefix_count to rph_prefix_count + 1
+        end
+        set rph_close_size to 0
+        for each rph_line in rph_closing
+            set rph_close_size to rph_close_size + 1 + length(bytes.from_text(rph_line))
+        end
+        set rph_total_size to rph_prefix_size + rph_close_size
+        for each rph_line in rph_row_lines
+            set rph_total_size to rph_total_size + 1 + length(bytes.from_text(rph_line))
+        end
+        set rph_lines to rph_prefix
+        set rph_used to rph_prefix_size
+        set rph_truncated to no
+        if rph_total_size <= rph_budget then
+            for each rph_line in rph_row_lines
+                set rph_lines to push(rph_lines, rph_line)
+                set rph_used to rph_used + 1 + length(bytes.from_text(rph_line))
+            end
+        else
+            set rph_marker_reserve to 1 + length(bytes.from_text(rph_marker))
+            set rph_index to 0
+            while rph_index < length(rph_row_lines)
+                set rph_row_html to rph_row_lines[rph_index]
+                set rph_candidate to rph_used + 1 + length(bytes.from_text(rph_row_html))
+                if rph_candidate + rph_close_size + rph_marker_reserve <= rph_budget then
+                    set rph_lines to push(rph_lines, rph_row_html)
+                    set rph_used to rph_candidate
+                    set rph_index to rph_index + 1
+                else
+                    set rph_truncated to yes
+                    break
                 end
             end
             if rph_truncated is yes then
-                set rph_add to bounded_lines_add(rph_lines, rph_used, "<tr><td class=\"label\" colspan=\"5\">Output truncated.</td></tr>", rph_budget - 40)
-                if rph_add.added is yes then
-                    set rph_lines to rph_add.lines
-                    set rph_used to rph_add.used
+                while length(rph_lines) > length(rph_prefix) and rph_used + rph_close_size + rph_marker_reserve > rph_budget
+                    set rph_last_index to length(rph_lines) - 1
+                    set rph_last_line to rph_lines[rph_last_index]
+                    set rph_lines to take(rph_lines, rph_last_index)
+                    set rph_used to rph_used - 1 - length(bytes.from_text(rph_last_line))
+                end
+                if rph_used + rph_close_size + rph_marker_reserve <= rph_budget then
+                    set rph_lines to push(rph_lines, rph_marker)
+                    set rph_used to rph_used + 1 + length(bytes.from_text(rph_marker))
                 end
             end
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "</tbody>", rph_budget - 40)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
-            set rph_add to bounded_lines_add(rph_lines, rph_used, "</table>", rph_budget - 30)
-            set rph_lines to rph_add.lines
-            set rph_used to rph_add.used
         end
-        set rph_add to bounded_lines_add(rph_lines, rph_used, "</section>", rph_budget)
-        set rph_lines to rph_add.lines
-        set rph_used to rph_add.used
+        for each rph_line in rph_closing
+            set rph_lines to push(rph_lines, rph_line)
+            set rph_used to rph_used + 1 + length(bytes.from_text(rph_line))
+        end
+        if rph_used > rph_budget then
+            if rph_truncated is yes and rph_budget >= 65 then
+                give back render_panel_minimal()
+            end
+            if rph_budget >= 65 then
+                give back render_panel_minimal()
+            end
+            give back ""
+        end
         give back text.join(rph_lines, "\n")
     end
     to render_panel_html(rph_stats, rph_panel, rph_limit)
@@ -2507,7 +2995,10 @@ module Goaccess
         set rht_lines to []
         set rht_used to 0
         set rht_truncated to no
-        set rht_body_limit to MAX_HTML_BYTES - 120
+        set rht_body_limit to MAX_HTML_BYTES - 2048
+        set rht_marker to "<section class=\"panel\"><p class=\"empty\">Output truncated.</p></section>"
+        set rht_marker_reserve to 1 + length(bytes.from_text(rht_marker))
+        set rht_content_limit to rht_body_limit - rht_marker_reserve
         set rht_add to bounded_lines_add(rht_lines, rht_used, "<!DOCTYPE html>", rht_body_limit)
         set rht_lines to rht_add.lines
         set rht_used to rht_add.used
@@ -2572,13 +3063,13 @@ module Goaccess
         set rht_used to rht_add.used
         for each rht_panel in PANEL_ORDER
             if rht_truncated is no then
-                set rht_remaining to rht_body_limit - rht_used - 1
+                set rht_remaining to rht_content_limit - rht_used - 1
                 if rht_remaining < 600 then
                     set rht_truncated to yes
                 else
                     set rht_panel_budget to smaller(MAX_PANEL_HTML_BYTES, rht_remaining)
                     set rht_panel_html to render_panel_html_bounded(rht_stats, rht_panel, rht_limit, rht_panel_budget)
-                    set rht_add to bounded_lines_add(rht_lines, rht_used, rht_panel_html, rht_body_limit)
+                    set rht_add to bounded_lines_add(rht_lines, rht_used, rht_panel_html, rht_content_limit)
                     if rht_add.added is yes then
                         set rht_lines to rht_add.lines
                         set rht_used to rht_add.used
@@ -2589,30 +3080,46 @@ module Goaccess
             end
         end
         if rht_truncated is yes then
-            set rht_add to bounded_lines_add(rht_lines, rht_used, "<section class=\"panel\"><p class=\"empty\">Output truncated.</p></section>", rht_body_limit)
+            set rht_add to bounded_lines_add(rht_lines, rht_used, rht_marker, rht_body_limit)
+            if rht_add.added is no then
+                while length(rht_lines) > 0 and rht_add.added is no
+                    set rht_last_index to length(rht_lines) - 1
+                    set rht_last_line to rht_lines[rht_last_index]
+                    set rht_lines to take(rht_lines, rht_last_index)
+                    if length(rht_lines) > 0 then
+                        set rht_used to rht_used - 1 - length(bytes.from_text(rht_last_line))
+                    else
+                        set rht_used to 0
+                    end
+                    set rht_add to bounded_lines_add(rht_lines, rht_used, rht_marker, rht_body_limit)
+                end
+            end
             if rht_add.added is yes then
                 set rht_lines to rht_add.lines
                 set rht_used to rht_add.used
             end
         end
-        set rht_add to bounded_lines_add(rht_lines, rht_used, "</div>", rht_body_limit)
+        set rht_add to bounded_lines_add(rht_lines, rht_used, "</div>", MAX_HTML_BYTES)
         set rht_lines to rht_add.lines
         set rht_used to rht_add.used
         if length(rht_stats.errors) > 0 and rht_truncated is no then
-            set rht_add to bounded_lines_add(rht_lines, rht_used, "<section class=\"panel\"><h2>Parse warnings</h2><ul>", rht_body_limit)
-            set rht_lines to rht_add.lines
-            set rht_used to rht_add.used
-            set rht_error_limit to smaller(9, length(rht_stats.errors) - 1)
-            for each rht_error_index from 0 to rht_error_limit
-                set rht_add to bounded_lines_add(rht_lines, rht_used, "<li>" + html_escape(rht_stats.errors[rht_error_index]) + "</li>", rht_body_limit)
-                if rht_add.added is yes then
-                    set rht_lines to rht_add.lines
-                    set rht_used to rht_add.used
+            set rht_warn_limit to rht_body_limit - 40
+            set rht_add to bounded_lines_add(rht_lines, rht_used, "<section class=\"panel\"><h2>Parse warnings</h2><ul>", rht_warn_limit)
+            if rht_add.added is yes then
+                set rht_lines to rht_add.lines
+                set rht_used to rht_add.used
+                set rht_error_limit to smaller(9, length(rht_stats.errors) - 1)
+                for each rht_error_index from 0 to rht_error_limit
+                    set rht_add to bounded_lines_add(rht_lines, rht_used, "<li>" + html_escape(rht_stats.errors[rht_error_index]) + "</li>", rht_warn_limit)
+                    if rht_add.added is yes then
+                        set rht_lines to rht_add.lines
+                        set rht_used to rht_add.used
+                    end
                 end
+                set rht_add to bounded_lines_add(rht_lines, rht_used, "</ul></section>", rht_body_limit)
+                set rht_lines to rht_add.lines
+                set rht_used to rht_add.used
             end
-            set rht_add to bounded_lines_add(rht_lines, rht_used, "</ul></section>", rht_body_limit)
-            set rht_lines to rht_add.lines
-            set rht_used to rht_add.used
         end
         set rht_add to bounded_lines_add(rht_lines, rht_used, "</body></html>", MAX_HTML_BYTES)
         set rht_lines to rht_add.lines
@@ -2685,12 +3192,17 @@ module Goaccess
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --log")
                 else
-                    set par_index to par_index + 1
-                    set par_options.log to par_arguments[par_index]
+                    set par_log_value to par_arguments[par_index + 1]
+                    if not is_text(par_log_value) or text.trim(par_log_value) is "" then
+                        set par_options.errors to push(par_options.errors, "missing value for --log")
+                    else
+                        set par_index to par_index + 1
+                        set par_options.log to par_log_value
+                    end
                 end
             else if text.starts_with(par_argument, "--log=") then
                 set par_value to slice_safe(par_argument, 6, length(par_argument) - 6)
-                if par_value is "" then
+                if not is_text(par_value) or text.trim(par_value) is "" then
                     set par_options.errors to push(par_options.errors, "missing value for --log")
                 else
                     set par_options.log to par_value
@@ -2899,6 +3411,46 @@ module Goaccess
         give back write_text_atomic_limited(wht_path, wht_html, "", MAX_HTML_BYTES, "HTML dashboard")
     end
     // ---- crash-safe checkpointing -----------------------------------------
+    to checkpoint_env_key()
+        try
+            set cek_raw to files.read("/proc/self/environ")
+            for each cek_entry in text.split(cek_raw, "\u0000")
+                if text.starts_with(cek_entry, "GOACCESS_CHECKPOINT_KEY=") then
+                    give back text.trim(slice_safe(cek_entry, 24, length(cek_entry) - 24))
+                end
+            end
+        catch cek_error
+            give back ""
+        end
+        give back ""
+    end
+    to checkpoint_digest(chd_body)
+        if not is_text(chd_body) then
+            give back ""
+        end
+        set chd_key to checkpoint_env_key()
+        if chd_key is not "" then
+            give back hash_sha256("goaccess-checkpoint-v1\n" + chd_key + "\n" + chd_body)
+        end
+        give back hash_sha256(chd_body)
+    end
+    to constant_time_text_equal(cte_left, cte_right)
+        if not is_text(cte_left) or not is_text(cte_right) then
+            give back no
+        end
+        if length(cte_left) is not length(cte_right) then
+            give back no
+        end
+        set cte_diff to 0
+        set cte_i to 0
+        while cte_i < length(cte_left)
+            if text.slice(cte_left, cte_i, 1) is not text.slice(cte_right, cte_i, 1) then
+                set cte_diff to 1
+            end
+            set cte_i to cte_i + 1
+        end
+        give back cte_diff is 0
+    end
     to checkpoint_payload(cpl_tailer)
         set cpl_acc to cpl_tailer.acc
         set cpl_public_acc to {total: cpl_acc.total, valid: cpl_acc.valid, invalid: cpl_acc.invalid, bandwidth: cpl_acc.bandwidth, lines_consumed: cpl_acc.lines_consumed, first_date: cpl_acc.first_date, last_date: cpl_acc.last_date, errors: cpl_acc.errors, visitors_list: cpl_acc.visitors_list, files_list: cpl_acc.files_list, static_list: cpl_acc.static_list, missing_list: cpl_acc.missing_list, referrers_list: cpl_acc.referrers_list, agents_list: cpl_acc.agents_list, hosts_list: cpl_acc.hosts_list, date_groups: cpl_acc.date_groups, host_groups: cpl_acc.host_groups, file_groups: cpl_acc.file_groups, static_groups: cpl_acc.static_groups, missing_groups: cpl_acc.missing_groups, referrer_groups: cpl_acc.referrer_groups, site_groups: cpl_acc.site_groups, agent_groups: cpl_acc.agent_groups, browser_groups: cpl_acc.browser_groups, os_groups: cpl_acc.os_groups, status_groups: cpl_acc.status_groups, method_groups: cpl_acc.method_groups, mime_groups: cpl_acc.mime_groups, hour_groups: cpl_acc.hour_groups}
@@ -2907,7 +3459,7 @@ module Goaccess
     end
     to format_checkpoint(fcp_payload)
         set fcp_body to json.stringify(fcp_payload)
-        give back hash_sha256(fcp_body) + " " + fcp_body + "\n"
+        give back checkpoint_digest(fcp_body) + " " + fcp_body + "\n"
     end
     to checkpoint_lstat_safe(cls_path)
         if not is_text(cls_path) or cls_path is "" then
@@ -3084,7 +3636,7 @@ module Goaccess
             give back {ok: no, payload: nothing, message: "checkpoint checksum is invalid"}
         end
         set lpl_body to text.slice(lpl_line, lpl_separator + 1, length(lpl_line) - lpl_separator - 1)
-        if hash_sha256(lpl_body) is not lpl_checksum then
+        if constant_time_text_equal(checkpoint_digest(lpl_body), lpl_checksum) is no then
             give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
         end
         set lpl_structure to json_structure_valid(lpl_body)
@@ -3192,6 +3744,51 @@ module Goaccess
         end
         give back yes
     end
+    to text_list_equal(tle_left, tle_right)
+        if not is_list(tle_left) or not is_list(tle_right) or length(tle_left) is not length(tle_right) then
+            give back no
+        end
+        set tle_i to 0
+        while tle_i < length(tle_left)
+            if tle_left[tle_i] is not tle_right[tle_i] then
+                give back no
+            end
+            set tle_i to tle_i + 1
+        end
+        give back yes
+    end
+    to group_keys_match_list(gkm_map, gkm_list)
+        if not is_record(gkm_map) or not is_list(gkm_map.entries) or not is_list(gkm_list) then
+            give back no
+        end
+        if length(gkm_map.entries) is not length(gkm_list) then
+            give back no
+        end
+        set gkm_i to 0
+        while gkm_i < length(gkm_map.entries)
+            set gkm_pair to gkm_map.entries[gkm_i]
+            if not is_list(gkm_pair) or length(gkm_pair) < 2 or gkm_pair[0] is not gkm_list[gkm_i] then
+                give back no
+            end
+            set gkm_i to gkm_i + 1
+        end
+        give back yes
+    end
+    to group_visitors_subset(gvs_map, gvs_hosts)
+        if not is_record(gvs_map) or not is_list(gvs_map.entries) then
+            give back no
+        end
+        for each gvs_pair in gvs_map.entries
+            if is_list(gvs_pair) and length(gvs_pair) >= 2 and is_record(gvs_pair[1]) then
+                for each gvs_visitor in gvs_pair[1].visitors
+                    if map_get(gvs_hosts, gvs_visitor) is not yes then
+                        give back no
+                    end
+                end
+            end
+        end
+        give back yes
+    end
     to accumulator_valid(acv_acc)
         if not is_record(acv_acc) then
             give back no
@@ -3255,7 +3852,20 @@ module Goaccess
         if acv_static_total.bandwidth > acv_acc.bandwidth or acv_missing_total.bandwidth > acv_acc.bandwidth or acv_referrer_total.bandwidth > acv_acc.bandwidth or acv_site_total.bandwidth > acv_acc.bandwidth or acv_agent_total.bandwidth > acv_acc.bandwidth then
             give back no
         end
-        if length(acv_acc.visitors_list) is not length(acv_acc.hosts_list) or length(acv_acc.files_list) is not length(acv_acc.file_groups.entries) then
+        if text_list_equal(acv_acc.visitors_list, acv_acc.hosts_list) is no then
+            give back no
+        end
+        if group_keys_match_list(acv_acc.host_groups, acv_acc.hosts_list) is no or group_keys_match_list(acv_acc.file_groups, acv_acc.files_list) is no or group_keys_match_list(acv_acc.static_groups, acv_acc.static_list) is no or group_keys_match_list(acv_acc.missing_groups, acv_acc.missing_list) is no or group_keys_match_list(acv_acc.referrer_groups, acv_acc.referrers_list) is no or group_keys_match_list(acv_acc.agent_groups, acv_acc.agents_list) is no then
+            give back no
+        end
+        if length(acv_acc.visitors_list) is not length(acv_acc.host_groups.entries) or length(acv_acc.files_list) is not length(acv_acc.file_groups.entries) then
+            give back no
+        end
+        set acv_host_set to collections.defaultdict(no)
+        for each acv_host in acv_acc.hosts_list
+            set acv_host_set to collections.put(acv_host_set, acv_host, yes)
+        end
+        if group_visitors_subset(acv_acc.date_groups, acv_host_set) is no or group_visitors_subset(acv_acc.host_groups, acv_host_set) is no or group_visitors_subset(acv_acc.file_groups, acv_host_set) is no or group_visitors_subset(acv_acc.static_groups, acv_host_set) is no or group_visitors_subset(acv_acc.missing_groups, acv_host_set) is no or group_visitors_subset(acv_acc.referrer_groups, acv_host_set) is no or group_visitors_subset(acv_acc.site_groups, acv_host_set) is no or group_visitors_subset(acv_acc.agent_groups, acv_host_set) is no or group_visitors_subset(acv_acc.browser_groups, acv_host_set) is no or group_visitors_subset(acv_acc.os_groups, acv_host_set) is no or group_visitors_subset(acv_acc.status_groups, acv_host_set) is no or group_visitors_subset(acv_acc.method_groups, acv_host_set) is no or group_visitors_subset(acv_acc.mime_groups, acv_host_set) is no or group_visitors_subset(acv_acc.hour_groups, acv_host_set) is no then
             give back no
         end
         give back yes
@@ -3360,7 +3970,7 @@ module Goaccess
         set pld_lanes to []
         set pld_i to 0
         while pld_i < 8
-            set pld_lane to hex_to_number(slice_safe(pld_hash, pld_i * 8, 8))
+            set pld_lane to hex_number_exact(slice_safe(pld_hash, pld_i * 8, 8), 8)
             if pld_lane is nothing or pld_lane >= PREFIX_MOD then
                 give back nothing
             end
@@ -3617,6 +4227,10 @@ module Goaccess
         if lcp_offset > 0 and lcp_prefix_hash is lcp_empty_hash then
             give back {ok: no, state: nothing, message: "checkpoint prefix hash is inconsistent with offset"}
         end
+        set lcp_prefix_lanes to prefix_lanes_decode(lcp_prefix_hash)
+        if lcp_prefix_lanes is nothing or prefix_lanes_encode(lcp_prefix_lanes) is not lcp_prefix_hash then
+            give back {ok: no, state: nothing, message: "checkpoint metadata is invalid"}
+        end
         set lcp_acc to rebuild_accumulator_indexes(lcp_acc)
         set lcp_state.acc to lcp_acc
         give back {ok: yes, state: lcp_state, message: ""}
@@ -3628,6 +4242,9 @@ module Goaccess
     end
     to open_tailer(opt_log, opt_format, opt_checkpoint)
         set opt_tailer to new_tailer(opt_format, opt_log, opt_checkpoint)
+        if not is_text(opt_log) or text.trim(opt_log) is "" then
+            give back {ok: yes, tailer: opt_tailer, resumed: no, message: "no log file given"}
+        end
         if not is_text(opt_checkpoint) or opt_checkpoint is "" then
             give back {ok: yes, tailer: opt_tailer, resumed: no, message: ""}
         end
@@ -3657,22 +4274,20 @@ module Goaccess
         set opt_tailer.rebuilds to record_field_value(opt_loaded.state, "rebuilds", 0)
         // Verify the checkpointed prefix against the current log before
         // exposing a resumed state; a mismatch is treated as a fresh start.
-        if is_text(opt_log) and opt_log is not "" then
-            set opt_read to safe_read_regular(opt_log, MAX_LOG_BYTES, yes)
-            if opt_read.ok is yes then
-                set opt_lines to complete_lines(opt_read.text)
-                if opt_tailer.offset > length(opt_lines) then
-                    give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint offset is beyond the current log"}
-                end
-                set opt_prefix_check to lines_prefix_hash(opt_lines, opt_tailer.offset)
-                if opt_prefix_check is not opt_tailer.prefix_hash then
-                    give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint does not match the current log"}
-                end
-                set opt_tailer.prefix_verified to yes
-                set opt_tailer to prefix_signature(opt_tailer, opt_lines, opt_tailer.offset)
-            else
-                give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "cannot verify checkpoint against log: " + opt_read.message}
+        set opt_read to safe_read_regular(opt_log, MAX_LOG_BYTES, yes)
+        if opt_read.ok is yes then
+            set opt_lines to complete_lines(opt_read.text)
+            if opt_tailer.offset > length(opt_lines) then
+                give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint offset is beyond the current log"}
             end
+            set opt_prefix_check to lines_prefix_hash(opt_lines, opt_tailer.offset)
+            if opt_prefix_check is not opt_tailer.prefix_hash then
+                give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "checkpoint does not match the current log"}
+            end
+            set opt_tailer.prefix_verified to yes
+            set opt_tailer to prefix_signature(opt_tailer, opt_lines, opt_tailer.offset)
+        else
+            give back {ok: yes, tailer: new_tailer(opt_format, opt_log, opt_checkpoint), resumed: no, message: "cannot verify checkpoint against log: " + opt_read.message}
         end
         set opt_tailer.stats to finalize_accumulator(opt_tailer.acc)
         give back {ok: yes, tailer: opt_tailer, resumed: yes, message: ""}
@@ -3682,6 +4297,7 @@ module Goaccess
         set trf_total to length(trf_lines)
         set trf_rebuilt to no
         set trf_processed to 0
+        set trf_prior_offset to trf_tailer.offset
         set trf_invariant_ok to no
         set trf_acc_consumed to record_field_value(trf_tailer.acc, "lines_consumed", nothing)
         if is_safe_int(trf_acc_consumed) and trf_acc_consumed is trf_tailer.offset then
@@ -3700,36 +4316,42 @@ module Goaccess
             set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
             set trf_rebuilt to yes
         else if trf_tailer.offset > 0 then
-            if trf_tailer.prefix_verified is not yes then
-                set trf_check_hash to lines_prefix_hash(trf_lines, trf_tailer.offset)
-                if trf_check_hash is not trf_tailer.prefix_hash then
-                    set trf_tailer.acc to empty_accumulator(0)
-                    set trf_tailer.offset to 0
-                    set trf_tailer to tailer_reset_prefix(trf_tailer)
-                    set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
-                    set trf_rebuilt to yes
-                else
-                    set trf_tailer.prefix_verified to yes
-                    set trf_tailer to prefix_signature(trf_tailer, trf_lines, trf_tailer.offset)
-                end
-            else if prefix_signature_matches(trf_tailer, trf_lines, trf_tailer.offset) is no then
+            // Always verify the complete old prefix against the log snapshot.
+            // Prefix signature samples are only a diagnostic hint and must never
+            // substitute for the full lane hash.
+            set trf_check_hash to lines_prefix_hash(trf_lines, trf_tailer.offset)
+            if trf_check_hash is not trf_tailer.prefix_hash then
                 set trf_tailer.acc to empty_accumulator(0)
                 set trf_tailer.offset to 0
                 set trf_tailer to tailer_reset_prefix(trf_tailer)
                 set trf_tailer.rebuilds to trf_tailer.rebuilds + 1
                 set trf_rebuilt to yes
+            else
+                set trf_tailer.prefix_verified to yes
+                set trf_tailer to prefix_signature(trf_tailer, trf_lines, trf_tailer.offset)
             end
         end
         if trf_tailer.offset is 0 and trf_tailer.prefix_verified is not yes then
             set trf_tailer to tailer_reset_prefix(trf_tailer)
         end
-        set trf_before_valid to trf_tailer.acc.valid
-        set trf_before_invalid to trf_tailer.acc.invalid
-        set trf_before_bandwidth to trf_tailer.acc.bandwidth
+        set trf_added_valid to 0
+        set trf_added_invalid to 0
+        set trf_added_bandwidth to 0
         set trf_lanes to trf_tailer.prefix_lanes
         set trf_index to trf_tailer.offset
         while trf_index < trf_total
+            set trf_before_valid to trf_tailer.acc.valid
+            set trf_before_invalid to trf_tailer.acc.invalid
+            set trf_before_bandwidth to trf_tailer.acc.bandwidth
             set trf_tailer.acc to accumulate_line(trf_tailer.acc, trf_lines[trf_index], trf_tailer.format)
+            // A rebuild re-parses the surviving file or rotation snapshot. Lines
+            // at indices below the prior offset were already represented in the
+            // lifetime counters; only genuinely new lines advance those totals.
+            if trf_rebuilt is no or trf_index >= trf_prior_offset then
+                set trf_added_valid to trf_added_valid + (trf_tailer.acc.valid - trf_before_valid)
+                set trf_added_invalid to trf_added_invalid + (trf_tailer.acc.invalid - trf_before_invalid)
+                set trf_added_bandwidth to trf_added_bandwidth + (trf_tailer.acc.bandwidth - trf_before_bandwidth)
+            end
             set trf_lanes to prefix_lanes_update(trf_lanes, trf_lines[trf_index])
             set trf_tailer.ingested to saturated_add(trf_tailer.ingested, 1)
             set trf_processed to trf_processed + 1
@@ -3741,13 +4363,6 @@ module Goaccess
         set trf_tailer to prefix_signature(trf_tailer, trf_lines, trf_total)
         set trf_tailer.offset to trf_total
         set trf_tailer.appended to saturated_add(trf_tailer.appended, trf_processed)
-        // A rebuild re-parses the surviving file/rotation snapshot. Those lines
-        // were already represented in lifetime counters; only genuinely new
-        // appended lines advance lifetime totals, so multi-line truncation
-        // replay cannot double count.
-        set trf_added_valid to trf_tailer.acc.valid - trf_before_valid
-        set trf_added_invalid to trf_tailer.acc.invalid - trf_before_invalid
-        set trf_added_bandwidth to trf_tailer.acc.bandwidth - trf_before_bandwidth
         if trf_added_valid > 0 then
             set trf_tailer.valid_total to saturated_add(trf_tailer.valid_total, trf_added_valid)
         end
@@ -3856,7 +4471,7 @@ module Goaccess
         give back {ok: ron_ok, message: ron_message}
     end
     to run_tui(rtu_options)
-        if rtu_options.log is nothing then
+        if not is_text(rtu_options.log) or text.trim(rtu_options.log) is "" then
             console.error("Error: --log FILE is required for the TUI.")
             give back {ok: no, message: "--log FILE is required for the TUI."}
         end
@@ -4070,7 +4685,7 @@ module Goaccess
         give back fiv_interval
     end
     to run_follow(rfl_options)
-        if not is_text(rfl_options.log) or rfl_options.log is "" then
+        if not is_text(rfl_options.log) or text.trim(rfl_options.log) is "" then
             console.error("Error: --log FILE is required for --follow.")
             give back {ok: no, message: "--log FILE is required for --follow."}
         end
