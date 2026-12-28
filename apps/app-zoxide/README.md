@@ -20,7 +20,7 @@ words resolve to the highest-scoring match, `z` jumps to the best match, and
 - Legacy zoxide `path|rank|timestamp` databases are detected, migrated, and
   preserved in a `.bak` file.
 - Corrupt databases are quarantined as `.corrupt.<token>` and rebuilt from a
-  valid backup or from any recoverable entries.
+  valid backup; unverified payloads are never salvaged.
 - Concurrent saves merge with the latest on-disk database. When an operation
   carries its base snapshot, rank increments are applied as deltas so
   simultaneous visits to the same directory are not lost on the happy path.
@@ -53,8 +53,8 @@ rb run src/app-zoxide.rb init zsh
 rb run src/app-zoxide.rb init fish
 ```
 
-The default database is `.zoxide.db` in the current directory. Pass `--db` to
-choose another location.
+The default database is `~/.zoxide.db` (falling back to `/tmp/.zoxide.db` when
+`HOME` is unavailable). Pass `--db` to choose another location.
 
 ## Commands
 
@@ -68,14 +68,14 @@ choose another location.
 | `list [WORDS...]` | Print every match, best first. |
 | `import FILE` | Merge a legacy zoxide database into the active database. |
 | `export FILE` | Write the active database in legacy `path\|rank\|timestamp` form. |
-| `doctor` | Report and repair legacy, corrupt, or recoverable databases. |
+| `doctor` | Report database health and optionally rebuild a normalized copy. |
 | `init [SHELL]` / `hook [SHELL]` | Print integration for `bash`, `zsh`, or `fish`. |
 
 ## Options
 
 | Option | Description |
 | --- | --- |
-| `--db FILE` | Database path (default `.zoxide.db`). |
+| `--db FILE` | Database path (default `~/.zoxide.db`, `/tmp/.zoxide.db` fallback). |
 | `--now SECONDS` | Inject a clock for deterministic runs and tests. |
 | `--exclude PATTERN` | Exclude a glob or regular expression. Repeatable. |
 | `--exclude-file FILE` | Read one exclusion pattern per line, ignoring blanks and `#` comments. |
@@ -87,6 +87,7 @@ choose another location.
 | `--no-merge` | Replace the database instead of merging on save. |
 | `--rebuild` | Rewrite a normalized database during `doctor`. |
 | `--shell NAME` | Shell for `init`/`hook`. |
+| `--command NAME` | Safe executable used by generated hooks (default `zoxide`). |
 | `--help`, `-h` | Print usage. |
 | `--version`, `-V` | Print the version. |
 
@@ -119,14 +120,14 @@ On open:
 
 - A valid legacy zoxide database is migrated and the original is kept as `.bak`.
 - A corrupt database is moved to `.corrupt.<token>`.
-- A valid `.bak` is restored, otherwise any JSON-parseable entries are salvaged,
-  and only when neither is possible is an empty database rebuilt.
+- A valid `.bak` is restored; otherwise unverified payloads are never salvaged and
+  an empty database is rebuilt.
 
-Concurrent updates use a read-merge-write cycle. The merge keeps on-disk paths
-that the writer did not know about and, when a base snapshot is supplied, adds
-rank deltas so concurrent visits to the same path accumulate. Redblue exposes no
-file locking or exclusive-create primitive, so a small race window remains; see
-`docs/ledger/app-zoxide.md`.
+Concurrent updates use an exclusive-create lock file plus a read-merge-write
+cycle. The merge keeps on-disk paths that the writer did not know about and,
+when a base snapshot is supplied, adds rank deltas so concurrent visits to the
+same path accumulate. Stale locks are recovered; lock release verifies the owner
+token.
 
 ## Tests
 
