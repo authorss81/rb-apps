@@ -49,6 +49,436 @@ module Duf
     constant MAX_TOTAL_NODE_ERRORS to 1024
     constant MAX_TOTAL_ENTRIES to 262144
     constant MAX_PROBE_TEXT_CHARS to 1048576
+    constant MAX_TREE_WALK_NODES to 262144
+    constant MAX_TREE_WALK_DEPTH to 256
+
+    constant UNICODE_ZERO_WIDTH_RANGES to [
+            [173, 173],
+            [768, 879],
+            [1155, 1161],
+            [1425, 1469],
+            [1471, 1471],
+            [1473, 1474],
+            [1476, 1477],
+            [1479, 1479],
+            [1536, 1541],
+            [1552, 1562],
+            [1564, 1564],
+            [1611, 1631],
+            [1648, 1648],
+            [1750, 1757],
+            [1759, 1764],
+            [1767, 1768],
+            [1770, 1773],
+            [1807, 1807],
+            [1809, 1809],
+            [1840, 1866],
+            [1958, 1968],
+            [2027, 2035],
+            [2045, 2045],
+            [2070, 2073],
+            [2075, 2083],
+            [2085, 2087],
+            [2089, 2093],
+            [2137, 2139],
+            [2192, 2193],
+            [2199, 2207],
+            [2250, 2306],
+            [2362, 2362],
+            [2364, 2364],
+            [2369, 2376],
+            [2381, 2381],
+            [2385, 2391],
+            [2402, 2403],
+            [2433, 2433],
+            [2492, 2492],
+            [2497, 2500],
+            [2509, 2509],
+            [2530, 2531],
+            [2558, 2558],
+            [2561, 2562],
+            [2620, 2620],
+            [2625, 2626],
+            [2631, 2632],
+            [2635, 2637],
+            [2641, 2641],
+            [2672, 2673],
+            [2677, 2677],
+            [2689, 2690],
+            [2748, 2748],
+            [2753, 2757],
+            [2759, 2760],
+            [2765, 2765],
+            [2786, 2787],
+            [2810, 2815],
+            [2817, 2817],
+            [2876, 2876],
+            [2879, 2879],
+            [2881, 2884],
+            [2893, 2893],
+            [2901, 2902],
+            [2914, 2915],
+            [2946, 2946],
+            [3008, 3008],
+            [3021, 3021],
+            [3072, 3072],
+            [3076, 3076],
+            [3132, 3132],
+            [3134, 3136],
+            [3142, 3144],
+            [3146, 3149],
+            [3157, 3158],
+            [3170, 3171],
+            [3201, 3201],
+            [3260, 3260],
+            [3263, 3263],
+            [3270, 3270],
+            [3276, 3277],
+            [3298, 3299],
+            [3328, 3329],
+            [3387, 3388],
+            [3393, 3396],
+            [3405, 3405],
+            [3426, 3427],
+            [3457, 3457],
+            [3530, 3530],
+            [3538, 3540],
+            [3542, 3542],
+            [3633, 3633],
+            [3636, 3642],
+            [3655, 3662],
+            [3761, 3761],
+            [3764, 3772],
+            [3784, 3790],
+            [3864, 3865],
+            [3893, 3893],
+            [3895, 3895],
+            [3897, 3897],
+            [3953, 3966],
+            [3968, 3972],
+            [3974, 3975],
+            [3981, 3991],
+            [3993, 4028],
+            [4038, 4038],
+            [4141, 4144],
+            [4146, 4151],
+            [4153, 4154],
+            [4157, 4158],
+            [4184, 4185],
+            [4190, 4192],
+            [4209, 4212],
+            [4226, 4226],
+            [4229, 4230],
+            [4237, 4237],
+            [4253, 4253],
+            [4448, 4607],
+            [4957, 4959],
+            [5906, 5908],
+            [5938, 5939],
+            [5970, 5971],
+            [6002, 6003],
+            [6068, 6069],
+            [6071, 6077],
+            [6086, 6086],
+            [6089, 6099],
+            [6109, 6109],
+            [6155, 6159],
+            [6277, 6278],
+            [6313, 6313],
+            [6432, 6434],
+            [6439, 6440],
+            [6450, 6450],
+            [6457, 6459],
+            [6679, 6680],
+            [6683, 6683],
+            [6742, 6742],
+            [6744, 6750],
+            [6752, 6752],
+            [6754, 6754],
+            [6757, 6764],
+            [6771, 6780],
+            [6783, 6783],
+            [6832, 6862],
+            [6912, 6915],
+            [6964, 6964],
+            [6966, 6970],
+            [6972, 6972],
+            [6978, 6978],
+            [7019, 7027],
+            [7040, 7041],
+            [7074, 7077],
+            [7080, 7081],
+            [7083, 7085],
+            [7142, 7142],
+            [7144, 7145],
+            [7149, 7149],
+            [7151, 7153],
+            [7212, 7219],
+            [7222, 7223],
+            [7376, 7378],
+            [7380, 7392],
+            [7394, 7400],
+            [7405, 7405],
+            [7412, 7412],
+            [7416, 7417],
+            [7616, 7679],
+            [8203, 8207],
+            [8232, 8239],
+            [8288, 8292],
+            [8294, 8303],
+            [8400, 8432],
+            [11503, 11505],
+            [11647, 11647],
+            [11744, 11775],
+            [12330, 12333],
+            [12441, 12442],
+            [42607, 42610],
+            [42612, 42621],
+            [42654, 42655],
+            [42736, 42737],
+            [43010, 43010],
+            [43014, 43014],
+            [43019, 43019],
+            [43045, 43046],
+            [43052, 43052],
+            [43204, 43205],
+            [43232, 43249],
+            [43263, 43263],
+            [43302, 43309],
+            [43335, 43345],
+            [43392, 43394],
+            [43443, 43443],
+            [43446, 43449],
+            [43452, 43453],
+            [43493, 43493],
+            [43561, 43566],
+            [43569, 43570],
+            [43573, 43574],
+            [43587, 43587],
+            [43596, 43596],
+            [43644, 43644],
+            [43696, 43696],
+            [43698, 43700],
+            [43703, 43704],
+            [43710, 43711],
+            [43713, 43713],
+            [43756, 43757],
+            [43766, 43766],
+            [44005, 44005],
+            [44008, 44008],
+            [44013, 44013],
+            [55216, 55295],
+            [64286, 64286],
+            [65024, 65039],
+            [65056, 65071],
+            [65279, 65279],
+            [65529, 65531],
+            [66045, 66045],
+            [66272, 66272],
+            [66422, 66426],
+            [68097, 68099],
+            [68101, 68102],
+            [68108, 68111],
+            [68152, 68154],
+            [68159, 68159],
+            [68325, 68326],
+            [68900, 68903],
+            [68969, 68973],
+            [69291, 69292],
+            [69372, 69375],
+            [69446, 69456],
+            [69506, 69509],
+            [69633, 69633],
+            [69688, 69702],
+            [69744, 69744],
+            [69747, 69748],
+            [69759, 69761],
+            [69811, 69814],
+            [69817, 69818],
+            [69821, 69821],
+            [69826, 69826],
+            [69837, 69837],
+            [69888, 69890],
+            [69927, 69931],
+            [69933, 69940],
+            [70003, 70003],
+            [70016, 70017],
+            [70070, 70078],
+            [70089, 70092],
+            [70095, 70095],
+            [70191, 70193],
+            [70196, 70196],
+            [70198, 70199],
+            [70206, 70206],
+            [70209, 70209],
+            [70367, 70367],
+            [70371, 70378],
+            [70400, 70401],
+            [70459, 70460],
+            [70464, 70464],
+            [70502, 70508],
+            [70512, 70516],
+            [70587, 70592],
+            [70606, 70606],
+            [70608, 70608],
+            [70610, 70610],
+            [70625, 70626],
+            [70712, 70719],
+            [70722, 70724],
+            [70726, 70726],
+            [70750, 70750],
+            [70835, 70840],
+            [70842, 70842],
+            [70847, 70848],
+            [70850, 70851],
+            [71090, 71093],
+            [71100, 71101],
+            [71103, 71104],
+            [71132, 71133],
+            [71219, 71226],
+            [71229, 71229],
+            [71231, 71232],
+            [71339, 71339],
+            [71341, 71341],
+            [71344, 71349],
+            [71351, 71351],
+            [71453, 71453],
+            [71455, 71455],
+            [71458, 71461],
+            [71463, 71467],
+            [71727, 71735],
+            [71737, 71738],
+            [71995, 71996],
+            [71998, 71998],
+            [72003, 72003],
+            [72148, 72151],
+            [72154, 72155],
+            [72160, 72160],
+            [72193, 72202],
+            [72243, 72248],
+            [72251, 72254],
+            [72263, 72263],
+            [72273, 72278],
+            [72281, 72283],
+            [72330, 72342],
+            [72344, 72345],
+            [72752, 72758],
+            [72760, 72765],
+            [72767, 72767],
+            [72850, 72871],
+            [72874, 72880],
+            [72882, 72883],
+            [72885, 72886],
+            [73009, 73014],
+            [73018, 73018],
+            [73020, 73021],
+            [73023, 73029],
+            [73031, 73031],
+            [73104, 73105],
+            [73109, 73109],
+            [73111, 73111],
+            [73459, 73460],
+            [73472, 73473],
+            [73526, 73530],
+            [73536, 73536],
+            [73538, 73538],
+            [73562, 73562],
+            [78896, 78912],
+            [78919, 78933],
+            [90398, 90409],
+            [90413, 90415],
+            [92912, 92916],
+            [92976, 92982],
+            [94031, 94031],
+            [94095, 94098],
+            [94180, 94180],
+            [113821, 113822],
+            [113824, 113827],
+            [118528, 118573],
+            [118576, 118598],
+            [119143, 119145],
+            [119155, 119170],
+            [119173, 119179],
+            [119210, 119213],
+            [119362, 119364],
+            [121344, 121398],
+            [121403, 121452],
+            [121461, 121461],
+            [121476, 121476],
+            [121499, 121503],
+            [121505, 121519],
+            [122880, 122886],
+            [122888, 122904],
+            [122907, 122913],
+            [122915, 122916],
+            [122918, 122922],
+            [123023, 123023],
+            [123184, 123190],
+            [123566, 123566],
+            [123628, 123631],
+            [124140, 124143],
+            [124398, 124399],
+            [125136, 125142],
+            [125252, 125258],
+            [917505, 917505],
+            [917536, 917631],
+            [917760, 917999]
+        ]
+    constant UNICODE_WIDE_RANGES to [
+            [4352, 4447],
+            [8986, 8987],
+            [9001, 9002],
+            [9193, 9196],
+            [9200, 9200],
+            [9203, 9203],
+            [9725, 9726],
+            [9728, 10175],
+            [11035, 11036],
+            [11088, 11088],
+            [11093, 11093],
+            [11904, 11929],
+            [11931, 12019],
+            [12032, 12245],
+            [12272, 12329],
+            [12334, 12350],
+            [12353, 12438],
+            [12443, 12543],
+            [12549, 12591],
+            [12593, 12686],
+            [12688, 12773],
+            [12783, 12830],
+            [12832, 12871],
+            [12880, 42124],
+            [42128, 42182],
+            [43360, 43388],
+            [44032, 55203],
+            [63744, 64255],
+            [65040, 65049],
+            [65072, 65106],
+            [65108, 65126],
+            [65128, 65131],
+            [65281, 65376],
+            [65504, 65510],
+            [94176, 94179],
+            [94192, 94193],
+            [94208, 100343],
+            [100352, 101589],
+            [101631, 101640],
+            [110576, 110579],
+            [110581, 110587],
+            [110589, 110590],
+            [110592, 110882],
+            [110898, 110898],
+            [110928, 110930],
+            [110933, 110933],
+            [110948, 110951],
+            [110960, 111355],
+            [119552, 119638],
+            [119648, 119670],
+            [126976, 129791],
+            [131072, 196605],
+            [196608, 262141]
+        ]
 
     // ---- generic helpers -------------------------------------------------
     to repeat_text(rpt_text, rpt_count)
@@ -263,6 +693,30 @@ module Duf
         give back utf8_scalar_from_bytes(bytes.from_text(tcc_char))
     end
 
+    to code_in_sorted_ranges(csr_code, csr_ranges)
+        if not is_list(csr_ranges) then
+            give back no
+        end
+        set csr_low to 0
+        set csr_high to length(csr_ranges) - 1
+        while csr_low <= csr_high
+            set csr_mid to math.floor((csr_low + csr_high) / 2)
+            set csr_range to csr_ranges[csr_mid]
+            if is_list(csr_range) and length(csr_range) >= 2 then
+                if csr_code < csr_range[0] then
+                    set csr_high to csr_mid - 1
+                else if csr_code > csr_range[1] then
+                    set csr_low to csr_mid + 1
+                else
+                    give back yes
+                end
+            else
+                set csr_high to csr_mid - 1
+            end
+        end
+        give back no
+    end
+
     to char_display_width(cdw_char)
         set cdw_code to text_char_code(cdw_char)
         if cdw_code <= 0 then
@@ -271,61 +725,16 @@ module Duf
         if cdw_code < 32 or (cdw_code >= 127 and cdw_code < 160) then
             give back 0
         end
-        // Combining marks, zero-width format controls and variation
-        // selectors occupy no terminal columns.
-        if cdw_code >= 768 and cdw_code <= 879 then
+        // Unicode Mn/Me/Cf combining marks, zero-width format controls,
+        // variation selectors, Hangul jungseong/jongseong and line separators
+        // occupy no terminal columns (Unicode 16 category table).
+        if code_in_sorted_ranges(cdw_code, UNICODE_ZERO_WIDTH_RANGES) is yes then
             give back 0
         end
-        if (cdw_code >= 6832 and cdw_code <= 6911) or (cdw_code >= 7616 and cdw_code <= 7679) then
-            give back 0
-        end
-        if cdw_code >= 8203 and cdw_code <= 8207 then
-            give back 0
-        end
-        if cdw_code >= 8232 and cdw_code <= 8239 then
-            give back 0
-        end
-        if cdw_code >= 8288 and cdw_code <= 8319 then
-            give back 0
-        end
-        if (cdw_code >= 8400 and cdw_code <= 8447) or (cdw_code >= 65056 and cdw_code <= 65071) then
-            give back 0
-        end
-        if (cdw_code >= 65024 and cdw_code <= 65039) or cdw_code is 65279 then
-            give back 0
-        end
-        if (cdw_code >= 917760 and cdw_code <= 917983) or (cdw_code >= 4448 and cdw_code <= 4607) then
-            give back 0
-        end
-        // East Asian wide/fullwidth ranges, emoji, flags and historic scripts.
-        // Prefer over-counting over under-counting: a width estimate that is
-        // too large only truncates earlier, while one that is too small breaks
-        // the terminal frame-width guarantee.
-        if cdw_code >= 4352 and cdw_code <= 4447 then
-            give back 2
-        end
-        if (cdw_code >= 11904 and cdw_code <= 42191) or (cdw_code >= 44032 and cdw_code <= 55203) then
-            give back 2
-        end
-        if (cdw_code >= 63744 and cdw_code <= 64255) or (cdw_code >= 65040 and cdw_code <= 65049) then
-            give back 2
-        end
-        if (cdw_code >= 65072 and cdw_code <= 65135) or (cdw_code >= 65280 and cdw_code <= 65510) then
-            give back 2
-        end
-        if cdw_code >= 8986 and cdw_code <= 8987 then
-            give back 2
-        end
-        if cdw_code >= 94176 and cdw_code <= 100343 then
-            give back 2
-        end
-        if cdw_code >= 9728 and cdw_code <= 11263 then
-            give back 2
-        end
-        if cdw_code >= 110592 and cdw_code <= 111356 then
-            give back 2
-        end
-        if (cdw_code >= 126976 and cdw_code <= 129791) or (cdw_code >= 131072 and cdw_code <= 262141) then
+        // East Asian wide/fullwidth, emoji and historic wide scripts.
+        // Conservative over-counting is intentional for ambiguous emoji:
+        // truncating one column early is safe, under-counting wraps frames.
+        if code_in_sorted_ranges(cdw_code, UNICODE_WIDE_RANGES) is yes then
             give back 2
         end
         give back 1
@@ -352,7 +761,31 @@ module Duf
         if uit_code >= 128 and uit_code <= 159 then
             give back yes
         end
-        if uit_code is 1564 then
+        if uit_code is 1564 or uit_code is 6158 then
+            give back yes
+        end
+        if uit_code is 173 or uit_code is 847 then
+            give back yes
+        end
+        if uit_code >= 1536 and uit_code <= 1541 then
+            give back yes
+        end
+        if uit_code is 1757 or uit_code is 1807 or uit_code is 2274 then
+            give back yes
+        end
+        if uit_code >= 2192 and uit_code <= 2193 then
+            give back yes
+        end
+        if uit_code >= 4447 and uit_code <= 4448 then
+            give back yes
+        end
+        if uit_code >= 6068 and uit_code <= 6069 then
+            give back yes
+        end
+        if uit_code >= 6155 and uit_code <= 6159 then
+            give back yes
+        end
+        if uit_code is 12644 then
             give back yes
         end
         if uit_code >= 8203 and uit_code <= 8207 then
@@ -364,7 +797,35 @@ module Duf
         if uit_code >= 8288 and uit_code <= 8303 then
             give back yes
         end
-        if uit_code is 65279 then
+        if uit_code >= 65024 and uit_code <= 65039 then
+            give back yes
+        end
+        if uit_code is 65279 or uit_code is 65440 then
+            give back yes
+        end
+        if uit_code >= 65529 and uit_code <= 65533 then
+            give back yes
+        end
+        if uit_code is 69821 or uit_code is 69837 then
+            give back yes
+        end
+        if uit_code >= 78896 and uit_code <= 78911 then
+            give back yes
+        end
+        if uit_code >= 113824 and uit_code <= 113827 then
+            give back yes
+        end
+        if uit_code >= 119155 and uit_code <= 119162 then
+            give back yes
+        end
+        // Invisible Unicode tag characters (U+E0001, U+E0020..U+E007F).
+        if uit_code is 917505 then
+            give back yes
+        end
+        if uit_code >= 917536 and uit_code <= 917631 then
+            give back yes
+        end
+        if uit_code >= 917760 and uit_code <= 917999 then
             give back yes
         end
         give back no
@@ -381,6 +842,21 @@ module Duf
                 give back yes
             end
             set hut_index to hut_index + 1
+        end
+        give back no
+    end
+
+    to has_control_text_code(hct_value)
+        if not is_text(hct_value) then
+            give back no
+        end
+        set hct_index to 0
+        while hct_index < length(hct_value)
+            set hct_code to text_char_code(text.slice(hct_value, hct_index, 1))
+            if hct_code < 32 or (hct_code >= 127 and hct_code <= 159) then
+                give back yes
+            end
+            set hct_index to hct_index + 1
         end
         give back no
     end
@@ -717,6 +1193,22 @@ module Duf
         give back sad_a + sad_b
     end
 
+    to safe_add_checked(sac_left, sac_right)
+        set sac_a to nonnegative(sac_left)
+        set sac_b to nonnegative(sac_right)
+        set sac_saturated to no
+        if sac_a > MAX_SAFE_INTEGER or sac_b > MAX_SAFE_INTEGER then
+            set sac_saturated to yes
+        end
+        if sac_a > MAX_FINITE - sac_b then
+            set sac_saturated to yes
+        end
+        if sac_a + sac_b > MAX_SAFE_INTEGER then
+            set sac_saturated to yes
+        end
+        give back {value: safe_add(sac_left, sac_right), saturated: sac_saturated}
+    end
+
     to finite_add(fad_left, fad_right)
         set fad_a to nonnegative(fad_left)
         set fad_b to nonnegative(fad_right)
@@ -797,6 +1289,10 @@ module Duf
         set gm_pat to to_text(gmt_pattern)
         set gm_str to to_text(gmt_text)
         if length(gm_pat) > MAX_GLOB_PATTERN or length(gm_str) > MAX_GLOB_TEXT then
+            // Oversized inputs fail closed: mark the shared budget exhausted
+            // so callers never treat an unmatchable pattern as "keep".
+            set gm_budget.remaining to 0
+            set gm_budget.exhausted to yes
             give back {matched: no, budget: gm_budget}
         end
         if text.contains(gm_pat, "*") is no then
@@ -826,6 +1322,8 @@ module Duf
         while gm_ti < length(gm_str)
             set gm_steps to gm_steps + 1
             if gm_steps > MAX_GLOB_STEPS then
+                set gm_budget.remaining to 0
+                set gm_budget.exhausted to yes
                 give back {matched: no, budget: gm_budget}
             end
             set gm_charge to charge_glob_steps(gm_budget, 1)
@@ -856,6 +1354,8 @@ module Duf
         while gm_pi < length(gm_pat)
             set gm_steps to gm_steps + 1
             if gm_steps > MAX_GLOB_STEPS then
+                set gm_budget.remaining to 0
+                set gm_budget.exhausted to yes
                 give back {matched: no, budget: gm_budget}
             end
             set gm_charge to charge_glob_steps(gm_budget, 1)
@@ -889,6 +1389,17 @@ module Duf
         if not is_list(mxt_patterns) then
             give back {matched: no, budget: mx_budget}
         end
+        // Direct callers cannot bypass parser exclusion caps; an over-limit
+        // pattern list fails closed so excluded data is never scanned.
+        if length(mxt_patterns) > MAX_EXCLUDES then
+            set mx_budget.exhausted to yes
+            give back {matched: yes, budget: mx_budget}
+        end
+        // Bound caller-supplied budgets as well as parser-created ones.
+        set mx_remaining to record_get(mx_budget, "remaining", nothing)
+        if is_finite_number(mx_remaining) and mx_remaining > MAX_GLOB_BUDGET then
+            set mx_budget.remaining to MAX_GLOB_BUDGET
+        end
         for each mx_pattern in mxt_patterns
             // Fail closed on exclusion budget exhaustion: an unknown match
             // must skip the path rather than letting excluded data through.
@@ -896,8 +1407,20 @@ module Duf
                 give back {matched: yes, budget: mx_budget}
             end
             set mx_clean to to_text(mx_pattern)
+            // Direct callers cannot bypass the parser's per-pattern length
+            // cap: an overlong exclusion fails closed as a match.
+            if length(mx_clean) > MAX_GLOB_PATTERN then
+                set mx_budget.remaining to 0
+                set mx_budget.exhausted to yes
+                give back {matched: yes, budget: mx_budget}
+            end
             if mx_clean is "" then
-                set mx_clean to ""
+                // Empty patterns cannot short-circuit the budget either.
+                set mx_empty_charge to charge_glob_steps(mx_budget, 1)
+                set mx_budget to mx_empty_charge.budget
+                if mx_empty_charge.ok is no then
+                    give back {matched: yes, budget: mx_budget}
+                end
             else
                 set mx_name_result to glob_match_tracked(mx_clean, to_text(mxt_name), mx_budget)
                 set mx_budget to mx_name_result.budget
@@ -969,15 +1492,76 @@ module Duf
             if scp_joined is nothing then
                 give back nothing
             end
-            return to_text(scp_joined)
+            set scp_joined_text to to_text(scp_joined)
+            if length(scp_joined_text) > MAX_PATH_CHARS or has_unsafe_text_code(scp_joined_text) is yes then
+                give back nothing
+            end
+            return scp_joined_text
         catch error of Error scp_problem
+            give back nothing
+        end
+    end
+
+    // Separate filesystem path admission from terminal/JSON display
+    // sanitization.  Hostile or invisible formatting characters in a
+    // directory entry are still real files: control characters can be
+    // skipped and reported as bounded errors, while valid formatting
+    // characters (for example emoji ZWJ sequences) are admitted, counted and
+    // sanitized only when rendered.
+    to admissible_child_name(acn_name)
+        if not is_text(acn_name) then
+            give back no
+        end
+        if acn_name is "" or acn_name is "." or acn_name is ".." then
+            give back no
+        end
+        if length(acn_name) > MAX_NAME_CHARS then
+            give back no
+        end
+        if text.contains(acn_name, "/") is yes or text.contains(acn_name, "\u0000") is yes then
+            give back no
+        end
+        set acn_index to 0
+        while acn_index < length(acn_name)
+            set acn_code to text_char_code(text.slice(acn_name, acn_index, 1))
+            // C0/C1 controls (including newline, tab and ESC) and DEL are
+            // rejected from path admission and reported by the caller.
+            if acn_code < 32 or (acn_code >= 127 and acn_code <= 159) then
+                give back no
+            end
+            set acn_index to acn_index + 1
+        end
+        give back yes
+    end
+
+    to admissible_child_path(acp_base, acp_name)
+        if admissible_child_name(acp_name) is no then
+            give back nothing
+        end
+        if not is_text(acp_base) then
+            give back nothing
+        end
+        if acp_base is "" or length(acp_base) > MAX_PATH_CHARS or text.contains(acp_base, "\u0000") is yes then
+            give back nothing
+        end
+        try
+            set acp_joined to path.join(acp_base, acp_name)
+            if acp_joined is nothing then
+                give back nothing
+            end
+            set acp_text to to_text(acp_joined)
+            if length(acp_text) > MAX_PATH_CHARS or text.contains(acp_text, "\u0000") is yes then
+                give back nothing
+            end
+            return acp_text
+        catch error of Error acp_problem
             give back nothing
         end
     end
 
     to keep_name_tracked(kpt_name, kpt_path, kpt_options, kpt_budget)
         set kpt_budget_now to kpt_budget
-        if safe_child_name(kpt_name) is no then
+        if admissible_child_name(kpt_name) is no then
             give back {keep: no, budget: kpt_budget_now}
         end
         if is_hidden_name(kpt_name) is yes and record_get(kpt_options, "hidden", no) is no then
@@ -1756,7 +2340,9 @@ module Duf
         if length(smp_input) > MAX_PATH_CHARS * 4 then
             give back nothing
         end
-        set smp_raw to text.trim(unescape_mount_path(smp_input))
+        // Trim the escaped table field before unescaping so literal leading
+        // or trailing spaces encoded as \040 are preserved in the mount path.
+        set smp_raw to unescape_mount_path(text.trim(smp_input))
         if smp_raw is "" or length(smp_raw) > MAX_PATH_CHARS or has_unsafe_text_code(smp_raw) is yes then
             give back nothing
         end
@@ -1777,7 +2363,7 @@ module Duf
 
     to safe_mount_device(smd_value)
         if not is_text(smd_value) then
-            set smd_value to to_text(smd_value)
+            give back no
         end
         if smd_value is "" or length(smd_value) > MAX_PATH_CHARS or has_unsafe_text_code(smd_value) is yes then
             give back no
@@ -1798,7 +2384,7 @@ module Duf
 
     to safe_mount_type(smt_value)
         if not is_text(smt_value) then
-            set smt_value to to_text(smt_value)
+            give back no
         end
         if length(smt_value) < 2 or length(smt_value) > 64 then
             give back no
@@ -1853,13 +2439,21 @@ module Duf
         give back mla_result
     end
 
-    to mount_points_from_text(mpt_text)
+    to mount_ok_result(mok_points)
+        give back {ok: yes, points: mok_points, message: "", kind: ""}
+    end
+
+    to mount_fail_result(mfr_message, mfr_kind)
+        give back {ok: no, points: [], message: mfr_message, kind: mfr_kind}
+    end
+
+    to mount_points_from_text_checked(mpt_text)
         set mpt_result to []
         if not is_text(mpt_text) then
-            give back mpt_result
+            give back mount_fail_result("mount table is not text", "mount_table")
         end
         if length(mpt_text) > MAX_MOUNT_TABLE_BYTES then
-            set mpt_text to text.slice(mpt_text, 0, MAX_MOUNT_TABLE_BYTES)
+            return mount_fail_result("mount table too large (max " + to_text(MAX_MOUNT_TABLE_BYTES) + " bytes)", "limit")
         end
         // Stream lines without text.split so hostile empty-line tables cannot
         // allocate a million intermediate strings before the entry cap applies.
@@ -1885,19 +2479,22 @@ module Duf
             end
             set mpt_index to mpt_index + 1
         end
-        // If the hard physical-line guard stopped us before consuming the
-        // complete table, fail closed: a partial mount table could miss a real
-        // boundary. An empty tail after the final newline is complete.
-        if mpt_index <= mpt_length and length(mpt_result) < MAX_DIR_ENTRIES then
+        // If either hard guard stopped us before consuming the complete table,
+        // fail closed: a partial mount table could miss a real boundary.
+        if mpt_index <= mpt_length then
             set mpt_remaining to ""
             if mpt_index < mpt_length then
                 set mpt_remaining to text.slice(mpt_text, mpt_index, mpt_length - mpt_index)
             end
             if text.trim(mpt_remaining) is not "" or mpt_index < mpt_length then
-                give back []
+                return mount_fail_result("mount table truncated by entry or line limit", "limit")
             end
         end
-        give back mpt_result
+        give back mount_ok_result(mpt_result)
+    end
+
+    to mount_points_from_text(mpt_text)
+        give back mount_points_from_text_checked(mpt_text).points
     end
 
     to mount_close_quietly(mcq_handle)
@@ -1962,36 +2559,106 @@ module Duf
         give back yes
     end
 
-    to mount_points_from_file(mpf_path)
+    to mount_points_from_file_checked(mpf_path)
         set mpf_pre to nothing
         try
             set mpf_pre to path.lstat(mpf_path)
         catch error of Error mpf_pre_problem
-            give back []
+            return mount_fail_result("mount table not accessible: " + bounded_error_text(to_text(mpf_pre_problem)), "mount_table")
         end
         if mount_meta_valid(mpf_pre, nothing) is no then
-            give back []
+            return mount_fail_result("mount table is not a safe regular file", "mount_table")
+        end
+        set mpf_real to ""
+        try
+            set mpf_real to to_text(path.realpath(mpf_path))
+        catch error of Error mpf_real_problem
+            return mount_fail_result("mount table is not accessible", "mount_table")
+        end
+        if mpf_real is "" then
+            return mount_fail_result("mount table is not accessible", "mount_table")
         end
         set mpf_expected_size to record_get(mpf_pre, "size", 0)
+        // Snapshot existing descriptors so the newly opened mount-table
+        // handle can be identified and pinned through /proc/self/fd.  Without
+        // descriptor binding a swap-and-restore race could pass path-based
+        // pre/mid/post re-stats while reading attacker content.
+        set mpf_before to []
+        try
+            set mpf_before to path.list("/proc/self/fd")
+        catch error of Error mpf_fd_list_problem
+            return mount_fail_result("mount table descriptor pinning unavailable", "mount_table")
+        end
+        if not is_list(mpf_before) then
+            return mount_fail_result("mount table descriptor pinning unavailable", "mount_table")
+        end
         set mpf_handle to nothing
         try
             set mpf_handle to files.open_lines(mpf_path)
         catch error of Error mpf_open_problem
-            give back []
+            return mount_fail_result("mount table open failed: " + bounded_error_text(to_text(mpf_open_problem)), "mount_table")
         end
         if mpf_handle is nothing then
-            give back []
+            return mount_fail_result("mount table open failed", "mount_table")
+        end
+        set mpf_after to []
+        try
+            set mpf_after to path.list("/proc/self/fd")
+        catch error of Error mpf_fd_after_problem
+            mount_close_quietly(mpf_handle)
+            return mount_fail_result("mount table descriptor pinning unavailable", "mount_table")
+        end
+        if not is_list(mpf_after) then
+            mount_close_quietly(mpf_handle)
+            return mount_fail_result("mount table descriptor pinning unavailable", "mount_table")
+        end
+        set mpf_fd_path to ""
+        for each mpf_entry in mpf_after
+            set mpf_entry_text to to_text(mpf_entry)
+            if mpf_fd_path is "" then
+                set mpf_candidate to "/proc/self/fd/" + mpf_entry_text
+                set mpf_match to no
+                try
+                    set mpf_cand_real to to_text(path.realpath(mpf_candidate))
+                    if mpf_cand_real is mpf_real then
+                        if path.same_file(mpf_candidate, mpf_real) is yes then
+                            set mpf_match to yes
+                        end
+                    end
+                catch error of Error mpf_candidate_problem
+                    set mpf_match to no
+                end
+                if mpf_match is yes then
+                    set mpf_fd_path to mpf_candidate
+                end
+            end
+        end
+        if mpf_fd_path is "" then
+            mount_close_quietly(mpf_handle)
+            return mount_fail_result("mount table descriptor cannot be bound to validated file", "mount_table")
         end
         set mpf_mid to nothing
         try
             set mpf_mid to path.lstat(mpf_path)
         catch error of Error mpf_mid_problem
             mount_close_quietly(mpf_handle)
-            give back []
+            return mount_fail_result("mount table changed while reading", "mount_table")
         end
         if mount_meta_valid(mpf_mid, mpf_expected_size) is no or mount_meta_same(mpf_pre, mpf_mid) is no then
             mount_close_quietly(mpf_handle)
-            give back []
+            return mount_fail_result("mount table changed while reading", "mount_table")
+        end
+        set mpf_bound to no
+        try
+            if path.same_file(mpf_fd_path, mpf_real) is yes then
+                set mpf_bound to yes
+            end
+        catch error of Error mpf_bound_problem
+            set mpf_bound to no
+        end
+        if mpf_bound is no then
+            mount_close_quietly(mpf_handle)
+            return mount_fail_result("mount table changed while opening", "mount_table")
         end
         set mpf_result to []
         set mpf_done to no
@@ -2023,45 +2690,63 @@ module Duf
                 end
             end
         end
-        mount_close_quietly(mpf_handle)
-        if mpf_done is no and length(mpf_result) < MAX_DIR_ENTRIES then
-            set mpf_failed to yes
+        // If an entry/line cap stopped the loop, probe once more: reaching
+        // exact EOF is fine, extra data means the table was truncated.
+        if mpf_done is no and mpf_failed is no then
+            set mpf_extra to nothing
+            try
+                set mpf_extra to files.next_line(mpf_handle)
+            catch error of Error mpf_extra_problem
+                set mpf_failed to yes
+            end
+            if mpf_failed is no then
+                if mpf_extra is nothing then
+                    set mpf_done to yes
+                else
+                    set mpf_failed to yes
+                end
+            end
         end
-        if mpf_failed is yes then
-            give back []
+        mount_close_quietly(mpf_handle)
+        if mpf_done is no or mpf_failed is yes then
+            return mount_fail_result("mount table truncated or unreadable", "mount_table")
         end
         set mpf_post to nothing
         try
             set mpf_post to path.lstat(mpf_path)
         catch error of Error mpf_post_problem
-            give back []
+            return mount_fail_result("mount table changed while reading", "mount_table")
         end
         if mount_meta_valid(mpf_post, mpf_expected_size) is no or mount_meta_same(mpf_pre, mpf_post) is no then
-            give back []
+            return mount_fail_result("mount table changed while reading", "mount_table")
         end
-        give back mpf_result
+        give back mount_ok_result(mpf_result)
     end
 
-    to mount_points_for(mpf_options)
+    to mount_points_from_file(mpf_path)
+        give back mount_points_from_file_checked(mpf_path).points
+    end
+
+    to mount_points_for_checked(mpf_options)
         set mpf_table to record_get(mpf_options, "mount_table", nothing)
         if mpf_table is nothing then
             if record_get(mpf_options, "one_file_system", no) is no then
-                give back []
+                give back mount_ok_result([])
             end
             set mpf_table to "/proc/self/mounts"
         end
         if is_list(mpf_table) then
+            if length(mpf_table) > MAX_DIR_ENTRIES then
+                return mount_fail_result("mount table exceeds entry limit (max " + to_text(MAX_DIR_ENTRIES) + ")", "limit")
+            end
             set mpf_result to []
             for each mpf_item in mpf_table
-                if length(mpf_result) >= MAX_DIR_ENTRIES then
-                    break
-                end
                 set mpf_point to safe_mount_point(mpf_item)
                 if mpf_point is not nothing and contains(mpf_result, mpf_point) is no then
                     set mpf_result to push(mpf_result, mpf_point)
                 end
             end
-            give back mpf_result
+            give back mount_ok_result(mpf_result)
         end
         if is_text(mpf_table) then
             if text.contains(mpf_table, "\n") is no then
@@ -2072,11 +2757,17 @@ module Duf
                     set mpf_exists to no
                 end
                 if mpf_exists is yes then
-                    give back mount_points_from_file(mpf_table)
+                    give back mount_points_from_file_checked(mpf_table)
                 end
+                return mount_fail_result("mount table not found: " + bounded_error_text(mpf_table), "mount_table")
             end
+            give back mount_points_from_text_checked(mpf_table)
         end
-        give back mount_points_from_text(to_text(mpf_table))
+        give back mount_fail_result("invalid mount table value", "mount_table")
+    end
+
+    to mount_points_for(mpf_options)
+        give back mount_points_for_checked(mpf_options).points
     end
 
     to hard_link_id(hlid_meta)
@@ -2100,48 +2791,62 @@ module Duf
         give back safe_integer_key(hlid_device) + ":" + safe_integer_key(hlid_inode)
     end
 
-    to allocated_for(alf_meta, alf_apparent, alf_options)
+    to allocated_for_checked(afc_meta, afc_apparent, afc_options)
         // Metadata fallbacks are explicit: negative counts clamp to zero,
         // non-integral counts are ignored and fall back to the next source,
-        // and invalid block sizes use DEFAULT_BLOCK_SIZE.
-        set alf_direct to record_get(alf_meta, "allocated", nothing)
-        if is_finite_number(alf_direct) then
-            if alf_direct < 0 then
-                give back 0
+        // and invalid block sizes use DEFAULT_BLOCK_SIZE.  Saturation is
+        // reported explicitly to callers instead of silently corrupting totals.
+        set afc_direct to record_get(afc_meta, "allocated", nothing)
+        if is_finite_number(afc_direct) then
+            if afc_direct < 0 then
+                give back {value: 0, saturated: no}
             end
-            if alf_direct is math.floor(alf_direct) then
-                give back nonnegative(alf_direct)
-            end
-        end
-        set alf_blocks to record_get(alf_meta, "blocks", nothing)
-        if is_finite_number(alf_blocks) then
-            if alf_blocks < 0 then
-                give back 0
-            end
-            if alf_blocks is math.floor(alf_blocks) then
-                set alf_block_size to record_get(alf_meta, "block_size", record_get(alf_options, "block_size", DEFAULT_BLOCK_SIZE))
-                set alf_block_ok to is_finite_number(alf_block_size)
-                if alf_block_ok is yes then
-                    if alf_block_size < 1 then
-                        set alf_block_ok to no
-                    end
+            if afc_direct is math.floor(afc_direct) then
+                if afc_direct > MAX_SAFE_INTEGER then
+                    give back {value: MAX_SAFE_INTEGER, saturated: yes}
                 end
-                if alf_block_ok is yes then
-                    if alf_block_size is not math.floor(alf_block_size) then
-                        set alf_block_ok to no
-                    end
-                end
-                if alf_block_ok is no then
-                    set alf_block_size to DEFAULT_BLOCK_SIZE
-                end
-                set alf_count to nonnegative(alf_blocks)
-                if alf_count > MAX_FINITE / alf_block_size then
-                    give back MAX_FINITE
-                end
-                give back alf_count * alf_block_size
+                give back {value: nonnegative(afc_direct), saturated: no}
             end
         end
-        give back nonnegative(alf_apparent)
+        set afc_blocks to record_get(afc_meta, "blocks", nothing)
+        if is_finite_number(afc_blocks) then
+            if afc_blocks < 0 then
+                give back {value: 0, saturated: no}
+            end
+            if afc_blocks is math.floor(afc_blocks) then
+                set afc_block_size to record_get(afc_meta, "block_size", record_get(afc_options, "block_size", DEFAULT_BLOCK_SIZE))
+                set afc_block_ok to is_finite_number(afc_block_size)
+                if afc_block_ok is yes then
+                    if afc_block_size < 1 then
+                        set afc_block_ok to no
+                    end
+                end
+                if afc_block_ok is yes then
+                    if afc_block_size is not math.floor(afc_block_size) then
+                        set afc_block_ok to no
+                    end
+                end
+                if afc_block_ok is no then
+                    set afc_block_size to DEFAULT_BLOCK_SIZE
+                end
+                set afc_count to nonnegative(afc_blocks)
+                if afc_count > MAX_SAFE_INTEGER or afc_block_size > MAX_SAFE_INTEGER then
+                    give back {value: MAX_SAFE_INTEGER, saturated: yes}
+                end
+                if afc_count > math.floor(MAX_SAFE_INTEGER / afc_block_size) then
+                    give back {value: MAX_SAFE_INTEGER, saturated: yes}
+                end
+                give back {value: afc_count * afc_block_size, saturated: no}
+            end
+        end
+        if is_finite_number(afc_apparent) and afc_apparent > MAX_SAFE_INTEGER then
+            give back {value: MAX_SAFE_INTEGER, saturated: yes}
+        end
+        give back {value: nonnegative(afc_apparent), saturated: no}
+    end
+
+    to allocated_for(alf_meta, alf_apparent, alf_options)
+        give back allocated_for_checked(alf_meta, alf_apparent, alf_options).value
     end
 
     to read_file_size_with(rfs_path, rfs_options)
@@ -2150,7 +2855,24 @@ module Duf
             try
                 set rfs_value to rfs_reader(rfs_path)
                 if is_record(rfs_value) then
-                    give back {ok: record_get(rfs_value, "ok", yes), size: nonnegative(record_get(rfs_value, "size", 0)), message: to_text(record_get(rfs_value, "message", ""))}
+                    // Normalize hook status strictly: only the boolean yes is
+                    // success.  Any malformed or explicit-false ok value fails
+                    // and must not inject caller-controlled size bytes.
+                    set rfs_ok to yes
+                    for each rfs_key in keys(rfs_value)
+                        if rfs_key is "ok" then
+                            if collections.field(rfs_value, rfs_key) is yes then
+                                set rfs_ok to yes
+                            else
+                                set rfs_ok to no
+                            end
+                        end
+                    end
+                    set rfs_hook_size to 0
+                    if rfs_ok is yes then
+                        set rfs_hook_size to nonnegative(record_get(rfs_value, "size", 0))
+                    end
+                    give back {ok: rfs_ok, size: rfs_hook_size, message: to_text(record_get(rfs_value, "message", ""))}
                 end
                 if is_number(rfs_value) then
                     give back {ok: yes, size: nonnegative(rfs_value), message: ""}
@@ -2200,17 +2922,33 @@ module Duf
         set msf_ok to yes
         set msf_message to ""
         set msf_apparent to 0
+        set msf_saturated to no
         if is_finite_number(msf_size) then
             set msf_apparent to nonnegative(msf_size)
+            if msf_apparent > MAX_SAFE_INTEGER then
+                set msf_apparent to MAX_SAFE_INTEGER
+                set msf_saturated to yes
+            end
         else
             set msf_read to read_file_size_with(msf_path, msf_options)
-            set msf_apparent to msf_read.size
-            set msf_ok to msf_read.ok
+            set msf_ok to no
+            if msf_read.ok is yes then
+                set msf_ok to yes
+            end
+            set msf_apparent to 0
+            if msf_ok is yes then
+                set msf_apparent to nonnegative(msf_read.size)
+                if msf_apparent > MAX_SAFE_INTEGER then
+                    set msf_apparent to MAX_SAFE_INTEGER
+                    set msf_saturated to yes
+                end
+            end
             set msf_message to msf_read.message
         end
         set msf_meta_error to to_text(record_get(msf_meta, "error", ""))
         if record_get(msf_meta, "readable", yes) is no then
             set msf_ok to no
+            set msf_apparent to 0
             if msf_message is "" then
                 set msf_message to msf_meta_error
             end
@@ -2218,12 +2956,19 @@ module Duf
                 set msf_message to "permission denied"
             end
         end
-        set msf_allocated to allocated_for(msf_meta, msf_apparent, msf_options)
+        if msf_ok is no then
+            set msf_apparent to 0
+        end
+        set msf_alloc_check to allocated_for_checked(msf_meta, msf_apparent, msf_options)
+        set msf_allocated to msf_alloc_check.value
+        if msf_alloc_check.saturated is yes then
+            set msf_saturated to yes
+        end
         set msf_sparse to record_get(msf_meta, "sparse", no)
         if msf_allocated < msf_apparent then
             set msf_sparse to yes
         end
-        give back {ok: msf_ok, apparent: msf_apparent, allocated: msf_allocated, sparse: msf_sparse, link_id: hard_link_id(msf_meta), message: msf_message, kind: record_get(msf_meta, "kind", "read_error"), symlink: record_get(msf_meta, "is_symlink", no)}
+        give back {ok: msf_ok, apparent: msf_apparent, allocated: msf_allocated, sparse: msf_sparse, link_id: hard_link_id(msf_meta), message: msf_message, kind: record_get(msf_meta, "kind", "read_error"), symlink: record_get(msf_meta, "is_symlink", no), saturated: msf_saturated}
     end
 
     to selected_size(ssz_apparent, ssz_allocated, ssz_options)
@@ -2282,21 +3027,33 @@ module Duf
         end
         set nsb_remaining to record_get(nsb_budget, "remaining", nothing)
         if is_finite_number(nsb_remaining) then
-            set nsb_out.remaining to nonnegative(nsb_remaining)
+            set nsb_remaining_value to nonnegative(nsb_remaining)
+            if nsb_remaining_value > MAX_WALK_NODES then
+                set nsb_remaining_value to MAX_WALK_NODES
+            end
+            set nsb_out.remaining to nsb_remaining_value
         end
         if record_get(nsb_budget, "exhausted", no) is yes then
             set nsb_out.exhausted to yes
         end
         set nsb_entries to record_get(nsb_budget, "entries_remaining", nothing)
         if is_finite_number(nsb_entries) then
-            set nsb_out.entries_remaining to nonnegative(nsb_entries)
+            set nsb_entries_value to nonnegative(nsb_entries)
+            if nsb_entries_value > MAX_TOTAL_ENTRIES then
+                set nsb_entries_value to MAX_TOTAL_ENTRIES
+            end
+            set nsb_out.entries_remaining to nsb_entries_value
         end
         if record_get(nsb_budget, "entry_exhausted", no) is yes then
             set nsb_out.entry_exhausted to yes
         end
         set nsb_errors to record_get(nsb_budget, "errors_remaining", nothing)
         if is_finite_number(nsb_errors) then
-            set nsb_out.errors_remaining to nonnegative(nsb_errors)
+            set nsb_errors_value to nonnegative(nsb_errors)
+            if nsb_errors_value > MAX_TOTAL_NODE_ERRORS then
+                set nsb_errors_value to MAX_TOTAL_NODE_ERRORS
+            end
+            set nsb_out.errors_remaining to nsb_errors_value
         end
         if record_get(nsb_budget, "errors_exhausted", no) is yes then
             set nsb_out.errors_exhausted to yes
@@ -2396,7 +3153,8 @@ module Duf
     end
 
     to scanner_new_with_budget(scn_target, scn_options, scn_budget)
-        set scn_mounts to mount_points_for(scn_options)
+        set scn_mount_result to mount_points_for_checked(scn_options)
+        set scn_mounts to scn_mount_result.points
         set scn_path_problem to target_path_problem(scn_target)
         set scn_path_text to ""
         if is_text(scn_target) then
@@ -2417,7 +3175,7 @@ module Duf
         end
         set scn_root to new_frame(to_text(scn_name), scn_path_text, 0, [], scn_root_meta)
         set scn_budget_now to normalize_scan_budget(scn_budget, scn_options)
-        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}, budget: scn_budget_now, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
+        give back {target: scn_target, options: scn_options, stack: [scn_root], root: nothing, mounts: scn_mounts, mount_ok: scn_mount_result.ok, mount_error: scn_mount_result.message, mount_kind: scn_mount_result.kind, root_device: scn_root_device, seen_links: collections.defaultdict(no), glob_budget: {remaining: MAX_GLOB_BUDGET, exhausted: no, noted: no}, budget: scn_budget_now, workers: worker_count(scn_options), max_nodes: bounded_walk_limit(record_get(scn_options, "max_nodes", MAX_WALK_NODES), MAX_WALK_NODES), max_entries: bounded_walk_limit(record_get(scn_options, "max_entries", MAX_DIR_ENTRIES), MAX_DIR_ENTRIES), max_depth: bounded_walk_limit(record_get(scn_options, "max_depth", MAX_WALK_DEPTH), MAX_WALK_DEPTH), visited: 0, done: no}
     end
 
     to scanner_new(scn_target, scn_options)
@@ -2443,14 +3201,29 @@ module Duf
             set scf_frame.done to yes
             give back scf_frame
         end
-        set scf_path_problem to target_path_problem(scf_frame.path)
+        set scf_path_problem to nothing
+        if scf_frame.depth is 0 then
+            set scf_path_problem to target_path_problem(scf_frame.path)
+        else if length(scf_frame.path) > MAX_PATH_CHARS or text.contains(scf_frame.path, "\u0000") is yes or has_control_text_code(scf_frame.path) is yes then
+            set scf_path_problem to {message: "invalid path", kind: "invalid_path"}
+        end
         if scf_path_problem is not nothing then
             set scf_frame.truncated to yes
             set scf_frame to frame_error(scf_frame, scf_path_problem.message, scf_path_problem.kind)
             set scf_frame.done to yes
             give back scf_frame
         end
-        if length(scf_frame.path) > MAX_PATH_CHARS or has_unsafe_text_code(scf_frame.path) is yes then
+        if record_get(scf_scanner.options, "one_file_system", no) is yes and record_get(scf_scanner, "mount_ok", yes) is no then
+            set scf_mount_kind to record_get(scf_scanner, "mount_kind", "mount_table")
+            if not is_text(scf_mount_kind) or scf_mount_kind is "" then
+                set scf_mount_kind to "mount_table"
+            end
+            set scf_frame.truncated to yes
+            set scf_frame to frame_error(scf_frame, to_text(record_get(scf_scanner, "mount_error", "mount table unavailable")), scf_mount_kind)
+            set scf_frame.done to yes
+            give back scf_frame
+        end
+        if length(scf_frame.path) > MAX_PATH_CHARS or text.contains(scf_frame.path, "\u0000") is yes or has_control_text_code(scf_frame.path) is yes or (scf_frame.depth is 0 and has_unsafe_text_code(scf_frame.path) is yes) then
             set scf_frame.truncated to yes
             set scf_frame to frame_error(scf_frame, "invalid or unsafe filesystem path", "filesystem")
             set scf_frame.done to yes
@@ -2679,7 +3452,7 @@ module Duf
                   break
                 end
                 set scf_entry_name to to_text(scf_raw_listing[scf_list_index])
-                if safe_child_name(scf_entry_name) is yes then
+                if admissible_child_name(scf_entry_name) is yes then
                   set scf_clean_listing to push(scf_clean_listing, scf_entry_name)
                 else
                   set scf_frame.truncated to yes
@@ -2701,6 +3474,10 @@ module Duf
         set scf_frame.link_id to scf_measure.link_id
         if scf_measure.ok is no and scf_measure.message is not "" then
             set scf_frame to frame_error(scf_frame, scf_measure.message, record_get(scf_measure, "kind", "read_error"))
+        end
+        if record_get(scf_measure, "saturated", no) is yes then
+            set scf_frame.truncated to yes
+            set scf_frame.errors to append_error(scf_frame.errors, {path: scf_frame.path, message: "size saturated at MAX_SAFE_INTEGER", kind: "saturation"})
         end
         set scf_frame.done to yes
         give back scf_frame
@@ -2767,10 +3544,31 @@ module Duf
                         set bt_parent to bt_stack[length(bt_stack) - 1]
                         set bt_stack to without_last(bt_stack)
                         set bt_parent.children to push(bt_parent.children, bt_node)
-                        set bt_parent.apparent_size to safe_add(bt_parent.apparent_size, bt_node.apparent_size)
-                        set bt_parent.allocated_size to safe_add(bt_parent.allocated_size, bt_node.allocated_size)
-                        set bt_parent.files to safe_add(bt_parent.files, bt_node.files)
-                        set bt_parent.dirs to safe_add(bt_parent.dirs, bt_node.dirs)
+                        set bt_sum_saturated to no
+                        set bt_app_add to safe_add_checked(bt_parent.apparent_size, bt_node.apparent_size)
+                        set bt_parent.apparent_size to bt_app_add.value
+                        if bt_app_add.saturated is yes then
+                            set bt_sum_saturated to yes
+                        end
+                        set bt_alloc_add to safe_add_checked(bt_parent.allocated_size, bt_node.allocated_size)
+                        set bt_parent.allocated_size to bt_alloc_add.value
+                        if bt_alloc_add.saturated is yes then
+                            set bt_sum_saturated to yes
+                        end
+                        set bt_files_add to safe_add_checked(bt_parent.files, bt_node.files)
+                        set bt_parent.files to bt_files_add.value
+                        if bt_files_add.saturated is yes then
+                            set bt_sum_saturated to yes
+                        end
+                        set bt_dirs_add to safe_add_checked(bt_parent.dirs, bt_node.dirs)
+                        set bt_parent.dirs to bt_dirs_add.value
+                        if bt_dirs_add.saturated is yes then
+                            set bt_sum_saturated to yes
+                        end
+                        if bt_sum_saturated is yes then
+                            set bt_parent.truncated to yes
+                            set bt_parent.errors to append_error(bt_parent.errors, {path: bt_parent.path, message: "numeric total saturated at MAX_SAFE_INTEGER", kind: "saturation"})
+                        end
                         if length(bt_parent.errors) < MAX_NODE_ERRORS then
                             for each bt_error in bt_node.errors
                                 if length(bt_parent.errors) >= MAX_NODE_ERRORS then
@@ -2789,7 +3587,7 @@ module Duf
                 else if bt_frame.index < length(bt_frame.listing) then
                     set bt_child_name to bt_frame.listing[bt_frame.index]
                     set bt_frame.index to bt_frame.index + 1
-                    set bt_child_path to safe_child_path(bt_frame.path, bt_child_name)
+                    set bt_child_path to admissible_child_path(bt_frame.path, bt_child_name)
                     if bt_child_path is nothing then
                         set bt_frame.truncated to yes
                         set bt_frame.omitted to safe_add(bt_frame.omitted, 1)
@@ -3044,6 +3842,14 @@ module Duf
         give back ndp_floor
     end
 
+    to saturate_field(saf_value)
+        set saf_clean to nonnegative(saf_value)
+        if saf_clean > MAX_SAFE_INTEGER then
+            give back {value: MAX_SAFE_INTEGER, saturated: yes}
+        end
+        give back {value: saf_clean, saturated: no}
+    end
+
     to clone_node_with(cnw_node, cnw_kids)
         if not is_record(cnw_node) then
             give back {name: "", path: "", depth: 0, is_dir: no, apparent_size: 0, allocated_size: 0, size: 0, files: 0, dirs: 0, children: cnw_kids, errors: [], truncated: no, omitted: 0, error_node: no, duplicate: no, sparse: no, symlink: no, cycle: no, permission_denied: no, mount_boundary: no, link_id: ""}
@@ -3078,7 +3884,42 @@ module Duf
         else
             set cnw_link_id to to_text(cnw_link_id)
         end
-        give back {name: cnw_name, path: cnw_path, depth: cnw_depth, is_dir: cnw_isdir, apparent_size: nonnegative(cnw_node.apparent_size), allocated_size: nonnegative(cnw_node.allocated_size), size: nonnegative(cnw_node.size), files: nonnegative(cnw_node.files), dirs: nonnegative(cnw_node.dirs), children: cnw_kids, errors: clone_errors(cnw_node.errors), truncated: cnw_truncated, omitted: nonnegative(cnw_node.omitted), error_node: cnw_error_node, duplicate: cnw_duplicate, sparse: cnw_sparse, symlink: cnw_symlink, cycle: cnw_cycle, permission_denied: cnw_permission_denied, mount_boundary: cnw_mount_boundary, link_id: cnw_link_id}
+        set cnw_sat to no
+        set cnw_app to saturate_field(cnw_node.apparent_size)
+        if cnw_app.saturated is yes then
+            set cnw_sat to yes
+        end
+        set cnw_alloc to saturate_field(cnw_node.allocated_size)
+        if cnw_alloc.saturated is yes then
+            set cnw_sat to yes
+        end
+        set cnw_size to saturate_field(cnw_node.size)
+        if cnw_size.saturated is yes then
+            set cnw_sat to yes
+        end
+        set cnw_files to saturate_field(cnw_node.files)
+        if cnw_files.saturated is yes then
+            set cnw_sat to yes
+        end
+        set cnw_dirs to saturate_field(cnw_node.dirs)
+        if cnw_dirs.saturated is yes then
+            set cnw_sat to yes
+        end
+        set cnw_omitted to saturate_field(cnw_node.omitted)
+        if cnw_omitted.saturated is yes then
+            set cnw_sat to yes
+        end
+        if is_finite_number(cnw_node.depth) then
+            if cnw_node.depth > MAX_SAFE_INTEGER then
+                set cnw_sat to yes
+            end
+        end
+        set cnw_errors to clone_errors(cnw_node.errors)
+        if cnw_sat is yes then
+            set cnw_truncated to yes
+            set cnw_errors to append_error(cnw_errors, {path: cnw_path, message: "numeric value saturated at MAX_SAFE_INTEGER", kind: "saturation"})
+        end
+        give back {name: cnw_name, path: cnw_path, depth: cnw_depth, is_dir: cnw_isdir, apparent_size: cnw_app.value, allocated_size: cnw_alloc.value, size: cnw_size.value, files: cnw_files.value, dirs: cnw_dirs.value, children: cnw_kids, errors: cnw_errors, truncated: cnw_truncated, omitted: cnw_omitted.value, error_node: cnw_error_node, duplicate: cnw_duplicate, sparse: cnw_sparse, symlink: cnw_symlink, cycle: cnw_cycle, permission_denied: cnw_permission_denied, mount_boundary: cnw_mount_boundary, link_id: cnw_link_id}
     end
 
     to clone_node_shell(cns_node)
@@ -3111,30 +3952,48 @@ module Duf
                 end
             end
         end
-        if cpy_any_nested is no then
+        if cpy_any_nested is no and length(cpy_root_kids) < MAX_TREE_WALK_NODES then
             give back clone_node_with(cpy_node, map(cpy_root_kids, COPY_CHILD_SHELL))
         end
         // Iterative deep clone.  Nested children are processed on an explicit
-        // stack so deep hostile trees cannot overflow calls.
+        // stack so deep hostile trees cannot overflow calls.  Work/depth
+        // guards make cyclic or aliased graphs terminate with truncation.
         set cpy_root_copy to clone_node_shell(cpy_node)
         set cpy_stack to [{node: cpy_node, copy: cpy_root_copy, kids: cpy_root_kids, index: 0}]
         set cpy_result to cpy_root_copy
+        set cpy_count to 1
+        set cpy_hit_guard to no
+        set cpy_guard_omitted to 0
         while length(cpy_stack) > 0
             set cpy_cur to cpy_stack[length(cpy_stack) - 1]
             set cpy_stack to without_last(cpy_stack)
             if cpy_cur.index < length(cpy_cur.kids) then
-                set cpy_child to cpy_cur.kids[cpy_cur.index]
-                set cpy_cur.index to cpy_cur.index + 1
-                set cpy_stack to push(cpy_stack, cpy_cur)
-                set cpy_child_copy to clone_node_shell(cpy_child)
-                set cpy_child_kids to []
-                if is_record(cpy_child) then
-                    set cpy_child_kids to record_get(cpy_child, "children", [])
-                    if not is_list(cpy_child_kids) then
-                        set cpy_child_kids to []
+                if cpy_count >= MAX_TREE_WALK_NODES or length(cpy_stack) >= MAX_TREE_WALK_DEPTH then
+                    set cpy_hit_guard to yes
+                    if length(cpy_stack) > 0 then
+                        set cpy_guard_omitted to safe_add(cpy_guard_omitted, length(cpy_cur.kids) - cpy_cur.index)
                     end
+                    set cpy_stop_copy to cpy_cur.copy
+                    set cpy_stop_copy.truncated to yes
+                    set cpy_stop_copy.omitted to safe_add(cpy_stop_copy.omitted, length(cpy_cur.kids) - cpy_cur.index)
+                    set cpy_cur.copy to cpy_stop_copy
+                    set cpy_cur.index to length(cpy_cur.kids)
+                    set cpy_stack to push(cpy_stack, cpy_cur)
+                else
+                    set cpy_child to cpy_cur.kids[cpy_cur.index]
+                    set cpy_cur.index to cpy_cur.index + 1
+                    set cpy_count to cpy_count + 1
+                    set cpy_stack to push(cpy_stack, cpy_cur)
+                    set cpy_child_copy to clone_node_shell(cpy_child)
+                    set cpy_child_kids to []
+                    if is_record(cpy_child) then
+                        set cpy_child_kids to record_get(cpy_child, "children", [])
+                        if not is_list(cpy_child_kids) then
+                            set cpy_child_kids to []
+                        end
+                    end
+                    set cpy_stack to push(cpy_stack, {node: cpy_child, copy: cpy_child_copy, kids: cpy_child_kids, index: 0})
                 end
-                set cpy_stack to push(cpy_stack, {node: cpy_child, copy: cpy_child_copy, kids: cpy_child_kids, index: 0})
             else
                 if length(cpy_stack) is 0 then
                     set cpy_result to cpy_cur.copy
@@ -3146,6 +4005,12 @@ module Duf
                     set cpy_parent.copy to cpy_parent_copy
                     set cpy_stack to push(cpy_stack, cpy_parent)
                 end
+            end
+        end
+        if cpy_hit_guard is yes then
+            set cpy_result.truncated to yes
+            if cpy_guard_omitted > 0 then
+                set cpy_result.omitted to safe_add(cpy_result.omitted, cpy_guard_omitted)
             end
         end
         give back cpy_result
@@ -3166,26 +4031,43 @@ module Duf
         end
         set str_stack to [{node: str_node, copy: str_root, kids: str_root_kids, index: 0}]
         set str_result to str_root
+        set str_count to 1
+        set str_hit_guard to no
+        set str_guard_omitted to 0
         while length(str_stack) > 0
             set str_current to str_stack[length(str_stack) - 1]
             set str_stack to without_last(str_stack)
             if str_current.index < length(str_current.kids) then
-                set str_child to str_current.kids[str_current.index]
-                set str_current.index to str_current.index + 1
-                set str_stack to push(str_stack, str_current)
-                set str_child_copy to clone_node_shell(str_child)
-                set str_child_kids to []
-                set str_child_children to []
-                if is_record(str_child) then
-                    set str_child_children to record_get(str_child, "children", [])
-                    if not is_list(str_child_children) then
-                        set str_child_children to []
+                if str_count >= MAX_TREE_WALK_NODES or length(str_stack) >= MAX_TREE_WALK_DEPTH then
+                    set str_hit_guard to yes
+                    if length(str_stack) > 0 then
+                        set str_guard_omitted to safe_add(str_guard_omitted, length(str_current.kids) - str_current.index)
                     end
+                    set str_stop_copy to str_current.copy
+                    set str_stop_copy.truncated to yes
+                    set str_stop_copy.omitted to safe_add(str_stop_copy.omitted, length(str_current.kids) - str_current.index)
+                    set str_current.copy to str_stop_copy
+                    set str_current.index to length(str_current.kids)
+                    set str_stack to push(str_stack, str_current)
+                else
+                    set str_child to str_current.kids[str_current.index]
+                    set str_current.index to str_current.index + 1
+                    set str_count to str_count + 1
+                    set str_stack to push(str_stack, str_current)
+                    set str_child_copy to clone_node_shell(str_child)
+                    set str_child_kids to []
+                    set str_child_children to []
+                    if is_record(str_child) then
+                        set str_child_children to record_get(str_child, "children", [])
+                        if not is_list(str_child_children) then
+                            set str_child_children to []
+                        end
+                    end
+                    if record_get(str_child, "is_dir", no) is yes and length(str_child_children) > 0 then
+                        set str_child_kids to sort_nodes(str_child_children, str_field, str_asc)
+                    end
+                    set str_stack to push(str_stack, {node: str_child, copy: str_child_copy, kids: str_child_kids, index: 0})
                 end
-                if record_get(str_child, "is_dir", no) is yes and length(str_child_children) > 0 then
-                    set str_child_kids to sort_nodes(str_child_children, str_field, str_asc)
-                end
-                set str_stack to push(str_stack, {node: str_child, copy: str_child_copy, kids: str_child_kids, index: 0})
             else
                 if length(str_stack) is 0 then
                     set str_result to str_current.copy
@@ -3197,6 +4079,12 @@ module Duf
                     set str_parent.copy to str_parent_copy
                     set str_stack to push(str_stack, str_parent)
                 end
+            end
+        end
+        if str_hit_guard is yes then
+            set str_result.truncated to yes
+            if str_guard_omitted > 0 then
+                set str_result.omitted to safe_add(str_result.omitted, str_guard_omitted)
             end
         end
         give back str_result
@@ -3269,14 +4157,31 @@ module Duf
         end
         set lt_stack to [limit_frame(lt_node, lt_options, lt_limit)]
         set lt_result to clone_node_shell(lt_node)
+        set lt_count to 1
+        set lt_hit_guard to no
+        set lt_guard_omitted to 0
         while length(lt_stack) > 0
             set lt_current to lt_stack[length(lt_stack) - 1]
             set lt_stack to without_last(lt_stack)
             if lt_current.index < length(lt_current.kids) then
-                set lt_child to lt_current.kids[lt_current.index]
-                set lt_current.index to lt_current.index + 1
-                set lt_stack to push(lt_stack, lt_current)
-                set lt_stack to push(lt_stack, limit_frame(lt_child, lt_options, lt_limit))
+                if lt_count >= MAX_TREE_WALK_NODES or length(lt_stack) >= MAX_TREE_WALK_DEPTH then
+                    set lt_hit_guard to yes
+                    if length(lt_stack) > 0 then
+                        set lt_guard_omitted to safe_add(lt_guard_omitted, length(lt_current.kids) - lt_current.index)
+                    end
+                    set lt_stop_copy to lt_current.copy
+                    set lt_stop_copy.truncated to yes
+                    set lt_stop_copy.omitted to safe_add(lt_stop_copy.omitted, length(lt_current.kids) - lt_current.index)
+                    set lt_current.copy to lt_stop_copy
+                    set lt_current.index to length(lt_current.kids)
+                    set lt_stack to push(lt_stack, lt_current)
+                else
+                    set lt_child to lt_current.kids[lt_current.index]
+                    set lt_current.index to lt_current.index + 1
+                    set lt_count to lt_count + 1
+                    set lt_stack to push(lt_stack, lt_current)
+                    set lt_stack to push(lt_stack, limit_frame(lt_child, lt_options, lt_limit))
+                end
             else
                 if length(lt_stack) is 0 then
                     set lt_result to lt_current.copy
@@ -3288,6 +4193,12 @@ module Duf
                     set lt_parent.copy to lt_parent_copy
                     set lt_stack to push(lt_stack, lt_parent)
                 end
+            end
+        end
+        if lt_hit_guard is yes then
+            set lt_result.truncated to yes
+            if lt_guard_omitted > 0 then
+                set lt_result.omitted to safe_add(lt_result.omitted, lt_guard_omitted)
             end
         end
         give back lt_result
@@ -3350,6 +4261,7 @@ module Duf
     to analyze(ans_targets, ans_options)
         set ans_trees to []
         set ans_errors to []
+        set ans_saturated to no
         set ans_apparent to 0
         set ans_allocated to 0
         set ans_total to 0
@@ -3369,7 +4281,16 @@ module Duf
         else if length(ans_list) is 0 then
             set ans_list to ["."]
         end
+        if length(ans_list) > MAX_TARGETS then
+            set ans_errors to append_error_limit(ans_errors, {path: "targets", message: "too many targets (max " + to_text(MAX_TARGETS) + ")", kind: "limit"}, MAX_TOTAL_ERRORS)
+            set ans_fatal to yes
+        end
+        set ans_target_count to 0
         for each ans_target in ans_list
+            if ans_target_count >= MAX_TARGETS then
+                break
+            end
+            set ans_target_count to ans_target_count + 1
             set ans_clean to to_text(ans_target)
             set ans_check to target_exists_checked(ans_clean, ans_options)
             if ans_check.exists is no then
@@ -3386,11 +4307,31 @@ module Duf
                     set ans_fatal to yes
                 end
                 set ans_trees to push(ans_trees, ans_tree)
-                set ans_total to safe_add(ans_total, ans_tree.size)
-                set ans_apparent to safe_add(ans_apparent, ans_tree.apparent_size)
-                set ans_allocated to safe_add(ans_allocated, ans_tree.allocated_size)
-                set ans_files to safe_add(ans_files, ans_tree.files)
-                set ans_dirs to safe_add(ans_dirs, ans_tree.dirs)
+                set ans_total_add to safe_add_checked(ans_total, ans_tree.size)
+                set ans_total to ans_total_add.value
+                if ans_total_add.saturated is yes then
+                    set ans_saturated to yes
+                end
+                set ans_apparent_add to safe_add_checked(ans_apparent, ans_tree.apparent_size)
+                set ans_apparent to ans_apparent_add.value
+                if ans_apparent_add.saturated is yes then
+                    set ans_saturated to yes
+                end
+                set ans_allocated_add to safe_add_checked(ans_allocated, ans_tree.allocated_size)
+                set ans_allocated to ans_allocated_add.value
+                if ans_allocated_add.saturated is yes then
+                    set ans_saturated to yes
+                end
+                set ans_files_add to safe_add_checked(ans_files, ans_tree.files)
+                set ans_files to ans_files_add.value
+                if ans_files_add.saturated is yes then
+                    set ans_saturated to yes
+                end
+                set ans_dirs_add to safe_add_checked(ans_dirs, ans_tree.dirs)
+                set ans_dirs to ans_dirs_add.value
+                if ans_dirs_add.saturated is yes then
+                    set ans_saturated to yes
+                end
                 if length(ans_errors) < MAX_TOTAL_ERRORS then
                     for each ans_tree_error in ans_tree.errors
                         if length(ans_errors) >= MAX_TOTAL_ERRORS then
@@ -3400,6 +4341,9 @@ module Duf
                     end
                 end
             end
+        end
+        if ans_saturated is yes then
+            set ans_errors to append_error_limit(ans_errors, {path: "totals", message: "aggregate total saturated at MAX_SAFE_INTEGER", kind: "saturation"}, MAX_TOTAL_ERRORS)
         end
         give back {trees: ans_trees, errors: ans_errors, total: ans_total, apparent_total: ans_apparent, allocated_total: ans_allocated, files: ans_files, dirs: ans_dirs, fatal: ans_fatal}
     end
@@ -3520,7 +4464,17 @@ module Duf
             end
         end
         if length(rr_errors) > 0 then
-            set rr_output to rr_output + "\n" + to_text(length(rr_errors)) + " warning(s); use --json for details"
+            set rr_saturated to no
+            for each rr_error in rr_errors
+                if is_record(rr_error) and record_get(rr_error, "kind", "") is "saturation" then
+                    set rr_saturated to yes
+                end
+            end
+            set rr_warning_line to to_text(length(rr_errors)) + " warning(s); use --json for details"
+            if rr_saturated is yes then
+                set rr_warning_line to rr_warning_line + " (numeric totals saturated at MAX_SAFE_INTEGER)"
+            end
+            set rr_output to rr_output + "\n" + rr_warning_line
         end
         give back rr_output
     end
@@ -3543,6 +4497,9 @@ module Duf
     to json_node_record(jnr_node)
         set jnr_stack to [{node: jnr_node, kids: [], index: 0}]
         set jnr_result to nothing
+        set jnr_count to 1
+        set jnr_hit_guard to no
+        set jnr_guard_omitted to 0
         while length(jnr_stack) > 0
             set jnr_current to jnr_stack[length(jnr_stack) - 1]
             set jnr_stack to without_last(jnr_stack)
@@ -3554,13 +4511,30 @@ module Duf
                 end
             end
             if jnr_current.index < length(jnr_children) then
-                set jnr_child to jnr_children[jnr_current.index]
-                set jnr_current.index to jnr_current.index + 1
-                set jnr_stack to push(jnr_stack, jnr_current)
-                set jnr_stack to push(jnr_stack, {node: jnr_child, kids: [], index: 0})
+                if jnr_count >= MAX_TREE_WALK_NODES or length(jnr_stack) >= MAX_TREE_WALK_DEPTH then
+                    set jnr_hit_guard to yes
+                    if length(jnr_stack) > 0 then
+                        set jnr_guard_omitted to safe_add(jnr_guard_omitted, length(jnr_children) - jnr_current.index)
+                    end
+                    set jnr_current.forced_truncated to yes
+                    set jnr_current.extra_omitted to safe_add(record_get(jnr_current, "extra_omitted", 0), length(jnr_children) - jnr_current.index)
+                    set jnr_current.index to length(jnr_children)
+                    set jnr_stack to push(jnr_stack, jnr_current)
+                else
+                    set jnr_child to jnr_children[jnr_current.index]
+                    set jnr_current.index to jnr_current.index + 1
+                    set jnr_count to jnr_count + 1
+                    set jnr_stack to push(jnr_stack, jnr_current)
+                    set jnr_stack to push(jnr_stack, {node: jnr_child, kids: [], index: 0})
+                end
             else
                 set jnr_norm to clone_node_with(jnr_current.node, [])
-                set jnr_rec to {name: sanitize_text_limit(jnr_norm.name, MAX_NAME_CHARS), path: sanitize_text_limit(jnr_norm.path, MAX_PATH_CHARS), depth: jnr_norm.depth, is_dir: jnr_norm.is_dir, apparent_size: jnr_norm.apparent_size, allocated_size: jnr_norm.allocated_size, size: jnr_norm.size, files: jnr_norm.files, dirs: jnr_norm.dirs, duplicate: jnr_norm.duplicate, sparse: jnr_norm.sparse, symlink: jnr_norm.symlink, cycle: jnr_norm.cycle, permission_denied: jnr_norm.permission_denied, mount_boundary: jnr_norm.mount_boundary, error_node: jnr_norm.error_node, truncated: jnr_norm.truncated, omitted: jnr_norm.omitted, errors: plain_errors(jnr_norm.errors), children: jnr_current.kids}
+                set jnr_trunc_final to jnr_norm.truncated
+                if record_get(jnr_current, "forced_truncated", no) is yes then
+                    set jnr_trunc_final to yes
+                end
+                set jnr_omit_final to safe_add(jnr_norm.omitted, record_get(jnr_current, "extra_omitted", 0))
+                set jnr_rec to {name: sanitize_text_limit(jnr_norm.name, MAX_NAME_CHARS), path: sanitize_text_limit(jnr_norm.path, MAX_PATH_CHARS), depth: jnr_norm.depth, is_dir: jnr_norm.is_dir, apparent_size: jnr_norm.apparent_size, allocated_size: jnr_norm.allocated_size, size: jnr_norm.size, files: jnr_norm.files, dirs: jnr_norm.dirs, duplicate: jnr_norm.duplicate, sparse: jnr_norm.sparse, symlink: jnr_norm.symlink, cycle: jnr_norm.cycle, permission_denied: jnr_norm.permission_denied, mount_boundary: jnr_norm.mount_boundary, error_node: jnr_norm.error_node, truncated: jnr_trunc_final, omitted: jnr_omit_final, errors: plain_errors(jnr_norm.errors), children: jnr_current.kids}
                 if length(jnr_stack) is 0 then
                     set jnr_result to jnr_rec
                 else
@@ -3574,6 +4548,12 @@ module Duf
         if jnr_result is nothing then
             set jnr_norm to clone_node_with(jnr_node, [])
             set jnr_result to {name: sanitize_text_limit(jnr_norm.name, MAX_NAME_CHARS), path: sanitize_text_limit(jnr_norm.path, MAX_PATH_CHARS), depth: jnr_norm.depth, is_dir: jnr_norm.is_dir, apparent_size: jnr_norm.apparent_size, allocated_size: jnr_norm.allocated_size, size: jnr_norm.size, files: jnr_norm.files, dirs: jnr_norm.dirs, duplicate: jnr_norm.duplicate, sparse: jnr_norm.sparse, symlink: jnr_norm.symlink, cycle: jnr_norm.cycle, permission_denied: jnr_norm.permission_denied, mount_boundary: jnr_norm.mount_boundary, error_node: jnr_norm.error_node, truncated: jnr_norm.truncated, omitted: jnr_norm.omitted, errors: plain_errors(jnr_norm.errors), children: []}
+        end
+        if jnr_hit_guard is yes then
+            set jnr_result.truncated to yes
+            if jnr_guard_omitted > 0 then
+                set jnr_result.omitted to safe_add(jnr_result.omitted, jnr_guard_omitted)
+            end
         end
         give back jnr_result
     end
@@ -3594,21 +4574,30 @@ module Duf
     to find_node(fnd_tree, fnd_path)
         set fnd_stack to []
         if is_record(fnd_tree) then
-            set fnd_stack to [fnd_tree]
+            set fnd_stack to [{node: fnd_tree, depth: 0}]
         end
+        set fnd_count to 0
         while length(fnd_stack) > 0
-            set fnd_current to fnd_stack[length(fnd_stack) - 1]
+            set fnd_entry to fnd_stack[length(fnd_stack) - 1]
             set fnd_stack to without_last(fnd_stack)
+            set fnd_current to fnd_entry.node
+            set fnd_depth to nonnegative(fnd_entry.depth)
+            set fnd_count to fnd_count + 1
+            if fnd_count > MAX_TREE_WALK_NODES then
+                give back nothing
+            end
             if is_record(fnd_current) then
                 if record_get(fnd_current, "path", nothing) is fnd_path then
                     give back fnd_current
                 end
-                if record_get(fnd_current, "is_dir", no) is yes then
+                if record_get(fnd_current, "is_dir", no) is yes and fnd_depth < MAX_TREE_WALK_DEPTH then
                     set fnd_children to record_get(fnd_current, "children", nothing)
                     if is_list(fnd_children) then
                         for each fnd_child in fnd_children
                             if is_record(fnd_child) then
-                                set fnd_stack to push(fnd_stack, fnd_child)
+                                if length(fnd_stack) < MAX_TREE_WALK_NODES then
+                                    set fnd_stack to push(fnd_stack, {node: fnd_child, depth: fnd_depth + 1})
+                                end
                             end
                         end
                     end
