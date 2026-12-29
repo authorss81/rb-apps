@@ -1,5 +1,6 @@
 test "frecency scoring rewards frequency and recency"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 100000
     set old to {path: "/old", rank: 100, last_accessed: now - 36000}
     set recent to {path: "/recent", rank: 20, last_accessed: now}
@@ -13,6 +14,7 @@ test "frecency scoring rewards frequency and recency"
 end
 test "visiting directories increments rank and refreshes recency"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set db to app_zoxide_core.zx_empty_db(0)
     set first to app_zoxide_core.add_visit(db, "/work/a/", 1000, {})
     expect first.ok to be yes
@@ -31,6 +33,7 @@ test "visiting directories increments rank and refreshes recency"
 end
 test "query resolves partial words and ranks by score"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 100000
     set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/work/old", rank: 100, last_accessed: now - 36000}, {path: "/work/recent", rank: 2, last_accessed: now}, {path: "/home/recent", rank: 3, last_accessed: now}]}
     set recent to app_zoxide_core.query_entries(db, "RECENT", now, {})
@@ -47,6 +50,7 @@ test "query resolves partial words and ranks by score"
 end
 test "exclusion patterns filter adds and queries"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 5000
     set patterns to ["/tmp/*", "/work"]
     expect app_zoxide_core.is_excluded("/tmp/scratch", patterns) to be yes
@@ -66,6 +70,7 @@ test "exclusion patterns filter adds and queries"
 end
 test "database format round trips and detects checksum tampering"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/a", rank: 2, last_accessed: now}, {path: "/b", rank: 1, last_accessed: now}]}
     set rendered to app_zoxide_core.format_database(db)
@@ -85,7 +90,8 @@ test "database format round trips and detects checksum tampering"
 end
 test "legacy zoxide databases are migrated and backed up"
     import app_zoxide_core
-    set path to "tests/.zoxide_legacy.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_legacy.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -110,7 +116,8 @@ test "legacy zoxide databases are migrated and backed up"
 end
 test "corrupt databases are quarantined and rebuilt"
     import app_zoxide_core
-    set path to "tests/.zoxide_corrupt.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_corrupt.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -139,7 +146,8 @@ test "corrupt databases are quarantined and rebuilt"
 end
 test "corrupt native databases are quarantined without salvaging unverified payload"
     import app_zoxide_core
-    set path to "tests/.zoxide_salvage.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_salvage.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -167,7 +175,8 @@ test "corrupt native databases are quarantined without salvaging unverified payl
 end
 test "a valid backup restores after corruption"
     import app_zoxide_core
-    set path to "tests/.zoxide_backup.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_backup.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -200,7 +209,8 @@ test "a valid backup restores after corruption"
 end
 test "concurrent saves merge paths and concurrent increments"
     import app_zoxide_core
-    set path to "tests/.zoxide_concurrent.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_concurrent.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -215,7 +225,7 @@ test "concurrent saves merge paths and concurrent increments"
     expect saved_b.ok to be yes
     set merged to app_zoxide_core.load_database(path)
     expect length(merged.db.entries) to be 2
-    set same_path to "tests/.zoxide_concurrent_same.db"
+    set same_path to app_zoxide_core.zx_home_dir() + "/.zoxide_concurrent_same.db"
     if files.exists(same_path) then
         files.delete(same_path)
     end
@@ -239,9 +249,10 @@ test "concurrent saves merge paths and concurrent increments"
 end
 test "persistent add remove and import export round trip"
     import app_zoxide_core
-    set path to "tests/.zoxide_persist.db"
-    set legacy to "tests/.zoxide_import_legacy.txt"
-    set exported to "tests/.zoxide_export.txt"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_persist.db"
+    set legacy to app_zoxide_core.zx_home_dir() + "/.zoxide_import_legacy.txt"
+    set exported to app_zoxide_core.zx_home_dir() + "/.zoxide_export.txt"
     if files.exists(path) then
         files.delete(path)
     end
@@ -275,6 +286,7 @@ test "persistent add remove and import export round trip"
 end
 test "interactive picker navigates filters accepts and cancels"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/pick/a", rank: 1, last_accessed: now}, {path: "/pick/b", rank: 2, last_accessed: now}, {path: "/pick/c", rank: 3, last_accessed: now}]}
     set state to app_zoxide_core.zx_picker_new(db.entries, "", now)
@@ -307,6 +319,7 @@ test "interactive picker navigates filters accepts and cancels"
 end
 test "interactive selection supports keys and direct indexes"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/sel/a", rank: 1, last_accessed: now}, {path: "/sel/b", rank: 2, last_accessed: now}, {path: "/sel/c", rank: 3, last_accessed: now}]}
     set by_keys to app_zoxide_core.interactive_select(db, "", ["down", "enter"], now, {})
@@ -327,6 +340,10 @@ test "interactive selection supports keys and direct indexes"
 end
 test "shell hooks for bash zsh and fish include exclusions"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set dl to bytes.text([36])
+    set lb to bytes.text([123])
+    set rb to bytes.text([125])
     for each shell_name in ["bash", "zsh", "fish"]
         set built to app_zoxide_core.build_shell_hook(shell_name, {exclusions: ["/tmp/*", "/var/cache"]})
         expect built.ok to be yes
@@ -337,12 +354,29 @@ test "shell hooks for bash zsh and fish include exclusions"
         expect text.contains(built.script, "/tmp/*") to be yes
         expect text.contains(built.script, "/var/cache") to be yes
         expect text.contains(built.script, "@@ZX") to be no
+        expect text.contains(built.script, "command 'zoxide' --db '") to be yes
+        expect text.contains(built.script, "add --exclude") to be yes
         if shell_name is "fish" then
+            expect text.contains(built.script, "function __zoxide_hook --on-event fish_prompt") to be yes
+            expect text.contains(built.script, "-- " + dl + "PWD >/dev/null 2>&1") to be yes
+            expect text.contains(built.script, "cd -- " + dl + "result") to be yes
+            expect text.contains(built.script, "if test -n \"" + dl + "result\"") to be yes
             expect text.contains(built.script, "function z") to be yes
             expect text.contains(built.script, "function zi") to be yes
         else
+            expect text.contains(built.script, "return " + dl + "ret") to be yes
+            expect text.contains(built.script, "-- \"" + dl + lb + "PWD" + rb + "\" >/dev/null 2>&1") to be yes
+            expect text.contains(built.script, "cd -- \"" + dl + "result\" || return " + dl + "?") to be yes
             expect text.contains(built.script, "z() {") to be yes
             expect text.contains(built.script, "zi() {") to be yes
+            if shell_name is "bash" then
+                expect text.contains(built.script, "case \":" + dl + lb + "PROMPT_COMMAND:-" + rb + ":\" in") to be yes
+                expect text.contains(built.script, "[ -n \"" + dl + "result\" ] && cd -- \"" + dl + "result\"") to be yes
+            else
+                expect text.contains(built.script, "autoload -Uz add-zsh-hook") to be yes
+                expect text.contains(built.script, "add-zsh-hook precmd __zoxide_hook") to be yes
+                expect text.contains(built.script, "[[ -n \"" + dl + "result\" ]] && cd -- \"" + dl + "result\"") to be yes
+            end
         end
     end
     set quoted to app_zoxide_core.build_shell_hook("bash", {exclusions: ["/tmp/it's"]})
@@ -352,6 +386,7 @@ test "shell hooks for bash zsh and fish include exclusions"
 end
 test "cli option parser handles the full surface and errors"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set options to app_zoxide_core.zx_parse_args(["--db", "x.db", "--now", "1000", "--exclude", "/tmp/*", "--exclude-file", "pats", "--score", "4", "--keys", "down,enter", "--pick", "1", "--list", "--json", "query", "alpha"])
     expect options.db to be "x.db"
     expect options.now to be 1000
@@ -373,8 +408,9 @@ test "cli option parser handles the full surface and errors"
 end
 test "cli adds queries lists exports and removes with exclusions"
     import app_zoxide_core
-    set path to "tests/.zoxide_cli.db"
-    set exported to "tests/.zoxide_cli_export.txt"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_cli.db"
+    set exported to app_zoxide_core.zx_home_dir() + "/.zoxide_cli_export.txt"
     if files.exists(path) then
         files.delete(path)
     end
@@ -418,7 +454,8 @@ test "cli adds queries lists exports and removes with exclusions"
 end
 test "cli doctor reports recovery and rebuilds normalized data"
     import app_zoxide_core
-    set path to "tests/.zoxide_doctor.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zoxide_doctor.db"
     if files.exists(path) then
         files.delete(path)
     end
@@ -441,6 +478,7 @@ end
 
 test "numeric validation rejects invalid timestamps scores indexes and entries"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set db to app_zoxide_core.zx_empty_db(0)
     expect app_zoxide_core.add_visit(db, "/num/a", 1000, {}).ok to be yes
     expect app_zoxide_core.add_visit(db, "/num/a", "not-a-number", {}).ok to be no
@@ -451,22 +489,33 @@ test "numeric validation rejects invalid timestamps scores indexes and entries"
     expect app_zoxide_core.add_visit(db, "/num/a", 1000, {increment: 1000000000001}).ok to be no
     expect app_zoxide_core.zx_normalize_entry({path: "/num/b", rank: 1.5, last_accessed: 1000}) is nothing to be yes
     expect app_zoxide_core.zx_normalize_entry({path: "/num/b", rank: 1, last_accessed: 1.5}) is nothing to be yes
-    for each bad_now in ["nan", "inf", "1.5", "-1", "10000000000000000"]
+    for each bad_now in ["nan", "inf", "1.5", "-1", "10000000000000000", "1e3", "0x10", "+5", "1_000", " 5", ""]
         expect length(app_zoxide_core.zx_parse_args(["--now", bad_now]).errors) > 0 to be yes
+        expect length(app_zoxide_core.zx_parse_args(["--now=" + bad_now]).errors) > 0 to be yes
     end
-    for each bad_score in ["0", "1.5", "nan", "1000000000001"]
+    for each bad_score in ["0", "1.5", "nan", "1000000000001", "1e3", "0x10", "+5", "2_0"]
         expect length(app_zoxide_core.zx_parse_args(["--score", bad_score]).errors) > 0 to be yes
+        expect length(app_zoxide_core.zx_parse_args(["--score=" + bad_score]).errors) > 0 to be yes
     end
-    for each bad_pick in ["-1", "1.5", "nan", "100001"]
+    for each bad_pick in ["-1", "1.5", "nan", "100001", "1e3", "0x10", "+1"]
         expect length(app_zoxide_core.zx_parse_args(["--pick", bad_pick]).errors) > 0 to be yes
+        expect length(app_zoxide_core.zx_parse_args(["--pick=" + bad_pick]).errors) > 0 to be yes
     end
+    expect app_zoxide_core.zx_normalize_entry({path: "/num/e", rank: "1e3", last_accessed: 1000}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: "/num/x", rank: "0x10", last_accessed: 1000}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: "/num/p", rank: 1, last_accessed: "+5"}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: "/num/t", rank: 1, last_accessed: " 5"}) is nothing to be yes
+    expect app_zoxide_core.zx_int_value("1e3") is nothing to be yes
+    expect app_zoxide_core.zx_int_value("0x10") is nothing to be yes
+    expect app_zoxide_core.zx_int_value("+5") is nothing to be yes
+    expect app_zoxide_core.zx_int_value("42") to be 42
     set valid to app_zoxide_core.zx_parse_args(["--now", "1000", "--score", "2", "--pick", "0", "query"])
     expect length(valid.errors) to be 0
-    set direct to app_zoxide_core.zx_run_cli({command: "query", db: "tests/.zx_adv_num.db", now: 1.5, errors: [], args: []})
+    set direct to app_zoxide_core.zx_run_cli({command: "query", db: app_zoxide_core.zx_home_dir() + "/.zx_adv_num.db", now: 1.5, errors: [], args: []})
     expect direct.ok to be no
     expect direct.exit_code to be 2
     expect text.contains(direct.message, "invalid --now") to be yes
-    set bad_direct to app_zoxide_core.zx_run_cli({command: "query", db: "tests/.zx_adv_num.db", now: "nan", errors: [], args: []})
+    set bad_direct to app_zoxide_core.zx_run_cli({command: "query", db: app_zoxide_core.zx_home_dir() + "/.zx_adv_num.db", now: "nan", errors: [], args: []})
     expect bad_direct.ok to be no
     set invalid_index to app_zoxide_core.interactive_select({entries: [{path: "/num/a", rank: 1, last_accessed: 1000}]}, "", nothing, 1000, {pick_index: "bad"})
     expect invalid_index.ok to be no
@@ -474,7 +523,8 @@ test "numeric validation rejects invalid timestamps scores indexes and entries"
 end
 test "locks sanitize tokens use exclusive creation recover stale locks and verify ownership"
     import app_zoxide_core
-    set path to "tests/.zx_adv_lock.db"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set path to app_zoxide_core.zx_home_dir() + "/.zx_adv_lock.db"
     set db1 to {format: "app-zoxide-db", version: 1, updated: 1000, entries: [{path: "/lock/a", rank: 1, last_accessed: 1000}]}
     set db2 to {format: "app-zoxide-db", version: 1, updated: 2000, entries: [{path: "/lock/a", rank: 2, last_accessed: 2000}]}
     for each cleanup_path in [path, path + ".bak", path + ".lock"]
@@ -488,14 +538,21 @@ test "locks sanitize tokens use exclusive creation recover stale locks and verif
     expect files.exists(path + ".lock") to be no
     expect app_zoxide_core.zx_sanitize_token("../evil") to be ""
     expect app_zoxide_core.zx_sanitize_token("a/b") to be ""
+    expect app_zoxide_core.zx_sanitize_token("good-token_1.2") to be "good-token_1.2"
+    expect app_zoxide_core.zx_sanitize_token("good-token\n") to be ""
+    expect app_zoxide_core.zx_sanitize_token("good-token\r\n") to be ""
+    expect app_zoxide_core.zx_sanitize_token("good-token\t") to be ""
+    expect app_zoxide_core.zx_sanitize_token("good-token ") to be ""
+    expect app_zoxide_core.zx_sanitize_token("good-token" + bytes.text([127])) to be ""
+    expect app_zoxide_core.zx_sanitize_token("ok\nbad") to be ""
     expect text.contains(app_zoxide_core.zx_effective_token("../evil"), "..") to be no
     expect text.contains(app_zoxide_core.zx_effective_token("../evil"), "/") to be no
-    files.write(path + ".lock", json.stringify({pid: 99999999, token: "stale", created: floor(time.now().seconds)}))
+    files.write(path + ".lock", json.stringify({pid: 99999999, token: "stale", created: app_zoxide_core.zx_lock_now_seconds()}))
     set recovered to app_zoxide_core.save_database(db2, path, {merge: yes, token: "fresh-token", now: 2000})
     expect recovered.ok to be yes
     expect files.exists(path + ".lock") to be no
     set live_pid to app_zoxide_core.zx_current_pid()
-    files.write(path + ".lock", json.stringify({pid: live_pid, token: "held-token", created: floor(time.now().seconds)}))
+    files.write(path + ".lock", json.stringify({pid: live_pid, token: "held-token", created: app_zoxide_core.zx_lock_now_seconds()}))
     set blocked to app_zoxide_core.save_database(db2, path, {merge: yes, token: "blocked", now: 3000})
     expect blocked.ok to be no
     expect text.contains(blocked.message, "locked") to be yes
@@ -513,11 +570,12 @@ test "locks sanitize tokens use exclusive creation recover stale locks and verif
 end
 test "paths preserve spaces and backslashes and legacy export round trips special text"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set bs to bytes.text([92])
     set nl to bytes.text([10])
-    set exported to "tests/.zx_adv_export.txt"
-    set target to "tests/.zx_adv_roundtrip.db"
-    set bad_legacy to "tests/.zx_adv_badlegacy.txt"
+    set exported to app_zoxide_core.zx_home_dir() + "/.zx_adv_export.txt"
+    set target to app_zoxide_core.zx_home_dir() + "/.zx_adv_roundtrip.db"
+    set bad_legacy to app_zoxide_core.zx_home_dir() + "/.zx_adv_badlegacy.txt"
     for each cleanup_path in [exported, target, target + ".bak", bad_legacy]
         if files.exists(cleanup_path) then
             files.delete(cleanup_path)
@@ -529,14 +587,22 @@ test "paths preserve spaces and backslashes and legacy export round trips specia
     expect visit.ok to be yes
     expect visit.entry.path to be odd_path
     expect app_zoxide_core.add_visit(empty, "relative/path", 1000, {}).ok to be no
-    set db to {format: "app-zoxide-db", version: 1, updated: 1000, entries: [{path: odd_path, rank: 1, last_accessed: 1000}, {path: "/pipe|path", rank: 2, last_accessed: 1000}, {path: "/line" + nl + "break", rank: 3, last_accessed: 1000}, {path: "#hash/path", rank: 4, last_accessed: 1000}, {path: "/bs" + bs + "slash", rank: 5, last_accessed: 1000}]}
+    set literal_bs_n to "/literal" + bs + "npath"
+    set newline_path to "/line" + nl + "break"
+    set cr_path to "/line" + bytes.text([13]) + "break"
+    expect app_zoxide_core.zx_normalize_entry({path: newline_path, rank: 1, last_accessed: 1000}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: cr_path, rank: 1, last_accessed: 1000}) is nothing to be yes
+    expect app_zoxide_core.add_visit(empty, newline_path, 1000, {}).ok to be no
+    expect app_zoxide_core.add_visit(empty, cr_path, 1000, {}).ok to be no
+    expect text.contains(app_zoxide_core.zx_legacy_escape_path("#hash/path"), bs + "#") to be yes
+    set db to {format: "app-zoxide-db", version: 1, updated: 1000, entries: [{path: odd_path, rank: 1, last_accessed: 1000}, {path: "/pipe|path", rank: 2, last_accessed: 1000}, {path: newline_path, rank: 3, last_accessed: 1000}, {path: "/#hash/path", rank: 4, last_accessed: 1000}, {path: "/bs" + bs + "slash", rank: 5, last_accessed: 1000}, {path: literal_bs_n, rank: 6, last_accessed: 1000}]}
     set did_export to app_zoxide_core.export_database(db, exported, {})
     expect did_export.ok to be yes
     set raw to files.read(exported)
     expect text.contains(raw, bs + "|") to be yes
-    expect text.contains(raw, bs + "n") to be yes
-    expect text.contains(raw, bs + "#") to be yes
+    expect text.contains(raw, "/#hash/path") to be yes
     expect text.contains(raw, bs + bs) to be yes
+    expect text.contains(raw, bs + bs + "n") to be yes
     expect length(text.split(raw, nl)) to be 5
     set imported to app_zoxide_core.import_database(exported, {db: target, now: 2000})
     expect imported.ok to be yes
@@ -544,10 +610,14 @@ test "paths preserve spaces and backslashes and legacy export round trips specia
     set loaded to app_zoxide_core.load_database(target)
     expect loaded.ok to be yes
     expect length(loaded.db.entries) to be 5
+    expect app_zoxide_core.zx_find_entry(loaded.db.entries, literal_bs_n) is not nothing to be yes
+    expect app_zoxide_core.zx_find_entry(loaded.db.entries, newline_path) is nothing to be yes
     for each original in db.entries
-        set found to app_zoxide_core.zx_find_entry(loaded.db.entries, original.path)
-        expect found is not nothing to be yes
-        expect found.rank to be original.rank
+        if original.path is not newline_path then
+            set found to app_zoxide_core.zx_find_entry(loaded.db.entries, original.path)
+            expect found is not nothing to be yes
+            expect found.rank to be original.rank
+        end
     end
     files.write(bad_legacy, "/good|1|1000\nbad-line\n")
     set partial to app_zoxide_core.load_database(bad_legacy)
@@ -566,35 +636,42 @@ test "paths preserve spaces and backslashes and legacy export round trips specia
 end
 test "database and export paths reject symlinks directories and sensitive targets"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set empty to app_zoxide_core.zx_empty_db(0)
-    expect app_zoxide_core.zx_lstat_safe("tests/modules").is_symlink to be yes
+    set home to app_zoxide_core.zx_home_dir()
+    set symlink_path to home + "/.zx_adv_symlink_target"
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.symlinks to [symlink_path]
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_lstat_safe(symlink_path).is_symlink to be yes
     expect app_zoxide_core.save_database(empty, "tests", {merge: no, now: 1000}).ok to be no
-    expect app_zoxide_core.save_database(empty, "tests/modules", {merge: no, now: 1000}).ok to be no
+    expect app_zoxide_core.save_database(empty, symlink_path, {merge: no, now: 1000}).ok to be no
     expect app_zoxide_core.save_database(empty, "/dev/null", {merge: no, now: 1000}).ok to be no
     expect app_zoxide_core.load_database("tests").ok to be no
-    expect app_zoxide_core.load_database("tests/modules").ok to be no
+    expect app_zoxide_core.load_database(symlink_path).ok to be no
     expect app_zoxide_core.load_database("/dev/null").ok to be no
     expect app_zoxide_core.export_database(empty, "tests", {}).ok to be no
-    expect app_zoxide_core.export_database(empty, "tests/modules", {}).ok to be no
+    expect app_zoxide_core.export_database(empty, symlink_path, {}).ok to be no
     expect app_zoxide_core.open_database("tests", {now: 1000}).ok to be no
-    expect app_zoxide_core.open_database("tests/modules", {now: 1000}).ok to be no
+    expect app_zoxide_core.open_database(symlink_path, {now: 1000}).ok to be no
     expect app_zoxide_core.add_visit(empty, "/work" + bytes.text([0]) + "x", 1000, {}).ok to be no
     expect app_zoxide_core.zx_sensitive_path("/proc/self/stat") to be yes
     expect app_zoxide_core.zx_sensitive_path("/sys/kernel") to be yes
 end
 test "open database reports migration recovery and doctor rebuild persistence failures"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set bs to bytes.text([92])
-    set legacy to "tests/.zx_adv_mig.db"
-    set corrupt to "tests/.zx_adv_rec.db"
-    set doctor_db to "tests/.zx_adv_doc.db"
+    set legacy to app_zoxide_core.zx_home_dir() + "/.zx_adv_mig.db"
+    set corrupt to app_zoxide_core.zx_home_dir() + "/.zx_adv_rec.db"
+    set doctor_db to app_zoxide_core.zx_home_dir() + "/.zx_adv_doc.db"
     for each cleanup_path in [legacy, legacy + ".bak", legacy + ".lock", corrupt, corrupt + ".bak", corrupt + ".lock", doctor_db, doctor_db + ".bak", doctor_db + ".lock"]
         if files.exists(cleanup_path) then
             files.delete(cleanup_path)
         end
     end
     set live_pid to app_zoxide_core.zx_current_pid()
-    set live_payload to json.stringify({pid: live_pid, token: "held-token", created: floor(time.now().seconds)})
+    set live_payload to json.stringify({pid: live_pid, token: "held-token", created: app_zoxide_core.zx_lock_now_seconds()})
     files.write(legacy, "/mig/a|1|1000\n")
     files.write(legacy + ".lock", live_payload)
     set opened to app_zoxide_core.open_database(legacy, {now: 2000})
@@ -642,6 +719,7 @@ test "open database reports migration recovery and doctor rebuild persistence fa
 end
 test "picker state is immutable and handles graphemes malformed keys and line mode"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set entries to [{path: "/p/alpha", rank: 1, last_accessed: now}, {path: "/p/beta", rank: 3, last_accessed: now}, {path: "/p/cafe", rank: 2, last_accessed: now}]
     set state to app_zoxide_core.zx_picker_new(entries, "", now)
@@ -706,6 +784,7 @@ test "picker state is immutable and handles graphemes malformed keys and line mo
 end
 test "shell hooks validate quote commands and bind absolute databases"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set hook to app_zoxide_core.build_shell_hook("bash", {exclusions: ["/tmp/*", "$(touch /tmp/pwn)"]})
     expect hook.ok to be yes
     expect text.contains(hook.script, "--db '") to be yes
@@ -715,25 +794,25 @@ test "shell hooks validate quote commands and bind absolute databases"
     for each bad_command in ["zoxide; rm -rf /", "zoxide $(id)", "zoxide`id`", "zoxide --flag", "zoxide" + bytes.text([10]) + "id", ""]
         expect app_zoxide_core.build_shell_hook("bash", {command: bad_command}).ok to be no
     end
-    set explicit to app_zoxide_core.build_shell_hook("fish", {db: "tests/.zx_adv_hook.db", command: "my-zoxide"})
+    set explicit to app_zoxide_core.build_shell_hook("fish", {db: app_zoxide_core.zx_home_dir() + "/.zx_adv_hook.db", command: "my-zoxide"})
     expect explicit.ok to be yes
     expect text.contains(explicit.script, "'my-zoxide'") to be yes
     expect text.contains(explicit.script, "--db '") to be yes
-    expect text.contains(explicit.script, "/tests/.zx_adv_hook.db'") to be yes
+    expect text.contains(explicit.script, app_zoxide_core.zx_home_dir() + "/.zx_adv_hook.db'") to be yes
     set fish_quote to app_zoxide_core.zx_shell_quote("it's" + bytes.text([92]) + "x", "fish")
     expect text.contains(fish_quote, "\\'") to be yes
     expect text.contains(fish_quote, bytes.text([92]) + bytes.text([92])) to be yes
     expect app_zoxide_core.build_shell_hook("bash", {db: "/dev/null"}).ok to be no
-    set init to app_zoxide_core.main(["--db", "tests/.zx_adv_hook.db", "--command", "my-zoxide", "init", "zsh"])
+    set init to app_zoxide_core.main(["--db", app_zoxide_core.zx_home_dir() + "/.zx_adv_hook.db", "--command", "my-zoxide", "init", "zsh"])
     expect init.ok to be yes
     expect text.contains(init.output, "'my-zoxide'") to be yes
     expect text.contains(init.output, "--db '") to be yes
-    expect text.contains(init.output, "/tests/.zx_adv_hook.db'") to be yes
+    expect text.contains(init.output, app_zoxide_core.zx_home_dir() + "/.zx_adv_hook.db'") to be yes
     set bad_init to app_zoxide_core.main(["--command", "zoxide;id", "init", "bash"])
     expect bad_init.ok to be no
     expect bad_init.exit_code to be 2
     expect text.contains(bad_init.message, "unsafe") to be yes
-    set quote_db to app_zoxide_core.build_shell_hook("bash", {db: "tests/.zx_adv_hook.db", exclusions: ["/tmp/'quoted'; touch /tmp/pwn"]})
+    set quote_db to app_zoxide_core.build_shell_hook("bash", {db: app_zoxide_core.zx_home_dir() + "/.zx_adv_hook.db", exclusions: ["/tmp/'quoted'; touch /tmp/pwn"]})
     expect quote_db.ok to be yes
     set sq to bytes.text([39])
     set bs to bytes.text([92])
@@ -745,7 +824,8 @@ test "shell hooks validate quote commands and bind absolute databases"
 end
 test "exclusions are bounded and reject unsafe regex and symlink files"
     import app_zoxide_core
-    set many_file to "tests/.zx_adv_many_excludes.txt"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set many_file to app_zoxide_core.zx_home_dir() + "/.zx_adv_many_excludes.txt"
     if files.exists(many_file) then
         files.delete(many_file)
     end
@@ -755,7 +835,11 @@ test "exclusions are bounded and reject unsafe regex and symlink files"
     expect app_zoxide_core.zx_regex_pattern_safe("^/work$") to be yes
     expect app_zoxide_core.is_excluded("/work/safe", ["(a+)+$"]) to be no
     expect app_zoxide_core.is_excluded("/work/safe", ["^/work"]) to be yes
-    set symlink_result to app_zoxide_core.zx_load_exclusions({exclude_files: ["tests/modules"]})
+    set symlink_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_exclude_symlink"
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.symlinks to [symlink_path]
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    set symlink_result to app_zoxide_core.zx_load_exclusions({exclude_files: [symlink_path]})
     expect length(symlink_result.errors) > 0 to be yes
     set directory_result to app_zoxide_core.zx_load_exclusions({exclude_files: ["tests"]})
     expect length(directory_result.errors) > 0 to be yes
@@ -783,6 +867,7 @@ test "exclusions are bounded and reject unsafe regex and symlink files"
 end
 test "database authentication is keyed strict and rejects unchecksummed payloads"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set key1 to app_zoxide_core.zx_integrity_key()
     set key2 to app_zoxide_core.zx_integrity_key()
@@ -797,7 +882,11 @@ test "database authentication is keyed strict and rejects unchecksummed payloads
     expect app_zoxide_core.zx_private_state_path_trusted(key_path) to be yes
     expect app_zoxide_core.zx_private_state_path_trusted("/tmp/.zoxide.key") to be no
     expect app_zoxide_core.zx_private_state_path_trusted("/dev/shm/.zoxide.key") to be no
-    set symlink_stat to app_zoxide_core.zx_lstat_safe("tests/modules")
+    set symlink_path to app_zoxide_core.zx_home_dir() + "/.zx_auth_symlink"
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.symlinks to [symlink_path]
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    set symlink_stat to app_zoxide_core.zx_lstat_safe(symlink_path)
     expect symlink_stat.is_symlink to be yes
     expect app_zoxide_core.zx_stat_private_ok(symlink_stat, yes) to be no
     expect app_zoxide_core.zx_stat_private_ok(app_zoxide_core.zx_lstat_safe("tests"), yes) to be no
@@ -841,9 +930,13 @@ test "database authentication is keyed strict and rejects unchecksummed payloads
     set legacy to app_zoxide_core.parse_database("/auth/legacy|3|900\n", now)
     expect legacy.ok to be yes
     expect legacy.legacy to be yes
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
 end
 test "terminal control input is rejected and all output is sanitized"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set esc to bytes.text([27])
     set c1 to bytes.text([194, 133])
@@ -876,7 +969,7 @@ test "terminal control input is rejected and all output is sanitized"
     set line_c1 to app_zoxide_core.zx_picker_line_step(state, "x" + c1, no)
     expect line_c1.query to be ""
     expect text.contains(line_c1.message, "control") to be yes
-    set cli_db to "tests/.zx_adv_sanitize.db"
+    set cli_db to app_zoxide_core.zx_home_dir() + "/.zx_adv_sanitize.db"
     if files.exists(cli_db) then
         files.delete(cli_db)
     end
@@ -898,6 +991,7 @@ test "terminal control input is rejected and all output is sanitized"
 end
 test "picker case semantics query input and malformed states"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set entries to [{path: "/p/jay", rank: 3, last_accessed: now}, {path: "/p/kite", rank: 2, last_accessed: now}, {path: "/p/go", rank: 1, last_accessed: now}]
     set state to app_zoxide_core.zx_picker_new(entries, "", now)
@@ -961,6 +1055,7 @@ test "picker case semantics query input and malformed states"
 end
 test "byte limits malformed database shapes and bounded regex and export"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set mb to bytes.text([195, 169])
     set multibyte to mb
@@ -1023,8 +1118,8 @@ test "byte limits malformed database shapes and bounded regex and export"
     while length(base) < 4096
         set base to base + base
     end
-    set big_path to text.slice(base, 0, 4095)
-    set export_path to "tests/.zx_adv_huge_export.txt"
+    set big_path to "/" + text.slice(base, 0, 4094)
+    set export_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_huge_export.txt"
     if files.exists(export_path) then
         files.delete(export_path)
     end
@@ -1045,6 +1140,7 @@ end
 
 test "integrity path policy enforces private modes owner uid and trusted parent"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set my_uid to app_zoxide_core.zx_int_value(app_zoxide_core.zx_current_uid())
     expect app_zoxide_core.zx_stat_private_ok({kind: "file", is_symlink: no}, yes) to be no
     expect app_zoxide_core.zx_stat_private_ok({kind: "file", is_symlink: no, mode: 384}, yes) to be no
@@ -1060,11 +1156,13 @@ test "integrity path policy enforces private modes owner uid and trusted parent"
     expect app_zoxide_core.zx_directory_trusted_nonwritable({kind: "directory", is_symlink: no, mode: 493, uid: 999999}, yes) to be no
     expect app_zoxide_core.zx_parent_path_trusted("/.zoxide.key") to be no
     expect app_zoxide_core.zx_parent_path_trusted("/etc/zoxide.key") to be no
+    expect app_zoxide_core.zx_stat_private_for_path(app_zoxide_core.zx_integrity_key_path(), {kind: "file", is_symlink: no}) to be no
     expect app_zoxide_core.zx_private_state_path_trusted(app_zoxide_core.zx_integrity_key_path()) to be yes
 end
 
 test "unicode format bidi and line separator controls are rejected and sanitized"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set rlo to bytes.text([226, 128, 174])
     set lri to bytes.text([226, 129, 166])
@@ -1099,6 +1197,7 @@ end
 
 test "exclusion budgets and grouped regexes are bounded and fail closed"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     expect app_zoxide_core.zx_regex_match_safe("/var/foo", "^(/tmp|/var)/") to be yes
     expect app_zoxide_core.zx_regex_match_safe("/home/foo", "^(/tmp|/var)/") to be no
@@ -1148,29 +1247,43 @@ test "exclusion budgets and grouped regexes are bounded and fail closed"
     expect length(app_zoxide_core.query_entries(small_db, "", now, {exclusions: capped_patterns})) to be 0
 end
 
-test "legacy newline paths cannot inject extra CLI output records"
+test "legacy newline and CR paths cannot inject extra CLI output records"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set bs to bytes.text([92])
     set nl to bytes.text([10])
-    set legacy_file to "tests/.zx_adv_inject_legacy.txt"
-    set db_path to "tests/.zx_adv_inject.db"
+    set cr to bytes.text([13])
+    set legacy_file to app_zoxide_core.zx_home_dir() + "/.zx_adv_inject_legacy.txt"
+    set db_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_inject.db"
     for each cleanup_path in [legacy_file, db_path, db_path + ".bak"]
         if files.exists(cleanup_path) then
             files.delete(cleanup_path)
         end
     end
-    files.write(legacy_file, "/safe" + bs + "ninjected|1|1000\n/other|2|1000\n")
-    set imported to app_zoxide_core.import_database(legacy_file, {db: db_path, now: 2000})
-    expect imported.ok to be yes
-    expect imported.imported to be 2
+    // Real raw LF and CR line breaks are rejected, and escaped legacy
+    // newline/CR sequences must not re-introduce raw controls into stored paths.
+    for each injected_line in ["/safe" + nl + "injected|1|1000" + nl + "/other|2|1000" + nl, "/safe" + cr + "injected|1|1000" + nl + "/other|2|1000" + nl, "/safe" + bs + "ninjected|1|1000" + nl + "/other|2|1000" + nl, "/safe" + bs + "rinjected|1|1000" + nl + "/other|2|1000" + nl]
+        files.write(legacy_file, injected_line)
+        set imported to app_zoxide_core.import_database(legacy_file, {db: db_path, now: 2000})
+        expect imported.ok to be no
+        if files.exists(db_path) then
+            set listed_bad to app_zoxide_core.main(["--db", db_path, "--now", "3000", "list"])
+            expect text.contains(listed_bad.output, "injected") to be no
+        end
+    end
+    // Literal backslash-n remains distinguishable from a real newline.
+    files.write(legacy_file, "/safe" + bs + bs + "ninjected|1|1000" + nl + "/other|2|1000" + nl)
+    set imported_literal to app_zoxide_core.import_database(legacy_file, {db: db_path, now: 2000})
+    expect imported_literal.ok to be yes
+    expect imported_literal.imported to be 2
     set listed to app_zoxide_core.main(["--db", db_path, "--now", "3000", "list"])
     expect listed.ok to be yes
     expect length(text.split(listed.output, nl)) to be 2
-    expect text.contains(listed.output, bs + "n") to be yes
+    expect text.contains(listed.output, "safe" + bs + "ninjected") to be yes
     set queried to app_zoxide_core.main(["--db", db_path, "--now", "3000", "query", "safe"])
     expect queried.ok to be yes
     expect length(text.split(queried.output, nl)) to be 1
-    expect text.contains(queried.output, bs + "n") to be yes
+    expect queried.output to be "/safe" + bs + "ninjected"
     set direct to app_zoxide_core.zx_sanitize_output("one" + nl + "two")
     expect length(text.split(direct, nl)) to be 1
     expect text.contains(direct, bs + "n") to be yes
@@ -1181,8 +1294,257 @@ test "legacy newline paths cannot inject extra CLI output records"
     end
 end
 
+test "HMAC key validation handles long keys malformed key files and safe digest paths"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set a31 to ""
+    set a32 to ""
+    set a65 to ""
+    set a1024 to ""
+    set i to 0
+    while i < 1024
+        set a1024 to a1024 + "a"
+        if i < 31 then
+            set a31 to a31 + "a"
+        end
+        if i < 32 then
+            set a32 to a32 + "a"
+        end
+        if i < 65 then
+            set a65 to a65 + "a"
+        end
+        set i to i + 1
+    end
+    set a1025 to a1024 + "a"
+    set utf8_unit to bytes.text([195, 169])
+    set utf8_20 to ""
+    set i to 0
+    while i < 20
+        set utf8_20 to utf8_20 + utf8_unit
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_integrity_key_valid("a") to be no
+    expect app_zoxide_core.zx_integrity_key_valid(a31) to be no
+    expect app_zoxide_core.zx_integrity_key_valid(a32) to be yes
+    expect app_zoxide_core.zx_integrity_key_valid(a65) to be yes
+    expect app_zoxide_core.zx_integrity_key_valid(a1024) to be yes
+    expect app_zoxide_core.zx_integrity_key_valid(a1025) to be no
+    expect app_zoxide_core.zx_integrity_key_valid(a32 + "\n" + "b") to be no
+    expect app_zoxide_core.zx_integrity_key_valid(a32 + " ") to be no
+    expect app_zoxide_core.zx_integrity_key_valid(a31 + "!") to be no
+    expect app_zoxide_core.zx_integrity_key_valid(utf8_20) to be no
+    // RFC 4231 HMAC-SHA-256 test vectors (cases 1, 2, 4, 6, 7).
+    set rfc1_key to []
+    set i to 0
+    while i < 20
+        set rfc1_key to push(rfc1_key, 11)
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_hmac_sha256_bytes(rfc1_key, bytes.from_text("Hi There")) to be "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    expect app_zoxide_core.zx_hmac_sha256(bytes.text(rfc1_key), "Hi There") to be "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    expect app_zoxide_core.zx_hmac_sha256("Jefe", "what do ya want for nothing?") to be "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    set rfc4_key to []
+    set i to 1
+    while i <= 25
+        set rfc4_key to push(rfc4_key, i)
+        set i to i + 1
+    end
+    set rfc4_msg to []
+    set i to 0
+    while i < 50
+        set rfc4_msg to push(rfc4_msg, 205)
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_hmac_sha256_bytes(rfc4_key, rfc4_msg) to be "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+    set rfc6_key to []
+    set i to 0
+    while i < 131
+        set rfc6_key to push(rfc6_key, 170)
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_hmac_sha256_bytes(rfc6_key, bytes.from_text("Test Using Larger Than Block-Size Key - Hash Key First")) to be "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    expect app_zoxide_core.zx_hmac_sha256_bytes(rfc6_key, bytes.from_text("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")) to be "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+    for each key_len in [32, 64, 65, 128, 1024]
+        set material to ""
+        set i to 0
+        while i < key_len
+            set material to material + "a"
+            set i to i + 1
+        end
+        set digest to app_zoxide_core.zx_hmac_sha256(material, "message")
+        expect length(digest) to be 64
+        set j to 0
+        while j < 64
+            expect text.index_of("0123456789abcdef", app_zoxide_core.zx_char_at(digest, j)) is not nothing to be yes
+            set j to j + 1
+        end
+    end
+    // Isolate key-file mutation tests from the live default key path.
+    set key_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_key_iso"
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
+    set key_65 to ""
+    set i to 0
+    while i < 65
+        set key_65 to key_65 + "c"
+        set i to i + 1
+    end
+    set key_128 to ""
+    set key_1024 to ""
+    set i to 0
+    while i < 1024
+        if i < 128 then
+            set key_128 to key_128 + "d"
+        end
+        set key_1024 to key_1024 + "e"
+        set i to i + 1
+    end
+    for each valid_key in [key_65, key_128, key_1024]
+        files.write(key_path, valid_key + "\n")
+        expect app_zoxide_core.zx_integrity_key_at(key_path) to be valid_key
+    end
+    set k32 to ""
+    set i to 0
+    while i < 32
+        set k32 to k32 + "k"
+        set i to i + 1
+    end
+    set k1025 to ""
+    set i to 0
+    while i < 1025
+        set k1025 to k1025 + "k"
+        set i to i + 1
+    end
+    for each malformed_key in ["short", k32 + "\n" + "bad" + "\n", k32 + " ", utf8_20, k1025]
+        files.write(key_path, malformed_key + "\n")
+        expect app_zoxide_core.zx_integrity_key_at(key_path) to be ""
+    end
+    // A zero-byte crash-interrupted key file is recoverable rather than bricking state.
+    files.write(key_path, "")
+    set recovered_key to app_zoxide_core.zx_integrity_key_at(key_path)
+    expect app_zoxide_core.zx_integrity_key_valid(recovered_key) to be yes
+    expect app_zoxide_core.zx_integrity_key_at(key_path) to be recovered_key
+    // Missing key creation is atomic and stable across reads.
+    files.delete(key_path)
+    set created_key to app_zoxide_core.zx_integrity_key_at(key_path)
+    expect app_zoxide_core.zx_integrity_key_valid(created_key) to be yes
+    expect app_zoxide_core.zx_integrity_key_at(key_path) to be created_key
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
+    expect app_zoxide_core.zx_integrity_key() is not "" to be yes
+    // Exported HMAC byte API rejects malformed bytes instead of aliasing.
+    expect app_zoxide_core.zx_hmac_sha256_bytes([-1], []) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([256], []) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([1.5], []) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([65], ["a"]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes(["65"], [1]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([0], [-1]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([0], [256]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([0], [2.5]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([nothing], [0]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes({}, [0]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([0], "message") to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([[65]], []) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([0], [{byte: 65}]) to be ""
+    expect app_zoxide_core.zx_hmac_sha256_bytes([10000000000000000], []) to be ""
+    set huge_key to []
+    set i to 0
+    while i < 65
+        set huge_key to push(huge_key, 170)
+        set i to i + 1
+    end
+    expect length(app_zoxide_core.zx_hmac_sha256_bytes(huge_key, [0])) to be 64
+    set bad_long_key to push(huge_key, 256)
+    expect app_zoxide_core.zx_hmac_sha256_bytes(bad_long_key, [0]) to be ""
+    set default_key to app_zoxide_core.zx_integrity_key_path()
+    if files.exists(default_key) then
+        files.delete(default_key)
+    end
+end
+test "private file creation requires verified metadata and repairs existing files"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set home to app_zoxide_core.zx_home_dir()
+    set path to home + "/.zx_adv_private_prime.txt"
+    set repair_path to home + "/.zx_adv_private_repair.txt"
+    set bad_path to home + "/.zx_adv_private_bad.txt"
+    for each cleanup_path in [path, repair_path, bad_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    expect app_zoxide_core.zx_create_private_file(path, "secret-one") to be yes
+    expect files.read(path) to be "secret-one"
+    expect app_zoxide_core.zx_create_private_file(path, "overwrite") to be no
+    expect files.read(path) to be "secret-one"
+    files.write(repair_path, "pre-existing")
+    expect app_zoxide_core.zx_repair_private_file(repair_path, "pre-existing") to be yes
+    expect files.read(repair_path) to be "pre-existing"
+    set st_before to app_zoxide_core.zx_lstat_safe(repair_path)
+    expect st_before.mode to be 384
+    expect app_zoxide_core.zx_stat_private_for_path(repair_path, st_before) to be yes
+    expect app_zoxide_core.zx_stat_private_for_path("/tmp/.zoxide.key", {kind: "file", is_symlink: no}) to be no
+    expect app_zoxide_core.zx_stat_private_for_path("/srv/.zoxide.key", {kind: "file", is_symlink: no}) to be no
+    expect app_zoxide_core.zx_stat_private_for_path(app_zoxide_core.zx_integrity_key_path(), {kind: "file", is_symlink: no, mode: 420}) to be no
+    // Simulated world-readable metadata must fail closed for create and repair.
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.file_mode to 420
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_create_private_file(bad_path, "unsafe") to be no
+    expect files.exists(bad_path) to be no
+    expect app_zoxide_core.zx_repair_private_file(repair_path, "changed") to be no
+    expect files.read(repair_path) to be "pre-existing"
+    // Untrusted parent directory metadata also fails closed.
+    set provider.file_mode to 384
+    set provider.dir_mode to 511
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_create_private_file(bad_path, "unsafe") to be no
+    expect files.exists(bad_path) to be no
+    // Absent metadata provider fails closed instead of trusting lexical HOME.
+    expect app_zoxide_core.zx_test_os_provider_set(nothing) to be yes
+    expect app_zoxide_core.zx_create_private_file(bad_path, "no-metadata") to be no
+    expect files.exists(bad_path) to be no
+    expect app_zoxide_core.zx_repair_private_file(repair_path, "no-metadata") to be no
+    expect files.read(repair_path) to be "pre-existing"
+    for each cleanup_path in [path, repair_path, bad_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+test "picker key and entry worst-case work is bounded by a deterministic budget"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set entries to []
+    set i to 0
+    while i < 400
+        set entries to push(entries, {path: "/work/alpha/item" + to_text(i), rank: i + 1, last_accessed: now})
+        set i to i + 1
+    end
+    set keys to []
+    set i to 0
+    while i < 2000
+        set keys to push(keys, "a")
+        set i to i + 1
+    end
+    set state to app_zoxide_core.zx_picker_new(entries, "", now)
+    expect state.work_remaining < 2000000 to be yes
+    expect state.work_remaining > 1500000 to be yes
+    set bounded to app_zoxide_core.zx_picker_apply_keys(state, keys)
+    expect text.contains(bounded.message, "work budget") to be yes
+    expect bounded.work_remaining to be 0
+    expect length(bounded.filtered) to be 0
+    set small to app_zoxide_core.zx_picker_new([{path: "/small/a", rank: 1, last_accessed: now}, {path: "/other/b", rank: 2, last_accessed: now}], "", now)
+    set small_done to app_zoxide_core.zx_picker_apply_keys(small, ["a", "enter"])
+    expect small_done.done to be yes
+    expect small_done.selected to be "/small/a"
+end
 test "entrypoint exit status mapping fails closed and matches CLI results"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     expect app_zoxide_core.zx_exit_status({ok: yes, exit_code: 0}) to be 0
     expect app_zoxide_core.zx_exit_status({ok: no, exit_code: 2}) to be 2
     expect app_zoxide_core.zx_exit_status({ok: no, exit_code: 3}) to be 3
@@ -1204,6 +1566,7 @@ end
 
 test "uid parser handles tabs malformed fields and missing proc status safely"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     expect app_zoxide_core.zx_parse_proc_uid_text("Name:\tapp\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\n") to be "1001"
     expect app_zoxide_core.zx_parse_proc_uid_text("Uid:\t0\t0\t0\t0\n") to be "0"
     expect app_zoxide_core.zx_parse_proc_uid_text("Uid: 1234 1234 1234 1234") to be "1234"
@@ -1216,14 +1579,16 @@ test "uid parser handles tabs malformed fields and missing proc status safely"
     expect app_zoxide_core.zx_parse_proc_uid_text("Name:\tapp\n") to be ""
     expect app_zoxide_core.zx_parse_proc_uid_text("") to be ""
     expect app_zoxide_core.zx_parse_proc_uid_text(nothing) to be ""
-    set live_status to files.read("/proc/self/status")
-    set parsed_live to app_zoxide_core.zx_parse_proc_uid_text(live_status)
-    expect parsed_live is not "" to be yes
-    expect app_zoxide_core.zx_current_uid() to be parsed_live
+    expect app_zoxide_core.zx_current_uid() to be "1001"
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.uid to 4321
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_current_uid() to be "4321"
 end
 
 test "private path policy fails closed without metadata and rejects shared roots"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set my_uid to app_zoxide_core.zx_int_value(app_zoxide_core.zx_current_uid())
     expect app_zoxide_core.zx_stat_private_compatible({kind: "file", is_symlink: no}) to be no
     expect app_zoxide_core.zx_stat_private_compatible({kind: "file", is_symlink: no, mode: 384}) to be no
@@ -1242,16 +1607,29 @@ test "private path policy fails closed without metadata and rejects shared roots
     expect app_zoxide_core.zx_stat_private_for_path("/tmp/.zoxide.key", {kind: "file", is_symlink: no}) to be no
     expect app_zoxide_core.zx_stat_private_for_path("/srv/.zoxide.key", {kind: "file", is_symlink: no}) to be no
     set key_path to app_zoxide_core.zx_integrity_key_path()
-    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "file", is_symlink: no}) to be yes
-    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "file", is_symlink: yes}) to be no
-    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "directory", is_symlink: no}) to be no
-    expect app_zoxide_core.zx_state_root_trusted(app_zoxide_core.zx_home_dir()) to be yes
-    expect app_zoxide_core.zx_state_root_trusted("/run/user/" + app_zoxide_core.zx_current_uid()) to be yes
+    set home to app_zoxide_core.zx_home_dir()
+    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "file", is_symlink: no}) to be no
+    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "file", is_symlink: no, mode: 384, uid: 1001}) to be yes
+    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "file", is_symlink: yes, mode: 384, uid: 1001}) to be no
+    expect app_zoxide_core.zx_stat_private_for_path(key_path, {kind: "directory", is_symlink: no, mode: 384, uid: 1001}) to be no
+    expect app_zoxide_core.zx_state_root_trusted(home) to be yes
+    set runtime_root to "/run/user/" + app_zoxide_core.zx_current_uid()
+    expect app_zoxide_core.zx_state_root_trusted(runtime_root) to be no
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.directories to [runtime_root]
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_state_root_trusted(runtime_root) to be yes
     expect app_zoxide_core.zx_state_root_trusted("/srv/share") to be no
+    expect app_zoxide_core.zx_test_os_provider_set(nothing) to be yes
+    expect app_zoxide_core.zx_home_dir() to be ""
+    expect app_zoxide_core.zx_state_root_trusted(home) to be no
+    expect app_zoxide_core.zx_parent_path_trusted(home + "/.zoxide.db") to be no
+    expect app_zoxide_core.zx_private_state_path_trusted(key_path) to be no
 end
 
 test "complete unicode control range is rejected while grapheme joins stay usable"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set now to 1000
     set control_cps to [1536, 1537, 1541, 1564, 1757, 1807, 2192, 2193, 2274, 6158, 8203, 8204, 8206, 8207, 8232, 8238, 8288, 8292, 8294, 8303, 64976, 65007, 65279, 65529, 65534, 65535, 69821, 69837, 78896, 78911, 113824, 113827, 119155, 119162, 917505, 917536, 917631]
     for each cp in control_cps
@@ -1278,6 +1656,7 @@ end
 
 test "adversarial regex constructs are rejected and pure matcher is bounded"
     import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
     set bs to bytes.text([92])
     set ob to "{"
     set cb to "}"
@@ -1324,18 +1703,32 @@ end
 
 test "lock race simulations verify stale claim takeover tombstone restores and pid reuse"
     import app_zoxide_core
-    set lock_path to "tests/.zx_race.lock"
-    set claim_path to "tests/.zx_race.claim"
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set lock_payload to app_zoxide_core.zx_lock_payload("payload-token")
+    expect text.contains(lock_payload, "\"pid\"") to be yes
+    expect text.contains(lock_payload, "\"token\"") to be yes
+    expect text.contains(lock_payload, "\"started\"") to be yes
+    expect text.contains(lock_payload, "\"created\"") to be yes
+    expect text.contains(lock_payload, "payload-token") to be yes
+    set lock_path to app_zoxide_core.zx_home_dir() + "/.zx_race.lock"
+    set claim_path to app_zoxide_core.zx_home_dir() + "/.zx_race.claim"
     for each cleanup_path in [lock_path, claim_path]
         if files.exists(cleanup_path) then
             files.delete(cleanup_path)
         end
     end
-    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500}, yes, 500) to be no
-    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500}, yes, 501) to be yes
-    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500}, no, nothing) to be yes
+    set fresh_created to app_zoxide_core.zx_lock_now_seconds()
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500, created: fresh_created}, yes, 500) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500, created: fresh_created}, yes, 501) to be yes
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500, created: fresh_created}, no, nothing) to be yes
     expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123}, yes, 501) to be no
-    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 0, started: 1}, yes, 2) to be no
+    // Lease age never overrides a proven live PID and start-time match.
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500, created: fresh_created - 1000}, yes, 500) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 123, started: 500, created: fresh_created + 999999}, yes, 500) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 1, started: 1, created: fresh_created - 1000}, yes, 1) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 1, started: 1, created: fresh_created}, yes, 1) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 1, started: 1, created: fresh_created + 3600}, yes, 1) to be no
+    expect app_zoxide_core.zx_lock_owner_stale_eval({pid: 0, started: 1, created: fresh_created}, yes, 2) to be no
     expect app_zoxide_core.zx_lock_owner_stale_eval(nothing, no, nothing) to be no
     expect app_zoxide_core.zx_claim_create(claim_path, "claim-one").ok to be yes
     expect app_zoxide_core.zx_claim_create(claim_path, "claim-two").ok to be no
@@ -1347,14 +1740,14 @@ test "lock race simulations verify stale claim takeover tombstone restores and p
     expect files.exists(claim_path) to be yes
     files.delete(claim_path)
     set stale_raw to json.stringify({pid: 99999999, token: "stale-token", created: 1000})
-    set fresh_claim to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-claim", created: floor(time.now().seconds)})
+    set fresh_claim to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-claim", created: app_zoxide_core.zx_lock_now_seconds()})
     files.write(lock_path, stale_raw)
     set claim_race to app_zoxide_core.zx_acquire_lock_hooked(lock_path, "racer", {replace_before_claim: fresh_claim})
     expect claim_race.ok to be no
     expect files.exists(lock_path) to be yes
     expect text.contains(files.read(lock_path), "fresh-claim") to be yes
     files.delete(lock_path)
-    set fresh_steal to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-steal", created: floor(time.now().seconds)})
+    set fresh_steal to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-steal", created: app_zoxide_core.zx_lock_now_seconds()})
     files.write(lock_path, stale_raw)
     set steal_race to app_zoxide_core.zx_acquire_lock_hooked(lock_path, "stealer", {replace_before_steal_rename: fresh_steal})
     expect steal_race.ok to be no
@@ -1363,9 +1756,376 @@ test "lock race simulations verify stale claim takeover tombstone restores and p
     files.delete(lock_path)
     set held to app_zoxide_core.zx_acquire_lock_hooked(lock_path, "orig-token", {})
     expect held.ok to be yes
-    set fresh_release to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-release", created: floor(time.now().seconds)})
+    set fresh_release to json.stringify({pid: app_zoxide_core.zx_current_pid(), token: "fresh-release", created: app_zoxide_core.zx_lock_now_seconds()})
     app_zoxide_core.zx_release_lock_hooked(held, {replace_before_release_rename: fresh_release})
     expect files.exists(lock_path) to be yes
     expect text.contains(files.read(lock_path), "fresh-release") to be yes
     files.delete(lock_path)
+end
+
+test "newline floods key loss and incomplete lock recovery are bounded and fail safely"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set flood to "\n"
+    set i to 0
+    while i < 18
+        set flood to flood + flood
+        set i to i + 1
+    end
+    set flood_lines to app_zoxide_core.parse_database(flood + "/legacy/a|1|1000\n", now)
+    expect flood_lines.ok to be no
+    expect flood_lines.corrupt to be yes
+    expect text.contains(flood_lines.message, "too many lines") to be yes
+    set flood_legacy to app_zoxide_core.zx_parse_legacy_db(flood, now)
+    expect flood_legacy.ok to be no
+    expect text.contains(flood_legacy.message, "too many lines") to be yes
+
+    set key_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_missing_key"
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
+    set known_key to "0123456789abcdef0123456789abcdef"
+    set other_key to "fedcba9876543210fedcba9876543210"
+    set db_text to app_zoxide_core.zx_format_database_with_key({format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/key/a", rank: 1, last_accessed: now}]}, known_key)
+    set missing_key_result to app_zoxide_core.zx_parse_database_at_key(db_text, now, key_path)
+    expect missing_key_result.ok to be no
+    expect missing_key_result.corrupt to be no
+    expect missing_key_result.key_error to be yes
+    files.write(key_path, "short\n")
+    set malformed_key_result to app_zoxide_core.zx_parse_database_at_key(db_text, now, key_path)
+    expect malformed_key_result.ok to be no
+    expect malformed_key_result.corrupt to be no
+    expect malformed_key_result.key_error to be yes
+    files.write(key_path, other_key + "\n")
+    set wrong_key_result to app_zoxide_core.zx_parse_database_at_key(db_text, now, key_path)
+    expect wrong_key_result.ok to be no
+    expect wrong_key_result.corrupt to be yes
+    expect wrong_key_result.key_error is not yes to be yes
+    files.write(key_path, known_key + "\n")
+    set good_key_result to app_zoxide_core.zx_parse_database_at_key(db_text, now, key_path)
+    expect good_key_result.ok to be yes
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
+
+    set lock_path to app_zoxide_core.zx_home_dir() + "/.zx_adv_incomplete_lock"
+    set claim_path to lock_path + ".claim"
+    for each cleanup_path in [lock_path, claim_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    files.write(lock_path, "")
+    expect app_zoxide_core.zx_lock_is_stale(lock_path) to be yes
+    set recovered_lock to app_zoxide_core.zx_acquire_lock(lock_path, "recover-token")
+    expect recovered_lock.ok to be yes
+    expect recovered_lock.token to be "recover-token"
+    app_zoxide_core.zx_release_lock(recovered_lock)
+    expect files.exists(lock_path) to be no
+    files.write(lock_path, "{truncated")
+    expect app_zoxide_core.zx_lock_is_stale(lock_path) to be yes
+    set recovered_two to app_zoxide_core.zx_acquire_lock(lock_path, "recover-two")
+    expect recovered_two.ok to be yes
+    app_zoxide_core.zx_release_lock(recovered_two)
+    expect files.exists(lock_path) to be no
+    files.write(claim_path, "")
+    expect app_zoxide_core.zx_reap_stale_claim(claim_path) to be yes
+    expect files.exists(claim_path) to be no
+    for each cleanup_path in [lock_path, claim_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+
+test "picker enforces normalized absolute bounded path invariants"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set overlong to "/"
+    set i to 0
+    while i < 4100
+        set overlong to overlong + "a"
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_picker_copy_entry({path: "relative/path", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_picker_copy_entry({path: "/bad" + bytes.text([0]) + "x", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_picker_copy_entry({path: "/bad" + bytes.text([27]) + "x", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_picker_copy_entry({path: "/work/../escape", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_picker_copy_entry({path: overlong, rank: 1, last_accessed: now}) is nothing to be yes
+    set state to app_zoxide_core.zx_picker_new([{path: "/ok/path", rank: 1, last_accessed: now}, {path: "relative", rank: 2, last_accessed: now}, {path: "/work/../escape", rank: 3, last_accessed: now}], "", now)
+    expect length(state.entries) to be 1
+    expect state.entries[0].path to be "/ok/path"
+    expect state.filtered[0].path to be "/ok/path"
+end
+
+test "integrity key creation locks contention and recovers incomplete keys safely"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set key_path to app_zoxide_core.zx_home_dir() + "/.zx_key_lock_target"
+    set lock_path to key_path + ".lock"
+    for each cleanup_path in [key_path, lock_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    files.write(key_path, "")
+    files.write(lock_path, app_zoxide_core.zx_lock_payload("foreign-key-holder"))
+    set blocked to app_zoxide_core.zx_integrity_key_at(key_path)
+    expect blocked to be ""
+    expect files.exists(lock_path) to be yes
+    expect files.read(key_path) to be ""
+    expect text.contains(files.read(lock_path), "foreign-key-holder") to be yes
+    set stale_key_lock_raw to json.stringify({pid: 99999999, token: "stale-key-holder", created: app_zoxide_core.zx_lock_now_seconds() - 1000})
+    set stale_claim_path to lock_path + ".stale." + hash.sha256(stale_key_lock_raw)
+    files.write(lock_path, stale_key_lock_raw)
+    set recovered to app_zoxide_core.zx_integrity_key_at(key_path)
+    expect app_zoxide_core.zx_integrity_key_valid(recovered) to be yes
+    expect files.exists(lock_path) to be no
+    expect files.exists(stale_claim_path) to be no
+    expect app_zoxide_core.zx_integrity_key_at(key_path) to be recovered
+    files.write(lock_path, app_zoxide_core.zx_lock_payload("another-holder"))
+    expect app_zoxide_core.zx_integrity_key_at(key_path) to be recovered
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
+    files.write(key_path, "bad-key\n")
+    expect app_zoxide_core.zx_integrity_key_at(key_path) to be ""
+    expect files.read(key_path) to be "bad-key\n"
+    expect files.exists(lock_path) to be no
+    for each cleanup_path in [key_path, lock_path]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+
+test "relative and traversal paths are rejected from legacy imports and keyed payloads"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    expect app_zoxide_core.zx_normalize_entry({path: "relative/path", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: "./local", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.zx_normalize_entry({path: "/work/../escape", rank: 1, last_accessed: now}) is nothing to be yes
+    expect app_zoxide_core.add_visit(app_zoxide_core.zx_empty_db(now), "relative/path", now, {}).ok to be no
+    set parsed_rel to app_zoxide_core.zx_parse_legacy_db("relative/path|1|1000\n", now)
+    expect parsed_rel.ok to be no
+    expect parsed_rel.corrupt to be yes
+    expect parsed_rel.invalid_lines to be 1
+    set parsed_mixed to app_zoxide_core.zx_parse_legacy_db("relative/path|1|1000\n/abs/path|2|1000\n", now)
+    expect parsed_mixed.ok to be no
+    expect parsed_mixed.invalid_lines to be 1
+    set key_path to app_zoxide_core.zx_home_dir() + "/.zx_rel_key"
+    if files.exists(key_path) then
+        files.delete(key_path)
+    end
+    set key to "0123456789abcdef0123456789abcdef"
+    files.write(key_path, key + "\n")
+    set body to "{\"format\":\"app-zoxide-db\",\"version\":1,\"updated\":1000,\"entries\":[{\"path\":\"relative/path\",\"rank\":1,\"last_accessed\":1000},{\"path\":\"/abs/path\",\"rank\":2,\"last_accessed\":1000}]}"
+    set payload to "app-zoxide-db 1 " + app_zoxide_core.zx_db_checksum_with_key(body, key) + "\n" + body + "\n"
+    set parsed to app_zoxide_core.zx_parse_database_at_key(payload, now, key_path)
+    expect parsed.ok to be yes
+    expect length(parsed.db.entries) to be 1
+    expect parsed.db.entries[0].path to be "/abs/path"
+    set queried to app_zoxide_core.query_entries(parsed.db, "", now, {})
+    expect length(queried) to be 1
+    expect queried[0].path to be "/abs/path"
+    files.delete(key_path)
+    set legacy_file to app_zoxide_core.zx_home_dir() + "/.zx_rel_legacy.txt"
+    set db_path to app_zoxide_core.zx_home_dir() + "/.zx_rel_import.db"
+    for each cleanup_path in [legacy_file, db_path, db_path + ".bak", db_path + ".lock"]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    files.write(legacy_file, "relative/path|1|1000\n")
+    set imported to app_zoxide_core.import_database(legacy_file, {db: db_path, now: 2000})
+    expect imported.ok to be no
+    expect files.exists(db_path) to be no
+    for each cleanup_path in [legacy_file, db_path, db_path + ".bak", db_path + ".lock"]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+
+test "regex exclusion compilation shares aggregate work budget and fails closed"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set literal to ""
+    set i to 0
+    while i < 200
+        set literal to literal + "x"
+        set i to i + 1
+    end
+    set patterns to []
+    set i to 0
+    while i < 20
+        set patterns to push(patterns, "/nomatch" + to_text(i) + "/" + literal)
+        set i to i + 1
+    end
+    set prep to app_zoxide_core.zx_prepare_exclusions_budget(patterns, app_zoxide_core.zx_work_budget_new(20000, 2097152))
+    expect prep.budget.exhausted to be yes
+    expect length(prep.prepared) < 20 to be yes
+    set many_patterns to []
+    set i to 0
+    while i < 200
+        set many_patterns to push(many_patterns, "/none" + to_text(i) + "/" + literal)
+        set i to i + 1
+    end
+    set db to {entries: [{path: "/work/safe", rank: 1, last_accessed: now}]}
+    expect length(app_zoxide_core.query_entries(db, "", now, {exclusions: many_patterns})) to be 0
+end
+
+test "picker cap and worst-case work accounting cover copies matches and sorting"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    expect app_zoxide_core.zx_picker_entry_within_cap(0) to be yes
+    expect app_zoxide_core.zx_picker_entry_within_cap(99999) to be yes
+    expect app_zoxide_core.zx_picker_entry_within_cap(100000) to be no
+    expect app_zoxide_core.zx_picker_entry_within_cap(-1) to be no
+    set long_path to "/"
+    set i to 0
+    while i < 500
+        set long_path to long_path + "a"
+        set i to i + 1
+    end
+    set entry to {path: long_path, rank: 1, last_accessed: now}
+    expect app_zoxide_core.zx_picker_copy_cost(entry) >= 1000 to be yes
+    expect app_zoxide_core.zx_picker_matches_cost(entry, 20, ["a", "b", "c", "d"]) > app_zoxide_core.zx_picker_matches_cost(entry, 0, []) to be yes
+    expect app_zoxide_core.zx_picker_sort_cost([entry]) > 500 to be yes
+    set many to []
+    set i to 0
+    while i < 400
+        set many to push(many, entry)
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_picker_sort_cost(many) > app_zoxide_core.zx_picker_sort_cost([entry]) to be yes
+    set state to app_zoxide_core.zx_picker_new(many, "", now)
+    expect state.message to be "picker work budget exceeded"
+    expect state.work_remaining to be 0
+    expect length(state.filtered) to be 0
+end
+
+test "entrypoint wrapper delegates to CLI and source wiring uses validated exit code"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set version_entry to app_zoxide_core.zx_entrypoint_argv(["--version"])
+    expect version_entry.exit_code to be 0
+    expect version_entry.result.ok to be yes
+    expect text.contains(version_entry.result.output, "app-zoxide") to be yes
+    set alias_entry to app_zoxide_core.entrypoint(["--version"])
+    expect alias_entry.exit_code to be 0
+    set bad_entry to app_zoxide_core.zx_entrypoint_argv(["--definitely-invalid"])
+    expect bad_entry.exit_code to be 2
+    expect bad_entry.result.ok to be no
+    set db_path to app_zoxide_core.zx_home_dir() + "/.zx_entrypoint.db"
+    for each cleanup_path in [db_path, db_path + ".bak", db_path + ".lock"]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+    set missing_entry to app_zoxide_core.zx_entrypoint_argv(["--db", db_path, "--now", "1000", "query", "missing"])
+    expect missing_entry.exit_code to be 1
+    expect missing_entry.result.ok to be no
+    set source to files.read("src/app-zoxide.rb")
+    expect text.contains(source, "app_zoxide_core.entrypoint(sys.argv())") to be yes
+    expect text.contains(source, "sys.exit(zx_entry.exit_code)") to be yes
+    for each cleanup_path in [db_path, db_path + ".bak", db_path + ".lock"]
+        if files.exists(cleanup_path) then
+            files.delete(cleanup_path)
+        end
+    end
+end
+
+test "metadata-less paths fail closed and parent trust is limited to exact per-user roots"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set home to app_zoxide_core.zx_home_dir()
+    set uid to app_zoxide_core.zx_current_uid()
+    set runtime_root to "/run/user/" + uid
+    set provider to app_zoxide_core.zx_test_os_provider_get()
+    set provider.directories to [runtime_root]
+    expect app_zoxide_core.zx_test_os_provider_set(provider) to be yes
+    expect app_zoxide_core.zx_per_user_root_exact(home) to be yes
+    expect app_zoxide_core.zx_per_user_root_exact(home + "/nested") to be no
+    expect app_zoxide_core.zx_per_user_root_exact(runtime_root) to be yes
+    expect app_zoxide_core.zx_per_user_root_exact(runtime_root + "/nested") to be no
+    expect app_zoxide_core.zx_parent_path_trusted(home + "/.zoxide.probe") to be yes
+    expect app_zoxide_core.zx_stat_private_for_path(home + "/.zoxide.probe", {kind: "file", is_symlink: no}) to be no
+    expect app_zoxide_core.zx_stat_private_for_path(home + "/.zoxide.probe", {kind: "file", is_symlink: no, mode: 384, uid: 1001}) to be yes
+    set repair_path to home + "/.zx_repair_fail_closed"
+    if files.exists(repair_path) then
+        files.delete(repair_path)
+    end
+    // No provider means no proven parent metadata: both repair and trust fail.
+    expect app_zoxide_core.zx_test_os_provider_set(nothing) to be yes
+    expect app_zoxide_core.zx_home_dir() to be ""
+    expect app_zoxide_core.zx_parent_path_trusted(home + "/.zx_repair_fail_closed") to be no
+    expect app_zoxide_core.zx_repair_private_file(repair_path, "new") to be no
+    expect files.exists(repair_path) to be no
+    expect app_zoxide_core.zx_per_user_root_exact(home) to be no
+    expect app_zoxide_core.zx_per_user_root_exact(runtime_root) to be no
+end
+
+test "query terms preserve regex escapes and fold case only during matching"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set bs to bytes.text([92])
+    set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [
+        {path: "/work/123", rank: 1, last_accessed: now},
+        {path: "/work/abc", rank: 1, last_accessed: now},
+        {path: "/work/MixedCase", rank: 1, last_accessed: now},
+        {path: "/work/a-b", rank: 1, last_accessed: now}
+    ]}
+    // Plain terms remain case-insensitive and preserve their original spelling.
+    expect app_zoxide_core.zx_query_words("RECENT Work") to be ["RECENT", "Work"]
+    expect length(app_zoxide_core.query_entries(db, "MIXEDCASE", now, {})) to be 1
+    expect app_zoxide_core.query_entries(db, "MIXEDCASE", now, {})[0].path to be "/work/MixedCase"
+    // \D must not be folded into \d, and must match non-digits only.
+    set d_matches to app_zoxide_core.query_entries(db, "/work/" + bs + "D+$", now, {})
+    expect length(d_matches) to be 3
+    for each entry in d_matches
+        expect entry.path is "/work/123" to be no
+    end
+    set d_only to app_zoxide_core.query_entries(db, "/work/" + bs + "d+$", now, {})
+    expect length(d_only) to be 1
+    expect d_only[0].path to be "/work/123"
+    // \S, \W, \B and \A/\Z retain their escape meaning while literals fold.
+    expect length(app_zoxide_core.query_entries(db, "^/work/" + bs + "S+$", now, {})) to be 4
+    set nonword_after_a to app_zoxide_core.query_entries(db, "^/work/a" + bs + "W", now, {})
+    expect length(nonword_after_a) to be 1
+    expect nonword_after_a[0].path to be "/work/a-b"
+    expect length(app_zoxide_core.query_entries(db, "o" + bs + "B", now, {})) to be 4
+    expect length(app_zoxide_core.query_entries(db, bs + "A/work/abc" + bs + "Z", now, {})) to be 1
+    expect length(app_zoxide_core.query_entries(db, bs + "Awork", now, {})) to be 0
+    // Mixed-case character classes and literals match case-insensitively.
+    expect length(app_zoxide_core.query_entries(db, "/work/[a-z]+", now, {})) to be 3
+    expect length(app_zoxide_core.query_entries(db, "/work/[A-Z][a-z]+case", now, {})) to be 1
+    expect length(app_zoxide_core.query_entries(db, "/work/" + bs + "D*Mixed", now, {})) to be 1
+end
+test "oversized query lists are rejected before concatenation grows without bound"
+    import app_zoxide_core
+    expect app_zoxide_core.zx_test_os_provider_default(to_text(path.resolve("tests"))) to be yes
+    set now to 1000
+    set db to {format: "app-zoxide-db", version: 1, updated: now, entries: [{path: "/work/a", rank: 1, last_accessed: now}]}
+    set words to []
+    set i to 0
+    while i < 3000
+        set words to push(words, "a")
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_query_words(words) to be []
+    expect length(app_zoxide_core.query_entries(db, words, now, {})) to be 0
+    set empties to []
+    set i to 0
+    while i < 5000
+        set empties to push(empties, "")
+        set i to i + 1
+    end
+    expect app_zoxide_core.zx_query_words(empties) to be []
+    expect length(app_zoxide_core.query_entries(db, empties, now, {})) to be 0
 end

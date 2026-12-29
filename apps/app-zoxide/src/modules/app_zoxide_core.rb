@@ -42,6 +42,8 @@ module AppZoxide
     constant MAX_PICKER_KEY_LENGTH to 2048
     constant MAX_PICKER_QUERY_LENGTH to 2048
     constant MAX_PICKER_KEYS to 10000
+    constant MAX_PICKER_WORK_STEPS to 2000000
+    constant MAX_DECIMAL_INTEGER_DIGITS to 32
     constant MAX_LINE_MODE_INPUTS to 512
     constant MAX_LINE_MODE_BYTES to 65536
     constant MAX_LEGACY_LINE_BYTES to 16384
@@ -55,6 +57,91 @@ module AppZoxide
     constant BACKSLASH_TEXT to bytes.text([92])
     constant NEWLINE_TEXT to bytes.text([10])
     constant CR_TEXT to bytes.text([13])
+
+    // Test-only, in-process OS provider seam. Production leaves this as
+    // nothing, so every permission/ownership/liveness decision is made from
+    // real path.lstat and /proc metadata and fails closed when absent.
+    set zx_test_os_provider to nothing
+
+    to zx_test_seam_active_argv(zx_tsa_argv)
+        // The metadata seam is compiled into this module but can only be
+        // activated when this process was launched as `rb test ...`. The
+        // executable itself and the test subcommand must be the first tokens
+        // of /proc/self/cmdline; user arguments cannot opt into it.
+        if not is_list(zx_tsa_argv) or length(zx_tsa_argv) < 2 then
+            give back no
+        end
+        set zx_tsa_exe to zx_text_or(zx_tsa_argv[0], "")
+        set zx_tsa_cmd to zx_text_or(zx_tsa_argv[1], "")
+        if zx_tsa_cmd is not "test" then
+            give back no
+        end
+        if zx_tsa_exe is not "rb" and text.ends_with(zx_tsa_exe, "/rb") is no then
+            give back no
+        end
+        give back yes
+    end
+    to zx_test_seam_active()
+        set zx_tsa_raw to ""
+        try
+            set zx_tsa_raw to files.read("/proc/self/cmdline")
+        catch zx_tsa_problem
+            give back no
+        end
+        if not is_text(zx_tsa_raw) or zx_byte_length(zx_tsa_raw) > 65536 then
+            give back no
+        end
+        set zx_tsa_argv to []
+        for each zx_tsa_part in text.split(zx_tsa_raw, NUL_BYTE)
+            if zx_tsa_part is not "" then
+                set zx_tsa_argv to push(zx_tsa_argv, zx_tsa_part)
+            end
+        end
+        give back zx_test_seam_active_argv(zx_tsa_argv)
+    end
+    to zx_test_os_provider_get()
+        if zx_test_seam_active() is no then
+            give back nothing
+        end
+        give back zx_test_os_provider
+    end
+    to zx_test_os_provider_set(provider)
+        if zx_test_seam_active() is no then
+            give back no
+        end
+        if provider is nothing then
+            set zx_test_os_provider to nothing
+            give back yes
+        end
+        if not is_record(provider) then
+            give back no
+        end
+        set zx_test_os_provider to provider
+        give back yes
+    end
+    to zx_test_os_provider_default(root)
+        if zx_test_seam_active() is no then
+            give back no
+        end
+        if not is_text(root) or root is "" or text.starts_with(root, "/") is no or zx_text_has_control(root) or text.contains(root, NUL_BYTE) then
+            give back no
+        end
+        set zx_test_os_provider to {
+            root: root,
+            home: root,
+            uid: 1001,
+            file_mode: 384,
+            dir_mode: 448,
+            umask: "0077",
+            current_pid: 4242,
+            current_start: 700,
+            now: 5000,
+            pids: {},
+            symlinks: [],
+            directories: []
+        }
+        give back yes
+    end
 
     // ---- Small record and text helpers -----------------------------------
     to zx_record_or(zx_ro_value)
@@ -113,6 +200,29 @@ module AppZoxide
         end
         give back yes
     end
+    to zx_strict_decimal_integer_text(zx_sdi_value)
+        if not is_text(zx_sdi_value) then
+            give back no
+        end
+        set zx_sdi_clean to zx_sdi_value
+        if zx_sdi_clean is "" or length(zx_sdi_clean) > MAX_DECIMAL_INTEGER_DIGITS then
+            give back no
+        end
+        set zx_sdi_i to 0
+        if zx_char_at(zx_sdi_clean, 0) is "-" then
+            if length(zx_sdi_clean) <= 1 then
+                give back no
+            end
+            set zx_sdi_i to 1
+        end
+        while zx_sdi_i < length(zx_sdi_clean)
+            if text.index_of("0123456789", zx_char_at(zx_sdi_clean, zx_sdi_i)) is nothing then
+                give back no
+            end
+            set zx_sdi_i to zx_sdi_i + 1
+        end
+        give back yes
+    end
     to zx_number_or(zx_no_value, zx_no_fallback)
         if is_number(zx_no_value) then
             if zx_finite_number(zx_no_value) is yes then
@@ -121,6 +231,9 @@ module AppZoxide
             give back zx_no_fallback
         end
         if is_text(zx_no_value) then
+            if zx_strict_decimal_integer_text(zx_no_value) is no then
+                give back zx_no_fallback
+            end
             set zx_no_clean to text.trim(zx_no_value)
             if zx_no_clean is not "" then
                 set zx_no_parsed to nothing
@@ -293,13 +406,76 @@ module AppZoxide
         end
         give back no
     end
-    to zx_read_proc_field(zx_rpf_path, zx_rpf_label)
-        set zx_rpf_text to ""
-        try
-            set zx_rpf_text to files.read(zx_rpf_path)
-        catch zx_rpf_problem
+    to zx_read_bounded_text(zx_rbt_path, zx_rbt_limit)
+        // Stream through open_lines/next_line with an aggregate byte cap so
+        // callers never allocate an unbounded proc/environment payload first.
+        if not is_text(zx_rbt_path) or zx_rbt_path is "" or not is_number(zx_rbt_limit) or zx_rbt_limit < 0 then
             give back ""
         end
+        set zx_rbt_meta to zx_lstat_safe(zx_rbt_path)
+        if zx_rbt_meta is nothing then
+            give back ""
+        end
+        if zx_get(zx_rbt_meta, "is_symlink", no) is yes or zx_get(zx_rbt_meta, "kind", "") is not "file" then
+            give back ""
+        end
+        set zx_rbt_size to zx_get(zx_rbt_meta, "size", nothing)
+        if is_number(zx_rbt_size) and zx_rbt_size > zx_rbt_limit then
+            give back ""
+        end
+        set zx_rbt_handle to nothing
+        try
+            set zx_rbt_handle to files.open_lines(zx_rbt_path)
+        catch zx_rbt_open_problem
+            set zx_rbt_handle to nothing
+        end
+        if zx_rbt_handle is nothing then
+            give back ""
+        end
+        set zx_rbt_lines to []
+        set zx_rbt_bytes to 0
+        set zx_rbt_failed to no
+        set zx_rbt_keep to yes
+        while zx_rbt_keep is yes
+            set zx_rbt_line to nothing
+            try
+                set zx_rbt_line to files.next_line(zx_rbt_handle)
+            catch zx_rbt_problem
+                set zx_rbt_failed to yes
+                set zx_rbt_keep to no
+            end
+            if zx_rbt_failed is no then
+                if zx_rbt_line is nothing then
+                    set zx_rbt_keep to no
+                else if is_text(zx_rbt_line) is no then
+                    set zx_rbt_failed to yes
+                    set zx_rbt_keep to no
+                else
+                    set zx_rbt_line_bytes to zx_byte_length(zx_rbt_line)
+                    if length(zx_rbt_lines) > 0 then
+                        set zx_rbt_bytes to zx_rbt_bytes + 1
+                    end
+                    set zx_rbt_bytes to zx_rbt_bytes + zx_rbt_line_bytes
+                    if zx_rbt_bytes > zx_rbt_limit then
+                        set zx_rbt_failed to yes
+                        set zx_rbt_keep to no
+                    else
+                        set zx_rbt_lines to push(zx_rbt_lines, zx_rbt_line)
+                    end
+                end
+            end
+        end
+        try
+            files.close(zx_rbt_handle)
+        catch zx_rbt_close_problem
+        end
+        if zx_rbt_failed is yes then
+            give back ""
+        end
+        give back text.join(zx_rbt_lines, "\n")
+    end
+    to zx_read_proc_field(zx_rpf_path, zx_rpf_label)
+        set zx_rpf_text to zx_read_bounded_text(zx_rpf_path, 65536)
         if zx_byte_length(zx_rpf_text) > 65536 then
             give back ""
         end
@@ -355,6 +531,12 @@ module AppZoxide
         give back ""
     end
     to zx_current_uid()
+        if is_record(zx_test_os_provider) then
+            set zx_cu_provider to zx_int_in_range(zx_get(zx_test_os_provider, "uid", nothing), 0, 4294967295)
+            if zx_cu_provider is not nothing then
+                give back to_text(zx_cu_provider)
+            end
+        end
         set zx_cu_line to zx_read_proc_field("/proc/self/status", "Uid")
         give back zx_parse_proc_uid_text(zx_cu_line)
     end
@@ -394,8 +576,7 @@ module AppZoxide
     end
     to zx_stat_private_compatible(zx_spc_stat)
         // Strict metadata check: missing or partial mode/uid always fails
-        // closed. Operations on runtime lstat records without metadata must
-        // use the path-aware private-state policy explicitly.
+        // closed; lexical paths are never accepted as a substitute.
         give back zx_stat_private_ok(zx_spc_stat, yes)
     end
     to zx_directory_trusted_nonwritable(zx_dtn_stat)
@@ -725,7 +906,10 @@ module AppZoxide
         if text.contains(zx_st_value, "..") or text.contains(zx_st_value, "/") or text.contains(zx_st_value, BACKSLASH_TEXT) then
             give back ""
         end
-        if text.contains(zx_st_value, NUL_BYTE) then
+        if text.contains(zx_st_value, NUL_BYTE) or zx_text_has_control(zx_st_value) then
+            give back ""
+        end
+        if text.trim(zx_st_value) is not zx_st_value then
             give back ""
         end
         try
@@ -744,18 +928,75 @@ module AppZoxide
         end
         give back zx_et_token
     end
+    to zx_os_list_has_text(zx_olht_list, zx_olht_value)
+        if not is_list(zx_olht_list) or not is_text(zx_olht_value) then
+            give back no
+        end
+        for each zx_olht_item in zx_olht_list
+            if zx_olht_item is zx_olht_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+    to zx_os_provider_apply_metadata(zx_opam_path, zx_opam_stat)
+        if not is_record(zx_test_os_provider) then
+            give back zx_opam_stat
+        end
+        if zx_os_list_has_text(zx_get(zx_test_os_provider, "symlinks", []), zx_opam_path) is yes then
+            give back {kind: "symlink", is_symlink: yes, size: 0}
+        end
+        set zx_opam_uid to zx_get(zx_test_os_provider, "uid", nothing)
+        if zx_os_list_has_text(zx_get(zx_test_os_provider, "directories", []), zx_opam_path) is yes then
+            set zx_opam_dmode to zx_get(zx_test_os_provider, "dir_mode", nothing)
+            if zx_os_list_has_text(zx_get(zx_test_os_provider, "writable_directories", []), zx_opam_path) is yes then
+                set zx_opam_dmode to 511
+            end
+            if zx_opam_uid is not nothing and is_number(zx_opam_dmode) then
+                give back {kind: "directory", is_symlink: no, size: 0, mode: zx_opam_dmode, uid: zx_opam_uid}
+            end
+        end
+        if not is_record(zx_opam_stat) then
+            give back zx_opam_stat
+        end
+        if zx_get(zx_opam_stat, "kind", "") is "symlink" or zx_get(zx_opam_stat, "is_symlink", no) is yes then
+            give back zx_opam_stat
+        end
+        set zx_opam_root to zx_get(zx_test_os_provider, "root", "")
+        if not is_text(zx_opam_root) or zx_opam_root is "" then
+            give back zx_opam_stat
+        end
+        if zx_opam_path is not zx_opam_root and text.starts_with(zx_opam_path, zx_opam_root + "/") is no then
+            give back zx_opam_stat
+        end
+        set zx_opam_kind to zx_get(zx_opam_stat, "kind", "")
+        set zx_opam_mode to nothing
+        if zx_opam_kind is "file" then
+            set zx_opam_mode to zx_get(zx_test_os_provider, "file_mode", nothing)
+        else if zx_opam_kind is "directory" then
+            set zx_opam_mode to zx_get(zx_test_os_provider, "dir_mode", nothing)
+        else
+            give back zx_opam_stat
+        end
+        if zx_opam_mode is nothing or zx_opam_uid is nothing then
+            give back zx_opam_stat
+        end
+        give back {kind: zx_opam_kind, is_symlink: zx_get(zx_opam_stat, "is_symlink", no), size: zx_get(zx_opam_stat, "size", 0), mode: zx_opam_mode, uid: zx_opam_uid}
+    end
     to zx_lstat_safe(zx_ls_path)
         if not is_text(zx_ls_path) or zx_ls_path is "" then
             give back nothing
         end
+        set zx_ls_stat to nothing
         try
-            set zx_ls_stat to path.lstat(zx_ls_path)
-            if is_record(zx_ls_stat) then
-                give back zx_ls_stat
+            set zx_ls_maybe to path.lstat(zx_ls_path)
+            if is_record(zx_ls_maybe) then
+                set zx_ls_stat to zx_ls_maybe
             end
         catch zx_ls_problem
+            set zx_ls_stat to nothing
         end
-        give back nothing
+        give back zx_os_provider_apply_metadata(zx_ls_path, zx_ls_stat)
     end
     to zx_regular_file_status(zx_rf_path)
         set zx_rf_stat to zx_lstat_safe(zx_rf_path)
@@ -984,6 +1225,13 @@ module AppZoxide
         give back {ok: yes, path: zx_rt_canon, exists: no, stat: nothing, message: ""}
     end
     to zx_current_pid()
+        if is_record(zx_test_os_provider) then
+            set zx_cp_provider to zx_int_in_range(zx_get(zx_test_os_provider, "current_pid", nothing), 1, MAX_SAFE_INTEGER)
+            if zx_cp_provider is not nothing then
+                give back zx_cp_provider
+            end
+            give back 0
+        end
         set zx_cp_pid to 0
         try
             set zx_cp_text to files.read("/proc/self/stat")
@@ -999,10 +1247,38 @@ module AppZoxide
         end
         give back zx_cp_pid
     end
+    to zx_os_provider_pid_entry(zx_oppe_pid)
+        if not is_record(zx_test_os_provider) then
+            give back nothing
+        end
+        set zx_oppe_pids to zx_get(zx_test_os_provider, "pids", {})
+        if is_record(zx_oppe_pids) then
+            for each zx_oppe_key in keys(zx_oppe_pids)
+                if zx_oppe_key is to_text(zx_oppe_pid) then
+                    set zx_oppe_value to zx_get(zx_oppe_pids, zx_oppe_key, nothing)
+                    if is_record(zx_oppe_value) then
+                        give back zx_oppe_value
+                    end
+                end
+            end
+        end
+        set zx_oppe_current to zx_int_in_range(zx_get(zx_test_os_provider, "current_pid", nothing), 1, MAX_SAFE_INTEGER)
+        if zx_oppe_current is not nothing and zx_oppe_current is zx_oppe_pid then
+            give back {alive: yes, started: zx_get(zx_test_os_provider, "current_start", nothing)}
+        end
+        give back {alive: no, started: nothing}
+    end
     to zx_proc_start_time(zx_pst_pid)
         set zx_pst_num to zx_int_in_range(zx_pst_pid, 1, MAX_SAFE_INTEGER)
         if zx_pst_num is nothing then
             give back nothing
+        end
+        if is_record(zx_test_os_provider) then
+            set zx_pst_entry to zx_os_provider_pid_entry(zx_pst_num)
+            if not is_record(zx_pst_entry) or zx_get(zx_pst_entry, "alive", no) is no then
+                give back nothing
+            end
+            give back zx_int_in_range(zx_get(zx_pst_entry, "started", nothing), 0, MAX_SAFE_INTEGER)
         end
         set zx_pst_text to ""
         try
@@ -1037,6 +1313,13 @@ module AppZoxide
         return zx_int_in_range(zx_pst_fields[19], 0, MAX_SAFE_INTEGER)
     end
     to zx_proc_umask_text()
+        if is_record(zx_test_os_provider) then
+            set zx_pum_provider to zx_get(zx_test_os_provider, "umask", "")
+            if is_text(zx_pum_provider) then
+                give back zx_pum_provider
+            end
+            give back ""
+        end
         set zx_pum_line to zx_read_proc_field("/proc/self/status", "Umask")
         if not is_text(zx_pum_line) then
             give back ""
@@ -1100,6 +1383,13 @@ module AppZoxide
         if zx_pa_int is nothing or zx_pa_int <= 0 then
             give back yes
         end
+        if is_record(zx_test_os_provider) then
+            set zx_pa_entry to zx_os_provider_pid_entry(zx_pa_int)
+            if is_record(zx_pa_entry) and zx_get(zx_pa_entry, "alive", no) is yes then
+                give back yes
+            end
+            give back no
+        end
         if files.exists("/proc/self/stat") is no then
             // Cannot probe liveness without procfs: fail closed so live locks
             // are never stolen as stale.
@@ -1124,7 +1414,8 @@ module AppZoxide
                 end
             end
         end
-        set zx_peh_home to text.trim(zx_peh_home)
+        // Validate the raw HOME value exactly as stored. Trimming would rewrite
+        // a legitimate path with surrounding spaces or hide control chars.
         if zx_peh_home is "" or text.starts_with(zx_peh_home, "/") is no or zx_text_has_control(zx_peh_home) then
             give back ""
         end
@@ -1133,52 +1424,219 @@ module AppZoxide
         end
         return zx_lexical_abs(zx_peh_home)
     end
-    to zx_home_dir()
-        set zx_hd_env to ""
-        try
-            set zx_hd_env to files.read("/proc/self/environ")
-        catch zx_hd_problem
-            set zx_hd_env to ""
+    to zx_os_home_candidate()
+        if is_record(zx_test_os_provider) then
+            set zx_ohc_home to zx_get(zx_test_os_provider, "home", "")
+            if not is_text(zx_ohc_home) or zx_ohc_home is "" or text.starts_with(zx_ohc_home, "/") is no or zx_text_has_control(zx_ohc_home) or text.contains(zx_ohc_home, NUL_BYTE) then
+                give back ""
+            end
+            give back zx_lexical_abs(zx_ohc_home)
         end
-        set zx_hd_home to zx_parse_home_env_text(zx_hd_env)
-        if zx_hd_home is "/" then
+        set zx_ohc_env to zx_read_bounded_text("/proc/self/environ", 1048576)
+        if zx_byte_length(zx_ohc_env) > 1048576 then
             give back ""
         end
-        give back zx_hd_home
+        give back zx_parse_home_env_text(zx_ohc_env)
+    end
+    to zx_home_dir()
+        // HOME is only accepted after its real directory metadata proves a
+        // non-shared, current-user-owned directory that group/other cannot
+        // write. A metadata-less lstat fails closed.
+        set zx_hd_home to zx_os_home_candidate()
+        if zx_hd_home is not "" and zx_hd_home is not "/" then
+            set zx_hd_stat to zx_lstat_safe(zx_hd_home)
+            if zx_hd_stat is not nothing and zx_directory_trusted_nonwritable(zx_hd_stat) is yes then
+                give back zx_hd_home
+            end
+        end
+        set zx_hd_runtime to zx_user_runtime_root()
+        if zx_hd_runtime is not "" then
+            give back zx_hd_runtime
+        end
+        give back ""
+    end
+    to zx_user_runtime_root()
+        // The exact platform per-user runtime root is accepted only with
+        // verified current-uid ownership and no group/other permissions.
+        set zx_urr_uid to zx_current_uid()
+        if zx_urr_uid is "" then
+            give back ""
+        end
+        set zx_urr_root to "/run/user/" + zx_urr_uid
+        set zx_urr_meta to zx_lstat_safe(zx_urr_root)
+        if zx_urr_meta is nothing or zx_directory_trusted_nonwritable(zx_urr_meta) is no then
+            give back ""
+        end
+        set zx_urr_mode to zx_get(zx_urr_meta, "mode", nothing)
+        if not is_number(zx_urr_mode) or floor(zx_urr_mode) is not zx_urr_mode then
+            give back ""
+        end
+        if floor(zx_urr_mode) % 64 is not 0 then
+            give back ""
+        end
+        give back zx_urr_root
+    end
+    to zx_runtime_root_exact(zx_rre_path)
+        if not is_text(zx_rre_path) or zx_rre_path is "" then
+            give back no
+        end
+        set zx_rre_uid to zx_current_uid()
+        if zx_rre_uid is "" then
+            give back no
+        end
+        set zx_rre_expect to zx_lexical_abs("/run/user/" + zx_rre_uid)
+        set zx_rre_abs to zx_lexical_abs(zx_rre_path)
+        if zx_rre_expect is "" or zx_rre_abs is "" or zx_rre_expect is not zx_rre_abs then
+            give back no
+        end
+        set zx_rre_meta to zx_lstat_safe(zx_rre_abs)
+        if zx_rre_meta is nothing or zx_directory_trusted_nonwritable(zx_rre_meta) is no then
+            give back no
+        end
+        set zx_rre_mode to zx_get(zx_rre_meta, "mode", nothing)
+        if not is_number(zx_rre_mode) or floor(zx_rre_mode) is not zx_rre_mode then
+            give back no
+        end
+        if floor(zx_rre_mode) % 64 is not 0 then
+            give back no
+        end
+        give back yes
+    end
+    to zx_trusted_state_root_for(zx_tsr_path)
+        if not is_text(zx_tsr_path) or zx_tsr_path is "" then
+            give back ""
+        end
+        if text.contains(zx_tsr_path, NUL_BYTE) or zx_text_has_control(zx_tsr_path) then
+            give back ""
+        end
+        set zx_tsr_abs to zx_lexical_abs(zx_tsr_path)
+        if zx_tsr_abs is "" or zx_tsr_abs is "/" then
+            give back ""
+        end
+        for each zx_tsr_bad in ["/tmp", "/var/tmp", "/dev/shm", "/run/shm", "/srv", "/opt", "/mnt", "/media", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev", "/var"]
+            if zx_path_under_root(zx_tsr_abs, zx_tsr_bad) is yes then
+                give back ""
+            end
+        end
+        set zx_tsr_uid to zx_current_uid()
+        if zx_path_under_root(zx_tsr_abs, "/root") is yes and zx_tsr_uid is not "0" then
+            give back ""
+        end
+        if zx_path_under_root(zx_tsr_abs, "/run/user") is yes then
+            if zx_tsr_uid is "" then
+                give back ""
+            end
+            set zx_tsr_runtime to "/run/user/" + zx_tsr_uid
+            if zx_path_under_root(zx_tsr_abs, zx_tsr_runtime) is no then
+                give back ""
+            end
+            if zx_runtime_root_exact(zx_tsr_runtime) is no then
+                give back ""
+            end
+            return zx_tsr_runtime
+        end
+        set zx_tsr_home to zx_home_dir()
+        if zx_tsr_home is not "" and zx_path_under_root(zx_tsr_abs, zx_tsr_home) is yes then
+            return zx_tsr_home
+        end
+        give back ""
     end
     to zx_state_root_trusted(zx_srt_path)
-        if not is_text(zx_srt_path) or zx_srt_path is "" then
+        give back zx_trusted_state_root_for(zx_srt_path) is not ""
+    end
+    to zx_ancestors_trusted_from_root(zx_atf_path, zx_atf_root)
+        if not is_text(zx_atf_path) or not is_text(zx_atf_root) or zx_atf_root is "" or zx_atf_root is "/" then
             give back no
         end
-        if text.contains(zx_srt_path, NUL_BYTE) or zx_text_has_control(zx_srt_path) then
+        set zx_atf_abs to zx_lexical_abs(zx_atf_path)
+        set zx_atf_root_abs to zx_lexical_abs(zx_atf_root)
+        if zx_atf_abs is "" or zx_atf_root_abs is "" or zx_path_under_root(zx_atf_abs, zx_atf_root_abs) is no then
             give back no
         end
-        set zx_srt_abs to zx_lexical_abs(zx_srt_path)
-        if zx_srt_abs is "" or zx_srt_abs is "/" then
+        // Validate the exact trusted root itself and every directory component
+        // down to the immediate parent. Missing intermediates, symlinks, wrong
+        // ownership, or group/other-writable directories all fail closed.
+        set zx_atf_root_stat to zx_lstat_safe(zx_atf_root_abs)
+        if zx_atf_root_stat is nothing or zx_directory_trusted_nonwritable(zx_atf_root_stat) is no then
             give back no
         end
-        for each zx_srt_bad in ["/tmp", "/var/tmp", "/dev/shm", "/run/shm", "/srv", "/opt", "/mnt", "/media", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev", "/var"]
-            if zx_path_under_root(zx_srt_abs, zx_srt_bad) is yes then
-                give back no
+        set zx_atf_rel to ""
+        if zx_atf_abs is not zx_atf_root_abs then
+            set zx_atf_rel to text.slice(zx_atf_abs, length(zx_atf_root_abs) + 1, length(zx_atf_abs) - length(zx_atf_root_abs) - 1)
+        end
+        set zx_atf_parts to []
+        if zx_atf_rel is not "" then
+            set zx_atf_parts to text.split(zx_atf_rel, "/")
+        end
+        // The final component is the state leaf (or candidate leaf); validate
+        // every component before it. If the caller already passed a parent
+        // directory path, the loop validates all of its components too below.
+        set zx_atf_prefix to zx_atf_root_abs
+        set zx_atf_count to length(zx_atf_parts)
+        set zx_atf_i to 0
+        while zx_atf_i < zx_atf_count - 1
+            if zx_atf_parts[zx_atf_i] is not "" then
+                set zx_atf_prefix to zx_atf_prefix + "/" + zx_atf_parts[zx_atf_i]
+                set zx_atf_meta to zx_lstat_safe(zx_atf_prefix)
+                if zx_atf_meta is nothing or zx_directory_trusted_nonwritable(zx_atf_meta) is no then
+                    give back no
+                end
             end
+            set zx_atf_i to zx_atf_i + 1
         end
-        set zx_srt_uid to zx_current_uid()
-        if zx_path_under_root(zx_srt_abs, "/root") is yes and zx_srt_uid is not "0" then
+        give back yes
+    end
+    to zx_per_user_root_exact(zx_pure_path)
+        if not is_text(zx_pure_path) or zx_pure_path is "" then
             give back no
         end
-        if zx_path_under_root(zx_srt_abs, "/run/user") is yes then
-            if zx_srt_uid is "" or zx_path_under_root(zx_srt_abs, "/run/user/" + zx_srt_uid) is no then
-                give back no
-            end
+        set zx_pure_abs to zx_lexical_abs(zx_pure_path)
+        if zx_pure_abs is "" or zx_pure_abs is "/" then
+            give back no
         end
-        set zx_srt_home to zx_home_dir()
-        if zx_srt_home is not "" and zx_path_under_root(zx_srt_abs, zx_srt_home) is yes then
+        set zx_pure_home to zx_home_dir()
+        if zx_pure_home is not "" and zx_pure_abs is zx_lexical_abs(zx_pure_home) then
             give back yes
         end
-        if zx_srt_uid is not "" and zx_path_under_root(zx_srt_abs, "/run/user/" + zx_srt_uid) is yes then
-            give back yes
+        set zx_pure_uid to zx_current_uid()
+        if zx_pure_uid is not "" then
+            if zx_runtime_root_exact("/run/user/" + zx_pure_uid) is yes and zx_pure_abs is zx_lexical_abs("/run/user/" + zx_pure_uid) then
+                give back yes
+            end
         end
         give back no
+    end
+    to zx_per_user_path_with(zx_puw_home, zx_puw_uid, zx_puw_name)
+        if not is_text(zx_puw_name) or zx_puw_name is "" or text.contains(zx_puw_name, "/") or text.contains(zx_puw_name, NUL_BYTE) or zx_text_has_control(zx_puw_name) or zx_puw_name is "." or zx_puw_name is ".." then
+            give back ""
+        end
+        if is_text(zx_puw_home) and zx_puw_home is not "" then
+            set zx_puw_home_abs to zx_lexical_abs(zx_puw_home)
+            if zx_puw_home_abs is not "" and zx_puw_home_abs is not "/" then
+                return zx_lexical_abs(zx_puw_home_abs + "/" + zx_puw_name)
+            end
+        end
+        set zx_puw_runtime to zx_user_runtime_root()
+        if zx_puw_runtime is "" then
+            give back ""
+        end
+        return zx_lexical_abs(zx_puw_runtime + "/" + zx_puw_name)
+    end
+    to zx_per_user_path(zx_pup_name)
+        give back zx_per_user_path_with(zx_home_dir(), zx_current_uid(), zx_pup_name)
+    end
+    to zx_remove_quiet(zx_rq_path)
+        if not is_text(zx_rq_path) or text.trim(zx_rq_path) is "" then
+            give back nothing
+        end
+        if zx_lstat_safe(zx_rq_path) is nothing then
+            give back nothing
+        end
+        try
+            files.delete(zx_rq_path)
+        catch zx_rq_problem
+        end
+        give back nothing
     end
     to zx_parent_path_trusted(zx_ppt_path)
         if not is_text(zx_ppt_path) or zx_ppt_path is "" then
@@ -1205,22 +1663,40 @@ module AppZoxide
         if zx_ppt_parent is "" or zx_ppt_parent is zx_ppt_abs then
             give back no
         end
+        set zx_ppt_root to zx_trusted_state_root_for(zx_ppt_parent)
+        if zx_ppt_root is "" then
+            give back no
+        end
+        if zx_path_under_root(zx_ppt_parent, zx_ppt_root) is no then
+            give back no
+        end
+        // Walk every ancestor from the exact trusted root through the
+        // immediate parent; each must be a real, trusted, non-writable dir.
+        set zx_ppt_root_stat to zx_lstat_safe(zx_ppt_root)
+        if zx_ppt_root_stat is nothing or zx_directory_trusted_nonwritable(zx_ppt_root_stat) is no then
+            give back no
+        end
+        set zx_ppt_rel to ""
+        if zx_ppt_parent is not zx_ppt_root then
+            set zx_ppt_rel to text.slice(zx_ppt_parent, length(zx_ppt_root) + 1, length(zx_ppt_parent) - length(zx_ppt_root) - 1)
+        end
+        set zx_ppt_prefix to zx_ppt_root
+        if zx_ppt_rel is not "" then
+            for each zx_ppt_part in text.split(zx_ppt_rel, "/")
+                if zx_ppt_part is not "" then
+                    set zx_ppt_prefix to zx_ppt_prefix + "/" + zx_ppt_part
+                    set zx_ppt_meta to zx_lstat_safe(zx_ppt_prefix)
+                    if zx_ppt_meta is nothing or zx_directory_trusted_nonwritable(zx_ppt_meta) is no then
+                        give back no
+                    end
+                end
+            end
+        end
         set zx_ppt_stat to zx_lstat_safe(zx_ppt_parent)
-        if zx_ppt_stat is nothing then
+        if zx_ppt_stat is nothing or zx_ppt_prefix is not zx_ppt_parent then
             give back no
         end
-        if zx_get(zx_ppt_stat, "is_symlink", no) is yes or zx_get(zx_ppt_stat, "kind", "") is not "directory" then
-            give back no
-        end
-        if zx_get(zx_ppt_stat, "mode", nothing) is not nothing or zx_get(zx_ppt_stat, "uid", nothing) is not nothing then
-            give back zx_directory_trusted_nonwritable(zx_ppt_stat)
-        end
-        // Runtime lstat lacks owner/mode: require the parent to be a
-        // per-user HOME or runtime directory, not a shared/system root.
-        if zx_state_root_trusted(zx_ppt_parent) is no then
-            give back no
-        end
-        give back yes
+        give back zx_directory_trusted_nonwritable(zx_ppt_stat)
     end
     to zx_private_state_path_trusted(zx_psp_path)
         if not is_text(zx_psp_path) or zx_psp_path is "" then
@@ -1244,6 +1720,9 @@ module AppZoxide
         if zx_path_has_symlink_component(zx_psp_abs) is yes then
             give back no
         end
+        if zx_state_root_trusted(zx_psp_abs) is no then
+            give back no
+        end
         if zx_parent_is_directory(zx_psp_abs) is no then
             give back no
         end
@@ -1253,66 +1732,175 @@ module AppZoxide
         give back yes
     end
     to zx_stat_private_for_path(zx_spfp_path, zx_spfp_stat)
+        // Strict metadata-only policy: absent or partial mode/uid always
+        // fails closed, regardless of the lexical path.
         if not is_record(zx_spfp_stat) then
             give back no
         end
-        set zx_spfp_mode to zx_get(zx_spfp_stat, "mode", nothing)
-        set zx_spfp_uid to zx_get(zx_spfp_stat, "uid", nothing)
-        if zx_spfp_mode is not nothing or zx_spfp_uid is not nothing then
-            give back zx_stat_private_ok(zx_spfp_stat, yes)
-        end
-        // Runtime lstat omits mode/uid. Only permit the metadata-less fallback
-        // for an existing non-symlink regular file inside a verified per-user
-        // private state root (HOME or /run/user/<uid>) with no symlink path.
-        if zx_get(zx_spfp_stat, "is_symlink", no) is yes or zx_get(zx_spfp_stat, "kind", "") is not "file" then
+        give back zx_stat_private_ok(zx_spfp_stat, yes)
+    end
+    to zx_private_status_ok(zx_pso_path, zx_pso_status)
+        if not is_record(zx_pso_status) then
             give back no
         end
-        if zx_private_state_path_trusted(zx_spfp_path) is no then
+        if zx_get(zx_pso_status, "exists", no) is no or zx_get(zx_pso_status, "ok", no) is no then
+            give back no
+        end
+        set zx_pso_stat to zx_get(zx_pso_status, "stat", nothing)
+        if not is_record(zx_pso_stat) then
+            give back no
+        end
+        if zx_stat_private_for_path(zx_pso_path, zx_pso_stat) is no then
             give back no
         end
         give back yes
     end
-    to zx_per_user_path_with(zx_puw_home, zx_puw_uid, zx_puw_name)
-        if not is_text(zx_puw_name) or zx_puw_name is "" or text.contains(zx_puw_name, "/") or text.contains(zx_puw_name, NUL_BYTE) or zx_text_has_control(zx_puw_name) or zx_puw_name is "." or zx_puw_name is ".." then
-            give back ""
+    to zx_stage_private_copy(zx_spc_path, zx_spc_text)
+        // Build a complete staging file with exclusive creation so the
+        // destination is never visible as an empty/malformed state file.
+        if not is_text(zx_spc_path) or zx_spc_path is "" or not is_text(zx_spc_text) then
+            give back no
         end
-        if is_text(zx_puw_home) and zx_puw_home is not "" then
-            set zx_puw_home_abs to zx_lexical_abs(zx_puw_home)
-            if zx_puw_home_abs is not "" and zx_puw_home_abs is not "/" then
-                return zx_lexical_abs(zx_puw_home_abs + "/" + zx_puw_name)
+        if zx_byte_length(zx_spc_path) > MAX_PATH_LENGTH then
+            give back no
+        end
+        if zx_private_state_path_trusted(zx_spc_path) is no then
+            give back no
+        end
+        set zx_spc_created to no
+        try
+            if files.create_exclusive(zx_spc_path, "", 384) is yes then
+                set zx_spc_created to yes
             end
+        catch zx_spc_problem
+            set zx_spc_created to no
         end
-        // Prefer the per-user runtime directory instead of predictable shared /tmp paths.
-        if not is_text(zx_puw_uid) or zx_puw_uid is "" then
-            give back ""
+        if zx_spc_created is no then
+            give back no
         end
-        if length(zx_puw_uid) > 10 then
-            give back ""
+        set zx_spc_pre to zx_regular_file_status(zx_spc_path)
+        if zx_spc_pre.exists is no or zx_spc_pre.ok is no or zx_number_or(zx_get(zx_spc_pre, "stat", {}).size, -1) is not 0 then
+            zx_remove_quiet(zx_spc_path)
+            give back no
         end
-        set zx_puw_i to 0
-        while zx_puw_i < length(zx_puw_uid)
-            if text.index_of("0123456789", zx_char_at(zx_puw_uid, zx_puw_i)) is nothing then
-                give back ""
-            end
-            set zx_puw_i to zx_puw_i + 1
-        end
-        return zx_lexical_abs("/run/user/" + zx_puw_uid + "/" + zx_puw_name)
-    end
-    to zx_per_user_path(zx_pup_name)
-        give back zx_per_user_path_with(zx_home_dir(), zx_current_uid(), zx_pup_name)
-    end
-    to zx_remove_quiet(zx_rq_path)
-        if not is_text(zx_rq_path) or text.trim(zx_rq_path) is "" then
-            give back nothing
-        end
-        if zx_lstat_safe(zx_rq_path) is nothing then
-            give back nothing
+        if zx_private_status_ok(zx_spc_path, zx_spc_pre) is no then
+            zx_remove_quiet(zx_spc_path)
+            give back no
         end
         try
-            files.delete(zx_rq_path)
-        catch zx_rq_problem
+            files.write(zx_spc_path, zx_spc_text)
+        catch zx_spc_write_problem
+            zx_remove_quiet(zx_spc_path)
+            give back no
         end
-        give back nothing
+        set zx_spc_post to zx_regular_file_status(zx_spc_path)
+        if zx_spc_post.exists is no or zx_spc_post.ok is no or zx_number_or(zx_get(zx_spc_post, "stat", {}).size, -1) is not zx_byte_length(zx_spc_text) then
+            zx_remove_quiet(zx_spc_path)
+            give back no
+        end
+        if zx_private_status_ok(zx_spc_path, zx_spc_post) is no then
+            zx_remove_quiet(zx_spc_path)
+            give back no
+        end
+        give back yes
+    end
+    to zx_create_private_file(zx_cpf_path, zx_cpf_text)
+        if not is_text(zx_cpf_path) or zx_cpf_path is "" or not is_text(zx_cpf_text) then
+            give back no
+        end
+        if zx_byte_length(zx_cpf_path) > MAX_PATH_LENGTH then
+            give back no
+        end
+        if zx_private_state_path_trusted(zx_cpf_path) is no then
+            give back no
+        end
+        if zx_lstat_safe(zx_cpf_path) is not nothing then
+            give back no
+        end
+        set zx_cpf_stage to zx_cpf_path + ".stage." + zx_effective_token("")
+        if zx_byte_length(zx_cpf_stage) > MAX_PATH_LENGTH or zx_lstat_safe(zx_cpf_stage) is not nothing then
+            give back no
+        end
+        if zx_stage_private_copy(zx_cpf_stage, zx_cpf_text) is no then
+            zx_remove_quiet(zx_cpf_stage)
+            give back no
+        end
+        // Reserve the target name exclusively so a raced creator can never
+        // be overwritten by our rename.
+        set zx_cpf_reserved to no
+        try
+            if files.create_exclusive(zx_cpf_path, "", 384) is yes then
+                set zx_cpf_reserved to yes
+            end
+        catch zx_cpf_reserve_problem
+            set zx_cpf_reserved to no
+        end
+        if zx_cpf_reserved is no then
+            zx_remove_quiet(zx_cpf_stage)
+            give back no
+        end
+        set zx_cpf_res to zx_regular_file_status(zx_cpf_path)
+        if zx_cpf_res.exists is no or zx_cpf_res.ok is no or zx_number_or(zx_get(zx_cpf_res, "stat", {}).size, -1) is not 0 or zx_private_status_ok(zx_cpf_path, zx_cpf_res) is no then
+            zx_remove_quiet(zx_cpf_stage)
+            zx_remove_quiet(zx_cpf_path)
+            give back no
+        end
+        set zx_cpf_renamed to no
+        try
+            files.rename(zx_cpf_stage, zx_cpf_path)
+            set zx_cpf_renamed to yes
+        catch zx_cpf_rename_problem
+            set zx_cpf_renamed to no
+        end
+        if zx_cpf_renamed is no then
+            zx_remove_quiet(zx_cpf_stage)
+            zx_remove_quiet(zx_cpf_path)
+            give back no
+        end
+        set zx_cpf_post to zx_regular_file_status(zx_cpf_path)
+        if zx_cpf_post.exists is no or zx_cpf_post.ok is no or zx_number_or(zx_get(zx_cpf_post, "stat", {}).size, -1) is not zx_byte_length(zx_cpf_text) or zx_private_status_ok(zx_cpf_path, zx_cpf_post) is no then
+            zx_remove_quiet(zx_cpf_path)
+            give back no
+        end
+        give back yes
+    end
+    to zx_repair_private_file(zx_rpv_path, zx_rpv_text)
+        if not is_text(zx_rpv_path) or zx_rpv_path is "" or not is_text(zx_rpv_text) then
+            give back no
+        end
+        if zx_byte_length(zx_rpv_path) > MAX_PATH_LENGTH then
+            give back no
+        end
+        if zx_private_state_path_trusted(zx_rpv_path) is no then
+            give back no
+        end
+        set zx_rpv_tmp to zx_rpv_path + ".private." + zx_effective_token("")
+        if zx_byte_length(zx_rpv_tmp) > MAX_PATH_LENGTH then
+            give back no
+        end
+        if zx_lstat_safe(zx_rpv_tmp) is not nothing then
+            give back no
+        end
+        if zx_stage_private_copy(zx_rpv_tmp, zx_rpv_text) is no then
+            return no
+        end
+        set zx_rpv_renamed to no
+        try
+            files.rename(zx_rpv_tmp, zx_rpv_path)
+            set zx_rpv_renamed to yes
+        catch zx_rpv_rename_problem
+            zx_remove_quiet(zx_rpv_tmp)
+            set zx_rpv_renamed to no
+        end
+        if zx_rpv_renamed is no then
+            give back no
+        end
+        set zx_rpv_post to zx_regular_file_status(zx_rpv_path)
+        if zx_rpv_post.exists is no or zx_rpv_post.ok is no or zx_number_or(zx_get(zx_rpv_post, "stat", {}).size, -1) is not zx_byte_length(zx_rpv_text) or zx_private_status_ok(zx_rpv_path, zx_rpv_post) is no then
+            zx_remove_quiet(zx_rpv_path)
+            give back no
+        end
+        give back yes
     end
     to zx_read_anchored_regular(zx_ar_path, zx_ar_limit)
         set zx_ar_meta to zx_regular_file_status(zx_ar_path)
@@ -1338,20 +1926,9 @@ module AppZoxide
         if zx_ar_real is "" or zx_ar_real is not zx_ar_path then
             give back {ok: no, text: "", path: zx_ar_path, message: "path changed while opening"}
         end
-        set zx_ar_before_count to 0
-        set zx_ar_fd_list to []
-        try
-            set zx_ar_fd_list to path.list("/proc/self/fd")
-        catch zx_ar_fd_problem
+        set zx_ar_before to zx_fd_names_for_path(zx_ar_real)
+        if zx_ar_before is nothing then
             give back {ok: no, text: "", path: zx_ar_path, message: "cannot verify opened file"}
-        end
-        for each zx_ar_old_fd in zx_ar_fd_list
-            try
-                if to_text(path.readlink("/proc/self/fd/" + zx_text_or(zx_ar_old_fd, ""))) is zx_ar_real then
-                    set zx_ar_before_count to zx_ar_before_count + 1
-                end
-            catch zx_ar_old_problem
-            end
         end
         set zx_ar_pre to zx_regular_file_status(zx_ar_path)
         if zx_ar_pre.ok is no or zx_number_or(zx_get(zx_ar_pre, "stat", {}).size, -1) > zx_ar_limit then
@@ -1366,10 +1943,8 @@ module AppZoxide
         if zx_ar_handle is nothing then
             give back {ok: no, text: "", path: zx_ar_path, message: "cannot read file"}
         end
-        set zx_ar_after to []
-        try
-            set zx_ar_after to path.list("/proc/self/fd")
-        catch zx_ar_after_problem
+        set zx_ar_after to zx_fd_names_for_path(zx_ar_real)
+        if zx_ar_after is nothing then
             try
                 files.close(zx_ar_handle)
             catch zx_ar_close_problem
@@ -1377,19 +1952,22 @@ module AppZoxide
             give back {ok: no, text: "", path: zx_ar_path, message: "cannot verify opened file"}
         end
         set zx_ar_matches to []
-        for each zx_ar_fd in zx_ar_after
-            set zx_ar_fd_name to zx_text_or(zx_ar_fd, "")
-            if zx_ar_fd_name is not "" then
-                try
-                    set zx_ar_link to to_text(path.readlink("/proc/self/fd/" + zx_ar_fd_name))
-                    if zx_ar_link is zx_ar_real then
-                        set zx_ar_matches to push(zx_ar_matches, zx_ar_fd_name)
-                    end
-                catch zx_ar_link_problem
+        for each zx_ar_fd_name in zx_ar_after
+            set zx_ar_preexisting to no
+            for each zx_ar_old in zx_ar_before
+                if zx_ar_old is zx_ar_fd_name then
+                    set zx_ar_preexisting to yes
+                    break
                 end
             end
+            if zx_ar_preexisting is no then
+                set zx_ar_matches to push(zx_ar_matches, zx_ar_fd_name)
+            end
         end
-        if length(zx_ar_matches) is not zx_ar_before_count + 1 then
+        // Only a descriptor that appeared between the two snapshots can be
+        // the handle just opened. Ignore pre-existing descriptors that point
+        // to the same path and fail closed if the new descriptor is ambiguous.
+        if length(zx_ar_matches) is not 1 then
             try
                 files.close(zx_ar_handle)
             catch zx_ar_close_problem
@@ -1526,6 +2104,17 @@ module AppZoxide
     end
 
     // ---- Paths, exclusions and shell quoting -----------------------------
+    to zx_lock_normalize_raw(zx_lnr_text)
+        // Match the line-joined text produced by the bounded line reader so
+        // pinned-fd reads and path reads compare identical logical bytes.
+        if not is_text(zx_lnr_text) then
+            give back ""
+        end
+        if text.ends_with(zx_lnr_text, "\n") then
+            give back text.slice(zx_lnr_text, 0, length(zx_lnr_text) - 1)
+        end
+        give back zx_lnr_text
+    end
     to zx_lock_read(zx_lr_path)
         set zx_lr_status to zx_regular_file_status(zx_lr_path)
         if zx_lr_status.exists is no then
@@ -1533,6 +2122,9 @@ module AppZoxide
         end
         if zx_lr_status.ok is no then
             give back {ok: no, owner: nothing, raw: "", message: zx_lr_status.message}
+        end
+        if zx_stat_private_for_path(zx_lr_path, zx_lr_status.stat) is no then
+            give back {ok: no, owner: nothing, raw: "", message: "lock file permissions are not private"}
         end
         set zx_lr_read to zx_read_bounded_regular_file(zx_lr_path, MAX_LOCK_BYTES)
         if zx_lr_read.ok is no then
@@ -1546,17 +2138,47 @@ module AppZoxide
         try
             set zx_lr_owner to json.parse(text.trim(zx_lr_raw))
         catch zx_lr_problem
-            give back {ok: no, owner: nothing, raw: zx_lr_raw, message: "lock file is not valid JSON"}
+            give back {ok: no, owner: nothing, raw: zx_lr_raw, incomplete: yes, message: "lock file is not valid JSON"}
         end
         if not is_record(zx_lr_owner) then
-            give back {ok: no, owner: nothing, raw: zx_lr_raw, message: "lock payload is not an object"}
+            give back {ok: no, owner: nothing, raw: zx_lr_raw, incomplete: yes, message: "lock payload is not an object"}
         end
         set zx_lr_pid to zx_int_value(zx_get(zx_lr_owner, "pid", nothing))
         set zx_lr_token to zx_sanitize_token(zx_get(zx_lr_owner, "token", ""))
         if zx_lr_pid is nothing or zx_lr_pid <= 0 or zx_lr_token is "" then
-            give back {ok: no, owner: nothing, raw: zx_lr_raw, message: "lock payload is invalid"}
+            give back {ok: no, owner: nothing, raw: zx_lr_raw, incomplete: yes, message: "lock payload is invalid"}
         end
-        give back {ok: yes, owner: zx_lr_owner, raw: zx_lr_raw, message: ""}
+        give back {ok: yes, owner: zx_lr_owner, raw: zx_lr_raw, incomplete: no, message: ""}
+    end
+    to zx_lock_now_seconds()
+        if is_record(zx_test_os_provider) then
+            set zx_lns_provider to zx_int_in_range(zx_get(zx_test_os_provider, "now", nothing), 0, MAX_SAFE_INTEGER)
+            if zx_lns_provider is not nothing then
+                give back zx_lns_provider
+            end
+        end
+        set zx_lns_now to 0
+        try
+            set zx_lns_now to floor(time.now().seconds)
+        catch zx_lns_problem
+            set zx_lns_now to 0
+        end
+        if zx_lns_now < 0 then
+            set zx_lns_now to 0
+        end
+        give back zx_lns_now
+    end
+    to zx_lock_payload(zx_lp_token)
+        set zx_lp_pid to zx_current_pid()
+        if zx_lp_pid <= 0 then
+            give back ""
+        end
+        set zx_lp_started to zx_proc_start_time(zx_lp_pid)
+        if zx_lp_started is nothing then
+            give back ""
+        end
+        set zx_lp_created to zx_lock_now_seconds()
+        give back json.stringify({pid: zx_lp_pid, token: zx_lp_token, started: zx_lp_started, created: zx_lp_created}) + "\n"
     end
     to zx_lock_owner_stale_eval(zx_lose_owner, zx_lose_alive, zx_lose_current_start)
         if not is_record(zx_lose_owner) then
@@ -1569,13 +2191,17 @@ module AppZoxide
         if zx_lose_alive is no then
             give back yes
         end
+        // A live PID is never reclaimed by wall-clock age or lease expiry:
+        // clock jumps and slow operations must not let two writers overlap.
         set zx_lose_started to zx_int_in_range(zx_get(zx_lose_owner, "started", nothing), 0, MAX_SAFE_INTEGER)
-        if zx_lose_started is not nothing then
-            set zx_lose_current to zx_int_in_range(zx_lose_current_start, 0, MAX_SAFE_INTEGER)
-            if zx_lose_current is not nothing and zx_lose_current is not zx_lose_started then
-                // The PID was reused by a different process.
-                give back yes
-            end
+        set zx_lose_current to zx_int_in_range(zx_lose_current_start, 0, MAX_SAFE_INTEGER)
+        if zx_lose_started is nothing or zx_lose_current is nothing then
+            // Cannot prove identity of a live owner: fail closed.
+            give back no
+        end
+        if zx_lose_current is not zx_lose_started then
+            // The PID was reused by a different process.
+            give back yes
         end
         give back no
     end
@@ -1596,7 +2222,11 @@ module AppZoxide
     to zx_lock_is_stale(zx_lis_path)
         set zx_lis_read to zx_lock_read(zx_lis_path)
         if zx_lis_read.ok is no then
-            // Malformed/unreadable locks fail closed instead of being stolen.
+            // Empty or crash-truncated locks are recoverable stale state;
+            // unreadable/oversized paths still fail closed.
+            if zx_get(zx_lis_read, "incomplete", no) is yes then
+                give back yes
+            end
             give back no
         end
         give back zx_lock_owner_stale(zx_lis_read.owner)
@@ -1608,14 +2238,13 @@ module AppZoxide
         if zx_private_state_path_trusted(zx_cc_path) is no then
             give back {ok: no, message: "claim path is not in a private state directory"}
         end
-        set zx_cc_payload to json.stringify({pid: zx_current_pid(), token: zx_cc_token, started: zx_proc_start_time(zx_current_pid()), created: floor(time.now().seconds)}) + "\n"
+        set zx_cc_payload to zx_lock_payload(zx_cc_token)
+        if zx_cc_payload is "" then
+            give back {ok: no, message: "cannot build complete claim payload"}
+        end
         set zx_cc_created to no
-        try
-            if files.create_exclusive(zx_cc_path, zx_cc_payload, 384) is yes then
-                set zx_cc_created to yes
-            end
-        catch zx_cc_problem
-            set zx_cc_created to no
+        if zx_create_private_file(zx_cc_path, zx_cc_payload) is yes then
+            set zx_cc_created to yes
         end
         if zx_cc_created is yes then
             set zx_cc_meta to zx_lstat_safe(zx_cc_path)
@@ -1627,12 +2256,46 @@ module AppZoxide
         end
         give back {ok: no, message: "claim already exists"}
     end
-    to zx_reap_stale_claim(zx_rsc_path)
-        set zx_rsc_read to zx_lock_read(zx_rsc_path)
-        if zx_rsc_read.ok is no or zx_lock_owner_stale(zx_rsc_read.owner) is no then
+    to zx_lock_restore_detached(zx_lrd_claim, zx_lrd_live)
+        if not is_text(zx_lrd_claim) or zx_lrd_claim is "" or not is_text(zx_lrd_live) or zx_lrd_live is "" then
             give back no
         end
-        set zx_rsc_tomb to zx_rsc_path + ".reap." + zx_effective_token("")
+        if zx_lstat_safe(zx_lrd_claim) is nothing then
+            give back no
+        end
+        if zx_lstat_safe(zx_lrd_live) is not nothing then
+            give back no
+        end
+        try
+            files.rename(zx_lrd_claim, zx_lrd_live)
+            give back yes
+        catch zx_lrd_problem
+            give back no
+        end
+    end
+    to zx_lock_raw_is_stale(zx_lris_raw)
+        set zx_lris_parsed to zx_lock_parse_raw(zx_lris_raw)
+        if zx_get(zx_lris_parsed, "incomplete", no) is yes then
+            give back yes
+        end
+        if zx_lris_parsed.ok is yes and zx_lock_owner_stale(zx_lris_parsed.owner) is yes then
+            give back yes
+        end
+        give back no
+    end
+    to zx_reap_stale_claim(zx_rsc_path)
+        set zx_rsc_anchor to zx_lock_raw_anchor_open(zx_rsc_path)
+        if zx_rsc_anchor.ok is no then
+            give back no
+        end
+        if zx_lock_raw_is_stale(zx_rsc_anchor.raw) is no then
+            try
+                files.close(zx_rsc_anchor.handle)
+            catch zx_rsc_close_problem
+            end
+            give back no
+        end
+        set zx_rsc_tomb to zx_rsc_path + ".reap." + hash.sha256(zx_unique_token())
         set zx_rsc_renamed to no
         try
             files.rename(zx_rsc_path, zx_rsc_tomb)
@@ -1641,22 +2304,353 @@ module AppZoxide
             set zx_rsc_renamed to no
         end
         if zx_rsc_renamed is no then
+            try
+                files.close(zx_rsc_anchor.handle)
+            catch zx_rsc_close_problem
+            end
             give back no
         end
-        set zx_rsc_check to zx_lock_read(zx_rsc_tomb)
-        if zx_rsc_check.ok is yes and zx_lock_owner_stale(zx_rsc_check.owner) is yes then
+        // The detached entry is ours only when it is the exact inode opened
+        // above, still carries the same raw bytes, and is still stale.
+        set zx_rsc_ours to no
+        try
+            if path.same_file(zx_rsc_anchor.fd_path, zx_rsc_tomb) is yes then
+                set zx_rsc_tomb_read to zx_lock_read(zx_rsc_tomb)
+                if zx_get(zx_rsc_tomb_read, "raw", "") is zx_rsc_anchor.raw and zx_lock_raw_is_stale(zx_rsc_anchor.raw) is yes then
+                    set zx_rsc_ours to yes
+                end
+            end
+        catch zx_rsc_verify_problem
+            set zx_rsc_ours to no
+        end
+        if zx_rsc_ours is yes then
             zx_remove_quiet(zx_rsc_tomb)
+            try
+                files.close(zx_rsc_anchor.handle)
+            catch zx_rsc_close_problem
+            end
             give back yes
         end
-        // Never delete a claim that became live: restore it atomically if possible.
-        if zx_lstat_safe(zx_rsc_path) is nothing and is_text(zx_rsc_check.raw) then
-            try
-                if files.create_exclusive(zx_rsc_path, zx_rsc_check.raw, 384) is yes then
-                    zx_remove_quiet(zx_rsc_tomb)
-                    give back no
+        // A fresher claim raced into the path: restore the exact inode when
+        // possible and otherwise preserve it under its unique tomb name.
+        zx_lock_restore_detached(zx_rsc_tomb, zx_rsc_path)
+        try
+            files.close(zx_rsc_anchor.handle)
+        catch zx_rsc_close_problem
+        end
+        give back no
+    end
+    to zx_lock_parse_raw(zx_lpr_raw)
+        if not is_text(zx_lpr_raw) then
+            give back {ok: no, owner: nothing, raw: "", message: "lock file is not text"}
+        end
+        if zx_byte_length(zx_lpr_raw) > MAX_LOCK_BYTES then
+            give back {ok: no, owner: nothing, raw: zx_lpr_raw, message: "lock file is too large"}
+        end
+        set zx_lpr_owner to nothing
+        try
+            set zx_lpr_owner to json.parse(text.trim(zx_lpr_raw))
+        catch zx_lpr_problem
+            give back {ok: no, owner: nothing, raw: zx_lpr_raw, incomplete: yes, message: "lock file is not valid JSON"}
+        end
+        if not is_record(zx_lpr_owner) then
+            give back {ok: no, owner: nothing, raw: zx_lpr_raw, incomplete: yes, message: "lock payload is not an object"}
+        end
+        set zx_lpr_pid to zx_int_value(zx_get(zx_lpr_owner, "pid", nothing))
+        set zx_lpr_token to zx_sanitize_token(zx_get(zx_lpr_owner, "token", ""))
+        if zx_lpr_pid is nothing or zx_lpr_pid <= 0 or zx_lpr_token is "" then
+            give back {ok: no, owner: nothing, raw: zx_lpr_raw, incomplete: yes, message: "lock payload is invalid"}
+        end
+        give back {ok: yes, owner: zx_lpr_owner, raw: zx_lpr_raw, incomplete: no, message: ""}
+    end
+    to zx_fd_names_for_path(zx_fnp_path)
+        // Return the decimal names of currently open descriptors whose
+        // /proc/self/fd link resolves to the exact path. The directory
+        // descriptor used to list /proc/self/fd points at the proc directory,
+        // so it is naturally excluded and fd-number reuse cannot confuse the
+        // comparison before/after opening a file.
+        set zx_fnp_out to []
+        try
+            set zx_fnp_list to path.list("/proc/self/fd")
+            for each zx_fnp_entry in zx_fnp_list
+                set zx_fnp_name to zx_text_or(zx_fnp_entry, "")
+                if zx_fnp_name is not "" then
+                    set zx_fnp_link to ""
+                    try
+                        set zx_fnp_link to to_text(path.readlink("/proc/self/fd/" + zx_fnp_name))
+                    catch zx_fnp_link_problem
+                        set zx_fnp_link to ""
+                    end
+                    if zx_fnp_link is zx_fnp_path then
+                        set zx_fnp_out to push(zx_fnp_out, zx_fnp_name)
+                    end
                 end
-            catch zx_rsc_restore_problem
             end
+        catch zx_fnp_problem
+            give back nothing
+        end
+        give back zx_fnp_out
+    end
+    to zx_lock_raw_anchor_open(zx_lrao_path)
+        // Open and pin the lock inode through /proc/self/fd so ownership checks,
+        // renames and removals refer to one descriptor identity instead of a
+        // path that can be replaced between unrelated syscalls.
+        set zx_lrao_result to {ok: no, handle: nothing, fd_path: "", raw: "", message: "cannot anchor lock file"}
+        set zx_lrao_status to zx_regular_file_status(zx_lrao_path)
+        if zx_lrao_status.ok is no then
+            set zx_lrao_result.message to zx_lrao_status.message
+            give back zx_lrao_result
+        end
+        set zx_lrao_size to zx_number_or(zx_get(zx_lrao_status, "stat", {}).size, -1)
+        if zx_lrao_size < 0 or zx_lrao_size > MAX_LOCK_BYTES then
+            set zx_lrao_result.message to "lock file is not a bounded regular file"
+            give back zx_lrao_result
+        end
+        if zx_stat_private_for_path(zx_lrao_path, zx_lrao_status.stat) is no then
+            set zx_lrao_result.message to "lock file permissions are not private"
+            give back zx_lrao_result
+        end
+        set zx_lrao_real to ""
+        try
+            set zx_lrao_real to to_text(path.realpath(zx_lrao_path))
+        catch zx_lrao_real_problem
+            set zx_lrao_real to ""
+        end
+        if zx_lrao_real is "" or zx_lrao_real is not zx_lrao_path then
+            set zx_lrao_result.message to "lock path changed before open"
+            give back zx_lrao_result
+        end
+        set zx_lrao_before to zx_fd_names_for_path(zx_lrao_real)
+        if zx_lrao_before is nothing then
+            set zx_lrao_result.message to "cannot verify opened lock file"
+            give back zx_lrao_result
+        end
+        set zx_lrao_handle to nothing
+        try
+            set zx_lrao_handle to files.open_lines(zx_lrao_path)
+        catch zx_lrao_open_problem
+            set zx_lrao_handle to nothing
+        end
+        if zx_lrao_handle is nothing then
+            set zx_lrao_result.message to "cannot open lock file"
+            give back zx_lrao_result
+        end
+        set zx_lrao_after to zx_fd_names_for_path(zx_lrao_real)
+        if zx_lrao_after is nothing then
+            try
+                files.close(zx_lrao_handle)
+            catch zx_lrao_close_problem
+            end
+            set zx_lrao_result.message to "cannot verify opened lock file"
+            give back zx_lrao_result
+        end
+        set zx_lrao_fd_name to ""
+        set zx_lrao_matches to 0
+        for each zx_lrao_cand_name in zx_lrao_after
+            set zx_lrao_preexisting to no
+            for each zx_lrao_old_name in zx_lrao_before
+                if zx_lrao_old_name is zx_lrao_cand_name then
+                    set zx_lrao_preexisting to yes
+                    break
+                end
+            end
+            if zx_lrao_preexisting is no then
+                set zx_lrao_cand_path to "/proc/self/fd/" + zx_lrao_cand_name
+                set zx_lrao_cand_match to no
+                try
+                    if path.same_file(zx_lrao_cand_path, zx_lrao_real) is yes then
+                        set zx_lrao_cand_match to yes
+                    end
+                catch zx_lrao_match_problem
+                end
+                if zx_lrao_cand_match is yes then
+                    set zx_lrao_matches to zx_lrao_matches + 1
+                    if zx_lrao_fd_name is "" then
+                        set zx_lrao_fd_name to zx_lrao_cand_name
+                    end
+                end
+            end
+        end
+        if zx_lrao_matches is not 1 or zx_lrao_fd_name is "" then
+            try
+                files.close(zx_lrao_handle)
+            catch zx_lrao_close_problem
+            end
+            set zx_lrao_result.message to "cannot verify opened lock file"
+            give back zx_lrao_result
+        end
+        set zx_lrao_fd_path to "/proc/self/fd/" + zx_lrao_fd_name
+        set zx_lrao_raw to ""
+        try
+            set zx_lrao_raw to files.read(zx_lrao_fd_path)
+        catch zx_lrao_read_problem
+            set zx_lrao_raw to ""
+        end
+        if zx_byte_length(zx_lrao_raw) > MAX_LOCK_BYTES + 1 then
+            try
+                files.close(zx_lrao_handle)
+            catch zx_lrao_close_problem
+            end
+            set zx_lrao_result.message to "lock file is too large"
+            give back zx_lrao_result
+        end
+        set zx_lrao_raw to zx_lock_normalize_raw(zx_lrao_raw)
+        if zx_byte_length(zx_lrao_raw) > MAX_LOCK_BYTES then
+            try
+                files.close(zx_lrao_handle)
+            catch zx_lrao_close_problem
+            end
+            set zx_lrao_result.message to "lock file is too large"
+            give back zx_lrao_result
+        end
+        set zx_lrao_result.ok to yes
+        set zx_lrao_result.handle to zx_lrao_handle
+        set zx_lrao_result.fd_path to zx_lrao_fd_path
+        set zx_lrao_result.raw to zx_lrao_raw
+        set zx_lrao_result.message to ""
+        give back zx_lrao_result
+    end
+    to zx_lock_anchor_open(zx_lao_path)
+        set zx_lao_anchor to zx_lock_raw_anchor_open(zx_lao_path)
+        if zx_lao_anchor.ok is no then
+            give back {ok: no, handle: nothing, fd_path: zx_get(zx_lao_anchor, "fd_path", ""), raw: zx_get(zx_lao_anchor, "raw", ""), owner: nothing, incomplete: no, message: zx_get(zx_lao_anchor, "message", "cannot anchor lock file")}
+        end
+        set zx_lao_parsed to zx_lock_parse_raw(zx_lao_anchor.raw)
+        if zx_lao_parsed.ok is no then
+            try
+                files.close(zx_lao_anchor.handle)
+            catch zx_lao_close_problem
+            end
+            give back {ok: no, handle: nothing, fd_path: zx_lao_anchor.fd_path, raw: zx_lao_anchor.raw, owner: nothing, incomplete: zx_get(zx_lao_parsed, "incomplete", no), message: zx_lao_parsed.message}
+        end
+        give back {ok: yes, handle: zx_lao_anchor.handle, fd_path: zx_lao_anchor.fd_path, raw: zx_lao_anchor.raw, owner: zx_lao_parsed.owner, incomplete: no, message: ""}
+    end
+    to zx_lock_compare_remove(zx_lcr_path, zx_lcr_token)
+        if not is_text(zx_lcr_path) or zx_lcr_path is "" or not is_text(zx_lcr_token) or zx_lcr_token is "" then
+            give back no
+        end
+        set zx_lcr_anchor to zx_lock_anchor_open(zx_lcr_path)
+        if zx_lcr_anchor.ok is no then
+            give back no
+        end
+        if zx_get(zx_lcr_anchor.owner, "token", "") is not zx_lcr_token then
+            try
+                files.close(zx_lcr_anchor.handle)
+            catch zx_lcr_close_problem
+            end
+            give back no
+        end
+        // Revalidate that the live path still resolves to the pinned inode and
+        // unchanged bytes before detaching it.
+        set zx_lcr_still_ours to no
+        try
+            if path.same_file(zx_lcr_anchor.fd_path, zx_lcr_path) is yes then
+                set zx_lcr_current to zx_lock_read(zx_lcr_path)
+                if zx_lcr_current.ok is yes and zx_get(zx_lcr_current, "raw", "") is zx_lcr_anchor.raw and zx_get(zx_lcr_current.owner, "token", "") is zx_lcr_token then
+                    set zx_lcr_still_ours to yes
+                end
+            end
+        catch zx_lcr_recheck_problem
+            set zx_lcr_still_ours to no
+        end
+        if zx_lcr_still_ours is no then
+            try
+                files.close(zx_lcr_anchor.handle)
+            catch zx_lcr_close_problem
+            end
+            give back no
+        end
+        set zx_lcr_claim to zx_lcr_path + ".release." + hash.sha256(zx_lcr_token + ":" + zx_unique_token())
+        set zx_lcr_renamed to no
+        try
+            files.rename(zx_lcr_path, zx_lcr_claim)
+            set zx_lcr_renamed to yes
+        catch zx_lcr_rename_problem
+            set zx_lcr_renamed to no
+        end
+        if zx_lcr_renamed is no then
+            try
+                files.close(zx_lcr_anchor.handle)
+            catch zx_lcr_close_problem
+            end
+            give back no
+        end
+        // Post-rename identity check: delete only the exact pinned inode with
+        // unchanged owner bytes. A raced replacement is restored/preserved.
+        set zx_lcr_ours to no
+        try
+            if path.same_file(zx_lcr_anchor.fd_path, zx_lcr_claim) is yes then
+                set zx_lcr_claim_read to zx_lock_read(zx_lcr_claim)
+                if zx_lcr_claim_read.ok is yes and zx_get(zx_lcr_claim_read, "raw", "") is zx_lcr_anchor.raw and zx_get(zx_lcr_claim_read.owner, "token", "") is zx_lcr_token then
+                    set zx_lcr_ours to yes
+                end
+            end
+        catch zx_lcr_verify_problem
+            set zx_lcr_ours to no
+        end
+        if zx_lcr_ours is yes then
+            zx_remove_quiet(zx_lcr_claim)
+            try
+                files.close(zx_lcr_anchor.handle)
+            catch zx_lcr_close_problem
+            end
+            give back yes
+        end
+        zx_lock_restore_detached(zx_lcr_claim, zx_lcr_path)
+        try
+            files.close(zx_lcr_anchor.handle)
+        catch zx_lcr_close_problem
+        end
+        give back no
+    end
+    to zx_lock_gate_path(zx_lgp_path)
+        give back zx_lgp_path + ".releasing"
+    end
+    to zx_lock_gate_acquire(zx_lga_path, zx_lga_token)
+        set zx_lga_gate to zx_lock_gate_path(zx_lga_path)
+        if zx_private_state_path_trusted(zx_lga_gate) is no then
+            give back {ok: no, path: zx_lga_gate, token: ""}
+        end
+        set zx_lga_try to 0
+        while zx_lga_try < LOCK_ATTEMPTS
+            set zx_lga_claim to zx_claim_create(zx_lga_gate, zx_lga_token)
+            if zx_lga_claim.ok is yes then
+                give back {ok: yes, path: zx_lga_gate, token: zx_lga_token}
+            end
+            if zx_lstat_safe(zx_lga_gate) is not nothing then
+                if zx_reap_stale_claim(zx_lga_gate) is yes then
+                    set zx_lga_claim to zx_claim_create(zx_lga_gate, zx_lga_token)
+                    if zx_lga_claim.ok is yes then
+                        give back {ok: yes, path: zx_lga_gate, token: zx_lga_token}
+                    end
+                end
+            end
+            set zx_lga_try to zx_lga_try + 1
+            if zx_lga_try < LOCK_ATTEMPTS then
+                time.sleep(LOCK_SLEEP_SECONDS)
+            end
+        end
+        give back {ok: no, path: zx_lga_gate, token: ""}
+    end
+    to zx_lock_gate_release(zx_lgr_gate)
+        if not is_record(zx_lgr_gate) or zx_get(zx_lgr_gate, "ok", no) is no then
+            give back nothing
+        end
+        set zx_lgr_path to zx_get(zx_lgr_gate, "path", "")
+        set zx_lgr_token to zx_sanitize_token(zx_get(zx_lgr_gate, "token", ""))
+        if not is_text(zx_lgr_path) or zx_lgr_path is "" or zx_lgr_token is "" then
+            give back nothing
+        end
+        zx_lock_compare_remove(zx_lgr_path, zx_lgr_token)
+        give back nothing
+    end
+    to zx_lock_gate_wait_clear(zx_lgw_path)
+        set zx_lgw_gate to zx_lock_gate_path(zx_lgw_path)
+        if zx_lstat_safe(zx_lgw_gate) is nothing then
+            give back yes
+        end
+        if zx_reap_stale_claim(zx_lgw_gate) is yes then
+            give back yes
         end
         give back no
     end
@@ -1676,111 +2670,165 @@ module AppZoxide
         end
         set zx_al_try to 0
         while zx_al_try < LOCK_ATTEMPTS
-            set zx_al_stat to zx_lstat_safe(zx_al_path)
-            if zx_al_stat is nothing then
-                set zx_al_payload to json.stringify({pid: zx_current_pid(), token: zx_al_safe_token, started: zx_proc_start_time(zx_current_pid()), created: floor(time.now().seconds)}) + "\n"
-                set zx_al_created to no
-                try
-                    if files.create_exclusive(zx_al_path, zx_al_payload, 384) is yes then
-                        set zx_al_created to yes
-                    end
-                catch zx_al_problem
-                    set zx_al_created to no
-                end
-                if zx_al_created is yes then
-                    // Verify our exclusive creation is a regular private file with our token.
-                    set zx_al_meta to zx_lstat_safe(zx_al_path)
-                    if zx_al_meta is nothing or zx_stat_private_for_path(zx_al_path, zx_al_meta) is no then
-                        zx_remove_quiet(zx_al_path)
-                        give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock file permissions are not private"}
-                    end
-                    set zx_al_verify to zx_lock_read(zx_al_path)
-                    if zx_al_verify.ok is yes and zx_get(zx_al_verify.owner, "token", "") is zx_al_safe_token then
-                        give back {ok: yes, path: zx_al_path, token: zx_al_safe_token, message: ""}
-                    end
-                    zx_remove_quiet(zx_al_path)
-                    give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "cannot verify lock file"}
-                end
+            if zx_lock_gate_wait_clear(zx_al_path) is yes then
                 set zx_al_stat to zx_lstat_safe(zx_al_path)
                 if zx_al_stat is nothing then
-                    give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "cannot create lock file"}
-                end
-            end
-            if zx_get(zx_al_stat, "kind", "") is not "file" or zx_get(zx_al_stat, "is_symlink", no) is yes then
-                give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock path is not a regular file"}
-            end
-            set zx_al_read to zx_lock_read(zx_al_path)
-            if zx_al_read.ok is yes and zx_lock_owner_stale(zx_al_read.owner) is yes then
-                // Deterministic per-payload claim prevents two processes from
-                // stealing the same stale lock or clobbering a fresh lock.
-                set zx_al_hook_claim to zx_get(zx_al_hooks, "replace_before_claim", "")
-                if is_text(zx_al_hook_claim) and zx_al_hook_claim is not "" then
-                    try
-                        files.write(zx_al_path, zx_al_hook_claim)
-                    catch zx_al_hook_problem
+                    set zx_al_payload to zx_lock_payload(zx_al_safe_token)
+                    if zx_al_payload is "" then
+                        give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "cannot build complete lock payload"}
+                    end
+                    set zx_al_created to no
+                    if zx_create_private_file(zx_al_path, zx_al_payload) is yes then
+                        set zx_al_created to yes
+                    end
+                    if zx_al_created is yes then
+                        // Verify our exclusive creation still contains our token
+                        // before ever deleting it; a raced replacement is never
+                        // removed blindly.
+                        set zx_al_anchor to zx_lock_anchor_open(zx_al_path)
+                        set zx_al_verify to {ok: no, owner: nothing, raw: "", message: "cannot verify lock file"}
+                        if zx_al_anchor.ok is yes then
+                            set zx_al_verify to zx_lock_parse_raw(zx_al_anchor.raw)
+                            try
+                                files.close(zx_al_anchor.handle)
+                            catch zx_al_close_problem
+                            end
+                        end
+                        if zx_al_verify.ok is yes and zx_get(zx_al_verify.owner, "token", "") is zx_al_safe_token then
+                            set zx_al_meta to zx_lstat_safe(zx_al_path)
+                            if zx_al_meta is nothing or zx_stat_private_for_path(zx_al_path, zx_al_meta) is no then
+                                zx_lock_compare_remove(zx_al_path, zx_al_safe_token)
+                                give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock file permissions are not private"}
+                            end
+                            give back {ok: yes, path: zx_al_path, token: zx_al_safe_token, message: ""}
+                        end
+                        // Only remove the path if it still carries our token.
+                        if zx_al_verify.ok is yes and zx_get(zx_al_verify.owner, "token", "") is not zx_al_safe_token then
+                            give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock path was replaced while acquiring"}
+                        end
+                        zx_lock_compare_remove(zx_al_path, zx_al_safe_token)
+                        give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "cannot verify lock file"}
+                    end
+                    set zx_al_stat to zx_lstat_safe(zx_al_path)
+                    if zx_al_stat is nothing then
+                        give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "cannot create lock file"}
                     end
                 end
-                set zx_al_claim to zx_al_path + ".stale." + hash.sha256(zx_al_read.raw)
-                set zx_al_claim_token to zx_effective_token("claim-" + zx_al_safe_token)
-                set zx_al_claimed to no
-                set zx_al_claim_attempt to zx_claim_create(zx_al_claim, zx_al_claim_token)
-                if zx_al_claim_attempt.ok is yes then
-                    set zx_al_claimed to yes
-                else if zx_lstat_safe(zx_al_claim) is not nothing then
-                    if zx_reap_stale_claim(zx_al_claim) is yes then
-                        set zx_al_claim_attempt to zx_claim_create(zx_al_claim, zx_al_claim_token)
-                        if zx_al_claim_attempt.ok is yes then
-                            set zx_al_claimed to yes
+                if zx_get(zx_al_stat, "kind", "") is not "file" or zx_get(zx_al_stat, "is_symlink", no) is yes then
+                    give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock path is not a regular file"}
+                end
+                if zx_stat_private_for_path(zx_al_path, zx_al_stat) is no then
+                    give back {ok: no, path: zx_al_path, token: zx_al_safe_token, message: "lock file permissions are not private"}
+                end
+                set zx_al_read to zx_lock_read(zx_al_path)
+                set zx_al_reclaimable to no
+                if zx_al_read.ok is yes and zx_lock_owner_stale(zx_al_read.owner) is yes then
+                    set zx_al_reclaimable to yes
+                end
+                if zx_get(zx_al_read, "incomplete", no) is yes then
+                    set zx_al_reclaimable to yes
+                end
+                if zx_al_reclaimable is yes then
+                    // Deterministic per-payload claim prevents two processes from
+                    // stealing the same stale lock or clobbering a fresh lock.
+                    set zx_al_hook_claim to zx_get(zx_al_hooks, "replace_before_claim", "")
+                    if is_text(zx_al_hook_claim) and zx_al_hook_claim is not "" then
+                        try
+                            files.write(zx_al_path, zx_al_hook_claim)
+                        catch zx_al_hook_problem
                         end
                     end
-                end
-                if zx_al_claimed is yes then
-                    set zx_al_recheck to zx_lock_read(zx_al_path)
-                    if zx_al_recheck.ok is yes and zx_lock_owner_stale(zx_al_recheck.owner) is yes and zx_al_recheck.raw is zx_al_read.raw then
-                        set zx_al_hook_steal to zx_get(zx_al_hooks, "replace_before_steal_rename", "")
-                        if is_text(zx_al_hook_steal) and zx_al_hook_steal is not "" then
-                            try
-                                files.write(zx_al_path, zx_al_hook_steal)
-                            catch zx_al_hook_steal_problem
+                    set zx_al_claim to zx_al_path + ".stale." + hash.sha256(zx_al_read.raw)
+                    set zx_al_claim_token to zx_effective_token("claim-" + zx_al_safe_token)
+                    set zx_al_claimed to no
+                    set zx_al_claim_attempt to zx_claim_create(zx_al_claim, zx_al_claim_token)
+                    if zx_al_claim_attempt.ok is yes then
+                        set zx_al_claimed to yes
+                    else if zx_lstat_safe(zx_al_claim) is not nothing then
+                        if zx_reap_stale_claim(zx_al_claim) is yes then
+                            set zx_al_claim_attempt to zx_claim_create(zx_al_claim, zx_al_claim_token)
+                            if zx_al_claim_attempt.ok is yes then
+                                set zx_al_claimed to yes
                             end
+                        end
+                    end
+                    if zx_al_claimed is yes then
+                        set zx_al_recheck to zx_lock_read(zx_al_path)
+                        set zx_al_recheck_stale to no
+                        if zx_al_recheck.ok is yes and zx_lock_owner_stale(zx_al_recheck.owner) is yes then
+                            set zx_al_recheck_stale to yes
+                        end
+                        if zx_get(zx_al_recheck, "incomplete", no) is yes then
+                            set zx_al_recheck_stale to yes
                         end
                         set zx_al_removed to no
-                        set zx_al_tomb to zx_al_path + ".steal." + zx_al_safe_token + "." + zx_effective_token("")
-                        try
-                            files.rename(zx_al_path, zx_al_tomb)
-                            set zx_al_removed to yes
-                        catch zx_al_delete_problem
-                            set zx_al_removed to no
-                        end
-                        if zx_al_removed is yes then
-                            set zx_al_tomb_read to zx_lock_read(zx_al_tomb)
-                            if zx_al_tomb_read.ok is yes and zx_get(zx_al_tomb_read, "raw", "") is zx_al_read.raw then
-                                zx_remove_quiet(zx_al_tomb)
-                            else
-                                // A fresh replacement raced into the path: restore it
-                                // without overwriting any newer live lock.
-                                if zx_lstat_safe(zx_al_path) is nothing and zx_al_tomb_read.ok is yes and is_text(zx_al_tomb_read.raw) then
+                        if zx_al_recheck_stale is yes and zx_get(zx_al_recheck, "raw", "") is zx_al_read.raw then
+                            set zx_al_stale_anchor to zx_lock_raw_anchor_open(zx_al_path)
+                            if zx_al_stale_anchor.ok is yes and zx_get(zx_al_stale_anchor, "raw", "") is zx_al_read.raw then
+                                set zx_al_hook_steal to zx_get(zx_al_hooks, "replace_before_steal_rename", "")
+                                if is_text(zx_al_hook_steal) and zx_al_hook_steal is not "" then
                                     try
-                                        if files.create_exclusive(zx_al_path, zx_al_tomb_read.raw, 384) is yes then
-                                            zx_remove_quiet(zx_al_tomb)
-                                        end
-                                    catch zx_al_restore_problem
+                                        files.write(zx_al_path, zx_al_hook_steal)
+                                    catch zx_al_hook_steal_problem
                                     end
                                 end
-                                set zx_al_removed to no
+                                set zx_al_steal_ready to no
+                                try
+                                    if path.same_file(zx_al_stale_anchor.fd_path, zx_al_path) is yes then
+                                        set zx_al_fd_raw to zx_lock_normalize_raw(files.read(zx_al_stale_anchor.fd_path))
+                                        if zx_al_fd_raw is zx_al_read.raw then
+                                            set zx_al_steal_ready to yes
+                                        end
+                                    end
+                                catch zx_al_steal_check_problem
+                                    set zx_al_steal_ready to no
+                                end
+                                if zx_al_steal_ready is yes then
+                                    set zx_al_tomb to zx_al_path + ".steal." + hash.sha256(zx_al_safe_token + ":" + zx_unique_token())
+                                    set zx_al_renamed to no
+                                    try
+                                        files.rename(zx_al_path, zx_al_tomb)
+                                        set zx_al_renamed to yes
+                                    catch zx_al_delete_problem
+                                        set zx_al_renamed to no
+                                    end
+                                    if zx_al_renamed is yes then
+                                        set zx_al_tomb_ours to no
+                                        try
+                                            if path.same_file(zx_al_stale_anchor.fd_path, zx_al_tomb) is yes then
+                                                set zx_al_tomb_read to zx_lock_read(zx_al_tomb)
+                                                if zx_get(zx_al_tomb_read, "raw", "") is zx_al_read.raw then
+                                                    set zx_al_tomb_ours to yes
+                                                end
+                                            end
+                                        catch zx_al_tomb_check_problem
+                                            set zx_al_tomb_ours to no
+                                        end
+                                        if zx_al_tomb_ours is yes then
+                                            zx_remove_quiet(zx_al_tomb)
+                                            set zx_al_removed to yes
+                                        else
+                                            // A fresh replacement was detached: restore the
+                                            // exact inode without deleting it.
+                                            zx_lock_restore_detached(zx_al_tomb, zx_al_path)
+                                            set zx_al_removed to no
+                                        end
+                                    end
+                                end
+                                try
+                                    files.close(zx_al_stale_anchor.handle)
+                                catch zx_al_stale_close_problem
+                                end
+                                if zx_al_steal_ready is no then
+                                    set zx_al_try to LOCK_ATTEMPTS
+                                end
                             end
-                        end
-                        set zx_al_claim_check to zx_lock_read(zx_al_claim)
-                        if zx_al_claim_check.ok is yes and zx_get(zx_al_claim_check.owner, "token", "") is zx_al_claim_token then
-                            zx_remove_quiet(zx_al_claim)
-                        end
-                        if zx_al_removed is no then
-                            set zx_al_try to LOCK_ATTEMPTS
-                        end
-                    else
-                        set zx_al_claim_check to zx_lock_read(zx_al_claim)
-                        if zx_al_claim_check.ok is yes and zx_get(zx_al_claim_check.owner, "token", "") is zx_al_claim_token then
-                            zx_remove_quiet(zx_al_claim)
+                            zx_lock_compare_remove(zx_al_claim, zx_al_claim_token)
+                            if zx_al_removed is no then
+                                set zx_al_try to LOCK_ATTEMPTS
+                            end
+                        else
+                            zx_lock_compare_remove(zx_al_claim, zx_al_claim_token)
                         end
                     end
                 end
@@ -1807,12 +2855,29 @@ module AppZoxide
         if zx_rl_token is "" then
             give back nothing
         end
-        set zx_rl_read to zx_lock_read(zx_rl_path)
-        if zx_rl_read.ok is no then
-            // Never delete malformed or unreadable locks.
+        // Coordinate release with acquisition through a separately owned
+        // gate. Both gate release and lock release use pinned-inode
+        // compare-and-remove, so a raced replacement is restored/preserved.
+        set zx_rl_gate_token to zx_effective_token("gate-" + zx_rl_token)
+        set zx_rl_gate to zx_lock_gate_acquire(zx_rl_path, zx_rl_gate_token)
+        if zx_rl_gate.ok is no then
             give back nothing
         end
-        if zx_get(zx_rl_read.owner, "token", "") is not zx_rl_token then
+        set zx_rl_anchor to zx_lock_anchor_open(zx_rl_path)
+        if zx_rl_anchor.ok is no then
+            zx_lock_gate_release(zx_rl_gate)
+            give back nothing
+        end
+        set zx_rl_owned to no
+        if zx_get(zx_rl_anchor.owner, "token", "") is zx_rl_token then
+            set zx_rl_owned to yes
+        end
+        try
+            files.close(zx_rl_anchor.handle)
+        catch zx_rl_close_problem
+        end
+        if zx_rl_owned is no then
+            zx_lock_gate_release(zx_rl_gate)
             give back nothing
         end
         set zx_rl_hook_replace to zx_get(zx_rl_hooks, "replace_before_release_rename", "")
@@ -1822,33 +2887,8 @@ module AppZoxide
             catch zx_rl_hook_problem
             end
         end
-        set zx_rl_claim to zx_rl_path + ".release." + zx_rl_token + "." + zx_effective_token("")
-        set zx_rl_renamed to no
-        try
-            files.rename(zx_rl_path, zx_rl_claim)
-            set zx_rl_renamed to yes
-        catch zx_rl_rename_problem
-            set zx_rl_renamed to no
-        end
-        if zx_rl_renamed is no then
-            give back nothing
-        end
-        set zx_rl_check to zx_lock_read(zx_rl_claim)
-        if zx_rl_check.ok is yes and zx_get(zx_rl_check.owner, "token", "") is zx_rl_token then
-            zx_remove_quiet(zx_rl_claim)
-            give back nothing
-        end
-        // The detached entry was not ours; restore it atomically when possible
-        // and never delete a replacement lock that appeared at the live path.
-        set zx_rl_raw to zx_get(zx_rl_check, "raw", "")
-        if is_text(zx_rl_raw) and zx_rl_raw is not "" and zx_lstat_safe(zx_rl_path) is nothing then
-            try
-                if files.create_exclusive(zx_rl_path, zx_rl_raw, 384) is yes then
-                    zx_remove_quiet(zx_rl_claim)
-                end
-            catch zx_rl_restore_problem
-            end
-        end
+        zx_lock_compare_remove(zx_rl_path, zx_rl_token)
+        zx_lock_gate_release(zx_rl_gate)
         give back nothing
     end
     to zx_release_lock(zx_rl_lock)
@@ -1860,64 +2900,191 @@ module AppZoxide
     to zx_integrity_key_path()
         give back zx_per_user_path(".zoxide.key")
     end
-    to zx_integrity_key()
-        set zx_ik_path to zx_integrity_key_path()
-        if zx_private_state_path_trusted(zx_ik_path) is no then
+    to zx_integrity_key_file_text(zx_ikft_raw)
+        if not is_text(zx_ikft_raw) then
             give back ""
+        end
+        if text.ends_with(zx_ikft_raw, "\r\n") then
+            give back text.slice(zx_ikft_raw, 0, length(zx_ikft_raw) - 2)
+        end
+        if text.ends_with(zx_ikft_raw, "\n") then
+            give back text.slice(zx_ikft_raw, 0, length(zx_ikft_raw) - 1)
+        end
+        give back zx_ikft_raw
+    end
+    to zx_integrity_key_valid(zx_ikv_value)
+        if not is_text(zx_ikv_value) then
+            give back no
+        end
+        if zx_byte_length(zx_ikv_value) < 32 or zx_byte_length(zx_ikv_value) > 1024 then
+            give back no
+        end
+        if zx_text_has_control(zx_ikv_value) then
+            give back no
+        end
+        if text.trim(zx_ikv_value) is not zx_ikv_value then
+            give back no
+        end
+        set zx_ikv_i to 0
+        while zx_ikv_i < length(zx_ikv_value)
+            set zx_ikv_ch to zx_char_at(zx_ikv_value, zx_ikv_i)
+            if text.index_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-", zx_ikv_ch) is nothing then
+                give back no
+            end
+            set zx_ikv_i to zx_ikv_i + 1
+        end
+        give back yes
+    end
+    to zx_integrity_key_status_at(zx_iksa_path)
+        if not is_text(zx_iksa_path) or zx_iksa_path is "" then
+            give back {ok: no, key: "", state: "untrusted", message: "integrity key path is invalid"}
+        end
+        if zx_private_state_path_trusted(zx_iksa_path) is no then
+            give back {ok: no, key: "", state: "untrusted", message: "integrity key path is not in a private state directory"}
         end
         if zx_creation_permissions_ok() is no then
-            give back ""
+            give back {ok: no, key: "", state: "untrusted", message: "unsafe process umask permits group or other writes"}
         end
-        set zx_ik_meta to zx_lstat_safe(zx_ik_path)
-        if zx_ik_meta is not nothing and zx_stat_private_for_path(zx_ik_path, zx_ik_meta) is no then
-            give back ""
+        set zx_iksa_meta to zx_lstat_safe(zx_iksa_path)
+        if zx_iksa_meta is not nothing and zx_stat_private_for_path(zx_iksa_path, zx_iksa_meta) is no then
+            give back {ok: no, key: "", state: "untrusted", message: "integrity key permissions are not private"}
         end
-        if zx_parent_path_trusted(zx_ik_path) is no then
-            give back ""
+        if zx_parent_path_trusted(zx_iksa_path) is no then
+            give back {ok: no, key: "", state: "untrusted", message: "integrity key parent is not trusted"}
         end
-        set zx_ik_read to zx_read_bounded_regular_file(zx_ik_path, 1024)
-        if zx_ik_read.ok is yes then
-            set zx_ik_existing to text.trim(zx_ik_read.text)
-            if length(zx_ik_existing) >= 32 and zx_byte_length(zx_ik_existing) <= 1024 and zx_text_has_control(zx_ik_existing) is no then
-                give back zx_ik_existing
+        set zx_iksa_read to zx_read_bounded_regular_file(zx_iksa_path, 2048)
+        if zx_iksa_read.ok is yes then
+            set zx_iksa_existing to zx_integrity_key_file_text(zx_iksa_read.text)
+            if zx_integrity_key_valid(zx_iksa_existing) is yes then
+                give back {ok: yes, key: zx_iksa_existing, state: "ok", message: ""}
+            end
+            if zx_byte_length(zx_iksa_read.text) is 0 or text.trim(zx_iksa_read.text) is "" then
+                give back {ok: no, key: "", state: "incomplete", message: "integrity key file is incomplete"}
             end
             // An existing malformed key fails closed; never replace it silently.
+            give back {ok: no, key: "", state: "malformed", message: "integrity key file is malformed"}
+        end
+        if zx_get(zx_iksa_read, "missing", no) is yes then
+            give back {ok: no, key: "", state: "missing", message: "integrity key is missing"}
+        end
+        give back {ok: no, key: "", state: "error", message: "cannot read integrity key: " + zx_text_or(zx_get(zx_iksa_read, "message", ""), "unreadable")}
+    end
+    to zx_integrity_key_at(zx_ika_path)
+        if not is_text(zx_ika_path) or zx_ika_path is "" then
             give back ""
         end
-        if zx_get(zx_ik_read, "missing", no) is no then
-            // Existing symlink/non-regular/unreadable key path fails closed.
+        set zx_ika_status to zx_integrity_key_status_at(zx_ika_path)
+        if zx_ika_status.ok is yes then
+            give back zx_ika_status.key
+        end
+        if zx_ika_status.state is not "missing" and zx_ika_status.state is not "incomplete" then
             give back ""
         end
-        set zx_ik_generated to hash.sha256(uuid.generate() + ":" + to_text(time.now().seconds) + ":" + to_text(zx_current_pid()) + ":" + zx_unique_token())
-        set zx_ik_created to no
-        try
-            if files.create_exclusive(zx_ik_path, zx_ik_generated + "\n", 384) is yes then
-                set zx_ik_created to yes
-            end
-        catch zx_ik_problem
-            set zx_ik_created to no
+        // Serialize creation and incomplete-key recovery so two processes can
+        // never delete each other's freshly created valid key.
+        set zx_ika_lock_token to zx_effective_token("key-" + hash.sha256(zx_ika_path) + "-" + uuid.generate())
+        set zx_ika_lock to zx_acquire_lock(zx_ika_path + LOCK_SUFFIX, zx_ika_lock_token)
+        if zx_ika_lock.ok is no then
+            give back ""
         end
-        if zx_ik_created is yes then
-            set zx_ik_created_meta to zx_lstat_safe(zx_ik_path)
-            if zx_ik_created_meta is nothing or zx_stat_private_for_path(zx_ik_path, zx_ik_created_meta) is no then
-                zx_remove_quiet(zx_ik_path)
+        set zx_ika_recheck to zx_integrity_key_status_at(zx_ika_path)
+        if zx_ika_recheck.ok is yes then
+            zx_release_lock(zx_ika_lock)
+            give back zx_ika_recheck.key
+        end
+        if zx_ika_recheck.state is not "missing" and zx_ika_recheck.state is not "incomplete" then
+            zx_release_lock(zx_ika_lock)
+            give back ""
+        end
+        if zx_ika_recheck.state is "incomplete" then
+            // Detach the incomplete path to a unique tombstone and inspect the
+            // detached bytes before deleting anything. If a concurrent writer
+            // completed a valid key, restore or adopt it instead of dropping it.
+            set zx_ika_tomb to zx_ika_path + ".incomplete." + hash.sha256(zx_ika_lock.token + ":" + zx_unique_token())
+            if zx_ika_tomb is zx_ika_path or zx_lstat_safe(zx_ika_tomb) is not nothing then
+                zx_release_lock(zx_ika_lock)
                 give back ""
             end
-            set zx_ik_verify to zx_read_bounded_regular_file(zx_ik_path, 1024)
-            if zx_ik_verify.ok is yes and text.trim(zx_ik_verify.text) is zx_ik_generated then
-                give back zx_ik_generated
+            set zx_ika_renamed to no
+            try
+                files.rename(zx_ika_path, zx_ika_tomb)
+                set zx_ika_renamed to yes
+            catch zx_ika_rename_problem
+                set zx_ika_renamed to no
             end
-            zx_remove_quiet(zx_ik_path)
+            if zx_ika_renamed is no then
+                zx_release_lock(zx_ika_lock)
+                give back ""
+            end
+            set zx_ika_tomb_read to zx_read_bounded_regular_file(zx_ika_tomb, 2048)
+            set zx_ika_tomb_value to ""
+            if zx_ika_tomb_read.ok is yes then
+                set zx_ika_tomb_value to zx_integrity_key_file_text(zx_ika_tomb_read.text)
+            end
+            if zx_integrity_key_valid(zx_ika_tomb_value) is yes then
+                if zx_lstat_safe(zx_ika_path) is nothing then
+                    if zx_create_private_file(zx_ika_path, zx_ika_tomb_value + "\n") is yes then
+                        zx_remove_quiet(zx_ika_tomb)
+                        zx_release_lock(zx_ika_lock)
+                        give back zx_ika_tomb_value
+                    end
+                end
+                set zx_ika_after_tomb to zx_integrity_key_status_at(zx_ika_path)
+                if zx_ika_after_tomb.ok is yes then
+                    zx_remove_quiet(zx_ika_tomb)
+                    zx_release_lock(zx_ika_lock)
+                    give back zx_ika_after_tomb.key
+                end
+                // Preserve an unrecovered valid key rather than deleting it.
+                zx_release_lock(zx_ika_lock)
+                give back ""
+            end
+            // Detached bytes are still empty/incomplete: safe to discard.
+            zx_remove_quiet(zx_ika_tomb)
+            set zx_ika_after_detach to zx_integrity_key_status_at(zx_ika_path)
+            if zx_ika_after_detach.ok is yes then
+                zx_release_lock(zx_ika_lock)
+                give back zx_ika_after_detach.key
+            end
+            if zx_ika_after_detach.state is not "missing" then
+                zx_release_lock(zx_ika_lock)
+                give back ""
+            end
+        end
+        set zx_ika_generated to hash.sha256(uuid.generate() + ":" + to_text(time.now().seconds) + ":" + to_text(zx_current_pid()) + ":" + zx_unique_token())
+        if zx_create_private_file(zx_ika_path, zx_ika_generated + "\n") is yes then
+            set zx_ika_created_meta to zx_lstat_safe(zx_ika_path)
+            if zx_ika_created_meta is nothing or zx_stat_private_for_path(zx_ika_path, zx_ika_created_meta) is no then
+                // Only remove the file when it still contains our generated key.
+                set zx_ika_own_read to zx_read_bounded_regular_file(zx_ika_path, 2048)
+                if zx_ika_own_read.ok is yes and zx_integrity_key_file_text(zx_ika_own_read.text) is zx_ika_generated then
+                    zx_remove_quiet(zx_ika_path)
+                end
+                zx_release_lock(zx_ika_lock)
+                give back ""
+            end
+            set zx_ika_verify to zx_read_bounded_regular_file(zx_ika_path, 2048)
+            if zx_ika_verify.ok is yes and zx_integrity_key_file_text(zx_ika_verify.text) is zx_ika_generated then
+                zx_release_lock(zx_ika_lock)
+                give back zx_ika_generated
+            end
+            // Never delete an unknown replacement; adopt a valid key if one appeared.
+            set zx_ika_after_verify to zx_integrity_key_status_at(zx_ika_path)
+            zx_release_lock(zx_ika_lock)
+            if zx_ika_after_verify.ok is yes then
+                give back zx_ika_after_verify.key
+            end
             give back ""
         end
-        set zx_ik_after to zx_read_bounded_regular_file(zx_ik_path, 1024)
-        if zx_ik_after.ok is yes then
-            set zx_ik_value to text.trim(zx_ik_after.text)
-            if length(zx_ik_value) >= 32 and zx_byte_length(zx_ik_value) <= 1024 and zx_text_has_control(zx_ik_value) is no then
-                give back zx_ik_value
-            end
+        set zx_ika_after_create to zx_integrity_key_status_at(zx_ika_path)
+        zx_release_lock(zx_ika_lock)
+        if zx_ika_after_create.ok is yes then
+            give back zx_ika_after_create.key
         end
         give back ""
+    end
+    to zx_integrity_key()
+        give back zx_integrity_key_at(zx_integrity_key_path())
     end
     to zx_xor_byte(zx_xb_left, zx_xb_right)
         set zx_xb_a to floor(zx_xb_left) % 256
@@ -1936,47 +3103,131 @@ module AppZoxide
         end
         give back zx_xb_result
     end
+    to zx_strict_byte(zx_sb_value)
+        if is_number(zx_sb_value) is no then
+            give back nothing
+        end
+        if zx_finite_number(zx_sb_value) is no then
+            give back nothing
+        end
+        set zx_sb_int to zx_int_in_range(zx_sb_value, 0, 255)
+        if zx_sb_int is nothing then
+            give back nothing
+        end
+        give back zx_sb_int
+    end
+    to zx_hmac_sha256_bytes(zx_hb_key, zx_hb_message)
+        if not is_list(zx_hb_key) or not is_list(zx_hb_message) then
+            give back ""
+        end
+        set zx_hb_k to []
+        for each zx_hb_kb in zx_hb_key
+            set zx_hb_byte to zx_strict_byte(zx_hb_kb)
+            if zx_hb_byte is nothing then
+                give back ""
+            end
+            set zx_hb_k to push(zx_hb_k, zx_hb_byte)
+        end
+        set zx_hb_m to []
+        for each zx_hb_mb in zx_hb_message
+            set zx_hb_byte to zx_strict_byte(zx_hb_mb)
+            if zx_hb_byte is nothing then
+                give back ""
+            end
+            set zx_hb_m to push(zx_hb_m, zx_hb_byte)
+        end
+        if length(zx_hb_k) > 64 then
+            try
+                set zx_hb_k to hex.decode(hash.sha256(zx_hb_k))
+            catch zx_hb_key_problem
+                give back ""
+            end
+            if not is_list(zx_hb_k) or length(zx_hb_k) is not 32 then
+                give back ""
+            end
+            set zx_hb_valid to yes
+            for each zx_hb_hash_byte in zx_hb_k
+                if is_number(zx_hb_hash_byte) is no or zx_finite_number(zx_hb_hash_byte) is no or zx_int_in_range(zx_hb_hash_byte, 0, 255) is nothing then
+                    set zx_hb_valid to no
+                end
+            end
+            if zx_hb_valid is no then
+                give back ""
+            end
+        end
+        while length(zx_hb_k) < 64
+            set zx_hb_k to push(zx_hb_k, 0)
+        end
+        set zx_hb_inner to []
+        set zx_hb_outer to []
+        set zx_hb_i to 0
+        while zx_hb_i < 64
+            set zx_hb_inner to push(zx_hb_inner, zx_xor_byte(zx_hb_k[zx_hb_i], 54))
+            set zx_hb_outer to push(zx_hb_outer, zx_xor_byte(zx_hb_k[zx_hb_i], 92))
+            set zx_hb_i to zx_hb_i + 1
+        end
+        for each zx_hb_mb in zx_hb_m
+            set zx_hb_inner to push(zx_hb_inner, zx_hb_mb)
+        end
+        set zx_hb_inner_hash to []
+        try
+            set zx_hb_inner_hash to hex.decode(hash.sha256(zx_hb_inner))
+        catch zx_hb_inner_problem
+            give back ""
+        end
+        if not is_list(zx_hb_inner_hash) or length(zx_hb_inner_hash) is not 32 then
+            give back ""
+        end
+        for each zx_hb_inner_byte in zx_hb_inner_hash
+            if is_number(zx_hb_inner_byte) is no or zx_finite_number(zx_hb_inner_byte) is no or zx_int_in_range(zx_hb_inner_byte, 0, 255) is nothing then
+                give back ""
+            end
+        end
+        set zx_hb_k2 to 0
+        while zx_hb_k2 < length(zx_hb_inner_hash)
+            set zx_hb_outer to push(zx_hb_outer, zx_hb_inner_hash[zx_hb_k2])
+            set zx_hb_k2 to zx_hb_k2 + 1
+        end
+        set zx_hb_digest to ""
+        try
+            set zx_hb_digest to hash.sha256(zx_hb_outer)
+        catch zx_hb_outer_problem
+            give back ""
+        end
+        if not is_text(zx_hb_digest) or length(zx_hb_digest) is not 64 then
+            give back ""
+        end
+        give back zx_hb_digest
+    end
     to zx_hmac_sha256(zx_hm_key_text, zx_hm_message_text)
+        if not is_text(zx_hm_key_text) or not is_text(zx_hm_message_text) then
+            give back ""
+        end
         set zx_hm_key to []
+        set zx_hm_msg to []
         try
             set zx_hm_key to bytes.from_text(zx_hm_key_text)
+            set zx_hm_msg to bytes.from_text(zx_hm_message_text)
         catch zx_hm_problem
-            set zx_hm_key to []
+            give back ""
         end
-        if length(zx_hm_key) > 64 then
-            set zx_hm_key to hex.decode(hash.sha256(zx_hm_key))
+        if not is_list(zx_hm_key) or not is_list(zx_hm_msg) then
+            give back ""
         end
-        while length(zx_hm_key) < 64
-            set zx_hm_key to push(zx_hm_key, 0)
+        give back zx_hmac_sha256_bytes(zx_hm_key, zx_hm_msg)
+    end
+    to zx_db_checksum_with_key(zx_dck_body, zx_dck_key)
+        if not is_text(zx_dck_key) or zx_dck_key is "" then
+            give back ""
         end
-        set zx_hm_inner to []
-        set zx_hm_outer to []
-        set zx_hm_i to 0
-        while zx_hm_i < 64
-            set zx_hm_inner to push(zx_hm_inner, zx_xor_byte(zx_hm_key[zx_hm_i], 54))
-            set zx_hm_outer to push(zx_hm_outer, zx_xor_byte(zx_hm_key[zx_hm_i], 92))
-            set zx_hm_i to zx_hm_i + 1
-        end
-        set zx_hm_msg to bytes.from_text(zx_hm_message_text)
-        set zx_hm_j to 0
-        while zx_hm_j < length(zx_hm_msg)
-            set zx_hm_inner to push(zx_hm_inner, zx_hm_msg[zx_hm_j])
-            set zx_hm_j to zx_hm_j + 1
-        end
-        set zx_hm_inner_hash to hex.decode(hash.sha256(zx_hm_inner))
-        set zx_hm_k to 0
-        while zx_hm_k < length(zx_hm_inner_hash)
-            set zx_hm_outer to push(zx_hm_outer, zx_hm_inner_hash[zx_hm_k])
-            set zx_hm_k to zx_hm_k + 1
-        end
-        give back hash.sha256(zx_hm_outer)
+        give back zx_hmac_sha256(zx_dck_key, INTEGRITY_DOMAIN + zx_dck_body)
     end
     to zx_db_checksum(zx_dc_body)
         set zx_dc_key to zx_integrity_key()
         if zx_dc_key is "" then
             give back ""
         end
-        give back zx_hmac_sha256(zx_dc_key, INTEGRITY_DOMAIN + zx_dc_body)
+        give back zx_db_checksum_with_key(zx_dc_body, zx_dc_key)
     end
     to zx_constant_time_equal(zx_cte_left, zx_cte_right)
         if not is_text(zx_cte_left) or not is_text(zx_cte_right) then
@@ -2255,6 +3506,18 @@ module AppZoxide
         if text.index_of("0123456789", zx_rxpe_code) is not nothing then
             give back {ok: no, pos: zx_rxpe_pos, node: nothing, message: "backreferences are not supported"}
         end
+        if zx_rxpe_code is "A" then
+            give back {ok: yes, pos: zx_rxpe_pos + 2, node: {kind: "anchor_start"}, message: ""}
+        end
+        if zx_rxpe_code is "Z" then
+            give back {ok: yes, pos: zx_rxpe_pos + 2, node: {kind: "anchor_end"}, message: ""}
+        end
+        if zx_rxpe_code is "b" then
+            give back {ok: yes, pos: zx_rxpe_pos + 2, node: {kind: "anchor_boundary"}, message: ""}
+        end
+        if zx_rxpe_code is "B" then
+            give back {ok: yes, pos: zx_rxpe_pos + 2, node: {kind: "anchor_nonboundary"}, message: ""}
+        end
         if text.index_of("dDwWsS", zx_rxpe_code) is not nothing then
             give back {ok: yes, pos: zx_rxpe_pos + 2, node: {kind: "escape", code: zx_rxpe_code}, message: ""}
         end
@@ -2398,7 +3661,7 @@ module AppZoxide
                 if zx_rxpp_pos < zx_rxpp_len then
                     set zx_rxpp_nextc to zx_char_at(zx_rxpp_pattern, zx_rxpp_pos)
                     if text.index_of("*+?{", zx_rxpp_nextc) is not nothing then
-                        if zx_rxpp_node.kind is "anchor_start" or zx_rxpp_node.kind is "anchor_end" then
+                        if zx_rxpp_node.kind is "anchor_start" or zx_rxpp_node.kind is "anchor_end" or zx_rxpp_node.kind is "anchor_boundary" or zx_rxpp_node.kind is "anchor_nonboundary" then
                             give back {ok: no, branches: []}
                         end
                         set zx_rxpp_qres to zx_rx_parse_quant({pattern: zx_rxpp_pattern, length: zx_rxpp_len, pos: zx_rxpp_pos})
@@ -2456,13 +3719,23 @@ module AppZoxide
     end
     to zx_rx_compile_with_budget(zx_rxcb_pattern, zx_rxcb_budget)
         set zx_rxcb_b to zx_rxcb_budget
-        set zx_rxcb_parsed to zx_rx_parse_pattern(zx_rxcb_pattern)
-        if zx_rxcb_parsed.ok is no then
+        if not is_text(zx_rxcb_pattern) then
             give back {ok: no, states: collections.defaultdict(nothing), start: -1, prefix: "", anchored: no, budget: zx_rxcb_b}
         end
+        // Charge parse/compile cost before touching the pattern so malformed
+        // or oversized expressions consume shared aggregate budget too.
         set zx_rxcb_pre to zx_budget_steps_copy(zx_rxcb_b, length(zx_rxcb_pattern) * 16 + 32)
         set zx_rxcb_b to zx_rxcb_pre.budget
         if zx_rxcb_pre.ok is no then
+            give back {ok: no, states: collections.defaultdict(nothing), start: -1, prefix: "", anchored: no, budget: zx_rxcb_b}
+        end
+        set zx_rxcb_pbytes to zx_budget_bytes_copy(zx_rxcb_b, zx_byte_length(zx_rxcb_pattern) + 32)
+        set zx_rxcb_b to zx_rxcb_pbytes.budget
+        if zx_rxcb_pbytes.ok is no then
+            give back {ok: no, states: collections.defaultdict(nothing), start: -1, prefix: "", anchored: no, budget: zx_rxcb_b}
+        end
+        set zx_rxcb_parsed to zx_rx_parse_pattern(zx_rxcb_pattern)
+        if zx_rxcb_parsed.ok is no then
             give back {ok: no, states: collections.defaultdict(nothing), start: -1, prefix: "", anchored: no, budget: zx_rxcb_b}
         end
         set zx_rxcb_states to collections.defaultdict(nothing)
@@ -2696,14 +3969,27 @@ module AppZoxide
         end
         give back {ok: yes, states: zx_rxcb_states, start: zx_rxcb_root.start, prefix: zx_rxcb_prefix, anchored: zx_rxcb_anchored, budget: zx_rxcb_b}
     end
+    to zx_regex_pattern_safe_budget(zx_rspb_pattern, zx_rspb_budget)
+        set zx_rspb_b to zx_rspb_budget
+        if not is_text(zx_rspb_pattern) then
+            give back {safe: no, budget: zx_rspb_b}
+        end
+        set zx_rspb_compiled to zx_rx_compile_with_budget(zx_rspb_pattern, zx_rspb_b)
+        give back {safe: zx_rspb_compiled.ok, budget: zx_rspb_compiled.budget}
+    end
     to zx_regex_pattern_safe(zx_rs_pattern)
-        set zx_rs_parsed to zx_rx_parse_pattern(zx_rs_pattern)
-        if zx_rs_parsed.ok is no then
+        set zx_rs_budget to zx_work_budget_new(MAX_EXCLUSION_BUDGET_STEPS, MAX_EXCLUSION_BUDGET_BYTES)
+        set zx_rs_safe to zx_regex_pattern_safe_budget(zx_rs_pattern, zx_rs_budget)
+        give back zx_rs_safe.safe
+    end
+    to zx_is_word_char(zx_iwc_ch)
+        if not is_text(zx_iwc_ch) or zx_iwc_ch is "" then
             give back no
         end
-        set zx_rs_budget to zx_work_budget_new(MAX_EXCLUSION_BUDGET_STEPS, MAX_EXCLUSION_BUDGET_BYTES)
-        set zx_rs_compiled to zx_rx_compile_with_budget(zx_rs_pattern, zx_rs_budget)
-        give back zx_rs_compiled.ok
+        if text.index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", zx_iwc_ch) is not nothing then
+            give back yes
+        end
+        give back no
     end
     to zx_rx_escape_match(zx_rxem_code, zx_rxem_ch)
         if not is_text(zx_rxem_ch) or zx_rxem_ch is "" then
@@ -2739,63 +4025,82 @@ module AppZoxide
         end
         give back no
     end
-    to zx_regex_class_match(zx_rcm_class, zx_rcm_ch)
-        if not is_text(zx_rcm_class) or not is_text(zx_rcm_ch) or zx_rcm_ch is "" or length(zx_rcm_class) < 3 then
+    to zx_regex_class_match_budget(zx_rcmb_class, zx_rcmb_ch, zx_rcmb_ci)
+        if not is_text(zx_rcmb_class) or not is_text(zx_rcmb_ch) or zx_rcmb_ch is "" or length(zx_rcmb_class) < 3 then
             give back no
         end
-        if text.starts_with(zx_rcm_class, "[") is no or text.ends_with(zx_rcm_class, "]") is no then
+        if text.starts_with(zx_rcmb_class, "[") is no or text.ends_with(zx_rcmb_class, "]") is no then
             give back no
         end
-        set zx_rcm_inner to text.slice(zx_rcm_class, 1, length(zx_rcm_class) - 2)
-        set zx_rcm_negate to no
-        if text.starts_with(zx_rcm_inner, "^") then
-            set zx_rcm_negate to yes
-            set zx_rcm_inner to text.slice(zx_rcm_inner, 1, length(zx_rcm_inner) - 1)
+        set zx_rcmb_inner to text.slice(zx_rcmb_class, 1, length(zx_rcmb_class) - 2)
+        set zx_rcmb_negate to no
+        if text.starts_with(zx_rcmb_inner, "^") then
+            set zx_rcmb_negate to yes
+            set zx_rcmb_inner to text.slice(zx_rcmb_inner, 1, length(zx_rcmb_inner) - 1)
         end
-        if zx_rcm_inner is "" then
+        if zx_rcmb_inner is "" then
             give back no
         end
-        set zx_rcm_hit to no
-        set zx_rcm_i to 0
-        while zx_rcm_i < length(zx_rcm_inner)
-            set zx_rcm_c to zx_char_at(zx_rcm_inner, zx_rcm_i)
-            if zx_rcm_c is BACKSLASH_TEXT then
-                if zx_rcm_i + 1 >= length(zx_rcm_inner) then
+        set zx_rcmb_hit to no
+        set zx_rcmb_i to 0
+        while zx_rcmb_i < length(zx_rcmb_inner)
+            set zx_rcmb_c to zx_char_at(zx_rcmb_inner, zx_rcmb_i)
+            if zx_rcmb_c is BACKSLASH_TEXT then
+                if zx_rcmb_i + 1 >= length(zx_rcmb_inner) then
                     give back no
                 end
-                set zx_rcm_code to zx_char_at(zx_rcm_inner, zx_rcm_i + 1)
-                if text.index_of("dDwWsS", zx_rcm_code) is not nothing then
-                    if zx_rx_escape_match(zx_rcm_code, zx_rcm_ch) is yes then
-                        set zx_rcm_hit to yes
+                set zx_rcmb_code to zx_char_at(zx_rcmb_inner, zx_rcmb_i + 1)
+                if text.index_of("dDwWsS", zx_rcmb_code) is not nothing then
+                    if zx_rx_escape_match(zx_rcmb_code, zx_rcmb_ch) is yes then
+                        set zx_rcmb_hit to yes
                     end
                 else
-                    if zx_rcm_ch is zx_rcm_code then
-                        set zx_rcm_hit to yes
+                    if zx_rcmb_ch is zx_rcmb_code then
+                        set zx_rcmb_hit to yes
+                    else if zx_rcmb_ci is yes and text.lowercase(zx_rcmb_ch) is text.lowercase(zx_rcmb_code) then
+                        set zx_rcmb_hit to yes
                     end
                 end
-                set zx_rcm_i to zx_rcm_i + 2
-            else if zx_rcm_i + 2 < length(zx_rcm_inner) and zx_char_at(zx_rcm_inner, zx_rcm_i + 1) is "-" then
-                set zx_rcm_hi to zx_char_at(zx_rcm_inner, zx_rcm_i + 2)
-                set zx_rcm_cp to zx_utf8_codepoint(zx_rcm_ch)
-                set zx_rcm_lo_cp to zx_utf8_codepoint(zx_rcm_c)
-                set zx_rcm_hi_cp to zx_utf8_codepoint(zx_rcm_hi)
-                if zx_rcm_cp >= zx_rcm_lo_cp and zx_rcm_cp <= zx_rcm_hi_cp then
-                    set zx_rcm_hit to yes
+                set zx_rcmb_i to zx_rcmb_i + 2
+            else if zx_rcmb_i + 2 < length(zx_rcmb_inner) and zx_char_at(zx_rcmb_inner, zx_rcmb_i + 1) is "-" then
+                set zx_rcmb_hi to zx_char_at(zx_rcmb_inner, zx_rcmb_i + 2)
+                set zx_rcmb_cp to zx_utf8_codepoint(zx_rcmb_ch)
+                set zx_rcmb_lo_cp to zx_utf8_codepoint(zx_rcmb_c)
+                set zx_rcmb_hi_cp to zx_utf8_codepoint(zx_rcmb_hi)
+                set zx_rcmb_in_range to no
+                if zx_rcmb_cp >= zx_rcmb_lo_cp and zx_rcmb_cp <= zx_rcmb_hi_cp then
+                    set zx_rcmb_in_range to yes
                 end
-                set zx_rcm_i to zx_rcm_i + 3
+                if zx_rcmb_ci is yes and zx_rcmb_in_range is no then
+                    set zx_rcmb_lcp to zx_utf8_codepoint(text.lowercase(zx_rcmb_ch))
+                    set zx_rcmb_lo_lcp to zx_utf8_codepoint(text.lowercase(zx_rcmb_c))
+                    set zx_rcmb_hi_lcp to zx_utf8_codepoint(text.lowercase(zx_rcmb_hi))
+                    if zx_rcmb_lcp >= zx_rcmb_lo_lcp and zx_rcmb_lcp <= zx_rcmb_hi_lcp then
+                        set zx_rcmb_in_range to yes
+                    end
+                end
+                if zx_rcmb_in_range is yes then
+                    set zx_rcmb_hit to yes
+                end
+                set zx_rcmb_i to zx_rcmb_i + 3
             else
-                if zx_rcm_ch is zx_rcm_c then
-                    set zx_rcm_hit to yes
+                if zx_rcmb_ch is zx_rcmb_c then
+                    set zx_rcmb_hit to yes
+                else if zx_rcmb_ci is yes and text.lowercase(zx_rcmb_ch) is text.lowercase(zx_rcmb_c) then
+                    set zx_rcmb_hit to yes
                 end
-                set zx_rcm_i to zx_rcm_i + 1
+                set zx_rcmb_i to zx_rcmb_i + 1
             end
         end
-        if zx_rcm_negate is yes then
-            give back zx_rcm_hit is no
+        if zx_rcmb_negate is yes then
+            give back zx_rcmb_hit is no
         end
-        give back zx_rcm_hit
+        give back zx_rcmb_hit
     end
-    to zx_rx_epsilon_closure(zx_rxec_states, zx_rxec_active, zx_rxec_pos, zx_rxec_tlen, zx_rxec_budget)
+    to zx_regex_class_match(zx_rcm_class, zx_rcm_ch)
+        give back zx_regex_class_match_budget(zx_rcm_class, zx_rcm_ch, no)
+    end
+    to zx_rx_epsilon_closure_budget(zx_rxec_states, zx_rxec_active, zx_rxec_pos, zx_rxec_tlen, zx_rxec_text, zx_rxec_budget)
         set zx_rxec_b to zx_rxec_budget
         set zx_rxec_seen to collections.defaultdict(no)
         set zx_rxec_queue to zx_rxec_active
@@ -2844,6 +4149,31 @@ module AppZoxide
                                 set zx_rxec_queue to push(zx_rxec_queue, zx_rxec_nxt)
                             end
                         end
+                    else if zx_rxec_kind is "anchor_boundary" or zx_rxec_kind is "anchor_nonboundary" then
+                        set zx_rxec_prev to ""
+                        if zx_rxec_pos > 0 then
+                            set zx_rxec_prev to zx_char_at(zx_rxec_text, zx_rxec_pos - 1)
+                        end
+                        set zx_rxec_next to ""
+                        if zx_rxec_pos < zx_rxec_tlen then
+                            set zx_rxec_next to zx_char_at(zx_rxec_text, zx_rxec_pos)
+                        end
+                        set zx_rxec_pw to zx_is_word_char(zx_rxec_prev)
+                        set zx_rxec_nw to zx_is_word_char(zx_rxec_next)
+                        set zx_rxec_boundary to zx_rxec_pw is not zx_rxec_nw
+                        set zx_rxec_pass to no
+                        if zx_rxec_kind is "anchor_boundary" and zx_rxec_boundary is yes then
+                            set zx_rxec_pass to yes
+                        end
+                        if zx_rxec_kind is "anchor_nonboundary" and zx_rxec_boundary is no then
+                            set zx_rxec_pass to yes
+                        end
+                        if zx_rxec_pass is yes then
+                            set zx_rxec_nxt to zx_get(zx_rxec_node, "next", -1)
+                            if is_number(zx_rxec_nxt) and zx_rxec_nxt >= 0 then
+                                set zx_rxec_queue to push(zx_rxec_queue, zx_rxec_nxt)
+                            end
+                        end
                     else if zx_rxec_kind is "match" then
                         set zx_rxec_matched to yes
                     else
@@ -2854,7 +4184,7 @@ module AppZoxide
         end
         give back {active: zx_rxec_out, matched: zx_rxec_matched, budget: zx_rxec_b}
     end
-    to zx_rx_search_compiled(zx_rxsc_states, zx_rxsc_start, zx_rxsc_text, zx_rxsc_budget, zx_rxsc_anchored)
+    to zx_rx_search_compiled_ci(zx_rxsc_states, zx_rxsc_start, zx_rxsc_text, zx_rxsc_budget, zx_rxsc_anchored, zx_rxsc_ci)
         set zx_rxsc_b to zx_rxsc_budget
         set zx_rxsc_tlen to length(zx_rxsc_text)
         set zx_rxsc_pos to 0
@@ -2871,7 +4201,7 @@ module AppZoxide
             if length(zx_rxsc_seeds) is 0 then
                 break
             end
-            set zx_rxsc_cl to zx_rx_epsilon_closure(zx_rxsc_states, zx_rxsc_seeds, zx_rxsc_pos, zx_rxsc_tlen, zx_rxsc_b)
+            set zx_rxsc_cl to zx_rx_epsilon_closure_budget(zx_rxsc_states, zx_rxsc_seeds, zx_rxsc_pos, zx_rxsc_tlen, zx_rxsc_text, zx_rxsc_b)
             set zx_rxsc_b to zx_rxsc_cl.budget
             if zx_get(zx_rxsc_b, "exhausted", no) is yes then
                 break
@@ -2896,13 +4226,16 @@ module AppZoxide
                     set zx_rxsc_kind to zx_get(zx_rxsc_node, "kind", "")
                     set zx_rxsc_hit to no
                     if zx_rxsc_kind is "literal" then
-                        if zx_rxsc_ch is zx_get(zx_rxsc_node, "ch", "") then
+                        set zx_rxsc_lit to zx_get(zx_rxsc_node, "ch", "")
+                        if zx_rxsc_ch is zx_rxsc_lit then
+                            set zx_rxsc_hit to yes
+                        else if zx_rxsc_ci is yes and text.lowercase(zx_rxsc_ch) is text.lowercase(zx_rxsc_lit) then
                             set zx_rxsc_hit to yes
                         end
                     else if zx_rxsc_kind is "any" then
                         set zx_rxsc_hit to yes
                     else if zx_rxsc_kind is "class" then
-                        if zx_regex_class_match(zx_get(zx_rxsc_node, "raw", ""), zx_rxsc_ch) is yes then
+                        if zx_regex_class_match_budget(zx_get(zx_rxsc_node, "raw", ""), zx_rxsc_ch, zx_rxsc_ci) is yes then
                             set zx_rxsc_hit to yes
                         end
                     else if zx_rxsc_kind is "escape" then
@@ -2922,6 +4255,9 @@ module AppZoxide
             set zx_rxsc_active to zx_rxsc_next
         end
         give back {matched: zx_rxsc_found, budget: zx_rxsc_b}
+    end
+    to zx_rx_search_compiled(zx_rxsc_states, zx_rxsc_start, zx_rxsc_text, zx_rxsc_budget, zx_rxsc_anchored)
+        give back zx_rx_search_compiled_ci(zx_rxsc_states, zx_rxsc_start, zx_rxsc_text, zx_rxsc_budget, zx_rxsc_anchored, no)
     end
     to zx_rx_seed_positions(zx_rxsp_text, zx_rxsp_compiled)
         set zx_rxsp_tlen to length(zx_rxsp_text)
@@ -2957,41 +4293,49 @@ module AppZoxide
         end
         give back zx_rxsp_seeds
     end
+    to zx_regex_match_budget_ci(zx_rmbc_text, zx_rmbc_pattern, zx_rmbc_budget, zx_rmbc_ci)
+        set zx_rmbc_b to zx_rmbc_budget
+        if not is_text(zx_rmbc_text) or not is_text(zx_rmbc_pattern) then
+            give back {match: no, ok: no, budget: zx_rmbc_b}
+        end
+        if zx_byte_length(zx_rmbc_text) > MAX_PATH_LENGTH then
+            give back {match: no, ok: no, budget: zx_rmbc_b}
+        end
+        set zx_rmbc_bytes to zx_budget_bytes_copy(zx_rmbc_b, zx_byte_length(zx_rmbc_text) + zx_byte_length(zx_rmbc_pattern) + 64)
+        set zx_rmbc_b to zx_rmbc_bytes.budget
+        if zx_rmbc_bytes.ok is no then
+            give back {match: no, ok: no, budget: zx_rmbc_b}
+        end
+        set zx_rmbc_estimate to (length(zx_rmbc_text) + 1) + length(zx_rmbc_pattern) * 16 + 32
+        if zx_rmbc_estimate < 8 then
+            set zx_rmbc_estimate to 8
+        end
+        set zx_rmbc_steps to zx_budget_steps_copy(zx_rmbc_b, zx_rmbc_estimate)
+        set zx_rmbc_b to zx_rmbc_steps.budget
+        if zx_rmbc_steps.ok is no then
+            give back {match: no, ok: no, budget: zx_rmbc_b}
+        end
+        set zx_rmbc_compiled to zx_rx_compile_with_budget(zx_rmbc_pattern, zx_rmbc_b)
+        set zx_rmbc_b to zx_rmbc_compiled.budget
+        if zx_rmbc_compiled.ok is no then
+            give back {match: no, ok: no, budget: zx_rmbc_b}
+        end
+        set zx_rmbc_run to zx_rx_search_compiled_ci(zx_rmbc_compiled.states, zx_rmbc_compiled.start, zx_rmbc_text, zx_rmbc_b, zx_rmbc_compiled.anchored, zx_rmbc_ci)
+        set zx_rmbc_b to zx_rmbc_run.budget
+        give back {match: zx_rmbc_run.matched, ok: yes, budget: zx_rmbc_b}
+    end
     to zx_regex_match_budget(zx_rmb_text, zx_rmb_pattern, zx_rmb_budget)
-        set zx_rmb_b to zx_rmb_budget
-        if not is_text(zx_rmb_text) or not is_text(zx_rmb_pattern) then
-            give back {match: no, budget: zx_rmb_b}
-        end
-        if zx_byte_length(zx_rmb_text) > MAX_PATH_LENGTH then
-            give back {match: no, budget: zx_rmb_b}
-        end
-        set zx_rmb_bytes to zx_budget_bytes_copy(zx_rmb_b, zx_byte_length(zx_rmb_text) + zx_byte_length(zx_rmb_pattern) + 64)
-        set zx_rmb_b to zx_rmb_bytes.budget
-        if zx_rmb_bytes.ok is no then
-            give back {match: no, budget: zx_rmb_b}
-        end
-        set zx_rmb_estimate to (length(zx_rmb_text) + 1) + length(zx_rmb_pattern) * 16 + 32
-        if zx_rmb_estimate < 8 then
-            set zx_rmb_estimate to 8
-        end
-        set zx_rmb_steps to zx_budget_steps_copy(zx_rmb_b, zx_rmb_estimate)
-        set zx_rmb_b to zx_rmb_steps.budget
-        if zx_rmb_steps.ok is no then
-            give back {match: no, budget: zx_rmb_b}
-        end
-        set zx_rmb_compiled to zx_rx_compile_with_budget(zx_rmb_pattern, zx_rmb_b)
-        set zx_rmb_b to zx_rmb_compiled.budget
-        if zx_rmb_compiled.ok is no then
-            give back {match: no, budget: zx_rmb_b}
-        end
-        set zx_rmb_run to zx_rx_search_compiled(zx_rmb_compiled.states, zx_rmb_compiled.start, zx_rmb_text, zx_rmb_b, zx_rmb_compiled.anchored)
-        set zx_rmb_b to zx_rmb_run.budget
-        give back {match: zx_rmb_run.matched, budget: zx_rmb_b}
+        give back zx_regex_match_budget_ci(zx_rmb_text, zx_rmb_pattern, zx_rmb_budget, no)
     end
     to zx_regex_match_safe(zx_rms_text, zx_rms_pattern)
         set zx_rms_budget to zx_work_budget_new(MAX_GLOB_STEPS, MAX_SAFE_INTEGER)
         set zx_rms_result to zx_regex_match_budget(zx_rms_text, zx_rms_pattern, zx_rms_budget)
         give back zx_rms_result.match
+    end
+    to zx_regex_match_ci_safe(zx_rmcis_text, zx_rmcis_pattern)
+        set zx_rmcis_budget to zx_work_budget_new(MAX_GLOB_STEPS, MAX_SAFE_INTEGER)
+        set zx_rmcis_result to zx_regex_match_budget_ci(zx_rmcis_text, zx_rmcis_pattern, zx_rmcis_budget, yes)
+        give back zx_rmcis_result.match
     end
     to zx_prepare_exclusions_budget(zx_peb_patterns, zx_peb_budget)
         set zx_peb_out to []
@@ -3015,17 +4359,14 @@ module AppZoxide
                 if zx_peb_bres.ok is no then
                     break
                 end
-                set zx_peb_sres to zx_budget_steps_copy(zx_peb_b, length(zx_peb_pat) * 4 + 8)
-                set zx_peb_b to zx_peb_sres.budget
-                if zx_peb_sres.ok is no then
+                set zx_peb_safe to zx_regex_pattern_safe_budget(zx_peb_pat, zx_peb_b)
+                set zx_peb_b to zx_peb_safe.budget
+                if zx_get(zx_peb_b, "exhausted", no) is yes then
                     break
                 end
                 set zx_peb_regex to no
-                if zx_regex_pattern_safe(zx_peb_pat) is yes then
+                if zx_peb_safe.safe is yes then
                     set zx_peb_regex to yes
-                end
-                if zx_get(zx_peb_b, "exhausted", no) is yes then
-                    break
                 end
                 set zx_peb_out to push(zx_peb_out, {pattern: zx_peb_pat, regex: zx_peb_regex})
             end
@@ -3126,7 +4467,13 @@ module AppZoxide
         if zx_ne_p is "" or text.contains(zx_ne_p, NUL_BYTE) or zx_byte_length(zx_ne_p) > MAX_PATH_LENGTH then
             give back nothing
         end
-        if zx_text_has_legacy_path_control(zx_ne_p) is yes then
+        if zx_text_has_path_control(zx_ne_p) is yes then
+            give back nothing
+        end
+        // Database paths are absolute and already normalized so a stored
+        // entry can never become a relative or traversal cd target.
+        set zx_ne_norm to zx_normalize_path(zx_ne_p, {})
+        if zx_ne_norm is "" or zx_ne_norm is not zx_ne_p then
             give back nothing
         end
         set zx_ne_rank_raw to zx_get(zx_ne_value, "rank", 0)
@@ -3431,12 +4778,20 @@ module AppZoxide
     end
     to zx_query_is_invalid(zx_qi_query)
         if is_list(zx_qi_query) then
+            if length(zx_qi_query) > MAX_QUERY_BYTES + 1 then
+                give back yes
+            end
             set zx_qi_total to 0
+            set zx_qi_count to 0
             for each zx_qi_item in zx_qi_query
                 if not is_text(zx_qi_item) then
                     give back yes
                 end
+                if zx_qi_count > 0 then
+                    set zx_qi_total to zx_qi_total + 1
+                end
                 set zx_qi_total to zx_qi_total + zx_byte_length(zx_qi_item)
+                set zx_qi_count to zx_qi_count + 1
                 if zx_qi_total > MAX_QUERY_BYTES or zx_text_has_control(zx_qi_item) then
                     give back yes
                 end
@@ -3454,11 +4809,21 @@ module AppZoxide
     to zx_query_words(zx_qw_query)
         set zx_qw_text to ""
         if is_list(zx_qw_query) then
+            if length(zx_qw_query) > MAX_QUERY_BYTES + 1 then
+                give back []
+            end
+            set zx_qw_used to 0
+            set zx_qw_count to 0
             for each zx_qw_item in zx_qw_query
                 if not is_text(zx_qw_item) then
                     give back []
                 end
-                if zx_byte_length(zx_qw_text) + zx_byte_length(zx_qw_item) > MAX_QUERY_BYTES then
+                set zx_qw_item_len to zx_byte_length(zx_qw_item)
+                if zx_qw_count > 0 then
+                    set zx_qw_used to zx_qw_used + 1
+                end
+                set zx_qw_used to zx_qw_used + zx_qw_item_len
+                if zx_qw_used > MAX_QUERY_BYTES then
                     give back []
                 end
                 if zx_qw_text is "" then
@@ -3466,6 +4831,7 @@ module AppZoxide
                 else
                     set zx_qw_text to zx_qw_text + " " + zx_qw_item
                 end
+                set zx_qw_count to zx_qw_count + 1
             end
         else
             set zx_qw_text to zx_text_or(zx_qw_query, "")
@@ -3484,19 +4850,76 @@ module AppZoxide
         for each zx_qw_part in text.split(zx_qw_text, " ")
             set zx_qw_word to text.trim(zx_qw_part)
             if zx_qw_word is not "" then
-                set zx_qw_out to push(zx_qw_out, text.lowercase(zx_qw_word))
+                set zx_qw_out to push(zx_qw_out, zx_qw_word)
             end
         end
         give back zx_qw_out
     end
-    to zx_matches_path(zx_mp_path, zx_mp_words)
-        set zx_mp_hay to text.lowercase(zx_mp_path)
-        for each zx_mp_word in zx_mp_words
-            if text.contains(zx_mp_hay, zx_mp_word) is no then
-                give back no
+    to zx_query_term_is_regex(zx_qtir_term)
+        if not is_text(zx_qtir_term) then
+            give back no
+        end
+        if text.contains(zx_qtir_term, BACKSLASH_TEXT) then
+            give back yes
+        end
+        for each zx_qtir_meta in ["^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"]
+            if text.contains(zx_qtir_term, zx_qtir_meta) then
+                give back yes
             end
         end
-        give back yes
+        give back no
+    end
+    to zx_matches_path_budget(zx_mpb_path, zx_mpb_words, zx_mpb_budget)
+        set zx_mpb_b to zx_mpb_budget
+        if not is_text(zx_mpb_path) or not is_list(zx_mpb_words) then
+            give back {match: no, budget: zx_mpb_b}
+        end
+        set zx_mpb_hay to text.lowercase(zx_mpb_path)
+        set zx_mpb_ok to yes
+        for each zx_mpb_word in zx_mpb_words
+            if zx_get(zx_mpb_b, "exhausted", no) is yes then
+                set zx_mpb_ok to no
+                break
+            end
+            if not is_text(zx_mpb_word) then
+                set zx_mpb_ok to no
+                break
+            end
+            set zx_mpb_breq to zx_budget_bytes_copy(zx_mpb_b, zx_byte_length(zx_mpb_path) + zx_byte_length(zx_mpb_word) + 64)
+            set zx_mpb_b to zx_mpb_breq.budget
+            if zx_mpb_breq.ok is no then
+                set zx_mpb_ok to no
+                break
+            end
+            set zx_mpb_sreq to zx_budget_step_copy(zx_mpb_b)
+            set zx_mpb_b to zx_mpb_sreq.budget
+            if zx_mpb_sreq.ok is no then
+                set zx_mpb_ok to no
+                break
+            end
+            if zx_query_term_is_regex(zx_mpb_word) is yes then
+                set zx_mpb_rres to zx_regex_match_budget_ci(zx_mpb_path, zx_mpb_word, zx_mpb_b, yes)
+                set zx_mpb_b to zx_mpb_rres.budget
+                if zx_mpb_rres.ok is no or zx_get(zx_mpb_b, "exhausted", no) is yes or zx_mpb_rres.match is no then
+                    set zx_mpb_ok to no
+                    break
+                end
+            else
+                if text.contains(zx_mpb_hay, text.lowercase(zx_mpb_word)) is no then
+                    set zx_mpb_ok to no
+                    break
+                end
+            end
+        end
+        if zx_get(zx_mpb_b, "exhausted", no) is yes then
+            set zx_mpb_ok to no
+        end
+        give back {match: zx_mpb_ok, budget: zx_mpb_b}
+    end
+    to zx_matches_path(zx_mp_path, zx_mp_words)
+        set zx_mp_budget to zx_work_budget_new(MAX_EXCLUSION_BUDGET_STEPS, MAX_EXCLUSION_BUDGET_BYTES)
+        set zx_mp_result to zx_matches_path_budget(zx_mp_path, zx_mp_words, zx_mp_budget)
+        give back zx_mp_result.match
     end
     to zx_query_entries(zx_qe_db, zx_qe_query, zx_qe_now, zx_qe_options)
         set zx_qe_opts to zx_record_or(zx_qe_options)
@@ -3551,8 +4974,15 @@ module AppZoxide
                 if zx_get(zx_qe_budget, "exhausted", no) is yes then
                     give back []
                 end
-                if zx_qe_ok is yes and zx_matches_path(zx_qe_entry.path, zx_qe_words) is yes then
-                    set zx_qe_entries to push(zx_qe_entries, zx_qe_entry)
+                if zx_qe_ok is yes then
+                    set zx_qe_match_res to zx_matches_path_budget(zx_qe_entry.path, zx_qe_words, zx_qe_budget)
+                    set zx_qe_budget to zx_qe_match_res.budget
+                    if zx_get(zx_qe_budget, "exhausted", no) is yes then
+                        give back []
+                    end
+                    if zx_qe_match_res.match is yes then
+                        set zx_qe_entries to push(zx_qe_entries, zx_qe_entry)
+                    end
                 end
             end
         end
@@ -3672,6 +5102,11 @@ module AppZoxide
         if zx_byte_length(zx_pl_text) > MAX_DB_BYTES then
             give back {ok: no, corrupt: yes, legacy: yes, db: nothing, invalid_lines: 0, message: "legacy database is too large"}
         end
+        // Count line breaks before splitting so a newline flood cannot force
+        // millions of temporary strings to be allocated.
+        if text.count(zx_pl_text, NEWLINE_TEXT) + 1 > MAX_LEGACY_LINES then
+            give back {ok: no, corrupt: yes, legacy: yes, db: nothing, invalid_lines: 0, message: "legacy database has too many lines"}
+        end
         set zx_pl_lines to zx_split_lines(zx_pl_text)
         if length(zx_pl_lines) > MAX_LEGACY_LINES then
             give back {ok: no, corrupt: yes, legacy: yes, db: nothing, invalid_lines: 0, message: "legacy database has too many lines"}
@@ -3717,7 +5152,7 @@ module AppZoxide
         end
         give back {ok: yes, corrupt: no, legacy: yes, db: zx_normalize_db(zx_pl_entries, zx_pl_now), invalid_lines: 0, message: ""}
     end
-    to zx_parse_database(zx_pdb_text, zx_pdb_now)
+    to zx_parse_database_at_key(zx_pdb_text, zx_pdb_now, zx_pdb_key_path)
         if not is_text(zx_pdb_text) then
             give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database is not text"}
         end
@@ -3726,15 +5161,23 @@ module AppZoxide
         end
         set zx_pdb_clean to text.trim(zx_pdb_text)
         if zx_pdb_clean is "" then
-            give back {ok: yes, corrupt: no, legacy: no, db: zx_empty_db(zx_pdb_now), invalid_lines: 0, message: ""}
+            // An existing empty/whitespace-only file is a truncated or
+            // overwritten database, never a valid empty database. Only a
+            // genuinely missing file initializes empty state.
+            give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database is empty or incomplete"}
         end
-        set zx_pdb_lines to zx_split_lines(zx_pdb_text)
-        set zx_pdb_header to text.trim(zx_pdb_lines[0])
+        // Inspect only the first line; do not split the whole payload before
+        // format detection (prevents duplicate allocation on newline floods).
+        set zx_pdb_nl to text.index_of(zx_pdb_text, "\n")
+        set zx_pdb_first to zx_pdb_text
+        if zx_pdb_nl is not nothing then
+            set zx_pdb_first to text.slice(zx_pdb_text, 0, zx_pdb_nl)
+        end
+        set zx_pdb_header to text.trim(zx_pdb_first)
         if text.starts_with(zx_pdb_header, DB_FORMAT) then
             if length(zx_pdb_header) is not length(DB_FORMAT) + 1 + length(to_text(DB_VERSION)) + 1 + 64 then
                 give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database header is malformed"}
             end
-            set zx_pdb_nl to text.index_of(zx_pdb_text, "\n")
             if zx_pdb_nl is nothing then
                 give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database body is missing"}
             end
@@ -3764,8 +5207,17 @@ module AppZoxide
             if zx_pdb_version is not to_text(DB_VERSION) then
                 give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "unsupported database version: " + zx_pdb_version}
             end
-            set zx_pdb_expected to zx_db_checksum(zx_pdb_body)
-            if zx_pdb_expected is "" or zx_constant_time_equal(zx_pdb_expected, zx_pdb_checksum) is no then
+            // Authenticate only with the existing key. Missing or transiently
+            // unreadable key state is a key error, never database corruption.
+            set zx_pdb_key_status to zx_integrity_key_status_at(zx_pdb_key_path)
+            if zx_pdb_key_status.ok is no then
+                give back {ok: no, corrupt: no, key_error: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database authentication key unavailable: " + zx_pdb_key_status.message}
+            end
+            set zx_pdb_expected to zx_db_checksum_with_key(zx_pdb_body, zx_pdb_key_status.key)
+            if zx_pdb_expected is "" then
+                give back {ok: no, corrupt: no, key_error: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database authentication key failed"}
+            end
+            if zx_constant_time_equal(zx_pdb_expected, zx_pdb_checksum) is no then
                 // Never trust or expose payload bytes from a checksum mismatch.
                 give back {ok: no, corrupt: yes, legacy: no, db: nothing, invalid_lines: 0, message: "database authentication failed"}
             end
@@ -3789,6 +5241,15 @@ module AppZoxide
         end
         give back zx_parse_legacy_db(zx_pdb_text, zx_pdb_now)
     end
+    to zx_parse_database(zx_pdb_text, zx_pdb_now)
+        give back zx_parse_database_at_key(zx_pdb_text, zx_pdb_now, zx_integrity_key_path())
+    end
+    to zx_format_database_with_key(zx_fwk_db, zx_fwk_key)
+        set zx_fwk_norm to zx_normalize_db(zx_fwk_db, 0)
+        set zx_fwk_body to json.stringify({format: DB_FORMAT, version: DB_VERSION, updated: zx_fwk_norm.updated, entries: zx_fwk_norm.entries})
+        set zx_fwk_checksum to zx_db_checksum_with_key(zx_fwk_body, zx_fwk_key)
+        give back DB_FORMAT + " " + to_text(DB_VERSION) + " " + zx_fwk_checksum + "\n" + zx_fwk_body + "\n"
+    end
     to zx_format_database(zx_fd_db)
         set zx_fd_norm to zx_normalize_db(zx_fd_db, 0)
         set zx_fd_body to json.stringify({format: DB_FORMAT, version: DB_VERSION, updated: zx_fd_norm.updated, entries: zx_fd_norm.entries})
@@ -3809,6 +5270,10 @@ module AppZoxide
         end
         if zx_private_state_path_trusted(zx_ld_path) is no then
             give back {ok: no, missing: no, corrupt: no, invalid_path: yes, legacy: no, db: nothing, path: zx_ld_path, raw: "", message: "database path is not in a private per-user state directory"}
+        end
+        set zx_ld_meta to zx_lstat_safe(zx_ld_path)
+        if zx_ld_meta is not nothing and zx_stat_private_for_path(zx_ld_path, zx_ld_meta) is no then
+            give back {ok: no, missing: no, corrupt: no, invalid_path: yes, legacy: no, db: nothing, path: zx_ld_path, raw: "", message: "database file permissions are not private"}
         end
         set zx_ld_read to zx_read_bounded_regular_file(zx_ld_path, MAX_DB_BYTES)
         set zx_ld_path_used to zx_get(zx_ld_read, "path", zx_ld_path)
@@ -3866,15 +5331,8 @@ module AppZoxide
             give back {ok: no, path: zx_wa_path, message: "temporary file already exists: " + zx_wa_temp}
         end
         set zx_wa_created to no
-        try
-            if files.create_exclusive(zx_wa_temp, zx_wa_text, 384) is yes then
-                set zx_wa_created to yes
-            end
-        catch error of Error zx_wa_write_problem
-            if zx_wa_created is yes then
-                zx_remove_quiet(zx_wa_temp)
-            end
-            give back {ok: no, path: zx_wa_path, message: "cannot write " + zx_wa_path + ": " + zx_wa_write_problem.message}
+        if zx_create_private_file(zx_wa_temp, zx_wa_text) is yes then
+            set zx_wa_created to yes
         end
         if zx_wa_created is no then
             give back {ok: no, path: zx_wa_path, message: "cannot create temporary file for " + zx_wa_path}
@@ -3994,6 +5452,9 @@ module AppZoxide
         if zx_si_loaded.invalid_path is yes then
             give back {ok: no, path: zx_si_path, bytes: 0, checksum: "", backup: "", merged: no, message: zx_si_loaded.message}
         end
+        if zx_get(zx_si_loaded, "key_error", no) is yes then
+            give back {ok: no, path: zx_si_path, bytes: 0, checksum: "", backup: "", merged: no, message: zx_si_loaded.message}
+        end
         if zx_si_loaded.missing is no then
             set zx_si_existed to yes
             if zx_si_loaded.db is not nothing then
@@ -4065,6 +5526,9 @@ module AppZoxide
             give back ""
         end
         set zx_qu_path to zx_qu_target_info.path
+        if zx_stat_private_for_path(zx_qu_path, zx_qu_target_info.stat) is no then
+            give back ""
+        end
         if is_text(zx_qu_raw) and zx_qu_raw is not "" then
             set zx_qu_now_read to zx_read_bounded_regular_file(zx_qu_path, MAX_DB_BYTES)
             if zx_qu_now_read.ok is no or zx_qu_now_read.text is not zx_qu_raw then
@@ -4089,7 +5553,7 @@ module AppZoxide
                 set zx_qu_copy_text to zx_qu_bounded.text
             end
             try
-                if files.create_exclusive(zx_qu_target, zx_qu_copy_text, 384) is no then
+                if zx_create_private_file(zx_qu_target, zx_qu_copy_text) is no then
                     give back ""
                 end
                 set zx_qu_meta to zx_lstat_safe(zx_qu_target)
@@ -4135,6 +5599,10 @@ module AppZoxide
         set zx_op_path to zx_get(zx_op_loaded, "path", zx_op_path)
         if zx_get(zx_op_loaded, "invalid_path", no) is yes then
             give back {ok: no, missing: no, corrupt: no, recovered: no, legacy: no, migrated: no, db: nothing, path: zx_op_path, quarantine: "", backup: "", source: "error", message: zx_op_loaded.message, saved: nothing}
+        end
+        if zx_get(zx_op_loaded, "key_error", no) is yes then
+            // Key loss/unavailability must never quarantine valid keyed data.
+            give back {ok: no, missing: no, corrupt: no, recovered: no, legacy: no, migrated: no, db: nothing, path: zx_op_path, quarantine: "", backup: "", source: "key", message: zx_op_loaded.message, saved: nothing, key_error: yes}
         end
         if zx_op_loaded.ok is yes then
             if zx_op_loaded.legacy is yes and zx_get(zx_op_opts, "migrate", yes) is not no then
@@ -4341,6 +5809,85 @@ module AppZoxide
     end
 
     // ---- Interactive picker ----------------------------------------------
+    to zx_picker_copy_cost(zx_pcc_entry)
+        if not is_record(zx_pcc_entry) then
+            give back 2
+        end
+        set zx_pcc_path to zx_get(zx_pcc_entry, "path", nothing)
+        if not is_text(zx_pcc_path) or zx_pcc_path is "" then
+            give back 2
+        end
+        set zx_pcc_bytes to zx_byte_length(zx_pcc_path)
+        if zx_pcc_bytes > MAX_PATH_LENGTH then
+            give back 2
+        end
+        // Charge validation/normalization plus the copied record fields.
+        give back 1 + zx_pcc_bytes * 2
+    end
+    to zx_picker_matches_cost(zx_pmc_entry, zx_pmc_query_bytes, zx_pmc_words)
+        if not is_record(zx_pmc_entry) then
+            give back 2
+        end
+        set zx_pmc_path to zx_get(zx_pmc_entry, "path", nothing)
+        if not is_text(zx_pmc_path) or zx_pmc_path is "" then
+            give back 2
+        end
+        set zx_pmc_bytes to zx_byte_length(zx_pmc_path)
+        if zx_pmc_bytes > MAX_PATH_LENGTH then
+            give back 2
+        end
+        set zx_pmc_wc to 0
+        if is_list(zx_pmc_words) then
+            set zx_pmc_wc to length(zx_pmc_words)
+        end
+        set zx_pmc_qb to 0
+        if is_number(zx_pmc_query_bytes) then
+            if zx_pmc_query_bytes > 0 then
+                set zx_pmc_qb to floor(zx_pmc_query_bytes)
+            end
+        end
+        // Lowercasing scans the full path once, and each query word scans it
+        // again; query bytes are charged per word by contains matching.
+        give back 1 + zx_pmc_bytes * (1 + zx_pmc_wc) + zx_pmc_qb * zx_pmc_wc
+    end
+    to zx_picker_sort_cost(zx_psc_entries)
+        set zx_psc_count to length(zx_psc_entries)
+        if zx_psc_count <= 1 then
+            if zx_psc_count is 1 then
+                set zx_psc_only to zx_psc_entries[0]
+                set zx_psc_only_path to zx_get(zx_psc_only, "path", "")
+                if is_text(zx_psc_only_path) then
+                    give back 8 + zx_byte_length(zx_psc_only_path)
+                end
+                give back 8
+            end
+            give back 0
+        end
+        set zx_psc_factor to 0
+        set zx_psc_n to zx_psc_count
+        while zx_psc_n > 1
+            set zx_psc_n to floor((zx_psc_n + 1) / 2)
+            set zx_psc_factor to zx_psc_factor + 1
+        end
+        if zx_psc_factor < 1 then
+            set zx_psc_factor to 1
+        end
+        set zx_psc_base to 0
+        for each zx_psc_entry in zx_psc_entries
+            set zx_psc_bytes to 0
+            if is_record(zx_psc_entry) then
+                set zx_psc_path to zx_get(zx_psc_entry, "path", "")
+                if is_text(zx_psc_path) then
+                    set zx_psc_bytes to zx_byte_length(zx_psc_path)
+                    if zx_psc_bytes > MAX_PATH_LENGTH then
+                        set zx_psc_bytes to MAX_PATH_LENGTH
+                    end
+                end
+            end
+            set zx_psc_base to zx_psc_base + 8 + zx_psc_bytes
+        end
+        give back zx_psc_base * zx_psc_factor
+    end
     to zx_picker_copy_entry(zx_pce_entry)
         if not is_record(zx_pce_entry) then
             give back nothing
@@ -4350,6 +5897,11 @@ module AppZoxide
         end
         set zx_pce_path to zx_get(zx_pce_entry, "path", "")
         if zx_pce_path is "" then
+            give back nothing
+        end
+        // Programmatic callers must not bypass normalized path invariants.
+        set zx_pce_norm to zx_normalize_path(zx_pce_path, {})
+        if zx_pce_norm is "" or zx_pce_norm is not zx_pce_path then
             give back nothing
         end
         set zx_pce_rank to zx_int_in_range(zx_get(zx_pce_entry, "rank", 0), 0, MAX_RANK)
@@ -4364,20 +5916,10 @@ module AppZoxide
     end
     to zx_picker_clone_state(zx_pcs_state)
         set zx_pcs_src to zx_record_or(zx_pcs_state)
-        set zx_pcs_entries to []
-        for each zx_pcs_entry in zx_list_or(zx_get(zx_pcs_src, "entries", []))
-            set zx_pcs_copy to zx_picker_copy_entry(zx_pcs_entry)
-            if zx_pcs_copy is not nothing then
-                set zx_pcs_entries to push(zx_pcs_entries, zx_pcs_copy)
-            end
-        end
-        set zx_pcs_filtered to []
-        for each zx_pcs_entry in zx_list_or(zx_get(zx_pcs_src, "filtered", []))
-            set zx_pcs_copy to zx_picker_copy_entry(zx_pcs_entry)
-            if zx_pcs_copy is not nothing then
-                set zx_pcs_filtered to push(zx_pcs_filtered, zx_pcs_copy)
-            end
-        end
+        // Read-only lists are shared; picker operations replace list fields
+        // rather than mutating them, so per-key state clones stay O(1).
+        set zx_pcs_entries to zx_list_or(zx_get(zx_pcs_src, "entries", []))
+        set zx_pcs_filtered to zx_list_or(zx_get(zx_pcs_src, "filtered", []))
         set zx_pcs_query to zx_text_or(zx_get(zx_pcs_src, "query", ""), "")
         set zx_pcs_cursor to zx_int_in_range(zx_get(zx_pcs_src, "cursor", 0), 0, MAX_ENTRIES)
         if zx_pcs_cursor is nothing then
@@ -4394,7 +5936,25 @@ module AppZoxide
         if not is_text(zx_pcs_selected) then
             set zx_pcs_selected to nothing
         end
-        give back {entries: zx_pcs_entries, filtered: zx_pcs_filtered, query: zx_pcs_query, cursor: zx_pcs_cursor, now: zx_pcs_now, selected: zx_pcs_selected, done: zx_get(zx_pcs_src, "done", no) is yes, cancelled: zx_get(zx_pcs_src, "cancelled", no) is yes, message: zx_text_or(zx_get(zx_pcs_src, "message", ""), "")}
+        set zx_pcs_work to zx_int_in_range(zx_get(zx_pcs_src, "work_remaining", MAX_PICKER_WORK_STEPS), 0, MAX_PICKER_WORK_STEPS)
+        if zx_pcs_work is nothing then
+            set zx_pcs_work to MAX_PICKER_WORK_STEPS
+        end
+        give back {entries: zx_pcs_entries, filtered: zx_pcs_filtered, query: zx_pcs_query, cursor: zx_pcs_cursor, now: zx_pcs_now, selected: zx_pcs_selected, done: zx_get(zx_pcs_src, "done", no) is yes, cancelled: zx_get(zx_pcs_src, "cancelled", no) is yes, message: zx_text_or(zx_get(zx_pcs_src, "message", ""), ""), work_remaining: zx_pcs_work}
+    end
+    to zx_picker_budget_exceeded(zx_pbe_state)
+        set zx_pbe_state.filtered to []
+        set zx_pbe_state.cursor to 0
+        set zx_pbe_state.selected to nothing
+        set zx_pbe_state.work_remaining to 0
+        set zx_pbe_state.message to "picker work budget exceeded"
+        give back zx_pbe_state
+    end
+    to zx_picker_entry_within_cap(zx_pewc_seen)
+        if not is_number(zx_pewc_seen) or zx_pewc_seen < 0 then
+            give back no
+        end
+        give back zx_pewc_seen < MAX_ENTRIES
     end
     to zx_picker_refilter(zx_pr_state)
         set zx_pr_state to zx_picker_clone_state(zx_pr_state)
@@ -4405,16 +5965,48 @@ module AppZoxide
             set zx_pr_state.message to "picker query is invalid"
             give back zx_pr_state
         end
+        set zx_pr_budget to zx_pr_state.work_remaining
+        if zx_pr_budget <= 0 then
+            give back zx_picker_budget_exceeded(zx_pr_state)
+        end
+        set zx_pr_query_cost to 4 + zx_byte_length(zx_pr_state.query)
+        if zx_pr_query_cost > zx_pr_budget then
+            give back zx_picker_budget_exceeded(zx_pr_state)
+        end
+        set zx_pr_budget to zx_pr_budget - zx_pr_query_cost
         set zx_pr_words to zx_query_words(zx_pr_state.query)
         set zx_pr_matched to []
+        set zx_pr_seen to 0
         for each zx_pr_entry in zx_pr_state.entries
-            if zx_matches_path(zx_pr_entry.path, zx_pr_words) then
-                set zx_pr_matched to push(zx_pr_matched, zx_pr_entry)
+            if zx_picker_entry_within_cap(zx_pr_seen) is no or zx_pr_budget <= 0 then
+                give back zx_picker_budget_exceeded(zx_pr_state)
+            end
+            set zx_pr_entry_cost to zx_picker_matches_cost(zx_pr_entry, zx_byte_length(zx_pr_state.query), zx_pr_words)
+            if zx_pr_entry_cost > zx_pr_budget then
+                give back zx_picker_budget_exceeded(zx_pr_state)
+            end
+            set zx_pr_budget to zx_pr_budget - zx_pr_entry_cost
+            set zx_pr_seen to zx_pr_seen + 1
+            if is_record(zx_pr_entry) then
+                set zx_pr_path to zx_get(zx_pr_entry, "path", nothing)
+                if is_text(zx_pr_path) and zx_matches_path(zx_pr_path, zx_pr_words) then
+                    set zx_pr_matched to push(zx_pr_matched, zx_pr_entry)
+                end
             end
         end
+        set zx_pr_sort_cost to zx_picker_sort_cost(zx_pr_matched)
+        if zx_pr_sort_cost > zx_pr_budget then
+            give back zx_picker_budget_exceeded(zx_pr_state)
+        end
+        set zx_pr_budget to zx_pr_budget - zx_pr_sort_cost
         set zx_pr_sorted to zx_sort_entries(zx_pr_matched, zx_pr_state.now)
         set zx_pr_filtered to []
         for each zx_pr_entry in zx_pr_sorted
+            set zx_pr_copy_cost to zx_picker_copy_cost(zx_pr_entry)
+            if zx_pr_copy_cost > zx_pr_budget then
+                give back zx_picker_budget_exceeded(zx_pr_state)
+            end
+            set zx_pr_budget to zx_pr_budget - zx_pr_copy_cost
             set zx_pr_copy to zx_picker_copy_entry(zx_pr_entry)
             if zx_pr_copy is not nothing then
                 set zx_pr_filtered to push(zx_pr_filtered, zx_pr_copy)
@@ -4422,19 +6014,13 @@ module AppZoxide
         end
         set zx_pr_state.filtered to zx_pr_filtered
         set zx_pr_state.cursor to 0
+        set zx_pr_state.work_remaining to zx_pr_budget
         if length(zx_pr_filtered) is 0 then
             set zx_pr_state.selected to nothing
         end
         give back zx_pr_state
     end
     to zx_picker_new(zx_pn_entries, zx_pn_query, zx_pn_now)
-        set zx_pn_clean_entries to []
-        for each zx_pn_entry in zx_list_or(zx_pn_entries)
-            set zx_pn_copy to zx_picker_copy_entry(zx_pn_entry)
-            if zx_pn_copy is not nothing then
-                set zx_pn_clean_entries to push(zx_pn_clean_entries, zx_pn_copy)
-            end
-        end
         set zx_pn_now_i to zx_int_in_range(zx_pn_now, 0, MAX_SAFE_INTEGER)
         if zx_pn_now_i is nothing then
             set zx_pn_now_i to 0
@@ -4449,9 +6035,30 @@ module AppZoxide
             set zx_pn_query_clean to ""
             set zx_pn_message to "picker query contains control characters"
         end
-        set zx_pn_state to {entries: zx_pn_clean_entries, filtered: [], query: zx_pn_query_clean, cursor: 0, now: zx_pn_now_i, selected: nothing, done: no, cancelled: no, message: zx_pn_message}
+        set zx_pn_work to MAX_PICKER_WORK_STEPS
+        set zx_pn_clean_entries to []
+        set zx_pn_seen to 0
+        for each zx_pn_entry in zx_list_or(zx_pn_entries)
+            if zx_picker_entry_within_cap(zx_pn_seen) is no then
+                break
+            end
+            set zx_pn_copy_cost to zx_picker_copy_cost(zx_pn_entry)
+            if zx_pn_copy_cost > zx_pn_work then
+                set zx_pn_exhausted to {entries: zx_pn_clean_entries, filtered: [], query: zx_pn_query_clean, cursor: 0, now: zx_pn_now_i, selected: nothing, done: no, cancelled: no, message: "picker work budget exceeded", work_remaining: 0}
+                give back zx_pn_exhausted
+            end
+            set zx_pn_work to zx_pn_work - zx_pn_copy_cost
+            set zx_pn_seen to zx_pn_seen + 1
+            set zx_pn_copy to zx_picker_copy_entry(zx_pn_entry)
+            if zx_pn_copy is not nothing then
+                set zx_pn_clean_entries to push(zx_pn_clean_entries, zx_pn_copy)
+            end
+        end
+        set zx_pn_state to {entries: zx_pn_clean_entries, filtered: [], query: zx_pn_query_clean, cursor: 0, now: zx_pn_now_i, selected: nothing, done: no, cancelled: no, message: zx_pn_message, work_remaining: zx_pn_work}
         set zx_pn_state to zx_picker_refilter(zx_pn_state)
-        set zx_pn_state.message to zx_pn_message
+        if zx_pn_state.message is "" then
+            set zx_pn_state.message to zx_pn_message
+        end
         give back zx_pn_state
     end
     to zx_picker_current(zx_pc_state)
@@ -4544,6 +6151,10 @@ module AppZoxide
     to zx_picker_apply(zx_pa_state, zx_pa_key)
         set zx_pa_state to zx_picker_clone_state(zx_pa_state)
         if zx_pa_state.done is yes or zx_pa_state.cancelled is yes then
+            give back zx_pa_state
+        end
+        if zx_pa_state.work_remaining <= 0 then
+            set zx_pa_state.message to "picker work budget exceeded"
             give back zx_pa_state
         end
         if not is_text(zx_pa_key) then
@@ -4667,6 +6278,9 @@ module AppZoxide
         for each zx_pk_key in zx_pk_keys
             if zx_pk_count >= MAX_PICKER_KEYS then
                 set zx_pk_out.message to "too many picker keys"
+                break
+            end
+            if zx_get(zx_pk_out, "work_remaining", MAX_PICKER_WORK_STEPS) <= 0 then
                 break
             end
             if zx_pk_out.done is no and zx_pk_out.cancelled is no then
@@ -5531,7 +7145,15 @@ module AppZoxide
         give back zx_es_code
     end
 
+    to zx_entrypoint_argv(zx_ep_argv)
+        set zx_ep_result to zx_main(zx_ep_argv)
+        give back {result: zx_ep_result, exit_code: zx_exit_status(zx_ep_result)}
+    end
+
     // ---- Friendly public wrappers ----------------------------------------
+    to entrypoint(zx_p1)
+        give back zx_entrypoint_argv(zx_p1)
+    end
     to exit_status(zx_p1)
         give back zx_exit_status(zx_p1)
     end
