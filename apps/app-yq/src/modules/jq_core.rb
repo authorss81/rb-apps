@@ -9,13 +9,31 @@
 // Redblue locals are dynamically scoped, so every helper below prefixes its
 // variables with a function-specific tag. That convention keeps nested calls
 // from clobbering their caller's loop counters.
+import path
+
 module Jq
     constant MAX_JSON_DEPTH to 128
+    constant MAX_OBJECT_KEYS to 1024
     constant MAX_VALUE_CHARS to 16777216
     constant MAX_INPUT_BYTES to 16777216
+    constant MAX_NUMBER_TEXT to 512
+    constant MAX_STREAM_RECORDS to 100000
+    constant MAX_STREAM_VALUES to 100000
+    constant MAX_ARRAY_ITEMS to 100000
+    constant MAX_REPEAT_CHARS to 16777216
+    constant MAX_REPEAT_BYTES to 16777216
     constant HEX_DIGITS to "0123456789abcdefABCDEF"
 
     // ---- Small generic helpers -------------------------------------------
+    to jq_strip_bom(jsb_text)
+        if not is_text(jsb_text) then
+            give back jsb_text
+        end
+        if text.starts_with(jsb_text, bytes.text([239, 187, 191])) then
+            give back text.slice(jsb_text, 1, length(jsb_text) - 1)
+        end
+        give back jsb_text
+    end
     to jq_text(jqt_v, jqt_f)
         if is_text(jqt_v) then
             give back jqt_v
@@ -78,6 +96,28 @@ module Jq
         give back jq_is_digit_char(jxic_c)
     end
     to jq_repeat_text(jqr_v, jqr_n)
+        import jq_core
+        if not is_text(jqr_v) or not is_number(jqr_n) then
+            give back ""
+        end
+        if jqr_n <= 0 or math.floor(jqr_n) is not jqr_n then
+            give back ""
+        end
+        if jqr_v is "" then
+            give back ""
+        end
+        if jqr_n > MAX_REPEAT_CHARS or length(jqr_v) * jqr_n > MAX_REPEAT_CHARS then
+            give back ""
+        end
+        set jqr_bytes to 0
+        try
+            set jqr_bytes to length(bytes.from_text(jqr_v))
+        catch error
+            give back ""
+        end
+        if jqr_bytes * jqr_n > MAX_REPEAT_BYTES then
+            give back ""
+        end
         set jqr_out to []
         set jqr_i to 0
         while jqr_i < jqr_n
@@ -85,6 +125,30 @@ module Jq
             set jqr_i to jqr_i + 1
         end
         give back text.join(jqr_out, "")
+    end
+    to jq_text_bytes(jtb_text)
+        import jq_core
+        if not is_text(jtb_text) then
+            give back -1
+        end
+        set jtb_bytes to 0
+        try
+            set jtb_bytes to length(bytes.from_text(jtb_text))
+        catch error
+            give back -1
+        end
+        give back jtb_bytes
+    end
+    to jq_byte_limit_error(jble_text, jble_max, jble_label)
+        import jq_core
+        set jble_bytes to jq_core.jq_text_bytes(jble_text)
+        if jble_bytes < 0 then
+            give back jble_label + " is not valid text"
+        end
+        if jble_bytes > jble_max then
+            give back jble_label + " is larger than " + to_text(jble_max) + " bytes"
+        end
+        give back ""
     end
     to jq_contains_value(jqcv_values, jqcv_wanted)
         for each jqcv_item in jqcv_values
@@ -187,24 +251,26 @@ module Jq
         give back 0
     end
     to jq_text_compare(jqtc_l, jqtc_r)
+        // UTF-8 byte order matches Unicode scalar-value order, so compare the
+        // encoded bytes once instead of slicing and decoding each character.
+        set jqtc_lb to bytes.from_text(jqtc_l)
+        set jqtc_rb to bytes.from_text(jqtc_r)
         set jqtc_li to 0
         set jqtc_ri to 0
-        while jqtc_li < length(jqtc_l) and jqtc_ri < length(jqtc_r)
-            set jqtc_lc to jq_codepoint(text.slice(jqtc_l, jqtc_li, 1))
-            set jqtc_rc to jq_codepoint(text.slice(jqtc_r, jqtc_ri, 1))
-            if jqtc_lc < jqtc_rc then
+        while jqtc_li < length(jqtc_lb) and jqtc_ri < length(jqtc_rb)
+            if jqtc_lb[jqtc_li] < jqtc_rb[jqtc_ri] then
                 give back -1
             end
-            if jqtc_lc > jqtc_rc then
+            if jqtc_lb[jqtc_li] > jqtc_rb[jqtc_ri] then
                 give back 1
             end
             set jqtc_li to jqtc_li + 1
             set jqtc_ri to jqtc_ri + 1
         end
-        if length(jqtc_l) < length(jqtc_r) then
+        if length(jqtc_lb) < length(jqtc_rb) then
             give back -1
         end
-        if length(jqtc_l) > length(jqtc_r) then
+        if length(jqtc_lb) > length(jqtc_rb) then
             give back 1
         end
         give back 0
@@ -385,6 +451,102 @@ module Jq
             give back "number is out of range"
         end
         give back jqcp_text
+    end
+    to jq_number_token_error(jnte_token, jnte_max)
+        import jq_core
+        if not is_text(jnte_token) or jnte_token is "" then
+            give back "invalid number literal"
+        end
+        if length(jnte_token) > jnte_max then
+            give back "number literal is too long"
+        end
+        set jnte_val to nothing
+        try
+            set jnte_val to to_number(jnte_token)
+        catch error
+            give back "number literal is out of range"
+        end
+        if not is_number(jnte_val) then
+            give back "number literal is not finite"
+        end
+        set jnte_text to ""
+        try
+            set jnte_text to to_text(jnte_val)
+        catch error
+            give back "number literal is out of range"
+        end
+        if length(jnte_text) > jnte_max then
+            give back "number literal is too long"
+        end
+        set jnte_i to 0
+        set jnte_has_dot to no
+        set jnte_has_e to no
+        set jnte_sig to 0
+        set jnte_seen_nonzero to no
+        set jnte_neg to no
+        if text.slice(jnte_token, 0, 1) is "-" then
+            set jnte_neg to yes
+            set jnte_i to 1
+        else if text.slice(jnte_token, 0, 1) is "+" then
+            set jnte_i to 1
+        end
+        set jnte_digits_start to jnte_i
+        while jnte_i < length(jnte_token)
+            set jnte_c to text.slice(jnte_token, jnte_i, 1)
+            if jnte_c is "." then
+                set jnte_has_dot to yes
+            else if jnte_c is "e" or jnte_c is "E" then
+                set jnte_has_e to yes
+                break
+            else if text.contains("0123456789", jnte_c) then
+                if jnte_c is not "0" then
+                    set jnte_seen_nonzero to yes
+                end
+                if jnte_seen_nonzero then
+                    set jnte_sig to jnte_sig + 1
+                end
+            end
+            set jnte_i to jnte_i + 1
+        end
+        if jnte_sig > 15 then
+            give back "number literal loses precision"
+        end
+        if jnte_has_dot is no and jnte_has_e is no then
+            set jnte_j to jnte_digits_start
+            set jnte_scan_zeros to yes
+            while jnte_scan_zeros is yes
+                if jnte_j >= length(jnte_token) then
+                    set jnte_scan_zeros to no
+                else if text.slice(jnte_token, jnte_j, 1) is not "0" then
+                    set jnte_scan_zeros to no
+                else
+                    set jnte_j to jnte_j + 1
+                end
+            end
+            set jnte_norm to ""
+            if jnte_j < length(jnte_token) then
+                set jnte_norm to text.slice(jnte_token, jnte_j, length(jnte_token) - jnte_j)
+            end
+            if jnte_norm is "" then
+                set jnte_norm to "0"
+            end
+            if jnte_neg is yes and jnte_norm is not "0" then
+                set jnte_norm to "-" + jnte_norm
+            end
+            if jnte_text is not jnte_norm then
+                give back "number literal loses precision"
+            end
+        end
+        give back ""
+    end
+    to jq_bytes_range_text(jbrt_raw, jbrt_from, jbrt_to)
+        set jbrt_out to []
+        set jbrt_i to jbrt_from
+        while jbrt_i < jbrt_to
+            set jbrt_out to push(jbrt_out, jbrt_raw[jbrt_i])
+            set jbrt_i to jbrt_i + 1
+        end
+        give back bytes.text(jbrt_out)
     end
     to jq_is_ws_byte(jqwb_b)
         if not is_number(jqwb_b) then
@@ -578,6 +740,14 @@ module Jq
                 set jsnb_i to jsnb_i + 1
             end
         end
+        if jsnb_i - jsnb_index > MAX_NUMBER_TEXT then
+            give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: "number literal is too long"}
+        end
+        set jsnb_slice to jq_bytes_range_text(jsnb_raw, jsnb_index, jsnb_i)
+        set jsnb_err to jq_number_token_error(jsnb_slice, MAX_NUMBER_TEXT)
+        if jsnb_err is not "" then
+            give back {ok: no, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: jsnb_err}
+        end
         give back {ok: yes, next: jsnb_i, char_next: jsnb_char + (jsnb_i - jsnb_index), message: ""}
     end
     to jq_scan_literal_bytes(jslb_raw, jslb_index, jslb_char, jslb_literal, jslb_kind)
@@ -627,11 +797,16 @@ module Jq
             if jq_byte_equals(jsvb_raw, jsvb_j, 93) is yes then
                 give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "array", message: ""}
             end
+            set jsvb_items to 0
             while yes
+                if jsvb_items >= MAX_ARRAY_ITEMS then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "JSON array exceeds " + to_text(MAX_ARRAY_ITEMS) + " items"}
+                end
                 set jsvb_child to jq_core.jq_scan_value_bytes(jsvb_text, jsvb_raw, jsvb_j, jsvb_cj, jsvb_depth + 1)
                 if jsvb_child.ok is no then
                     give back {ok: no, next: jsvb_child.next, char_next: jsvb_child.char_next, message: jsvb_child.message}
                 end
+                set jsvb_items to jsvb_items + 1
                 set jsvb_j to jsvb_child.next
                 set jsvb_cj to jsvb_child.char_next
                 while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
@@ -668,7 +843,12 @@ module Jq
             if jq_byte_equals(jsvb_raw, jsvb_j, 125) is yes then
                 give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "object", message: ""}
             end
+            set jsvb_keys to 0
+            set jsvb_seen_keys to []
             while yes
+                if jsvb_keys >= MAX_OBJECT_KEYS then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "JSON object exceeds " + to_text(MAX_OBJECT_KEYS) + " keys"}
+                end
                 if jsvb_j >= jsvb_n then
                     give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "unterminated object"}
                 end
@@ -679,6 +859,20 @@ module Jq
                 if jsvb_key.ok is no then
                     give back {ok: no, next: jsvb_key.next, char_next: jsvb_key.char_next, message: jsvb_key.message}
                 end
+                set jsvb_key_raw to text.slice(jsvb_text, jsvb_cj, jsvb_key.char_next - jsvb_cj)
+                set jsvb_key_value to jsvb_key_raw
+                try
+                    set jsvb_key_value to json.parse(jsvb_key_raw)
+                catch error
+                    set jsvb_key_value to jsvb_key_raw
+                end
+                for each jsvb_old_key in jsvb_seen_keys
+                    if jsvb_old_key is jsvb_key_value then
+                        give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "duplicate object key '" + to_text(jsvb_key_value) + "'"}
+                    end
+                end
+                set jsvb_seen_keys to push(jsvb_seen_keys, jsvb_key_value)
+                set jsvb_keys to jsvb_keys + 1
                 set jsvb_j to jsvb_key.next
                 set jsvb_cj to jsvb_key.char_next
                 while jq_byte_is_ws(jsvb_raw, jsvb_j) is yes
@@ -776,11 +970,16 @@ module Jq
         give back {ok: no, next: jsv_scan.char_next, message: jsv_scan.message}
     end
     to jq_parse_json_trusted(jpt_text, jpt_base)
+        import jq_core
         if not is_text(jpt_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: jpt_base, next: 0}
         end
         if length(jpt_text) > MAX_VALUE_CHARS then
             give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpt_base, next: 0}
+        end
+        set jpt_byte_error to jq_core.jq_byte_limit_error(jpt_text, MAX_INPUT_BYTES, "JSON value")
+        if jpt_byte_error is not "" then
+            give back {ok: no, value: nothing, message: jpt_byte_error, offset: jpt_base, next: 0}
         end
         set jpt_parsed to nothing
         try
@@ -791,11 +990,17 @@ module Jq
         give back {ok: yes, value: jpt_parsed, message: "", offset: jpt_base, next: length(jpt_text)}
     end
     to jq_parse_json_value(jpv_text, jpv_base)
+        import jq_core
         if not is_text(jpv_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: jpv_base, next: 0}
         end
+        set jpv_text to jq_core.jq_strip_bom(jpv_text)
         if length(jpv_text) > MAX_VALUE_CHARS then
             give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpv_base, next: 0}
+        end
+        set jpv_byte_error to jq_core.jq_byte_limit_error(jpv_text, MAX_INPUT_BYTES, "JSON value")
+        if jpv_byte_error is not "" then
+            give back {ok: no, value: nothing, message: jpv_byte_error, offset: jpv_base, next: 0}
         end
         set jpv_raw to bytes.from_text(jpv_text)
         set jpv_scan to jq_scan_value_bytes(jpv_text, jpv_raw, 0, 0, 1)
@@ -817,11 +1022,17 @@ module Jq
         give back {ok: jpv_parsed.ok, value: jpv_parsed.value, message: jpv_parsed.message, offset: jpv_parsed.offset, next: jpv_scan.char_next}
     end
     to jq_parse_json(jpj_text)
+        import jq_core
         if not is_text(jpj_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: 0, line: 1, column: 1}
         end
+        set jpj_text to jq_core.jq_strip_bom(jpj_text)
         if length(jpj_text) > MAX_VALUE_CHARS then
             give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}
+        end
+        set jpj_byte_error to jq_core.jq_byte_limit_error(jpj_text, MAX_INPUT_BYTES, "JSON input")
+        if jpj_byte_error is not "" then
+            give back {ok: no, value: nothing, message: jpj_byte_error, offset: 0, line: 1, column: 1}
         end
         set jpj_scanned to jq_parse_json_value(jpj_text, 0)
         give back jpj_scanned
@@ -837,11 +1048,17 @@ module Jq
         give back length(jnli_text)
     end
     to jq_parse_stream(jps_text)
+        import jq_core
         if not is_text(jps_text) then
             give back {ok: no, values: [], records: [], errors: [{message: "JSON input must be text", offset: 0, line: 1, column: 1}]}
         end
+        set jps_text to jq_core.jq_strip_bom(jps_text)
         if length(jps_text) > MAX_VALUE_CHARS then
             give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
+        end
+        set jps_byte_error to jq_core.jq_byte_limit_error(jps_text, MAX_INPUT_BYTES, "input")
+        if jps_byte_error is not "" then
+            give back {ok: no, values: [], records: [], errors: [{message: jps_byte_error, offset: 0, line: 1, column: 1}]}
         end
         set jps_raw to bytes.from_text(jps_text)
         set jps_i to 0
@@ -853,6 +1070,10 @@ module Jq
         set jps_errors to []
         set jps_index to 0
         while jps_i < length(jps_text)
+            if jps_index >= MAX_STREAM_RECORDS then
+                set jps_errors to push(jps_errors, {message: "JSON stream exceeds " + to_text(MAX_STREAM_RECORDS) + " records", offset: jps_byte, line: jps_line, column: jps_column})
+                break
+            end
             set jps_skipping to yes
             while jps_skipping is yes
                 if jps_byte >= length(jps_raw) then
@@ -886,6 +1107,10 @@ module Jq
                     set jps_line to jps_cursor.line
                     set jps_column to jps_cursor.column
                     if jps_parsed.ok is yes then
+                        if length(jps_values) >= MAX_STREAM_VALUES then
+                            set jps_errors to push(jps_errors, {message: "JSON stream exceeds " + to_text(MAX_STREAM_VALUES) + " values", offset: jps_start_byte, line: jps_start_line, column: jps_start_column})
+                            break
+                        end
                         set jps_records to push(jps_records, {ok: yes, value: jps_parsed.value, index: jps_index, start: jps_start_byte, finish: jps_byte, line: jps_start_line, column: jps_start_column, message: ""})
                         set jps_values to push(jps_values, jps_parsed.value)
                         set jps_index to jps_index + 1
@@ -925,39 +1150,426 @@ module Jq
         end
         give back {ok: length(jps_errors) is 0, values: jps_values, records: jps_records, errors: jps_errors}
     end
+    to jq_drop_last(jdl_items)
+        import jq_core
+        set jdl_out to []
+        set jdl_i to 0
+        while jdl_i < length(jdl_items) - 1
+            set jdl_out to push(jdl_out, jdl_items[jdl_i])
+            set jdl_i to jdl_i + 1
+        end
+        give back jdl_out
+    end
     to jq_parse_ndjson(jpn_text)
+        import jq_core
         if not is_text(jpn_text) then
             give back {ok: no, values: [], records: [], errors: [{message: "JSON input must be text", offset: 0, line: 1, column: 1}]}
         end
+        set jpn_text to jq_core.jq_strip_bom(jpn_text)
         if length(jpn_text) > MAX_VALUE_CHARS then
             give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
         end
-        set jpn_lines to text.split(jpn_text, "\n")
+        set jpn_byte_error to jq_core.jq_byte_limit_error(jpn_text, MAX_INPUT_BYTES, "input")
+        if jpn_byte_error is not "" then
+            give back {ok: no, values: [], records: [], errors: [{message: jpn_byte_error, offset: 0, line: 1, column: 1}]}
+        end
         set jpn_records to []
         set jpn_values to []
         set jpn_errors to []
+        set jpn_lines to text.split(jpn_text, "\n")
+        if text.ends_with(jpn_text, "\n") and length(jpn_lines) > 0 then
+            set jpn_lines to jq_core.jq_drop_last(jpn_lines)
+        end
+        if length(jpn_lines) > MAX_STREAM_RECORDS then
+            give back {ok: no, values: [], records: [], errors: [{message: "JSON stream exceeds " + to_text(MAX_STREAM_RECORDS) + " records", offset: 0, line: MAX_STREAM_RECORDS + 1, column: 1}]}
+        end
         set jpn_byte_start to 0
         set jpn_line_no to 1
-        for each jpn_line in jpn_lines
+        set jpn_li to 0
+        while jpn_li < length(jpn_lines)
+            set jpn_line to jpn_lines[jpn_li]
             set jpn_clean to text.trim(jpn_line)
             if jpn_clean is not "" then
-                set jpn_at to text.index_of(jpn_line, jpn_clean)
-                if jpn_at is nothing then
-                    set jpn_at to 0
-                end
-                set jpn_parsed to jq_parse_json_value(jpn_clean, jpn_byte_start + jq_utf8_byte_length(text.slice(jpn_line, 0, jpn_at)))
-                if jpn_parsed.ok is yes then
-                    set jpn_records to push(jpn_records, {ok: yes, value: jpn_parsed.value, index: length(jpn_records), start: jpn_parsed.offset, finish: jpn_parsed.offset + jq_utf8_byte_length(jpn_clean), line: jpn_line_no, column: 1, message: ""})
-                    set jpn_values to push(jpn_values, jpn_parsed.value)
+                if length(jpn_records) >= MAX_STREAM_RECORDS then
+                    set jpn_errors to push(jpn_errors, {message: "JSON stream exceeds " + to_text(MAX_STREAM_RECORDS) + " records", offset: jpn_byte_start, line: jpn_line_no, column: 1})
+                    set jpn_li to length(jpn_lines)
                 else
-                    set jpn_records to push(jpn_records, {ok: no, value: nothing, index: length(jpn_records), start: jpn_parsed.offset, finish: jpn_parsed.offset, line: jpn_line_no, column: 1, message: jpn_parsed.message})
-                    set jpn_errors to push(jpn_errors, {message: jpn_parsed.message, offset: jpn_parsed.offset, line: jpn_line_no, column: 1})
+                    set jpn_at to text.index_of(jpn_line, jpn_clean)
+                    if jpn_at is nothing then
+                        set jpn_at to 0
+                    end
+                    set jpn_offset to jpn_byte_start + jq_utf8_byte_length(text.slice(jpn_line, 0, jpn_at))
+                    set jpn_parsed to jq_parse_json_value(jpn_clean, jpn_offset)
+                    if jpn_parsed.ok is yes then
+                        if length(jpn_values) >= MAX_STREAM_VALUES then
+                            set jpn_errors to push(jpn_errors, {message: "JSON stream exceeds " + to_text(MAX_STREAM_VALUES) + " values", offset: jpn_parsed.offset, line: jpn_line_no, column: 1})
+                            set jpn_li to length(jpn_lines)
+                        else
+                            set jpn_records to push(jpn_records, {ok: yes, value: jpn_parsed.value, index: length(jpn_records), start: jpn_parsed.offset, finish: jpn_parsed.offset + jq_utf8_byte_length(jpn_clean), line: jpn_line_no, column: 1, message: ""})
+                            set jpn_values to push(jpn_values, jpn_parsed.value)
+                            set jpn_byte_start to jpn_byte_start + jq_utf8_byte_length(jpn_line) + 1
+                            set jpn_line_no to jpn_line_no + 1
+                            set jpn_li to jpn_li + 1
+                        end
+                    else
+                        set jpn_records to push(jpn_records, {ok: no, value: nothing, index: length(jpn_records), start: jpn_parsed.offset, finish: jpn_parsed.offset, line: jpn_line_no, column: 1, message: jpn_parsed.message})
+                        set jpn_errors to push(jpn_errors, {message: jpn_parsed.message, offset: jpn_parsed.offset, line: jpn_line_no, column: 1})
+                        set jpn_byte_start to jpn_byte_start + jq_utf8_byte_length(jpn_line) + 1
+                        set jpn_line_no to jpn_line_no + 1
+                        set jpn_li to jpn_li + 1
+                    end
                 end
+            else
+                set jpn_byte_start to jpn_byte_start + jq_utf8_byte_length(jpn_line) + 1
+                set jpn_line_no to jpn_line_no + 1
+                set jpn_li to jpn_li + 1
             end
-            set jpn_byte_start to jpn_byte_start + jq_utf8_byte_length(jpn_line) + 1
-            set jpn_line_no to jpn_line_no + 1
         end
         give back {ok: length(jpn_errors) is 0, values: jpn_values, records: jpn_records, errors: jpn_errors}
     end
+
+    // ---- handle-anchored regular-file helpers -----------------------------
+    // Core exposes file reader handles from files.open_lines with a path
+    // field but no descriptor number, openat/O_NOFOLLOW, or descriptor-bound
+    // fstat. App-yq therefore uses the single path reported by the opened
+    // handle (never scanning /proc/self/fd or guessing a descriptor number)
+    // and revalidates lstat/realpath/same_file identity before and after I/O.
+    // A residual path-based TOCTOU window remains and is documented in
+    // docs/ledger/app-yq.md and docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.
+    to jq_path_lstat(jpl_path)
+        set jpl_meta to nothing
+        if not is_text(jpl_path) or jpl_path is "" then
+            give back nothing
+        end
+        try
+            set jpl_meta to path.lstat(jpl_path)
+        catch error
+            set jpl_meta to nothing
+        end
+        give back jpl_meta
+    end
+
+    to jq_path_regular(jpr_meta)
+        if not is_record(jpr_meta) then
+            give back no
+        end
+        if jpr_meta.is_symlink is yes or jpr_meta.kind is "symlink" then
+            give back no
+        end
+        if jpr_meta.kind is not "file" then
+            give back no
+        end
+        give back yes
+    end
+
+    to jq_path_realpath(jprp_path)
+        set jprp_real to nothing
+        try
+            set jprp_real to to_text(path.realpath(jprp_path))
+        catch error
+            set jprp_real to nothing
+        end
+        if not is_text(jprp_real) or jprp_real is "" then
+            give back nothing
+        end
+        give back jprp_real
+    end
+
+    to jq_path_same_file(jps_left, jps_right)
+        if not is_text(jps_left) or not is_text(jps_right) then
+            give back no
+        end
+        set jps_same to no
+        try
+            if path.same_file(jps_left, jps_right) is yes then
+                set jps_same to yes
+            end
+        catch error
+            set jps_same to no
+        end
+        give back jps_same
+    end
+
+    to jq_handle_path(jhp_handle)
+        import jq_core
+        if not is_record(jhp_handle) then
+            give back nothing
+        end
+        set jhp_path to nothing
+        try
+            if is_text(jhp_handle.path) and jhp_handle.path is not "" then
+                set jhp_path to to_text(jhp_handle.path)
+            end
+        catch error
+            set jhp_path to nothing
+        end
+        give back jhp_path
+    end
+
+    to jq_anchor_open(jao_dir)
+        import jq_core
+        if not is_text(jao_dir) or jao_dir is "" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "anchor directory is invalid"}
+        end
+        set jao_real to jq_core.jq_path_realpath(jao_dir)
+        if jao_real is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot resolve directory '" + jao_dir + "'"}
+        end
+        set jao_stat to jq_core.jq_path_lstat(jao_real)
+        if not is_record(jao_stat) or jao_stat.is_symlink is yes or jao_stat.kind is not "directory" then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "directory '" + jao_dir + "' is not a regular directory"}
+        end
+        set jao_handle to nothing
+        try
+            set jao_handle to files.open_lines(jao_real)
+        catch error of Error jao_problem
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot open directory '" + jao_dir + "': " + jao_problem.message}
+        end
+        if jao_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot open directory '" + jao_dir + "'"}
+        end
+        set jao_handle_path to jq_core.jq_handle_path(jao_handle)
+        if jao_handle_path is nothing then
+            try
+                files.close(jao_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "opened directory handle has no path"}
+        end
+        if is_text(jao_handle_path) and text.contains(jao_handle_path, "/proc/self/fd") then
+            try
+                files.close(jao_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "descriptor paths are not accepted as directory anchors"}
+        end
+        set jao_linked_real to jq_core.jq_path_realpath(jao_handle_path)
+        set jao_linked_stat to jq_core.jq_path_lstat(jao_handle_path)
+        if jao_linked_real is not jao_real or jq_core.jq_path_same_file(jao_handle_path, jao_real) is no or not is_record(jao_linked_stat) or jao_linked_stat.is_symlink is yes or jao_linked_stat.kind is not "directory" then
+            try
+                files.close(jao_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "opened directory handle changed identity for '" + jao_dir + "'"}
+        end
+        give back {ok: yes, handle: jao_handle, fd_path: jao_handle_path, dir: jao_real, message: ""}
+    end
+
+    to jq_anchor_close(jac_anchor)
+        if is_record(jac_anchor) and jac_anchor.handle is not nothing then
+            try
+                files.close(jac_anchor.handle)
+            catch error
+            end
+        end
+        give back nothing
+    end
+
+    to jq_pinned_open(jpo_anchored)
+        import jq_core
+        set jpo_pre to jq_core.jq_path_lstat(jpo_anchored)
+        if jq_core.jq_path_regular(jpo_pre) is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "refusing symlink or non-regular file"}
+        end
+        set jpo_real to jq_core.jq_path_realpath(jpo_anchored)
+        if jpo_real is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot resolve regular file"}
+        end
+        if jq_core.jq_path_same_file(jpo_anchored, jpo_real) is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "file identity changed before open"}
+        end
+        set jpo_handle to nothing
+        try
+            set jpo_handle to files.open_lines(jpo_anchored)
+        catch error of Error jpo_problem
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot open file: " + jpo_problem.message}
+        end
+        if jpo_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot open file"}
+        end
+        set jpo_fd_path to jq_core.jq_handle_path(jpo_handle)
+        if jpo_fd_path is nothing then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "opened file handle has no path"}
+        end
+        if text.contains(jpo_fd_path, "/proc/self/fd") then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "descriptor paths are not accepted as file handles"}
+        end
+        set jpo_stat to jq_core.jq_path_lstat(jpo_fd_path)
+        if jq_core.jq_path_regular(jpo_stat) is no then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "opened file handle is not a regular file"}
+        end
+        if jq_core.jq_path_realpath(jpo_fd_path) is not jpo_real or jq_core.jq_path_same_file(jpo_fd_path, jpo_real) is no then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "opened file handle identity changed"}
+        end
+        if not is_number(jpo_stat.size) or jpo_stat.size < 0 then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot determine file size"}
+        end
+        if is_number(jpo_pre.size) and jpo_stat.size is not jpo_pre.size then
+            try
+                files.close(jpo_handle)
+            catch close_error
+            end
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "file size changed before open"}
+        end
+        give back {ok: yes, handle: jpo_handle, fd_path: jpo_fd_path, real: jpo_real, size: jpo_stat.size, message: ""}
+    end
+
+    to jq_pinned_close(jpp_pinned)
+        if is_record(jpp_pinned) and jpp_pinned.handle is not nothing then
+            try
+                files.close(jpp_pinned.handle)
+            catch error
+            end
+        end
+        give back nothing
+    end
+
+    to jq_text_bytes(jtb_text)
+        if not is_text(jtb_text) then
+            give back 0
+        end
+        set jtb_bytes to 0
+        try
+            set jtb_bytes to length(bytes.from_text(jtb_text))
+        catch error
+            set jtb_bytes to length(jtb_text)
+        end
+        give back jtb_bytes
+    end
+
+    to jq_read_regular_file_bounded(jrfb_path, jrfb_max_bytes)
+        import jq_core
+        if not is_text(jrfb_path) or jrfb_path is "" then
+            give back {ok: no, text: "", message: "cannot read empty file path", too_large: no}
+        end
+        if not is_number(jrfb_max_bytes) then
+            give back {ok: no, text: "", message: "read limit is invalid", too_large: no}
+        end
+        set jrfb_parent_obj to path.parent(jrfb_path)
+        set jrfb_parent to "."
+        if jrfb_parent_obj is not nothing then
+            set jrfb_parent to to_text(jrfb_parent_obj)
+        end
+        set jrfb_name_obj to path.filename(jrfb_path)
+        if jrfb_name_obj is nothing then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': path has no file name", too_large: no}
+        end
+        set jrfb_name to to_text(jrfb_name_obj)
+        if jrfb_name is "" or jrfb_name is "." or jrfb_name is ".." then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': path has no file name", too_large: no}
+        end
+        set jrfb_anchor to jq_core.jq_anchor_open(jrfb_parent)
+        if jrfb_anchor.ok is no then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': " + jrfb_anchor.message, too_large: no}
+        end
+        set jrfb_anchored to jrfb_anchor.fd_path + "/" + jrfb_name
+        set jrfb_pre to jq_core.jq_path_lstat(jrfb_anchored)
+        if not is_record(jrfb_pre) then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file does not exist", too_large: no}
+        end
+        if jrfb_pre.is_symlink is yes or jrfb_pre.kind is "symlink" or jrfb_pre.kind is not "file" then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': refusing symlink or non-regular file", too_large: no}
+        end
+        set jrfb_orig_pre to jq_core.jq_path_lstat(jrfb_path)
+        if not is_record(jrfb_orig_pre) then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file does not exist", too_large: no}
+        end
+        if jrfb_orig_pre.is_symlink is yes or jrfb_orig_pre.kind is "symlink" or jrfb_orig_pre.kind is not "file" then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': refusing symlink or non-regular file", too_large: no}
+        end
+        if jq_core.jq_path_same_file(jrfb_path, jrfb_anchored) is no then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file identity changed before read", too_large: no}
+        end
+        if not is_number(jrfb_pre.size) or jrfb_pre.size < 0 then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': cannot determine file size", too_large: no}
+        end
+        if jrfb_pre.size > jrfb_max_bytes then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "input '" + jrfb_path + "' is larger than " + to_text(jrfb_max_bytes) + " bytes", too_large: yes}
+        end
+        set jrfb_pinned to jq_core.jq_pinned_open(jrfb_anchored)
+        if jrfb_pinned.ok is no then
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': " + jrfb_pinned.message, too_large: no}
+        end
+        if jrfb_pinned.size is not jrfb_pre.size then
+            jq_core.jq_pinned_close(jrfb_pinned)
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file size changed before read", too_large: no}
+        end
+        if jrfb_pinned.size > jrfb_max_bytes then
+            jq_core.jq_pinned_close(jrfb_pinned)
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "input '" + jrfb_path + "' is larger than " + to_text(jrfb_max_bytes) + " bytes", too_large: yes}
+        end
+        set jrfb_content to nothing
+        try
+            set jrfb_content to files.read(jrfb_pinned.fd_path)
+        catch error of Error jrfb_problem
+            jq_core.jq_pinned_close(jrfb_pinned)
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': " + jrfb_problem.message, too_large: no}
+        end
+        if not is_text(jrfb_content) then
+            jq_core.jq_pinned_close(jrfb_pinned)
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': read did not return text", too_large: no}
+        end
+        set jrfb_post_real to jq_core.jq_path_realpath(jrfb_pinned.fd_path)
+        set jrfb_post_same to jq_core.jq_path_same_file(jrfb_pinned.fd_path, jrfb_pinned.real)
+        set jrfb_post_stat to jq_core.jq_path_lstat(jrfb_pinned.real)
+        set jrfb_post_leaf to jq_core.jq_path_lstat(jrfb_anchored)
+        set jrfb_post_orig to jq_core.jq_path_lstat(jrfb_path)
+        set jrfb_orig_same to jq_core.jq_path_same_file(jrfb_path, jrfb_anchored)
+        jq_core.jq_pinned_close(jrfb_pinned)
+        jq_core.jq_anchor_close(jrfb_anchor)
+        if jrfb_post_real is not jrfb_pinned.real or jrfb_post_same is no then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file descriptor identity changed during read", too_large: no}
+        end
+        if jq_core.jq_path_regular(jrfb_post_stat) is no or jrfb_post_stat.size is not jrfb_pre.size then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file size or kind changed during read", too_large: no}
+        end
+        if jq_core.jq_path_regular(jrfb_post_leaf) is no then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file changed to symlink or non-regular", too_large: no}
+        end
+        if jq_core.jq_path_regular(jrfb_post_orig) is no or jrfb_orig_same is no then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file identity changed during read", too_large: no}
+        end
+        set jrfb_bytes to jq_core.jq_text_bytes(jrfb_content)
+        if jrfb_bytes > jrfb_max_bytes then
+            give back {ok: no, text: "", message: "input '" + jrfb_path + "' is larger than " + to_text(jrfb_max_bytes) + " bytes", too_large: yes}
+        end
+        if jrfb_bytes is not jrfb_pre.size then
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file size changed during read", too_large: no}
+        end
+        give back {ok: yes, text: jrfb_content, message: "", too_large: no}
+    end
+
     export all
 end

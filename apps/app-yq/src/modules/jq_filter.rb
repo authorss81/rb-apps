@@ -6,9 +6,17 @@ import jq_core
 // dynamically scoped: a nested call that reuses a name would otherwise
 // overwrite its caller's loop counter.
 module JqFilter
+    to pf_init_shared_ctx()
+        set pisc_ctx to new channel(1)
+        channel.send(pisc_ctx, {frames: []})
+        give back pisc_ctx
+    end
     constant FILTER_MAX_CHARS to 65536
     constant FILTER_MAX_TOKENS to 8192
     constant FILTER_MAX_NESTING to 128
+    constant FILTER_MAX_FRAMES to 1024
+    constant FILTER_MAX_NUMBER_TEXT to 512
+    constant PF_SHARED_CTX to pf_init_shared_ctx()
 
     // ---- jq_core bridges ------------------------------------------------
     //
@@ -106,11 +114,21 @@ module JqFilter
             give back {ok: no, token: nothing, next: lxn_at, message: lxn_problem.message}
         end
         set lxn_raw to text.slice(lxn_text, lxn_at, lxn_scan.next - lxn_at)
+        if length(lxn_raw) > FILTER_MAX_NUMBER_TEXT then
+            give back {ok: no, token: nothing, next: lxn_at, message: "number literal is too long"}
+        end
+        set lxn_num_error to jq_core.jq_number_token_error(lxn_raw, FILTER_MAX_NUMBER_TEXT)
+        if lxn_num_error is not "" then
+            give back {ok: no, token: nothing, next: lxn_at, message: lxn_num_error}
+        end
         set lxn_value to nothing
         try
             set lxn_value to to_number(lxn_raw)
+            if is_number(lxn_value) is no then
+                give back {ok: no, token: nothing, next: lxn_at, message: "number literal is not finite"}
+            end
         catch error of Error lxn_problem2
-            give back {ok: no, token: nothing, next: lxn_at, message: "invalid number literal: " + jq_core.jq_clean_problem(lxn_problem2.message)}
+            give back {ok: no, token: nothing, next: lxn_at, message: "number literal is out of range"}
         end
         give back {ok: yes, token: {kind: "number", text: lxn_value, raw: lxn_raw, pos: lxn_at}, next: lxn_scan.next, message: ""}
     end
@@ -266,8 +284,6 @@ module JqFilter
     // Redblue gives every function one shared namespace for its `set` names, so
     // a recursive descent call would overwrite the caller's cursor and partial
     // AST.  Each nested parse pushes a small frame and restores it afterwards.
-    set pf_frames to []
-
     to pf_drop_last(pfd_items)
         import jq_filter
         set pfd_out to []
@@ -278,24 +294,50 @@ module JqFilter
         end
         give back pfd_out
     end
-    to pf_push(pfp_frame)
-        import jq_filter
-        set pf_frames to push(pf_frames, pfp_frame)
-        give back nothing
+    to pf_new_ctx()
+        set pfnc_ctx to new channel(1)
+        channel.send(pfnc_ctx, {frames: []})
+        give back pfnc_ctx
     end
-    to pf_pop()
+    to pf_ctx_reset(pfc_ctx)
+        set pfc_state to channel.receive(pfc_ctx)
+        set pfc_state.frames to []
+        channel.send(pfc_ctx, pfc_state)
+        give back pfc_ctx
+    end
+    to pf_push(pfp_ctx, pfp_frame)
         import jq_filter
-        set pfp_n to length(pf_frames)
+        set pfp_state to channel.receive(pfp_ctx)
+        if length(pfp_state.frames) >= FILTER_MAX_FRAMES then
+            channel.send(pfp_ctx, pfp_state)
+            give back no
+        end
+        set pfp_state.frames to push(pfp_state.frames, pfp_frame)
+        channel.send(pfp_ctx, pfp_state)
+        give back yes
+    end
+    to pf_pop(pfp_ctx)
+        import jq_filter
+        set pfp_state2 to channel.receive(pfp_ctx)
+        set pfp_n to length(pfp_state2.frames)
         if pfp_n is 0 then
+            channel.send(pfp_ctx, pfp_state2)
             give back {}
         end
-        set pfp_frame to pf_frames[pfp_n - 1]
-        set pf_frames to jq_filter.pf_drop_last(pf_frames)
+        set pfp_frame to pfp_state2.frames[pfp_n - 1]
+        set pfp_state2.frames to jq_filter.pf_drop_last(pfp_state2.frames)
+        channel.send(pfp_ctx, pfp_state2)
         give back pfp_frame
     end
 
     // ---- Expression parser ------------------------------------------------
     to jq_parse_filter(pf_text)
+        import jq_filter
+        jq_filter.pf_ctx_reset(PF_SHARED_CTX)
+        give back jq_filter.jq_parse_filter_ctx(pf_text, PF_SHARED_CTX)
+    end
+
+    to jq_parse_filter_ctx(pf_text, pf_ctx)
         import jq_filter
         set pf_lexed to jq_filter.jq_lex(pf_text)
         if pf_lexed.ok is no then
@@ -305,7 +347,7 @@ module JqFilter
         if pf_depth_ok.ok is no then
             give back {ok: no, ast: nothing, message: pf_depth_ok.message, offset: 0}
         end
-        set pf_parsed to jq_filter.parse_expr(pf_lexed.tokens, 0)
+        set pf_parsed to jq_filter.parse_expr(pf_lexed.tokens, 0, pf_ctx)
         if pf_parsed.ok is no then
             give back pf_parsed
         end
@@ -315,15 +357,17 @@ module JqFilter
         end
         give back {ok: yes, ast: pf_parsed.ast, message: "", offset: 0}
     end
-    to parse_expr(px_tokens, px_i)
+    to parse_expr(px_tokens, px_i, pf_ctx)
         import jq_filter
-        give back jq_filter.parse_comma(px_tokens, px_i)
+        give back jq_filter.parse_comma(px_tokens, px_i, pf_ctx)
     end
-    to parse_comma(pc_tokens, pc_i)
+    to parse_comma(pc_tokens, pc_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pc_tokens, i: pc_i})
-        set pc_left to jq_filter.parse_pipe(pc_tokens, pc_i)
-        set pc_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pc_tokens, i: pc_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pc_left to jq_filter.parse_pipe(pc_tokens, pc_i, pf_ctx)
+        set pc_frame to jq_filter.pf_pop(pf_ctx)
         set pc_tokens to pc_frame.tokens
         set pc_i to pc_frame.i
         if pc_left.ok is no then
@@ -333,9 +377,11 @@ module JqFilter
         while pc_ok is yes
             set pc_tok to jq_filter.ptok(pc_tokens, pc_left.next)
             if pc_tok.kind is "punct" and pc_tok.text is "," then
-                jq_filter.pf_push({tokens: pc_tokens, left: pc_left, tok: pc_tok, ok: pc_ok})
-                set pc_right to jq_filter.parse_pipe(pc_tokens, pc_left.next + 1)
-                set pc_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pc_tokens, left: pc_left, tok: pc_tok, ok: pc_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pc_right to jq_filter.parse_pipe(pc_tokens, pc_left.next + 1, pf_ctx)
+                set pc_frame to jq_filter.pf_pop(pf_ctx)
                 set pc_tokens to pc_frame.tokens
                 set pc_left to pc_frame.left
                 set pc_tok to pc_frame.tok
@@ -350,11 +396,13 @@ module JqFilter
         end
         give back pc_left
     end
-    to parse_pipe(pp_tokens, pp_i)
+    to parse_pipe(pp_tokens, pp_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pp_tokens, i: pp_i})
-        set pp_left to jq_filter.parse_alt(pp_tokens, pp_i)
-        set pp_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pp_tokens, i: pp_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pp_left to jq_filter.parse_alt(pp_tokens, pp_i, pf_ctx)
+        set pp_frame to jq_filter.pf_pop(pf_ctx)
         set pp_tokens to pp_frame.tokens
         set pp_i to pp_frame.i
         if pp_left.ok is no then
@@ -370,9 +418,11 @@ module JqFilter
             if pp_bar.kind is not "punct" or pp_bar.text is not "|" then
                 give back jq_filter.perr(pp_bar.pos, "expected '|' after 'as $variable'")
             end
-            jq_filter.pf_push({tokens: pp_tokens, left: pp_left, tok: pp_tok, var: pp_var, bar: pp_bar})
-            set pp_body to jq_filter.parse_pipe(pp_tokens, pp_left.next + 3)
-            set pp_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pp_tokens, left: pp_left, tok: pp_tok, var: pp_var, bar: pp_bar}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pp_body to jq_filter.parse_pipe(pp_tokens, pp_left.next + 3, pf_ctx)
+            set pp_frame to jq_filter.pf_pop(pf_ctx)
             set pp_tokens to pp_frame.tokens
             set pp_left to pp_frame.left
             set pp_tok to pp_frame.tok
@@ -384,9 +434,11 @@ module JqFilter
             give back {ok: yes, ast: {kind: "as", left: pp_left.ast, name: pp_var.text, body: pp_body.ast, pos: pp_tok.pos}, next: pp_body.next, message: "", offset: 0}
         end
         if pp_tok.kind is "punct" and pp_tok.text is "|" then
-            jq_filter.pf_push({tokens: pp_tokens, left: pp_left, tok: pp_tok})
-            set pp_right to jq_filter.parse_pipe(pp_tokens, pp_left.next + 1)
-            set pp_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pp_tokens, left: pp_left, tok: pp_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pp_right to jq_filter.parse_pipe(pp_tokens, pp_left.next + 1, pf_ctx)
+            set pp_frame to jq_filter.pf_pop(pf_ctx)
             set pp_tokens to pp_frame.tokens
             set pp_left to pp_frame.left
             set pp_tok to pp_frame.tok
@@ -397,11 +449,13 @@ module JqFilter
         end
         give back pp_left
     end
-    to parse_alt(pa_tokens, pa_i)
+    to parse_alt(pa_tokens, pa_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pa_tokens, i: pa_i})
-        set pa_left to jq_filter.parse_or(pa_tokens, pa_i)
-        set pa_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pa_tokens, i: pa_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pa_left to jq_filter.parse_or(pa_tokens, pa_i, pf_ctx)
+        set pa_frame to jq_filter.pf_pop(pf_ctx)
         set pa_tokens to pa_frame.tokens
         set pa_i to pa_frame.i
         if pa_left.ok is no then
@@ -411,9 +465,11 @@ module JqFilter
         while pa_ok is yes
             set pa_tok to jq_filter.ptok(pa_tokens, pa_left.next)
             if pa_tok.kind is "punct" and pa_tok.text is "//" then
-                jq_filter.pf_push({tokens: pa_tokens, left: pa_left, tok: pa_tok, ok: pa_ok})
-                set pa_right to jq_filter.parse_or(pa_tokens, pa_left.next + 1)
-                set pa_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pa_tokens, left: pa_left, tok: pa_tok, ok: pa_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pa_right to jq_filter.parse_or(pa_tokens, pa_left.next + 1, pf_ctx)
+                set pa_frame to jq_filter.pf_pop(pf_ctx)
                 set pa_tokens to pa_frame.tokens
                 set pa_left to pa_frame.left
                 set pa_tok to pa_frame.tok
@@ -428,11 +484,13 @@ module JqFilter
         end
         give back pa_left
     end
-    to parse_or(po_tokens, po_i)
+    to parse_or(po_tokens, po_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: po_tokens, i: po_i})
-        set po_left to jq_filter.parse_and(po_tokens, po_i)
-        set po_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: po_tokens, i: po_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set po_left to jq_filter.parse_and(po_tokens, po_i, pf_ctx)
+        set po_frame to jq_filter.pf_pop(pf_ctx)
         set po_tokens to po_frame.tokens
         set po_i to po_frame.i
         if po_left.ok is no then
@@ -442,9 +500,11 @@ module JqFilter
         while po_ok is yes
             set po_tok to jq_filter.ptok(po_tokens, po_left.next)
             if po_tok.kind is "ident" and po_tok.text is "or" then
-                jq_filter.pf_push({tokens: po_tokens, left: po_left, tok: po_tok, ok: po_ok})
-                set po_right to jq_filter.parse_and(po_tokens, po_left.next + 1)
-                set po_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: po_tokens, left: po_left, tok: po_tok, ok: po_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set po_right to jq_filter.parse_and(po_tokens, po_left.next + 1, pf_ctx)
+                set po_frame to jq_filter.pf_pop(pf_ctx)
                 set po_tokens to po_frame.tokens
                 set po_left to po_frame.left
                 set po_tok to po_frame.tok
@@ -459,11 +519,13 @@ module JqFilter
         end
         give back po_left
     end
-    to parse_and(pd_tokens, pd_i)
+    to parse_and(pd_tokens, pd_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pd_tokens, i: pd_i})
-        set pd_left to jq_filter.parse_cmp(pd_tokens, pd_i)
-        set pd_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pd_tokens, i: pd_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pd_left to jq_filter.parse_cmp(pd_tokens, pd_i, pf_ctx)
+        set pd_frame to jq_filter.pf_pop(pf_ctx)
         set pd_tokens to pd_frame.tokens
         set pd_i to pd_frame.i
         if pd_left.ok is no then
@@ -473,9 +535,11 @@ module JqFilter
         while pd_ok is yes
             set pd_tok to jq_filter.ptok(pd_tokens, pd_left.next)
             if pd_tok.kind is "ident" and pd_tok.text is "and" then
-                jq_filter.pf_push({tokens: pd_tokens, left: pd_left, tok: pd_tok, ok: pd_ok})
-                set pd_right to jq_filter.parse_cmp(pd_tokens, pd_left.next + 1)
-                set pd_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pd_tokens, left: pd_left, tok: pd_tok, ok: pd_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pd_right to jq_filter.parse_cmp(pd_tokens, pd_left.next + 1, pf_ctx)
+                set pd_frame to jq_filter.pf_pop(pf_ctx)
                 set pd_tokens to pd_frame.tokens
                 set pd_left to pd_frame.left
                 set pd_tok to pd_frame.tok
@@ -490,11 +554,13 @@ module JqFilter
         end
         give back pd_left
     end
-    to parse_cmp(pm_tokens, pm_i)
+    to parse_cmp(pm_tokens, pm_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pm_tokens, i: pm_i})
-        set pm_left to jq_filter.parse_add(pm_tokens, pm_i)
-        set pm_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pm_tokens, i: pm_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pm_left to jq_filter.parse_add(pm_tokens, pm_i, pf_ctx)
+        set pm_frame to jq_filter.pf_pop(pf_ctx)
         set pm_tokens to pm_frame.tokens
         set pm_i to pm_frame.i
         if pm_left.ok is no then
@@ -504,9 +570,11 @@ module JqFilter
         while pm_ok is yes
             set pm_tok to jq_filter.ptok(pm_tokens, pm_left.next)
             if pm_tok.kind is "punct" and (pm_tok.text is "==" or pm_tok.text is "!=" or pm_tok.text is "<" or pm_tok.text is "<=" or pm_tok.text is ">" or pm_tok.text is ">=") then
-                jq_filter.pf_push({tokens: pm_tokens, left: pm_left, tok: pm_tok, ok: pm_ok})
-                set pm_right to jq_filter.parse_add(pm_tokens, pm_left.next + 1)
-                set pm_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pm_tokens, left: pm_left, tok: pm_tok, ok: pm_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pm_right to jq_filter.parse_add(pm_tokens, pm_left.next + 1, pf_ctx)
+                set pm_frame to jq_filter.pf_pop(pf_ctx)
                 set pm_tokens to pm_frame.tokens
                 set pm_left to pm_frame.left
                 set pm_tok to pm_frame.tok
@@ -521,11 +589,13 @@ module JqFilter
         end
         give back pm_left
     end
-    to parse_add(pu_tokens, pu_i)
+    to parse_add(pu_tokens, pu_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pu_tokens, i: pu_i})
-        set pu_left to jq_filter.parse_mul(pu_tokens, pu_i)
-        set pu_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pu_tokens, i: pu_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pu_left to jq_filter.parse_mul(pu_tokens, pu_i, pf_ctx)
+        set pu_frame to jq_filter.pf_pop(pf_ctx)
         set pu_tokens to pu_frame.tokens
         set pu_i to pu_frame.i
         if pu_left.ok is no then
@@ -535,9 +605,11 @@ module JqFilter
         while pu_ok is yes
             set pu_tok to jq_filter.ptok(pu_tokens, pu_left.next)
             if pu_tok.kind is "punct" and (pu_tok.text is "+" or pu_tok.text is "-") then
-                jq_filter.pf_push({tokens: pu_tokens, left: pu_left, tok: pu_tok, ok: pu_ok})
-                set pu_right to jq_filter.parse_mul(pu_tokens, pu_left.next + 1)
-                set pu_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pu_tokens, left: pu_left, tok: pu_tok, ok: pu_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pu_right to jq_filter.parse_mul(pu_tokens, pu_left.next + 1, pf_ctx)
+                set pu_frame to jq_filter.pf_pop(pf_ctx)
                 set pu_tokens to pu_frame.tokens
                 set pu_left to pu_frame.left
                 set pu_tok to pu_frame.tok
@@ -552,11 +624,13 @@ module JqFilter
         end
         give back pu_left
     end
-    to parse_mul(pl_tokens, pl_i)
+    to parse_mul(pl_tokens, pl_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pl_tokens, i: pl_i})
-        set pl_left to jq_filter.parse_unary(pl_tokens, pl_i)
-        set pl_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pl_tokens, i: pl_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pl_left to jq_filter.parse_unary(pl_tokens, pl_i, pf_ctx)
+        set pl_frame to jq_filter.pf_pop(pf_ctx)
         set pl_tokens to pl_frame.tokens
         set pl_i to pl_frame.i
         if pl_left.ok is no then
@@ -566,9 +640,11 @@ module JqFilter
         while pl_ok is yes
             set pl_tok to jq_filter.ptok(pl_tokens, pl_left.next)
             if pl_tok.kind is "punct" and (pl_tok.text is "*" or pl_tok.text is "/" or pl_tok.text is "%") then
-                jq_filter.pf_push({tokens: pl_tokens, left: pl_left, tok: pl_tok, ok: pl_ok})
-                set pl_right to jq_filter.parse_unary(pl_tokens, pl_left.next + 1)
-                set pl_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pl_tokens, left: pl_left, tok: pl_tok, ok: pl_ok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pl_right to jq_filter.parse_unary(pl_tokens, pl_left.next + 1, pf_ctx)
+                set pl_frame to jq_filter.pf_pop(pf_ctx)
                 set pl_tokens to pl_frame.tokens
                 set pl_left to pl_frame.left
                 set pl_tok to pl_frame.tok
@@ -583,13 +659,15 @@ module JqFilter
         end
         give back pl_left
     end
-    to parse_unary(pn_tokens, pn_i)
+    to parse_unary(pn_tokens, pn_i, pf_ctx)
         import jq_filter
         set pn_tok to jq_filter.ptok(pn_tokens, pn_i)
         if pn_tok.kind is "punct" and pn_tok.text is "-" then
-            jq_filter.pf_push({tokens: pn_tokens, i: pn_i, tok: pn_tok})
-            set pn_child to jq_filter.parse_unary(pn_tokens, pn_i + 1)
-            set pn_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pn_tokens, i: pn_i, tok: pn_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pn_child to jq_filter.parse_unary(pn_tokens, pn_i + 1, pf_ctx)
+            set pn_frame to jq_filter.pf_pop(pf_ctx)
             set pn_tokens to pn_frame.tokens
             set pn_i to pn_frame.i
             set pn_tok to pn_frame.tok
@@ -599,9 +677,11 @@ module JqFilter
             give back {ok: yes, ast: {kind: "unary", op: "-", expr: pn_child.ast, pos: pn_tok.pos}, next: pn_child.next, message: "", offset: 0}
         end
         if pn_tok.kind is "ident" and pn_tok.text is "not" then
-            jq_filter.pf_push({tokens: pn_tokens, i: pn_i, tok: pn_tok})
-            set pn_child2 to jq_filter.parse_unary(pn_tokens, pn_i + 1)
-            set pn_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pn_tokens, i: pn_i, tok: pn_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pn_child2 to jq_filter.parse_unary(pn_tokens, pn_i + 1, pf_ctx)
+            set pn_frame to jq_filter.pf_pop(pf_ctx)
             set pn_tokens to pn_frame.tokens
             set pn_i to pn_frame.i
             set pn_tok to pn_frame.tok
@@ -610,13 +690,15 @@ module JqFilter
             end
             give back {ok: yes, ast: {kind: "unary", op: "not", expr: pn_child2.ast, pos: pn_tok.pos}, next: pn_child2.next, message: "", offset: 0}
         end
-        give back jq_filter.parse_postfix(pn_tokens, pn_i)
+        give back jq_filter.parse_postfix(pn_tokens, pn_i, pf_ctx)
     end
-    to parse_postfix(pf_tokens, pf_i)
+    to parse_postfix(pf_tokens, pf_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pf_tokens, i: pf_i})
-        set pf_base to jq_filter.parse_primary(pf_tokens, pf_i)
-        set pf_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pf_tokens, i: pf_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pf_base to jq_filter.parse_primary(pf_tokens, pf_i, pf_ctx)
+        set pf_frame to jq_filter.pf_pop(pf_ctx)
         set pf_tokens to pf_frame.tokens
         set pf_i to pf_frame.i
         if pf_base.ok is no then
@@ -631,9 +713,11 @@ module JqFilter
                 set pf_ast to {kind: "field", base: pf_ast, key: pf_tok.text, pos: pf_tok.pos}
                 set pf_next to pf_next + 1
             else if pf_tok.kind is "punct" and pf_tok.text is "[" then
-                jq_filter.pf_push({tokens: pf_tokens, ast: pf_ast, next: pf_next, go: pf_go, tok: pf_tok})
-                set pf_index to jq_filter.parse_bracket(pf_tokens, pf_next)
-                set pf_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pf_tokens, ast: pf_ast, next: pf_next, go: pf_go, tok: pf_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pf_index to jq_filter.parse_bracket(pf_tokens, pf_next, pf_ctx)
+                set pf_frame to jq_filter.pf_pop(pf_ctx)
                 set pf_tokens to pf_frame.tokens
                 set pf_ast to pf_frame.ast
                 set pf_next to pf_frame.next
@@ -660,7 +744,7 @@ module JqFilter
         end
         give back {ok: yes, ast: pf_ast, next: pf_next, message: "", offset: 0}
     end
-    to parse_bracket(pi_tokens, pi_i)
+    to parse_bracket(pi_tokens, pi_i, pf_ctx)
         import jq_filter
         set pi_after to pi_i + 1
         set pi_tok to jq_filter.ptok(pi_tokens, pi_after)
@@ -670,9 +754,11 @@ module JqFilter
         set pi_start to nothing
         set pi_has_start to no
         if pi_tok.kind is not "punct" or pi_tok.text is not ":" then
-            jq_filter.pf_push({tokens: pi_tokens, i: pi_i, after: pi_after, tok: pi_tok})
-            set pi_start_res to jq_filter.parse_expr(pi_tokens, pi_after)
-            set pi_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pi_tokens, i: pi_i, after: pi_after, tok: pi_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pi_start_res to jq_filter.parse_expr(pi_tokens, pi_after, pf_ctx)
+            set pi_frame to jq_filter.pf_pop(pf_ctx)
             set pi_tokens to pi_frame.tokens
             set pi_i to pi_frame.i
             set pi_after to pi_frame.after
@@ -690,9 +776,11 @@ module JqFilter
             set pi_end to nothing
             set pi_stop to jq_filter.ptok(pi_tokens, pi_after)
             if pi_stop.kind is not "punct" or pi_stop.text is not "]" then
-                jq_filter.pf_push({tokens: pi_tokens, i: pi_i, start: pi_start, has_start: pi_has_start, after: pi_after, tok: pi_tok})
-                set pi_end_res to jq_filter.parse_expr(pi_tokens, pi_after)
-                set pi_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pi_tokens, i: pi_i, start: pi_start, has_start: pi_has_start, after: pi_after, tok: pi_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pi_end_res to jq_filter.parse_expr(pi_tokens, pi_after, pf_ctx)
+                set pi_frame to jq_filter.pf_pop(pf_ctx)
                 set pi_tokens to pi_frame.tokens
                 set pi_i to pi_frame.i
                 set pi_start to pi_frame.start
@@ -720,7 +808,7 @@ module JqFilter
         end
         give back {ok: yes, ast: {kind: "index", base: nothing, index: pi_start, pos: pi_close2.pos}, next: pi_after + 1, message: "", offset: 0}
     end
-    to parse_primary(py_tokens, py_i)
+    to parse_primary(py_tokens, py_i, pf_ctx)
         import jq_filter
         set py_tok to jq_filter.ptok(py_tokens, py_i)
         if py_tok.kind is "string" then
@@ -746,30 +834,36 @@ module JqFilter
                 give back {ok: yes, ast: {kind: "literal", value: nothing, pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
             end
             if py_tok.text is "nan" then
-                give back {ok: yes, ast: {kind: "literal", value: nothing, pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
+                give back jq_filter.perr(py_tok.pos, "'nan' is not representable by this engine")
             end
             if py_tok.text is "reduce" then
-                jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-                set py_result to jq_filter.parse_reduce(py_tokens, py_i)
-                set py_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set py_result to jq_filter.parse_reduce(py_tokens, py_i, pf_ctx)
+                set py_frame to jq_filter.pf_pop(pf_ctx)
                 set py_tokens to py_frame.tokens
                 set py_i to py_frame.i
                 set py_tok to py_frame.tok
                 give back py_result
             end
             if py_tok.text is "if" then
-                jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-                set py_result to jq_filter.parse_if(py_tokens, py_i)
-                set py_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set py_result to jq_filter.parse_if(py_tokens, py_i, pf_ctx)
+                set py_frame to jq_filter.pf_pop(pf_ctx)
                 set py_tokens to py_frame.tokens
                 set py_i to py_frame.i
                 set py_tok to py_frame.tok
                 give back py_result
             end
             if py_tok.text is "try" then
-                jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-                set py_result to jq_filter.parse_try(py_tokens, py_i)
-                set py_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set py_result to jq_filter.parse_try(py_tokens, py_i, pf_ctx)
+                set py_frame to jq_filter.pf_pop(pf_ctx)
                 set py_tokens to py_frame.tokens
                 set py_i to py_frame.i
                 set py_tok to py_frame.tok
@@ -780,9 +874,11 @@ module JqFilter
             end
             set py_next to jq_filter.ptok(py_tokens, py_i + 1)
             if py_next.kind is "punct" and py_next.text is "(" then
-                jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-                set py_args to jq_filter.parse_arguments(py_tokens, py_i + 2)
-                set py_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set py_args to jq_filter.parse_arguments(py_tokens, py_i + 2, pf_ctx)
+                set py_frame to jq_filter.pf_pop(pf_ctx)
                 set py_tokens to py_frame.tokens
                 set py_i to py_frame.i
                 set py_tok to py_frame.tok
@@ -797,27 +893,33 @@ module JqFilter
             give back {ok: yes, ast: {kind: "identity", pos: py_tok.pos}, next: py_i + 1, message: "", offset: 0}
         end
         if py_tok.kind is "punct" and py_tok.text is "[" then
-            jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-            set py_result to jq_filter.parse_array(py_tokens, py_i)
-            set py_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set py_result to jq_filter.parse_array(py_tokens, py_i, pf_ctx)
+            set py_frame to jq_filter.pf_pop(pf_ctx)
             set py_tokens to py_frame.tokens
             set py_i to py_frame.i
             set py_tok to py_frame.tok
             give back py_result
         end
         if py_tok.kind is "punct" and py_tok.text is "{" then
-            jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-            set py_result to jq_filter.parse_object(py_tokens, py_i)
-            set py_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set py_result to jq_filter.parse_object(py_tokens, py_i, pf_ctx)
+            set py_frame to jq_filter.pf_pop(pf_ctx)
             set py_tokens to py_frame.tokens
             set py_i to py_frame.i
             set py_tok to py_frame.tok
             give back py_result
         end
         if py_tok.kind is "punct" and py_tok.text is "(" then
-            jq_filter.pf_push({tokens: py_tokens, i: py_i, tok: py_tok})
-            set py_inner to jq_filter.parse_expr(py_tokens, py_i + 1)
-            set py_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: py_tokens, i: py_i, tok: py_tok}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set py_inner to jq_filter.parse_expr(py_tokens, py_i + 1, pf_ctx)
+            set py_frame to jq_filter.pf_pop(pf_ctx)
             set py_tokens to py_frame.tokens
             set py_i to py_frame.i
             set py_tok to py_frame.tok
@@ -832,7 +934,7 @@ module JqFilter
         end
         give back jq_filter.perr(py_tok.pos, "unexpected token '" + py_tok.raw + "'")
     end
-    to parse_arguments(pg_tokens, pg_i)
+    to parse_arguments(pg_tokens, pg_i, pf_ctx)
         import jq_filter
         set pg_args to []
         set pg_tok to jq_filter.ptok(pg_tokens, pg_i)
@@ -841,9 +943,11 @@ module JqFilter
         end
         set pg_go to yes
         while pg_go is yes
-            jq_filter.pf_push({tokens: pg_tokens, args: pg_args, i: pg_i, go: pg_go})
-            set pg_arg to jq_filter.parse_expr(pg_tokens, pg_i)
-            set pg_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: pg_tokens, args: pg_args, i: pg_i, go: pg_go}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set pg_arg to jq_filter.parse_expr(pg_tokens, pg_i, pf_ctx)
+            set pg_frame to jq_filter.pf_pop(pf_ctx)
             set pg_tokens to pg_frame.tokens
             set pg_args to pg_frame.args
             set pg_i to pg_frame.i
@@ -865,7 +969,7 @@ module JqFilter
         end
         give back {ok: yes, args: pg_args, next: pg_i, message: "", offset: 0}
     end
-    to parse_array(par_tokens, par_i)
+    to parse_array(par_tokens, par_i, pf_ctx)
         import jq_filter
         set par_i2 to par_i + 1
         set par_tok to jq_filter.ptok(par_tokens, par_i2)
@@ -875,9 +979,11 @@ module JqFilter
         set par_elems to []
         set par_go to yes
         while par_go is yes
-            jq_filter.pf_push({tokens: par_tokens, elems: par_elems, i: par_i2, go: par_go})
-            set par_elem to jq_filter.parse_pipe(par_tokens, par_i2)
-            set par_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: par_tokens, elems: par_elems, i: par_i2, go: par_go}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set par_elem to jq_filter.parse_pipe(par_tokens, par_i2, pf_ctx)
+            set par_frame to jq_filter.pf_pop(pf_ctx)
             set par_tokens to par_frame.tokens
             set par_elems to par_frame.elems
             set par_i2 to par_frame.i
@@ -899,7 +1005,7 @@ module JqFilter
         end
         give back {ok: yes, ast: {kind: "array", elems: par_elems, pos: par_i2}, next: par_i2, message: "", offset: 0}
     end
-    to parse_object(pob_tokens, pob_i)
+    to parse_object(pob_tokens, pob_i, pf_ctx)
         import jq_filter
         set pob_i2 to pob_i + 1
         set pob_tok to jq_filter.ptok(pob_tokens, pob_i2)
@@ -919,9 +1025,11 @@ module JqFilter
                 set pob_key to pob_key_tok.text
                 set pob_i2 to pob_i2 + 1
             else if pob_key_tok.kind is "punct" and pob_key_tok.text is "(" then
-                jq_filter.pf_push({tokens: pob_tokens, entries: pob_entries, i: pob_i2, go: pob_go, key: pob_key, dynamic: pob_dynamic, key_tok: pob_key_tok})
-                set pob_key_expr to jq_filter.parse_expr(pob_tokens, pob_i2 + 1)
-                set pob_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pob_tokens, entries: pob_entries, i: pob_i2, go: pob_go, key: pob_key, dynamic: pob_dynamic, key_tok: pob_key_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pob_key_expr to jq_filter.parse_expr(pob_tokens, pob_i2 + 1, pf_ctx)
+                set pob_frame to jq_filter.pf_pop(pf_ctx)
                 set pob_tokens to pob_frame.tokens
                 set pob_entries to pob_frame.entries
                 set pob_i2 to pob_frame.i
@@ -946,9 +1054,11 @@ module JqFilter
             set pob_sep to jq_filter.ptok(pob_tokens, pob_i2)
             set pob_value to nothing
             if pob_sep.kind is "punct" and pob_sep.text is ":" then
-                jq_filter.pf_push({tokens: pob_tokens, entries: pob_entries, i: pob_i2, go: pob_go, key: pob_key, dynamic: pob_dynamic, key_tok: pob_key_tok})
-                set pob_value_res to jq_filter.parse_pipe(pob_tokens, pob_i2 + 1)
-                set pob_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pob_tokens, entries: pob_entries, i: pob_i2, go: pob_go, key: pob_key, dynamic: pob_dynamic, key_tok: pob_key_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pob_value_res to jq_filter.parse_pipe(pob_tokens, pob_i2 + 1, pf_ctx)
+                set pob_frame to jq_filter.pf_pop(pf_ctx)
                 set pob_tokens to pob_frame.tokens
                 set pob_entries to pob_frame.entries
                 set pob_i2 to pob_frame.i
@@ -980,11 +1090,13 @@ module JqFilter
         end
         give back {ok: yes, ast: {kind: "object", entries: pob_entries, pos: pob_i2}, next: pob_i2, message: "", offset: 0}
     end
-    to parse_reduce(pr_tokens, pr_i)
+    to parse_reduce(pr_tokens, pr_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pr_tokens, i: pr_i})
-        set pr_iter to jq_filter.parse_alt(pr_tokens, pr_i + 1)
-        set pr_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pr_tokens, i: pr_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pr_iter to jq_filter.parse_alt(pr_tokens, pr_i + 1, pf_ctx)
+        set pr_frame to jq_filter.pf_pop(pf_ctx)
         set pr_tokens to pr_frame.tokens
         set pr_i to pr_frame.i
         if pr_iter.ok is no then
@@ -1002,9 +1114,11 @@ module JqFilter
         if pr_open.kind is not "punct" or pr_open.text is not "(" then
             give back jq_filter.perr(pr_open.pos, "expected '(' after reduce variable")
         end
-        jq_filter.pf_push({tokens: pr_tokens, i: pr_i, iter: pr_iter, as_tok: pr_as, var: pr_var, open: pr_open})
-        set pr_init to jq_filter.parse_expr(pr_tokens, pr_iter.next + 3)
-        set pr_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pr_tokens, i: pr_i, iter: pr_iter, as_tok: pr_as, var: pr_var, open: pr_open}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pr_init to jq_filter.parse_expr(pr_tokens, pr_iter.next + 3, pf_ctx)
+        set pr_frame to jq_filter.pf_pop(pf_ctx)
         set pr_tokens to pr_frame.tokens
         set pr_i to pr_frame.i
         set pr_iter to pr_frame.iter
@@ -1018,9 +1132,11 @@ module JqFilter
         if pr_semi.kind is not "punct" or pr_semi.text is not ";" then
             give back jq_filter.perr(pr_semi.pos, "expected ';' in reduce")
         end
-        jq_filter.pf_push({tokens: pr_tokens, i: pr_i, iter: pr_iter, as_tok: pr_as, var: pr_var, open: pr_open, init: pr_init, semi: pr_semi})
-        set pr_update to jq_filter.parse_expr(pr_tokens, pr_init.next + 1)
-        set pr_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pr_tokens, i: pr_i, iter: pr_iter, as_tok: pr_as, var: pr_var, open: pr_open, init: pr_init, semi: pr_semi}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pr_update to jq_filter.parse_expr(pr_tokens, pr_init.next + 1, pf_ctx)
+        set pr_frame to jq_filter.pf_pop(pf_ctx)
         set pr_tokens to pr_frame.tokens
         set pr_i to pr_frame.i
         set pr_iter to pr_frame.iter
@@ -1038,11 +1154,13 @@ module JqFilter
         end
         give back {ok: yes, ast: {kind: "reduce", iterable: pr_iter.ast, name: pr_var.text, init: pr_init.ast, update: pr_update.ast, pos: pr_as.pos}, next: pr_update.next + 1, message: "", offset: 0}
     end
-    to parse_if(pif_tokens, pif_i)
+    to parse_if(pif_tokens, pif_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: pif_tokens, i: pif_i})
-        set pif_cond to jq_filter.parse_expr(pif_tokens, pif_i + 1)
-        set pif_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pif_tokens, i: pif_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pif_cond to jq_filter.parse_expr(pif_tokens, pif_i + 1, pf_ctx)
+        set pif_frame to jq_filter.pf_pop(pf_ctx)
         set pif_tokens to pif_frame.tokens
         set pif_i to pif_frame.i
         if pif_cond.ok is no then
@@ -1052,9 +1170,11 @@ module JqFilter
         if pif_then_tok.kind is not "ident" or pif_then_tok.text is not "then" then
             give back jq_filter.perr(pif_then_tok.pos, "expected 'then'")
         end
-        jq_filter.pf_push({tokens: pif_tokens, i: pif_i, cond: pif_cond, then_tok: pif_then_tok})
-        set pif_body to jq_filter.parse_expr(pif_tokens, pif_cond.next + 1)
-        set pif_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: pif_tokens, i: pif_i, cond: pif_cond, then_tok: pif_then_tok}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set pif_body to jq_filter.parse_expr(pif_tokens, pif_cond.next + 1, pf_ctx)
+        set pif_frame to jq_filter.pf_pop(pf_ctx)
         set pif_tokens to pif_frame.tokens
         set pif_i to pif_frame.i
         set pif_cond to pif_frame.cond
@@ -1069,9 +1189,11 @@ module JqFilter
         while pif_go is yes
             set pif_tok to jq_filter.ptok(pif_tokens, pif_at)
             if pif_tok.kind is "ident" and pif_tok.text is "elif" then
-                jq_filter.pf_push({tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok})
-                set pif_cond2 to jq_filter.parse_expr(pif_tokens, pif_at + 1)
-                set pif_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pif_cond2 to jq_filter.parse_expr(pif_tokens, pif_at + 1, pf_ctx)
+                set pif_frame to jq_filter.pf_pop(pf_ctx)
                 set pif_tokens to pif_frame.tokens
                 set pif_i to pif_frame.i
                 set pif_cond to pif_frame.cond
@@ -1088,9 +1210,11 @@ module JqFilter
                 if pif_then2.kind is not "ident" or pif_then2.text is not "then" then
                     give back jq_filter.perr(pif_then2.pos, "expected 'then' after elif condition")
                 end
-                jq_filter.pf_push({tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok})
-                set pif_body2 to jq_filter.parse_expr(pif_tokens, pif_cond2.next + 1)
-                set pif_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pif_body2 to jq_filter.parse_expr(pif_tokens, pif_cond2.next + 1, pf_ctx)
+                set pif_frame to jq_filter.pf_pop(pf_ctx)
                 set pif_tokens to pif_frame.tokens
                 set pif_i to pif_frame.i
                 set pif_cond to pif_frame.cond
@@ -1106,9 +1230,11 @@ module JqFilter
                 set pif_branches to push(pif_branches, {cond: pif_cond2.ast, body: pif_body2.ast})
                 set pif_at to pif_body2.next
             else if pif_tok.kind is "ident" and pif_tok.text is "else" then
-                jq_filter.pf_push({tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok})
-                set pif_else_res to jq_filter.parse_expr(pif_tokens, pif_at + 1)
-                set pif_frame to jq_filter.pf_pop()
+                if jq_filter.pf_push(pf_ctx, {tokens: pif_tokens, i: pif_i, cond: pif_cond, body: pif_body, branches: pif_branches, at: pif_at, otherwise: pif_else, go: pif_go, then_tok: pif_then_tok}) is no then
+                    give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+                end
+                set pif_else_res to jq_filter.parse_expr(pif_tokens, pif_at + 1, pf_ctx)
+                set pif_frame to jq_filter.pf_pop(pf_ctx)
                 set pif_tokens to pif_frame.tokens
                 set pif_i to pif_frame.i
                 set pif_cond to pif_frame.cond
@@ -1134,11 +1260,13 @@ module JqFilter
         end
         give back {ok: yes, ast: {kind: "if", branches: pif_branches, otherwise: pif_else, pos: pif_tokens[pif_i].pos}, next: pif_at + 1, message: "", offset: 0}
     end
-    to parse_try(ptr_tokens, ptr_i)
+    to parse_try(ptr_tokens, ptr_i, pf_ctx)
         import jq_filter
-        jq_filter.pf_push({tokens: ptr_tokens, i: ptr_i})
-        set ptr_body to jq_filter.parse_expr(ptr_tokens, ptr_i + 1)
-        set ptr_frame to jq_filter.pf_pop()
+        if jq_filter.pf_push(pf_ctx, {tokens: ptr_tokens, i: ptr_i}) is no then
+            give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+        end
+        set ptr_body to jq_filter.parse_expr(ptr_tokens, ptr_i + 1, pf_ctx)
+        set ptr_frame to jq_filter.pf_pop(pf_ctx)
         set ptr_tokens to ptr_frame.tokens
         set ptr_i to ptr_frame.i
         if ptr_body.ok is no then
@@ -1146,9 +1274,11 @@ module JqFilter
         end
         set ptr_catch to jq_filter.ptok(ptr_tokens, ptr_body.next)
         if ptr_catch.kind is "ident" and ptr_catch.text is "catch" then
-            jq_filter.pf_push({tokens: ptr_tokens, i: ptr_i, body: ptr_body, catch_tok: ptr_catch})
-            set ptr_handler to jq_filter.parse_expr(ptr_tokens, ptr_body.next + 1)
-            set ptr_frame to jq_filter.pf_pop()
+            if jq_filter.pf_push(pf_ctx, {tokens: ptr_tokens, i: ptr_i, body: ptr_body, catch_tok: ptr_catch}) is no then
+                give back jq_filter.perr(0, "filter parser frame stack exceeds the maximum depth")
+            end
+            set ptr_handler to jq_filter.parse_expr(ptr_tokens, ptr_body.next + 1, pf_ctx)
+            set ptr_frame to jq_filter.pf_pop(pf_ctx)
             set ptr_tokens to ptr_frame.tokens
             set ptr_i to ptr_frame.i
             set ptr_body to ptr_frame.body

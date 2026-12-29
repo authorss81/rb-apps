@@ -8,24 +8,266 @@
 import yq_engine
 import yq_yaml
 import yq_xml
+import jq_core
 
 module YqCli
     constant YC_APP_NAME to "app-yq"
     constant YC_APP_VERSION to "0.1.0"
     constant YC_MAX_INPUT_CHARS to 16777216
     constant YC_MAX_INPUT_BYTES to 16777216
+    constant YC_MAX_TOTAL_INPUT_CHARS to 33554432
+    constant YC_MAX_TOTAL_INPUT_BYTES to 33554432
+    constant YC_MAX_INPUT_FILES to 256
+    constant YC_MAX_DOCUMENTS to 10000
+    constant YC_MAX_VALUES to 100000
 
     to yc_empty_result()
         give back {ok: yes, output: "", has_output: no, values: [], docs: [], errors: [], status: 0, exit_status: 0, expression: "", mutated: no, inplace: no, files: [], options: {}, message: ""}
     end
 
     to yc_default_options()
-        give back {inplace: no, output_format: "", input_format: "", backup: no, backup_suffix: ".bak", merge: no, overwrite: no, exit_status: no, slurp: no, null_input: no, raw_output: no, compact: no, no_doc_separators: no, strict: yes, atomic: yes, help: no, version: no, expression: "", files: [], positionals: [], errors: [], indent: 2, max_input_chars: YC_MAX_INPUT_CHARS}
+        give back {inplace: no, output_format: "", input_format: "", backup: no, backup_suffix: ".bak", merge: no, overwrite: no, exit_status: no, slurp: no, null_input: no, raw_output: no, compact: no, no_doc_separators: no, strict: yes, atomic: yes, help: no, version: no, expression: "", files: [], positionals: [], errors: [], indent: 2, max_input_chars: YC_MAX_INPUT_CHARS, max_input_bytes: YC_MAX_INPUT_BYTES, max_total_input_chars: YC_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: YC_MAX_TOTAL_INPUT_BYTES, max_input_files: YC_MAX_INPUT_FILES, max_documents: YC_MAX_DOCUMENTS}
     end
 
     to yc_norm_format(yf_value)
         import yq_engine
         give back yq_engine.ye_normalize_format(yf_value)
+    end
+
+    to yc_set_indent(si_options, si_value, si_source)
+        import yq_cli
+        if not is_text(si_value) or si_value is "" or length(si_value) > 2 then
+            set si_options.errors to push(si_options.errors, "invalid indent value '" + to_text(si_value) + "'")
+            give back si_options
+        end
+        set si_i to 0
+        while si_i < length(si_value)
+            if text.contains("0123456789", text.slice(si_value, si_i, 1)) is no then
+                set si_options.errors to push(si_options.errors, "invalid indent value '" + si_value + "'")
+                give back si_options
+            end
+            set si_i to si_i + 1
+        end
+        set si_num to nothing
+        try
+            set si_num to to_number(si_value)
+        catch error
+            set si_num to nothing
+        end
+        if not is_number(si_num) or si_num < 0 or si_num > 64 then
+            set si_options.errors to push(si_options.errors, "indent must be between 0 and 64")
+            give back si_options
+        end
+        set si_options.indent to math.floor(si_num)
+        give back si_options
+    end
+
+    to yc_backup_suffix_error(bse_suffix)
+        import yq_yaml
+        if not is_text(bse_suffix) or bse_suffix is "" then
+            give back "backup suffix must be a non-empty string"
+        end
+        if length(bse_suffix) > 128 then
+            give back "backup suffix is too long"
+        end
+        if text.starts_with(bse_suffix, ".yq.tmp") or bse_suffix is "." or bse_suffix is ".." then
+            give back "backup suffix collides with temporary file names"
+        end
+        if text.contains(bse_suffix, "/") or text.contains(bse_suffix, "\\") then
+            give back "backup suffix must not contain path separators"
+        end
+        set bse_bytes to nothing
+        try
+            set bse_bytes to bytes.from_text(bse_suffix)
+        catch error
+            give back "backup suffix is not valid text"
+        end
+        if is_list(bse_bytes) then
+            for each bse_byte in bse_bytes
+                if bse_byte < 32 or bse_byte is 127 then
+                    give back "backup suffix must not contain control characters"
+                end
+            end
+        end
+        set bse_unicode_error to yq_yaml.yy_text_validation_error(bse_suffix, no)
+        if bse_unicode_error is not "" then
+            give back "backup suffix must not contain control characters or Unicode format/noncharacter characters"
+        end
+        give back ""
+    end
+
+    to yc_input_limit_message(ilm_text, ilm_source, ilm_options)
+        import yq_cli
+        import jq_core
+        set ilm_max_chars to ilm_options.max_input_chars
+        if not is_number(ilm_max_chars) then
+            set ilm_max_chars to YC_MAX_INPUT_CHARS
+        end
+        set ilm_max_bytes to ilm_options.max_input_bytes
+        if not is_number(ilm_max_bytes) then
+            set ilm_max_bytes to YC_MAX_INPUT_BYTES
+        end
+        set ilm_prefix to "input '" + ilm_source + "'"
+        if ilm_source is "<stdin>" then
+            set ilm_prefix to "standard input"
+        end
+        if length(ilm_text) > ilm_max_chars then
+            give back ilm_prefix + " is larger than " + to_text(ilm_max_chars) + " characters"
+        end
+        set ilm_bytes to 0
+        try
+            set ilm_bytes to jq_core.jq_utf8_byte_length(ilm_text)
+        catch error
+            set ilm_bytes to length(ilm_text)
+        end
+        if ilm_bytes > ilm_max_bytes then
+            give back ilm_prefix + " is larger than " + to_text(ilm_max_bytes) + " bytes"
+        end
+        give back ""
+    end
+
+    to yc_read_file_bounded(rfb_path, rfb_options)
+        import yq_cli
+        import jq_core
+        set rfb_max_bytes to YC_MAX_INPUT_BYTES
+        if is_record(rfb_options) then
+            if is_number(rfb_options.max_input_bytes) then
+                set rfb_max_bytes to rfb_options.max_input_bytes
+            end
+        end
+        set rfb_read to jq_core.jq_read_regular_file_bounded(rfb_path, rfb_max_bytes)
+        if rfb_read.ok is no then
+            give back {ok: no, text: "", message: rfb_read.message}
+        end
+        set rfb_msg to yq_cli.yc_input_limit_message(rfb_read.text, rfb_path, rfb_options)
+        if rfb_msg is not "" then
+            give back {ok: no, text: "", message: rfb_msg}
+        end
+        give back {ok: yes, text: rfb_read.text, message: ""}
+    end
+
+    to yc_stream_path_regular(stp_handle)
+        import yq_cli
+        import jq_core
+        set stp_path to ""
+        try
+            if is_record(stp_handle) and is_text(stp_handle.path) then
+                set stp_path to stp_handle.path
+            end
+        catch error
+            set stp_path to ""
+        end
+        if stp_path is "" or stp_path is "/dev/stdin" or stp_path is "/dev/fd/0" or stp_path is "/proc/self/fd/0" then
+            give back ""
+        end
+        set stp_stat to jq_core.jq_path_lstat(stp_path)
+        if is_record(stp_stat) and stp_stat.kind is "file" and stp_stat.is_symlink is no then
+            give back stp_path
+        end
+        give back ""
+    end
+
+    to yc_read_stream_limits(rsh_handle, rsh_max_chars, rsh_max_bytes)
+        import yq_cli
+        import jq_core
+        if rsh_handle is nothing then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        // Regular-file readers can be checked and read with exact byte sizes
+        // (including the final newline) while still being stat-bounded before
+        // the file is read.
+        set rsh_regular to yq_cli.yc_stream_path_regular(rsh_handle)
+        if rsh_regular is not "" then
+            set rsh_file to jq_core.jq_read_regular_file_bounded(rsh_regular, rsh_max_bytes)
+            if rsh_file.ok is no then
+                if rsh_file.too_large is yes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"}
+                end
+                // Fall through to the line reader if this handle is not a
+                // stable regular file (for example a replaced FIFO).
+            else
+                if length(rsh_file.text) > rsh_max_chars then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(rsh_max_chars) + " characters"}
+                end
+                if jq_core.jq_text_bytes(rsh_file.text) > rsh_max_bytes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"}
+                end
+                give back {ok: yes, text: rsh_file.text, message: ""}
+            end
+        end
+        set rsh_parts to []
+        set rsh_chars_used to 0
+        set rsh_bytes_used to 0
+        set rsh_go to yes
+        set rsh_failed to ""
+        while rsh_go is yes
+            set rsh_line to nothing
+            set rsh_read_error to ""
+            try
+                set rsh_line to files.next_line(rsh_handle)
+            catch error of Error rsh_stream_error
+                set rsh_read_error to rsh_stream_error.message
+            end
+            if rsh_read_error is not "" then
+                set rsh_failed to "cannot read standard input: " + rsh_read_error
+                set rsh_go to no
+            else if rsh_line is nothing then
+                set rsh_go to no
+            else if not is_text(rsh_line) then
+                set rsh_failed to "cannot read standard input: stream did not return text"
+                set rsh_go to no
+            else
+                set rsh_next_chars to rsh_chars_used + length(rsh_line) + 1
+                if rsh_next_chars > rsh_max_chars then
+                    set rsh_failed to "standard input is larger than " + to_text(rsh_max_chars) + " characters"
+                    set rsh_go to no
+                else
+                    set rsh_line_bytes to 0
+                    try
+                        set rsh_line_bytes to length(bytes.from_text(rsh_line))
+                    catch error
+                        set rsh_line_bytes to length(rsh_line)
+                    end
+                    set rsh_next_bytes to rsh_bytes_used + rsh_line_bytes + 1
+                    if rsh_next_bytes > rsh_max_bytes then
+                        set rsh_failed to "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"
+                        set rsh_go to no
+                    else
+                        set rsh_chunk to rsh_line + "\n"
+                        set rsh_chars_used to rsh_next_chars
+                        set rsh_bytes_used to rsh_next_bytes
+                        set rsh_parts to push(rsh_parts, rsh_chunk)
+                    end
+                end
+            end
+        end
+        if rsh_failed is not "" then
+            give back {ok: no, text: "", message: rsh_failed}
+        end
+        give back {ok: yes, text: text.join(rsh_parts, ""), message: ""}
+    end
+
+    to yc_read_stdin_limits(rsl_max_chars, rsl_max_bytes)
+        import yq_cli
+        set rsl_handle to nothing
+        try
+            set rsl_handle to files.open_lines("/dev/stdin")
+        catch error of Error rsl_open_error
+            give back {ok: no, text: "", message: "cannot read standard input: " + rsl_open_error.message}
+        end
+        if rsl_handle is nothing then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        set rsl_result to yq_cli.yc_read_stream_limits(rsl_handle, rsl_max_chars, rsl_max_bytes)
+        try
+            files.close(rsl_handle)
+        catch error
+        end
+        give back rsl_result
+    end
+
+    to yc_read_stdin_bounded()
+        give back yq_cli.yc_read_stdin_limits(YC_MAX_INPUT_CHARS, YC_MAX_INPUT_BYTES)
     end
 
     to yc_slice_from(f4_values, f4_start)
@@ -112,7 +354,7 @@ module YqCli
                 else if f8_ch is "o" then
                     set f8_options to yq_cli.yc_set_output_format(f8_options, f8_rest, "-o")
                 else
-                    set f8_options.indent to to_number(f8_rest)
+                    set f8_options to yq_cli.yc_set_indent(f8_options, f8_rest, "-" + f8_ch)
                 end
                 set f8_go to no
             else
@@ -146,7 +388,9 @@ module YqCli
                     set f9_name to text.slice(f9_arg, 0, f9_eq)
                     set f9_value to text.slice(f9_arg, f9_eq + 1, length(f9_arg) - f9_eq - 1)
                 end
-                if f9_name is "--inplace" or f9_name is "--in-place" or f9_name is "--write-in-place" then
+                if f9_value is not nothing and (f9_name is "--inplace" or f9_name is "--in-place" or f9_name is "--write-in-place" or f9_name is "--merge" or f9_name is "--overwrite" or f9_name is "--backup" or f9_name is "--no-backup" or f9_name is "--to-json" or f9_name is "--tojson" or f9_name is "--to-yaml" or f9_name is "--toyaml" or f9_name is "--to-xml" or f9_name is "--toxml" or f9_name is "--yaml-output" or f9_name is "--json-output" or f9_name is "--xml-output" or f9_name is "--exit-status" or f9_name is "--raw-output" or f9_name is "--compact-output" or f9_name is "--null-input" or f9_name is "--slurp" or f9_name is "--no-doc-separators" or f9_name is "--no-document-separators" or f9_name is "--doc-separators" or f9_name is "--document-separators" or f9_name is "--strict" or f9_name is "--no-strict" or f9_name is "--atomic" or f9_name is "--no-atomic" or f9_name is "--pretty-print" or f9_name is "--prettyPrint" or f9_name is "--help" or f9_name is "--version") then
+                    set f9_options.errors to push(f9_options.errors, "option '" + f9_name + "' does not take a value")
+                else if f9_name is "--inplace" or f9_name is "--in-place" or f9_name is "--write-in-place" then
                     set f9_options.inplace to yes
                 else if f9_name is "--output-format" or f9_name is "--output" then
                     if f9_value is nothing then
@@ -202,7 +446,12 @@ module YqCli
                         end
                     end
                     if f9_value is not nothing then
-                        set f9_options.backup_suffix to f9_value
+                        set f9_bse to yq_cli.yc_backup_suffix_error(f9_value)
+                        if f9_bse is not "" then
+                            set f9_options.errors to push(f9_options.errors, f9_bse)
+                        else
+                            set f9_options.backup_suffix to f9_value
+                        end
                     end
                 else if f9_name is "--exit-status" then
                     set f9_options.exit_status to yes
@@ -238,7 +487,7 @@ module YqCli
                         end
                     end
                     if f9_value is not nothing then
-                        set f9_options.indent to to_number(f9_value)
+                        set f9_options to yq_cli.yc_set_indent(f9_options, f9_value, f9_name)
                     end
                 else if f9_name is "--help" then
                     set f9_options.help to yes
@@ -256,13 +505,13 @@ module YqCli
                     if f9_arg is "-o" then
                         set f9_options to yq_cli.yc_set_output_format(f9_options, f9_value2, "-o")
                     else
-                        set f9_options.indent to to_number(f9_value2)
+                        set f9_options to yq_cli.yc_set_indent(f9_options, f9_value2, f9_arg)
                     end
                 end
             else if text.starts_with(f9_arg, "-o=") then
                 set f9_options to yq_cli.yc_set_output_format(f9_options, text.slice(f9_arg, 3, length(f9_arg) - 3), "-o")
             else if text.starts_with(f9_arg, "-I=") then
-                set f9_options.indent to to_number(text.slice(f9_arg, 3, length(f9_arg) - 3))
+                set f9_options to yq_cli.yc_set_indent(f9_options, text.slice(f9_arg, 3, length(f9_arg) - 3), "-I=")
             else if text.starts_with(f9_arg, "-") and length(f9_arg) > 1 then
                 set f9_options to yq_cli.yc_apply_short_bundle(f9_options, f9_arg)
             else
@@ -278,7 +527,7 @@ module YqCli
     end
 
     to yc_help_text(yh_marker)
-        give back YC_APP_NAME + " " + YC_APP_VERSION + " - query and edit YAML, JSON and XML documents\n\nUsage:\n  rb run src/app-yq.rb [options] EXPRESSION [FILE ...]\n\nOptions:\n  -i, --inplace              rewrite each FILE in place through an atomic rename\n  -o, --output-format FORMAT output yaml, json or xml\n      --input-format FORMAT  parse input as yaml, json or xml\n  -j, --json-output          shorthand for --output-format json\n  -y, --yaml-output          shorthand for --output-format yaml\n  -x, --xml-output           shorthand for --output-format xml\n      --merge                recursively merge input documents\n      --overwrite            let later input documents replace earlier values\n      --backup               keep FILE.bak before an in-place rewrite\n      --backup-suffix SUFFIX set the backup suffix (default .bak)\n  -r, --raw-output           write text results without quoting\n  -s, --slurp                evaluate one array holding every input document\n  -n, --null-input           evaluate once with null instead of reading input\n  -e, --exit-status          report 1 for false/null, 4 for no results, 5 for errors\n  -N, --no-doc-separators    omit --- separators between YAML documents\n  -h, --help                 show this help\n  -V, --version              show the version\n\nExpressions support jq path navigation, pipes, commas, constructors, select,\nmap, reduce, arithmetic and comparisons. Assignment (=, |=, +=, -=, *=, /=,\n//=) and del(...) update documents. A FILE of '-' reads standard input; with no\nFILE the tool reads standard input."
+        give back YC_APP_NAME + " " + YC_APP_VERSION + " - query and edit YAML, JSON and XML documents\n\nUsage:\n  rb run src/app-yq.rb [options] EXPRESSION [FILE ...]\n\nOptions:\n  -i, --inplace              rewrite each FILE in place\n      --atomic               use a temp file and atomic rename (default)\n      --no-atomic            rewrite FILE directly in place\n  -o, --output-format FORMAT output yaml, json or xml\n      --input-format FORMAT  parse input as yaml, json or xml\n  -j, --json-output          shorthand for --output-format json\n  -y, --yaml-output          shorthand for --output-format yaml\n  -x, --xml-output           shorthand for --output-format xml\n      --merge                recursively merge input documents\n      --overwrite            let later input documents replace earlier values\n      --backup               keep FILE.bak before an in-place rewrite\n      --backup-suffix SUFFIX set the backup suffix (default .bak)\n  -r, --raw-output           write text results without quoting\n  -s, --slurp                evaluate one array holding every input document\n  -n, --null-input           evaluate once with null instead of reading input\n  -e, --exit-status          report 1 for false/null, 4 for no results, 5 for errors\n  -N, --no-doc-separators    omit --- separators between YAML documents\n  -h, --help                 show this help\n  -V, --version              show the version\n\nExpressions support jq path navigation, pipes, commas, constructors, select,\nmap, reduce, arithmetic and comparisons. Assignment (=, |=, +=, -=, *=, /=,\n//=) and del(...) update documents. A FILE of '-' reads standard input; with no\nFILE the tool reads standard input."
     end
 
     to yc_version_text(yv_marker)
@@ -308,36 +557,94 @@ module YqCli
         give back no
     end
 
+    to yc_text_bytes(tb_text)
+        import jq_core
+        try
+            give back jq_core.jq_text_bytes(tb_text)
+        catch error
+            give back length(tb_text)
+        end
+    end
+
     to yc_collect_inputs(f13_files, f13_stdin, f13_options)
         import yq_cli
         set f13_inputs to []
         set f13_errors to []
+        set f13_max_total_chars to YC_MAX_TOTAL_INPUT_CHARS
+        set f13_max_total_bytes to YC_MAX_TOTAL_INPUT_BYTES
+        set f13_max_files to YC_MAX_INPUT_FILES
+        if is_record(f13_options) then
+            if is_number(f13_options.max_total_input_chars) then
+                set f13_max_total_chars to f13_options.max_total_input_chars
+            end
+            if is_number(f13_options.max_total_input_bytes) then
+                set f13_max_total_bytes to f13_options.max_total_input_bytes
+            end
+            if is_number(f13_options.max_input_files) then
+                set f13_max_files to f13_options.max_input_files
+            end
+        end
+        set f13_total_chars to 0
+        set f13_total_bytes to 0
+        set f13_total_failed to no
         if length(f13_files) is 0 then
-            if length(f13_stdin) > f13_options.max_input_chars then
-                set f13_errors to push(f13_errors, {message: "standard input is larger than " + to_text(f13_options.max_input_chars) + " characters", line: 1, column: 1, source: "<stdin>", index: 0})
+            set f13_msg to yq_cli.yc_input_limit_message(f13_stdin, "<stdin>", f13_options)
+            if f13_msg is not "" then
+                set f13_errors to push(f13_errors, {message: f13_msg, line: 1, column: 1, source: "<stdin>", index: 0})
             else
-                set f13_inputs to push(f13_inputs, {name: "<stdin>", text: f13_stdin})
+                set f13_in_chars to length(f13_stdin)
+                set f13_in_bytes to yq_cli.yc_text_bytes(f13_stdin)
+                if f13_in_chars > f13_max_total_chars then
+                    set f13_errors to push(f13_errors, {message: "total input is larger than " + to_text(f13_max_total_chars) + " characters", line: 1, column: 1, source: "<stdin>", index: 0})
+                else if f13_in_bytes > f13_max_total_bytes then
+                    set f13_errors to push(f13_errors, {message: "total input is larger than " + to_text(f13_max_total_bytes) + " bytes", line: 1, column: 1, source: "<stdin>", index: 0})
+                else
+                    set f13_inputs to push(f13_inputs, {name: "<stdin>", text: f13_stdin})
+                end
             end
         else
+            if length(f13_files) > f13_max_files then
+                set f13_errors to push(f13_errors, {message: "too many input files: " + to_text(length(f13_files)) + " exceeds " + to_text(f13_max_files), line: 1, column: 1, source: "<args>", index: 0})
+                set f13_total_failed to yes
+            end
             for each f13_file in f13_files
-                if f13_file is "-" then
-                    if length(f13_stdin) > f13_options.max_input_chars then
-                        set f13_errors to push(f13_errors, {message: "standard input is larger than " + to_text(f13_options.max_input_chars) + " characters", line: 1, column: 1, source: "<stdin>", index: length(f13_errors)})
-                    else
-                        set f13_inputs to push(f13_inputs, {name: "<stdin>", text: f13_stdin})
+                if f13_total_failed is no then
+                    set f13_source to f13_file
+                    if f13_file is "-" then
+                        set f13_source to "<stdin>"
                     end
-                else
-                    set f13_content to nothing
-                    try
-                        set f13_content to files.read(f13_file)
-                    catch error of Error f13_problem
-                        set f13_errors to push(f13_errors, {message: "cannot read '" + f13_file + "': " + f13_problem.message, line: 1, column: 1, source: f13_file, index: length(f13_errors)})
-                    end
-                    if f13_content is not nothing then
-                        if length(f13_content) > f13_options.max_input_chars then
-                            set f13_errors to push(f13_errors, {message: "input '" + f13_file + "' is larger than " + to_text(f13_options.max_input_chars) + " characters", line: 1, column: 1, source: f13_file, index: length(f13_errors)})
+                    set f13_text to ""
+                    set f13_have to no
+                    if f13_file is "-" then
+                        set f13_msg2 to yq_cli.yc_input_limit_message(f13_stdin, "<stdin>", f13_options)
+                        if f13_msg2 is not "" then
+                            set f13_errors to push(f13_errors, {message: f13_msg2, line: 1, column: 1, source: "<stdin>", index: length(f13_errors)})
                         else
-                            set f13_inputs to push(f13_inputs, {name: f13_file, text: f13_content})
+                            set f13_text to f13_stdin
+                            set f13_have to yes
+                        end
+                    else
+                        set f13_read to yq_cli.yc_read_file_bounded(f13_file, f13_options)
+                        if f13_read.ok is no then
+                            set f13_errors to push(f13_errors, {message: f13_read.message, line: 1, column: 1, source: f13_file, index: length(f13_errors)})
+                        else
+                            set f13_text to f13_read.text
+                            set f13_have to yes
+                        end
+                    end
+                    if f13_have is yes then
+                        set f13_in_chars to length(f13_text)
+                        set f13_in_bytes to yq_cli.yc_text_bytes(f13_text)
+                        if f13_total_chars + f13_in_chars > f13_max_total_chars then
+                            set f13_errors to push(f13_errors, {message: "total input is larger than " + to_text(f13_max_total_chars) + " characters", line: 1, column: 1, source: f13_source, index: length(f13_errors)})
+                            set f13_total_failed to yes
+                        else if f13_total_bytes + f13_in_bytes > f13_max_total_bytes then
+                            set f13_errors to push(f13_errors, {message: "total input is larger than " + to_text(f13_max_total_bytes) + " bytes", line: 1, column: 1, source: f13_source, index: length(f13_errors)})
+                            set f13_total_failed to yes
+                        else
+                            set f13_total_chars to f13_total_chars + f13_in_chars
+                            set f13_total_bytes to f13_total_bytes + f13_in_bytes
+                            set f13_inputs to push(f13_inputs, {name: f13_source, text: f13_text})
                         end
                     end
                 end
@@ -382,9 +689,14 @@ module YqCli
             if f15_one.ok is no then
                 set f15_errors to push(f15_errors, {message: f15_one.message, line: f15_one.line, column: f15_one.column, source: "<filter>", index: length(f15_errors)})
             else
-                set f15_values to chain(f15_values, f15_one.values)
-                if f15_one.mutated is yes then
-                    set f15_mutated to yes
+                if length(f15_values) + length(f15_one.values) > YC_MAX_VALUES then
+                    set f15_errors to push(f15_errors, {message: "evaluation produced more than " + to_text(YC_MAX_VALUES) + " values", line: 1, column: 1, source: "<filter>", index: length(f15_errors)})
+                    set f15_i to length(f15_work)
+                else
+                    set f15_values to chain(f15_values, f15_one.values)
+                    if f15_one.mutated is yes then
+                        set f15_mutated to yes
+                    end
                 end
             end
             set f15_i to f15_i + 1
@@ -419,42 +731,463 @@ module YqCli
         give back "yaml"
     end
 
+    to yc_backup_path_collides(bpc_backup, bpc_inputs)
+        import yq_cli
+        for each bpc_input in bpc_inputs
+            if is_record(bpc_input) then
+                if is_text(bpc_input.name) and bpc_input.name is not "<stdin>" then
+                    if bpc_input.name is bpc_backup then
+                        give back yes
+                    end
+                    if files.exists(bpc_backup) and files.exists(bpc_input.name) then
+                        set bpc_same to no
+                        try
+                            if path.same_file(bpc_backup, bpc_input.name) is yes then
+                                set bpc_same to yes
+                            end
+                        catch error
+                            set bpc_same to no
+                        end
+                        if bpc_same is yes then
+                            give back yes
+                        end
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to yc_list_has(ycl_items, ycl_want)
+        for each ycl_item in ycl_items
+            if ycl_item is ycl_want then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to yc_target_open(tw_path)
+        import yq_cli
+        import jq_core
+        if not is_text(tw_path) or tw_path is "" then
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot write an unnamed file"}
+        end
+        set tw_parent_obj to path.parent(tw_path)
+        set tw_parent to "."
+        if tw_parent_obj is not nothing then
+            set tw_parent to to_text(tw_parent_obj)
+        end
+        set tw_name_obj to path.filename(tw_path)
+        if tw_name_obj is nothing then
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot stat '" + tw_path + "': path has no file name"}
+        end
+        set tw_name to to_text(tw_name_obj)
+        if tw_name is "" or tw_name is "." or tw_name is ".." then
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot stat '" + tw_path + "': path has no file name"}
+        end
+        set tw_anchor to jq_core.jq_anchor_open(tw_parent)
+        if tw_anchor.ok is no then
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot stat '" + tw_path + "': " + tw_anchor.message}
+        end
+        set tw_anchored to tw_anchor.fd_path + "/" + tw_name
+        set tw_pre to jq_core.jq_path_lstat(tw_anchored)
+        if not is_record(tw_pre) then
+            jq_core.jq_anchor_close(tw_anchor)
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot stat '" + tw_path + "': file does not exist"}
+        end
+        set tw_orig to jq_core.jq_path_lstat(tw_path)
+        if not is_record(tw_orig) then
+            jq_core.jq_anchor_close(tw_anchor)
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot stat '" + tw_path + "': file does not exist"}
+        end
+        if tw_pre.is_symlink is yes or tw_pre.kind is "symlink" or tw_pre.kind is not "file" or tw_orig.is_symlink is yes or tw_orig.kind is "symlink" or tw_orig.kind is not "file" then
+            jq_core.jq_anchor_close(tw_anchor)
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot write '" + tw_path + "': refusing symlink or non-regular file"}
+        end
+        if jq_core.jq_path_same_file(tw_path, tw_anchored) is no then
+            jq_core.jq_anchor_close(tw_anchor)
+            give back {ok: no, anchor: nothing, anchored: "", name: "", size: 0, message: "cannot write '" + tw_path + "': file identity changed before write"}
+        end
+        give back {ok: yes, anchor: tw_anchor, anchored: tw_anchored, name: tw_name, size: tw_pre.size, message: ""}
+    end
+
+    to yc_target_close(tc_target)
+        import jq_core
+        if is_record(tc_target) and tc_target.ok is yes and is_record(tc_target.anchor) then
+            jq_core.jq_anchor_close(tc_target.anchor)
+        end
+        give back nothing
+    end
+
+    to yc_anchored_exists(ae_path)
+        import yq_cli
+        import jq_core
+        if not is_text(ae_path) or ae_path is "" then
+            give back no
+        end
+        if is_record(jq_core.jq_path_lstat(ae_path)) then
+            give back yes
+        end
+        set ae_exists to no
+        try
+            if files.exists(ae_path) then
+                set ae_exists to yes
+            end
+        catch error
+            set ae_exists to no
+        end
+        give back ae_exists
+    end
+
+    to yc_anchored_delete(ade_path)
+        import yq_cli
+        import jq_core
+        if not is_text(ade_path) or ade_path is "" then
+            give back no
+        end
+        set ade_stat to jq_core.jq_path_lstat(ade_path)
+        if not is_record(ade_stat) then
+            give back no
+        end
+        if ade_stat.is_symlink is yes or ade_stat.kind is "symlink" or ade_stat.kind is not "file" then
+            give back no
+        end
+        set ade_ok to yes
+        try
+            files.delete(ade_path)
+        catch error
+            set ade_ok to no
+        end
+        give back ade_ok
+    end
+
+    to yc_write_restore(wr_target, wr_original)
+        import yq_cli
+        import jq_core
+        if not is_record(wr_target) or wr_target.ok is not yes then
+            give back no
+        end
+        if not is_text(wr_target.anchored) or wr_target.anchored is "" then
+            give back no
+        end
+        set wr_pin to jq_core.jq_pinned_open(wr_target.anchored)
+        if wr_pin.ok is no then
+            give back no
+        end
+        set wr_ok to no
+        try
+            set wr_valid to no
+            if jq_core.jq_path_regular(jq_core.jq_path_lstat(wr_target.anchored)) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_pin.fd_path) is yes then
+                set wr_valid to yes
+            end
+            if wr_valid is yes then
+                files.write(wr_pin.fd_path, wr_original)
+                if jq_core.jq_path_regular(jq_core.jq_path_lstat(wr_target.anchored)) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_pin.fd_path) is yes then
+                    set wr_ok to yes
+                end
+            end
+        catch error of Error wr_problem
+            set wr_ok to no
+        end
+        jq_core.jq_pinned_close(wr_pin)
+        give back wr_ok
+    end
+
+    to yc_write_abort_ex(wa_target, wa_source, wa_tmp, wa_tmp_pin, wa_backup_created, wa_backup_path, wa_keep_backup, wa_message)
+        import yq_cli
+        import jq_core
+        if is_record(wa_tmp_pin) then
+            jq_core.jq_pinned_close(wa_tmp_pin)
+        end
+        if is_text(wa_tmp) and wa_tmp is not "" then
+            yq_cli.yc_anchored_delete(wa_tmp)
+        end
+        if wa_backup_created is yes and is_text(wa_backup_path) and wa_backup_path is not "" then
+            if wa_keep_backup is yes then
+                set wa_message to wa_message + " (backup preserved at '" + wa_backup_path + "')"
+            else
+                yq_cli.yc_anchored_delete(wa_backup_path)
+            end
+        end
+        if is_record(wa_source) then
+            jq_core.jq_pinned_close(wa_source)
+        end
+        yq_cli.yc_target_close(wa_target)
+        if wa_keep_backup is yes and wa_backup_created is yes and is_text(wa_backup_path) and wa_backup_path is not "" then
+            give back {ok: no, changed: no, backup_created: yes, backup_path: wa_backup_path, message: wa_message}
+        end
+        give back {ok: no, changed: no, backup_created: no, backup_path: "", message: wa_message}
+    end
+
+    to yc_write_abort(wa_target, wa_source, wa_tmp, wa_backup_created, wa_backup_path, wa_message)
+        import yq_cli
+        give back yq_cli.yc_write_abort_ex(wa_target, wa_source, wa_tmp, nothing, wa_backup_created, wa_backup_path, no, wa_message)
+    end
+
+    to yc_temp_prepare(tp_source, tp_path, tp_content)
+        import yq_cli
+        import jq_core
+        set tp_pin to jq_core.jq_pinned_open(tp_path)
+        if tp_pin.ok is no then
+            give back {ok: no, pin: nothing, message: tp_pin.message}
+        end
+        set tp_stat to jq_core.jq_path_lstat(tp_path)
+        if jq_core.jq_path_regular(tp_stat) is no or jq_core.jq_path_same_file(tp_path, tp_pin.fd_path) is no then
+            jq_core.jq_pinned_close(tp_pin)
+            give back {ok: no, pin: nothing, message: "temporary file changed identity"}
+        end
+        set tp_error to ""
+        try
+            files.copy(tp_source.fd_path, tp_pin.fd_path)
+            files.write(tp_pin.fd_path, tp_content)
+        catch error of Error tp_problem
+            set tp_error to tp_problem.message
+        end
+        if tp_error is not "" then
+            jq_core.jq_pinned_close(tp_pin)
+            give back {ok: no, pin: nothing, message: "temporary file write failed: " + tp_error}
+        end
+        set tp_stat to jq_core.jq_path_lstat(tp_path)
+        if jq_core.jq_path_regular(tp_stat) is no or jq_core.jq_path_same_file(tp_path, tp_pin.fd_path) is no then
+            jq_core.jq_pinned_close(tp_pin)
+            give back {ok: no, pin: nothing, message: "temporary file is not a regular file"}
+        end
+        if is_number(tp_stat.size) and tp_stat.size is not jq_core.jq_text_bytes(tp_content) then
+            jq_core.jq_pinned_close(tp_pin)
+            give back {ok: no, pin: nothing, message: "temporary file size mismatch"}
+        end
+        give back {ok: yes, pin: tp_pin, message: ""}
+    end
+
     to yc_write_inplace(yw_path, yw_original, yw_content, yw_options)
         import yq_cli
+        import jq_core
         if yw_content is yw_original then
-            give back {ok: yes, changed: no, message: ""}
+            give back {ok: yes, changed: no, backup_created: no, backup_path: "", message: ""}
         end
-        set yw_tmp to yw_path + ".yq.tmp"
-        set yw_counter to 0
-        while files.exists(yw_tmp) and yw_counter < 100
-            set yw_tmp to yw_path + ".yq.tmp." + to_text(yw_counter)
-            set yw_counter to yw_counter + 1
+        if is_text(yw_path) is no or yw_path is "" then
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write an unnamed file"}
         end
-        if files.exists(yw_tmp) then
-            give back {ok: no, changed: no, message: "cannot find an unused temporary path next to '" + yw_path + "'"}
+        set yw_target to yq_cli.yc_target_open(yw_path)
+        if yw_target.ok is no then
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: yw_target.message}
         end
+        set yw_backup to ""
+        set yw_anchored_backup to ""
+        if is_record(yw_options) and yw_options.backup is yes then
+            set yw_bse to yq_cli.yc_backup_suffix_error(yw_options.backup_suffix)
+            if yw_bse is not "" then
+                yq_cli.yc_target_close(yw_target)
+                give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': " + yw_bse}
+            end
+            set yw_backup to yw_path + yw_options.backup_suffix
+            if yw_backup is yw_path then
+                yq_cli.yc_target_close(yw_target)
+                give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': invalid backup suffix"}
+            end
+            set yw_backup_name to yw_target.name + yw_options.backup_suffix
+            set yw_anchored_backup to yw_target.anchor.fd_path + "/" + yw_backup_name
+            if yq_cli.yc_anchored_exists(yw_anchored_backup) is yes then
+                yq_cli.yc_target_close(yw_target)
+                give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': backup path '" + yw_backup + "' already exists"}
+            end
+        end
+        set yw_source to jq_core.jq_pinned_open(yw_target.anchored)
+        if yw_source.ok is no then
+            yq_cli.yc_target_close(yw_target)
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': " + yw_source.message}
+        end
+        if is_number(yw_target.size) and yw_source.size is not yw_target.size then
+            jq_core.jq_pinned_close(yw_source)
+            yq_cli.yc_target_close(yw_target)
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': file size changed before write"}
+        end
+        if jq_core.jq_path_same_file(yw_path, yw_source.fd_path) is no then
+            jq_core.jq_pinned_close(yw_source)
+            yq_cli.yc_target_close(yw_target)
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': file identity changed before write"}
+        end
+        set yw_atomic to yes
+        if is_record(yw_options) and yw_options.atomic is no then
+            set yw_atomic to no
+        end
+        set yw_tmp_path to ""
+        set yw_tmp_pin to nothing
+        set yw_backup_created to no
+        set yw_backup_pin to nothing
+        set yw_committed to no
+        set yw_maybe_mutated to no
+        set yw_token to text.replace(to_text(uuid.generate()), "-", "")
+        set yw_attempt to 0
         try
-            if files.exists(yw_path) then
-                files.copy(yw_path, yw_tmp)
-            else
-                files.write(yw_tmp, "")
-            end
-            files.write(yw_tmp, yw_content)
-            if yw_options.backup is yes then
-                set yw_backup to yw_path + yw_options.backup_suffix
-                if files.exists(yw_backup) then
-                    files.delete(yw_backup)
+            if yw_atomic is yes then
+                while yw_tmp_path is "" and yw_attempt < 32
+                    set yw_cand_name to yw_target.name + ".yq.tmp." + yw_token + "." + to_text(yw_attempt)
+                    set yw_cand_path to yw_target.anchor.fd_path + "/" + yw_cand_name
+                    if files.create_exclusive(yw_cand_path, "") is yes then
+                        set yw_tmp_path to yw_cand_path
+                    end
+                    set yw_attempt to yw_attempt + 1
                 end
-                files.copy(yw_path, yw_backup)
+                if yw_tmp_path is "" then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", nothing, no, "", no, "cannot create a temporary file next to '" + yw_path + "'")
+                end
+                if yw_anchored_backup is not "" and yw_anchored_backup is yw_tmp_path then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, nothing, no, "", no, "cannot write '" + yw_path + "': backup path collides with temporary file")
+                end
+                set yw_temp to yq_cli.yc_temp_prepare(yw_source, yw_tmp_path, yw_content)
+                if yw_temp.ok is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_temp.pin, no, "", no, "cannot write '" + yw_path + "': " + yw_temp.message)
+                end
+                set yw_tmp_pin to yw_temp.pin
             end
-            files.rename(yw_tmp, yw_path)
+            if yw_anchored_backup is not "" then
+                if yq_cli.yc_anchored_exists(yw_anchored_backup) is yes then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, no, "", no, "cannot write '" + yw_path + "': backup path '" + yw_backup + "' already exists")
+                end
+                set yw_created to no
+                if files.create_exclusive(yw_anchored_backup, "") is yes then
+                    set yw_created to yes
+                end
+                if yw_created is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, no, "", no, "cannot write '" + yw_path + "': backup path '" + yw_backup + "' already exists")
+                end
+                set yw_backup_created to yes
+                set yw_backup_pin to jq_core.jq_pinned_open(yw_anchored_backup)
+                if yw_backup_pin.ok is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "'")
+                end
+                set yw_backup_stat to jq_core.jq_path_lstat(yw_anchored_backup)
+                if jq_core.jq_path_regular(yw_backup_stat) is no or jq_core.jq_path_same_file(yw_anchored_backup, yw_backup_pin.fd_path) is no then
+                    jq_core.jq_pinned_close(yw_backup_pin)
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "'")
+                end
+                // Copy from the pinned original so backup mode/ownership-friendly
+                // metadata is preserved instead of inheriting the local umask.
+                files.copy(yw_source.fd_path, yw_backup_pin.fd_path)
+                set yw_backup_stat to jq_core.jq_path_lstat(yw_anchored_backup)
+                if jq_core.jq_path_regular(yw_backup_stat) is no or jq_core.jq_path_same_file(yw_anchored_backup, yw_backup_pin.fd_path) is no or yw_backup_stat.size is not yw_source.size then
+                    jq_core.jq_pinned_close(yw_backup_pin)
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "'")
+                end
+                jq_core.jq_pinned_close(yw_backup_pin)
+                set yw_backup_pin to nothing
+            end
+            if yw_atomic is yes then
+                set yw_leaf_pre to jq_core.jq_path_lstat(yw_target.anchored)
+                if jq_core.jq_path_regular(yw_leaf_pre) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target changed identity before commit")
+                end
+                set yw_orig_pre to jq_core.jq_path_lstat(yw_path)
+                if jq_core.jq_path_regular(yw_orig_pre) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target path changed identity before commit")
+                end
+                if is_record(yw_tmp_pin) and (jq_core.jq_path_same_file(yw_tmp_path, yw_tmp_pin.fd_path) is no) then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': temporary file changed identity before commit")
+                end
+                files.rename(yw_tmp_path, yw_target.anchored)
+                set yw_tmp_path to ""
+                set yw_committed to yes
+                if is_record(yw_tmp_pin) then
+                    jq_core.jq_pinned_close(yw_tmp_pin)
+                    set yw_tmp_pin to nothing
+                end
+                set yw_done_stat to jq_core.jq_path_lstat(yw_target.anchored)
+                set yw_done_orig to jq_core.jq_path_lstat(yw_path)
+                if jq_core.jq_path_regular(yw_done_stat) is no or jq_core.jq_path_regular(yw_done_orig) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
+                    set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+                    set yw_commit_msg to "cannot write '" + yw_path + "': target changed identity during commit"
+                    if yw_restore_ok is no then
+                        set yw_commit_msg to yw_commit_msg + " (restore failed)"
+                    end
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", nothing, yw_backup_created, yw_anchored_backup, yw_restore_ok is no, yw_commit_msg)
+                end
+            else
+                set yw_leaf_pre to jq_core.jq_path_lstat(yw_target.anchored)
+                if jq_core.jq_path_regular(yw_leaf_pre) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target changed identity before write")
+                end
+                set yw_maybe_mutated to yes
+                files.write(yw_source.fd_path, yw_content)
+                set yw_direct_stat to jq_core.jq_path_lstat(yw_target.anchored)
+                set yw_direct_orig to jq_core.jq_path_lstat(yw_path)
+                if jq_core.jq_path_regular(yw_direct_stat) is no or jq_core.jq_path_regular(yw_direct_orig) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
+                    set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+                    set yw_direct_msg to "cannot write '" + yw_path + "': target changed identity during write"
+                    if yw_restore_ok is no then
+                        set yw_direct_msg to yw_direct_msg + " (restore failed)"
+                    end
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, yw_restore_ok is no, yw_direct_msg)
+                end
+            end
         catch error of Error yw_problem
-            if files.exists(yw_tmp) then
-                files.delete(yw_tmp)
+            if is_record(yw_backup_pin) then
+                jq_core.jq_pinned_close(yw_backup_pin)
+                set yw_backup_pin to nothing
             end
-            give back {ok: no, changed: no, message: "cannot write '" + yw_path + "': " + yw_problem.message}
+            set yw_keep_backup to no
+            set yw_restore_ok to no
+            if yw_committed is yes then
+                set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+            else if yw_maybe_mutated is yes and yw_atomic is no then
+                try
+                    if jq_core.jq_path_regular(jq_core.jq_path_lstat(yw_target.anchored)) is yes and jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is yes then
+                        files.write(yw_source.fd_path, yw_original)
+                        if jq_core.jq_path_regular(jq_core.jq_path_lstat(yw_target.anchored)) is yes and jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is yes then
+                            set yw_restore_ok to yes
+                        end
+                    end
+                catch restore_error
+                    set yw_restore_ok to no
+                end
+            else
+                set yw_restore_ok to yes
+            end
+            if yw_restore_ok is no then
+                set yw_keep_backup to yes
+            end
+            set yw_catch_msg to "cannot write '" + yw_path + "': " + yw_problem.message
+            if yw_restore_ok is no then
+                set yw_catch_msg to yw_catch_msg + " (restore failed)"
+            end
+            give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, yw_keep_backup, yw_catch_msg)
         end
-        give back {ok: yes, changed: yes, message: ""}
+        if is_record(yw_tmp_pin) then
+            jq_core.jq_pinned_close(yw_tmp_pin)
+        end
+        jq_core.jq_pinned_close(yw_source)
+        yq_cli.yc_target_close(yw_target)
+        give back {ok: yes, changed: yes, backup_created: yw_backup_created, backup_path: yw_backup, message: ""}
+    end
+
+    to yc_rollback_committed(rc_done)
+        import yq_cli
+        set rc_errors to []
+        for each rc_old in rc_done
+            set rc_restore_ok to no
+            set rc_target to yq_cli.yc_target_open(rc_old.name)
+            if rc_target.ok is yes then
+                set rc_restore_ok to yq_cli.yc_write_restore(rc_target, rc_old.original)
+                yq_cli.yc_target_close(rc_target)
+            end
+            if rc_restore_ok is yes then
+                if rc_old.backup_created is yes and rc_old.backup_path is not "" then
+                    set rc_bak_target to yq_cli.yc_target_open(rc_old.backup_path)
+                    if rc_bak_target.ok is yes then
+                        yq_cli.yc_anchored_delete(rc_bak_target.anchored)
+                        yq_cli.yc_target_close(rc_bak_target)
+                    end
+                end
+            else
+                set rc_message to "rollback failed for '" + to_text(rc_old.name) + "'"
+                if rc_old.backup_created is yes and rc_old.backup_path is not "" then
+                    set rc_message to rc_message + "; backup preserved at '" + to_text(rc_old.backup_path) + "'"
+                end
+                set rc_errors to push(rc_errors, {message: rc_message, line: 1, column: 1, source: to_text(rc_old.name), index: length(rc_errors)})
+            end
+        end
+        give back rc_errors
     end
 
     to yc_run_inplace(yi_expression, yi_inputs, yi_options)
@@ -468,6 +1201,7 @@ module YqCli
         set yi_values to []
         set yi_errors to []
         set yi_mutated to no
+        set yi_plans to []
         set yi_i to 0
         while yi_i < length(yi_inputs)
             set yi_input to yi_inputs[yi_i]
@@ -493,16 +1227,80 @@ module YqCli
                                 set yi_content to yi_content + "\n"
                             end
                         end
-                        set yi_write to yq_cli.yc_write_inplace(yi_input.name, yi_input.text, yi_content, yi_options)
-                        if yi_write.ok is no then
-                            set yi_errors to push(yi_errors, {message: yi_write.message, line: 1, column: 1, source: yi_input.name, index: length(yi_errors)})
-                        else if yi_write.changed is yes then
-                            set yi_mutated to yes
-                        end
+                        set yi_plans to push(yi_plans, {name: yi_input.name, original: yi_input.text, content: yi_content})
                     end
                 end
             end
             set yi_i to yi_i + 1
+        end
+        // Preflight every planned write and backup before touching any file.
+        if length(yi_errors) is 0 then
+            set yi_seen_backups to []
+            set yi_p to 0
+            while yi_p < length(yi_plans)
+                set yi_plan to yi_plans[yi_p]
+                if yi_plan.content is not yi_plan.original then
+                    if is_text(yi_plan.name) is no or yi_plan.name is "" then
+                        set yi_errors to push(yi_errors, {message: "cannot write an unnamed file", line: 1, column: 1, source: "", index: length(yi_errors)})
+                    else
+                        set yi_target to yq_cli.yc_target_open(yi_plan.name)
+                        if yi_target.ok is no then
+                            set yi_errors to push(yi_errors, {message: yi_target.message, line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                        else
+                            if yi_options.backup is yes then
+                                set yi_bse to yq_cli.yc_backup_suffix_error(yi_options.backup_suffix)
+                                if yi_bse is not "" then
+                                    set yi_errors to push(yi_errors, {message: "cannot write '" + yi_plan.name + "': " + yi_bse, line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                                else
+                                    set yi_backup to yi_plan.name + yi_options.backup_suffix
+                                    if yi_backup is yi_plan.name then
+                                        set yi_errors to push(yi_errors, {message: "cannot write '" + yi_plan.name + "': invalid backup suffix", line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                                    else if yq_cli.yc_backup_path_collides(yi_backup, yi_inputs) is yes then
+                                        set yi_errors to push(yi_errors, {message: "cannot write '" + yi_plan.name + "': backup path '" + yi_backup + "' collides with an input file", line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                                    else if yq_cli.yc_anchored_exists(yi_target.anchor.fd_path + "/" + yi_target.name + yi_options.backup_suffix) is yes then
+                                        set yi_errors to push(yi_errors, {message: "cannot write '" + yi_plan.name + "': backup path '" + yi_backup + "' already exists", line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                                    else if yq_cli.yc_list_has(yi_seen_backups, yi_backup) is yes then
+                                        set yi_errors to push(yi_errors, {message: "cannot write '" + yi_plan.name + "': duplicate backup path '" + yi_backup + "'", line: 1, column: 1, source: yi_plan.name, index: length(yi_errors)})
+                                    else
+                                        set yi_seen_backups to push(yi_seen_backups, yi_backup)
+                                    end
+                                end
+                            end
+                            yq_cli.yc_target_close(yi_target)
+                        end
+                    end
+                end
+                set yi_p to yi_p + 1
+            end
+        end
+        if length(yi_errors) is 0 then
+            set yi_done to []
+            set yi_w to 0
+            while yi_w < length(yi_plans)
+                set yi_plan2 to yi_plans[yi_w]
+                if yi_plan2.content is not yi_plan2.original then
+                    set yi_write to yq_cli.yc_write_inplace(yi_plan2.name, yi_plan2.original, yi_plan2.content, yi_options)
+                    if yi_write.ok is no then
+                        set yi_errors to push(yi_errors, {message: yi_write.message, line: 1, column: 1, source: yi_plan2.name, index: length(yi_errors)})
+                        // Roll back every file already committed in this batch.
+                        // yc_write_inplace already restored the failing file and
+                        // removed only a backup it created itself; a pre-existing
+                        // backup path is never deleted here. Backups for files
+                        // whose restore fails are retained for manual recovery.
+                        set yi_rollback_errors to yq_cli.yc_rollback_committed(yi_done)
+                        set yi_errors to chain(yi_errors, yi_rollback_errors)
+                        set yi_w to length(yi_plans)
+                    else
+                        if yi_write.changed is yes then
+                            set yi_mutated to yes
+                            set yi_done to push(yi_done, {name: yi_plan2.name, original: yi_plan2.original, backup_created: yi_write.backup_created, backup_path: yi_write.backup_path})
+                        end
+                        set yi_w to yi_w + 1
+                    end
+                else
+                    set yi_w to yi_w + 1
+                end
+            end
         end
         set yi_result.errors to yi_errors
         set yi_result.mutated to yi_mutated
@@ -595,13 +1393,23 @@ module YqCli
         set f20_docs to []
         set f20_errors to chain([], f20_input_errors)
         set f20_any_mutated to no
+        set f20_max_docs to YC_MAX_DOCUMENTS
+        if is_number(f20_options.max_documents) then
+            set f20_max_docs to f20_options.max_documents
+        end
         set f20_i to 0
+        set f20_docs_full to no
         while f20_i < length(f20_collected)
-            set f20_parsed to yq_engine.ye_parse_text(f20_collected[f20_i].text, f20_options.input_format, f20_collected[f20_i].name)
-            if f20_parsed.ok is no then
-                set f20_errors to chain(f20_errors, f20_parsed.errors)
-            else
-                set f20_docs to chain(f20_docs, f20_parsed.docs)
+            if f20_docs_full is no then
+                set f20_parsed to yq_engine.ye_parse_text(f20_collected[f20_i].text, f20_options.input_format, f20_collected[f20_i].name)
+                if f20_parsed.ok is no then
+                    set f20_errors to chain(f20_errors, f20_parsed.errors)
+                else if length(f20_docs) + length(f20_parsed.docs) > f20_max_docs then
+                    set f20_errors to push(f20_errors, {message: "input stream exceeds " + to_text(f20_max_docs) + " documents", line: 1, column: 1, source: f20_collected[f20_i].name, index: length(f20_errors)})
+                    set f20_docs_full to yes
+                else
+                    set f20_docs to chain(f20_docs, f20_parsed.docs)
+                end
             end
             set f20_i to f20_i + 1
         end
@@ -702,14 +1510,29 @@ module YqCli
             set yr_fmt to yr_parsed.format
         end
         set yr_render to yq_cli.yc_render(yr_run.values, yr_fmt, yr_options)
-        if yr_render.ok is no and yr_fmt is "xml" then
-            set yr_render to yq_cli.yc_render(yr_run.values, "yaml", yr_options)
-        end
         if yr_render.ok is yes then
             set yr_result.output to yr_render.output
             set yr_result.has_output to yr_render.output is not ""
         else
-            set yr_result.errors to chain(yr_result.errors, yr_render.errors)
+            set yr_skip_scalar_xml to no
+            if yr_fmt is "xml" and yr_options.output_format is "" then
+                if length(yr_run.values) is 0 then
+                    set yr_skip_scalar_xml to yes
+                else
+                    set yr_all_records to yes
+                    for each yr_val in yr_run.values
+                        if is_record(yr_val) is no then
+                            set yr_all_records to no
+                        end
+                    end
+                    if yr_all_records is no then
+                        set yr_skip_scalar_xml to yes
+                    end
+                end
+            end
+            if yr_skip_scalar_xml is no then
+                set yr_result.errors to chain(yr_result.errors, yr_render.errors)
+            end
         end
         if length(yr_result.errors) > 0 then
             set yr_result.ok to no
@@ -732,10 +1555,11 @@ module YqCli
         set mc_stdin to ""
         set mc_read_error to ""
         if yq_cli.yc_needs_stdin(mc_arguments) is yes then
-            try
-                set mc_stdin to files.read("/dev/stdin")
-            catch error of Error mc_problem
-                set mc_read_error to "cannot read standard input: " + mc_problem.message
+            set mc_stdin_res to yq_cli.yc_read_stdin_bounded()
+            if mc_stdin_res.ok is yes then
+                set mc_stdin to mc_stdin_res.text
+            else
+                set mc_read_error to mc_stdin_res.message
             end
         end
         set mc_result to yq_cli.yc_empty_result()

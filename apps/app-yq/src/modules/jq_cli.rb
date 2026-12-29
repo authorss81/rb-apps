@@ -75,6 +75,21 @@ module JqCli
         give back nothing
     end
 
+    to cli_read_file_bounded(crfb_path, crfb_options)
+        import jq_cli
+        import jq_core
+        set crfb_max_bytes to jq_cli.cli_max_input_bytes(crfb_options)
+        set crfb_read to jq_core.jq_read_regular_file_bounded(crfb_path, crfb_max_bytes)
+        if crfb_read.ok is no then
+            give back {ok: no, text: "", message: crfb_read.message}
+        end
+        set crfb_err to jq_cli.cli_input_limit_error(crfb_read.text, crfb_path, crfb_options)
+        if crfb_err is not nothing then
+            give back {ok: no, text: "", message: crfb_err.message}
+        end
+        give back {ok: yes, text: crfb_read.text, message: ""}
+    end
+
     to cli_apply_short_bundle(cab_options, cab_argument)
         import jq_cli
         set cab_i to 1
@@ -196,17 +211,13 @@ module JqCli
                 set cit_errors to push(cit_errors, {message: "raw input is larger than " + to_text(cit_max_chars) + " characters", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
                 give back {records: cit_records, errors: cit_errors}
             end
-            if cit_text is "" then
-                set cit_lines to []
-            else
-                set cit_lines to text.split(cit_text, "\n")
-                if length(cit_lines) > 0 and jq_core.jq_suffix_of(cit_text, "\n") is yes and cit_lines[length(cit_lines) - 1] is "" then
-                    set cit_lines to jq_cli.cli_drop_last(cit_lines)
-                end
-            end
             set cit_max_records to cit_options.max_raw_records
             if not is_number(cit_max_records) then
                 set cit_max_records to CLI_MAX_RAW_RECORDS
+            end
+            set cit_lines to text.split(cit_text, "\n")
+            if text.ends_with(cit_text, "\n") and length(cit_lines) > 0 then
+                set cit_lines to jq_core.jq_drop_last(cit_lines)
             end
             if length(cit_lines) > cit_max_records then
                 set cit_errors to push(cit_errors, {message: "raw input has more than " + to_text(cit_max_records) + " records", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
@@ -214,9 +225,11 @@ module JqCli
             end
             set cit_offset to 0
             set cit_index to 0
-            for each cit_line in cit_lines
-                set cit_records to push(cit_records, {ok: yes, value: cit_line, index: cit_index, start: cit_offset, finish: cit_offset + jq_core.jq_utf8_byte_length(cit_line), line: cit_index + 1, column: 1, message: "", source: cit_source})
-                set cit_offset to cit_offset + jq_core.jq_utf8_byte_length(cit_line) + 1
+            while cit_index < length(cit_lines)
+                set cit_line to cit_lines[cit_index]
+                set cit_line_bytes to jq_core.jq_utf8_byte_length(cit_line)
+                set cit_records to push(cit_records, {ok: yes, value: cit_line, index: cit_index, start: cit_offset, finish: cit_offset + cit_line_bytes, line: cit_index + 1, column: 1, message: "", source: cit_source})
+                set cit_offset to cit_offset + cit_line_bytes + 1
                 set cit_index to cit_index + 1
             end
         else
@@ -360,20 +373,11 @@ module JqCli
                         set cci_texts to push(cci_texts, {name: "<stdin>", text: cci_stdin})
                     end
                 else
-                    set cci_content to nothing
-                    try
-                        set cci_content to files.read(cci_file)
-                    catch error of Error cci_problem
-                        set cci_errors to push(cci_errors, {message: "cannot read '" + cci_file + "': " + cci_problem.message, offset: 0, line: 1, column: 1, source: cci_file, index: length(cci_errors)})
-                    end
-                    if cci_content is not nothing then
-                        set cci_file_error to jq_cli.cli_input_limit_error(cci_content, cci_file, cci_options)
-                        if cci_file_error is not nothing then
-                            set cci_file_error.index to length(cci_errors)
-                            set cci_errors to push(cci_errors, cci_file_error)
-                        else
-                            set cci_texts to push(cci_texts, {name: cci_file, text: cci_content})
-                        end
+                    set cci_read to jq_cli.cli_read_file_bounded(cci_file, cci_options)
+                    if cci_read.ok is no then
+                        set cci_errors to push(cci_errors, {message: cci_read.message, offset: 0, line: 1, column: 1, source: cci_file, index: length(cci_errors)})
+                    else
+                        set cci_texts to push(cci_texts, {name: cci_file, text: cci_read.text})
                     end
                 end
             end
@@ -523,15 +527,122 @@ module JqCli
         give back jq_cli.cli_run_texts(rs_filter, [{name: "<stream>", text: rs_text}], jq_cli.cli_default_options())
     end
 
+    to cli_read_stream_limits(crs_handle, crs_max_chars, crs_max_bytes)
+        import jq_cli
+        import jq_core
+        if crs_handle is nothing then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        set crs_hpath to ""
+        try
+            if is_record(crs_handle) and is_text(crs_handle.path) then
+                set crs_hpath to crs_handle.path
+            end
+        catch error
+            set crs_hpath to ""
+        end
+        if crs_hpath is not "" and crs_hpath is not "/dev/stdin" and crs_hpath is not "/dev/fd/0" and crs_hpath is not "/proc/self/fd/0" then
+            set crs_hstat to jq_core.jq_path_lstat(crs_hpath)
+            if is_record(crs_hstat) and crs_hstat.kind is "file" and crs_hstat.is_symlink is no then
+                set crs_file to jq_core.jq_read_regular_file_bounded(crs_hpath, crs_max_bytes)
+                if crs_file.ok is yes then
+                    if length(crs_file.text) > crs_max_chars then
+                        give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_chars) + " characters"}
+                    end
+                    if jq_core.jq_text_bytes(crs_file.text) > crs_max_bytes then
+                        give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
+                    end
+                    give back {ok: yes, text: crs_file.text, message: ""}
+                else if crs_file.too_large is yes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
+                end
+            end
+        end
+        set crs_parts to []
+        set crs_chars_used to 0
+        set crs_bytes_used to 0
+        set crs_go to yes
+        set crs_failed to ""
+        while crs_go is yes
+            set crs_line to nothing
+            set crs_read_error to ""
+            try
+                set crs_line to files.next_line(crs_handle)
+            catch error of Error crs_stream_error
+                set crs_read_error to crs_stream_error.message
+            end
+            if crs_read_error is not "" then
+                set crs_failed to "cannot read standard input: " + crs_read_error
+                set crs_go to no
+            else if crs_line is nothing then
+                set crs_go to no
+            else if not is_text(crs_line) then
+                set crs_failed to "cannot read standard input: stream did not return text"
+                set crs_go to no
+            else
+                set crs_next_chars to crs_chars_used + length(crs_line) + 1
+                if crs_next_chars > crs_max_chars then
+                    set crs_failed to "standard input is larger than " + to_text(crs_max_chars) + " characters"
+                    set crs_go to no
+                else
+                    set crs_line_bytes to 0
+                    try
+                        set crs_line_bytes to length(bytes.from_text(crs_line))
+                    catch error
+                        set crs_line_bytes to length(crs_line)
+                    end
+                    set crs_next_bytes to crs_bytes_used + crs_line_bytes + 1
+                    if crs_next_bytes > crs_max_bytes then
+                        set crs_failed to "standard input is larger than " + to_text(crs_max_bytes) + " bytes"
+                        set crs_go to no
+                    else
+                        set crs_chunk to crs_line + "\n"
+                        set crs_chars_used to crs_next_chars
+                        set crs_bytes_used to crs_next_bytes
+                        set crs_parts to push(crs_parts, crs_chunk)
+                    end
+                end
+            end
+        end
+        if crs_failed is not "" then
+            give back {ok: no, text: "", message: crs_failed}
+        end
+        give back {ok: yes, text: text.join(crs_parts, ""), message: ""}
+    end
+
+    to cli_read_stdin_limits(crsl_max_chars, crsl_max_bytes)
+        import jq_cli
+        set crsl_handle to nothing
+        try
+            set crsl_handle to files.open_lines("/dev/stdin")
+        catch error of Error crsl_open_error
+            give back {ok: no, text: "", message: "cannot read standard input: " + crsl_open_error.message}
+        end
+        if crsl_handle is nothing then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        set crsl_result to jq_cli.cli_read_stream_limits(crsl_handle, crsl_max_chars, crsl_max_bytes)
+        try
+            files.close(crsl_handle)
+        catch error
+        end
+        give back crsl_result
+    end
+
+    to cli_read_stdin_bounded()
+        give back jq_cli.cli_read_stdin_limits(CLI_MAX_INPUT_CHARS, CLI_MAX_INPUT_BYTES)
+    end
+
     to main(mna_arguments)
         import jq_cli
         set mna_stdin to ""
         set mna_read_error to ""
         if jq_cli.cli_needs_stdin(mna_arguments) is yes then
-            try
-                set mna_stdin to files.read("/dev/stdin")
-            catch error of Error mna_problem
-                set mna_read_error to "cannot read standard input: " + mna_problem.message
+            set mna_stdin_res to jq_cli.cli_read_stdin_bounded()
+            if mna_stdin_res.ok is yes then
+                set mna_stdin to mna_stdin_res.text
+            else
+                set mna_read_error to mna_stdin_res.message
             end
         end
         set mna_result to jq_cli.cli_empty_result()

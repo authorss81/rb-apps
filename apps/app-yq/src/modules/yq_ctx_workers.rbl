@@ -1,0 +1,60 @@
+// Test support workers that exercise per-context state across fibers.
+// Module-scoped locals must not be relied on across fiber.yield(), so state
+// that survives a yield is stashed in the worker's own context stack.
+module YqCtxWorkers
+    to yq_ctx_worker_yaml(ctx, tag, ch)
+        import yq_yaml
+        yq_yaml.yy_push(ctx, {tag: tag + "-1"})
+        fiber.yield()
+        set wy_mid to yq_yaml.yy_pop(ctx)
+        yq_yaml.yy_push(ctx, {tag: wy_mid.tag})
+        yq_yaml.yy_push(ctx, {tag: tag + "-2"})
+        fiber.yield()
+        set wy_last to yq_yaml.yy_pop(ctx)
+        set wy_saved to yq_yaml.yy_pop(ctx)
+        channel.send(ch, [wy_saved.tag, wy_last.tag])
+    end
+
+    to yq_ctx_worker_eval(ctx, tag, ch)
+        import jq_eval
+        set we_first_ok to jq_eval.ev_charge(ctx, 5)
+        jq_eval.ev_push(ctx, {tag: tag + "-1", ok: we_first_ok})
+        fiber.yield()
+        set we_mid_state to jq_eval.ev_ctx_load(ctx)
+        set we_mid_frame to jq_eval.ev_pop(ctx)
+        jq_eval.ev_push(ctx, {tag: we_mid_frame.tag, ok: we_mid_frame.ok, steps: we_mid_state.steps})
+        jq_eval.ev_charge(ctx, 3)
+        fiber.yield()
+        set we_end_state to jq_eval.ev_ctx_load(ctx)
+        set we_end_frame to jq_eval.ev_pop(ctx)
+        channel.send(ch, [we_end_frame.ok, we_end_frame.steps, we_end_state.steps, we_end_frame.tag])
+    end
+
+    to yq_ctx_worker_xml(ctx, tag, ch)
+        import yq_xml
+        yq_xml.xx_push(ctx, {tag: tag + "-1"})
+        fiber.yield()
+        set wx_mid to yq_xml.xx_pop(ctx)
+        yq_xml.xx_push(ctx, {tag: wx_mid.tag})
+        yq_xml.xx_push(ctx, {tag: tag + "-2"})
+        fiber.yield()
+        set wx_last to yq_xml.xx_pop(ctx)
+        set wx_saved to yq_xml.xx_pop(ctx)
+        channel.send(ch, [wx_saved.tag, wx_last.tag])
+    end
+
+    to yq_ctx_worker_engine(ctx, tag, ch)
+        import yq_engine
+        yq_engine.ye_push(ctx, {tag: tag + "-1"})
+        fiber.yield()
+        set wg_mid to yq_engine.ye_pop(ctx)
+        yq_engine.ye_push(ctx, {tag: wg_mid.tag})
+        yq_engine.ye_push(ctx, {tag: tag + "-2"})
+        fiber.yield()
+        set wg_last to yq_engine.ye_pop(ctx)
+        set wg_saved to yq_engine.ye_pop(ctx)
+        channel.send(ch, [wg_saved.tag, wg_last.tag])
+    end
+
+    export all
+end

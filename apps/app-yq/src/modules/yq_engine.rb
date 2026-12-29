@@ -13,11 +13,31 @@ import jq_eval
 import jq_cli
 
 module YqEngine
+    to ye_init_shared_ctx()
+        set yisc_ctx to new channel(1)
+        channel.send(yisc_ctx, {frames: []})
+        give back yisc_ctx
+    end
     constant YE_APP_NAME to "app-yq"
     constant YE_APP_VERSION to "0.1.0"
     constant YE_MAX_DEPTH to 128
-
-    set ye_frames to []
+    constant YE_MAX_PATH_CHARS to 4096
+    constant YE_MAX_PATH_SEGS to 128
+    constant YE_MAX_STATES to 10000
+    constant YE_MAX_INDEX to 10000
+    constant YE_MAX_FRAMES to 1024
+    constant YE_MAX_INPUT_CHARS to 16777216
+    constant YE_MAX_INPUT_BYTES to 16777216
+    constant YE_MAX_STRING_REPEAT to 100000
+    constant YE_MAX_STRING_LENGTH to 1000000
+    constant YE_MAX_LIST_LENGTH to 100000
+    constant YE_MAX_SPLIT_PARTS to 100000
+    constant YE_MAX_LIST_SUBTRACT_OPS to 250000
+    constant YE_MAX_NUMBER_TEXT to 512
+    constant YE_MAX_VALUES to 100000
+    constant YE_SHARED_EVAL_CTX to ye_init_shared_ctx()
+    constant YE_SHARED_MERGE_CTX to ye_init_shared_ctx()
+    constant YE_SHARED_DEL_CTX to ye_init_shared_ctx()
 
     to ye_char(yc_text, yc_i)
         if not is_text(yc_text) then
@@ -30,13 +50,76 @@ module YqEngine
     end
 
     to ye_repeat(yr_text, yr_n)
-        set yr_out to []
-        set yr_i to 0
-        while yr_i < yr_n
-            set yr_out to push(yr_out, yr_text)
-            set yr_i to yr_i + 1
+        import yq_engine
+        if not is_text(yr_text) or not is_number(yr_n) then
+            give back ""
         end
-        give back text.join(yr_out, "")
+        set yr_floor to 0
+        try
+            set yr_floor to math.floor(yr_n)
+        catch error
+            give back ""
+        end
+        if yr_floor is not yr_n then
+            give back ""
+        end
+        if yr_floor <= 0 or yr_floor > YE_MAX_STRING_REPEAT then
+            give back ""
+        end
+        if length(yr_text) > 0 then
+            if yr_floor > math.floor(YE_MAX_STRING_LENGTH / length(yr_text)) then
+                give back ""
+            end
+        end
+        if length(yr_text) * yr_floor > YE_MAX_STRING_LENGTH then
+            give back ""
+        end
+        set yr_count to yr_floor
+        set yr_out to ""
+        set yr_base to yr_text
+        while yr_count > 0
+            if yr_count % 2 is 1 then
+                set yr_out to yr_out + yr_base
+            end
+            set yr_count to math.floor(yr_count / 2)
+            if yr_count > 0 then
+                set yr_base to yr_base + yr_base
+            end
+        end
+        give back yr_out
+    end
+
+    to ye_split_bounded(ysb_text, ysb_sep)
+        import yq_engine
+        if not is_text(ysb_text) or not is_text(ysb_sep) then
+            give back {ok: no, value: [], message: "split requires text"}
+        end
+        if ysb_sep is "" then
+            if length(ysb_text) > YE_MAX_SPLIT_PARTS then
+                give back {ok: no, value: [], message: "split result exceeds " + to_text(YE_MAX_SPLIT_PARTS) + " parts"}
+            end
+            set ysb_parts to []
+            set ysb_i to 0
+            while ysb_i < length(ysb_text)
+                set ysb_parts to push(ysb_parts, text.slice(ysb_text, ysb_i, 1))
+                set ysb_i to ysb_i + 1
+            end
+            give back {ok: yes, value: ysb_parts, message: ""}
+        end
+        set ysb_count to text.count(ysb_text, ysb_sep) + 1
+        if ysb_count > YE_MAX_SPLIT_PARTS then
+            give back {ok: no, value: [], message: "split result exceeds " + to_text(YE_MAX_SPLIT_PARTS) + " parts"}
+        end
+        set ysb_split to nothing
+        try
+            set ysb_split to text.split(ysb_text, ysb_sep)
+        catch error
+            give back {ok: no, value: [], message: "split could not process these strings"}
+        end
+        if length(ysb_split) > YE_MAX_SPLIT_PARTS then
+            give back {ok: no, value: [], message: "split result exceeds " + to_text(YE_MAX_SPLIT_PARTS) + " parts"}
+        end
+        give back {ok: yes, value: ysb_split, message: ""}
     end
 
     to ye_drop_first(ydf_items)
@@ -59,19 +142,41 @@ module YqEngine
         give back ydl_out
     end
 
-    to ye_push(yf_frame)
-        import yq_engine
-        set ye_frames to push(ye_frames, yf_frame)
-        give back nothing
+    to ye_new_ctx()
+        set ync_ctx to new channel(1)
+        channel.send(ync_ctx, {frames: []})
+        give back ync_ctx
     end
 
-    to ye_pop()
+    to ye_ctx_reset(ync_ctx)
+        set ync_state to channel.receive(ync_ctx)
+        set ync_state.frames to []
+        channel.send(ync_ctx, ync_state)
+        give back ync_ctx
+    end
+
+    to ye_push(yf_ctx, yf_frame)
         import yq_engine
-        if length(ye_frames) is 0 then
+        set yf_state to channel.receive(yf_ctx)
+        if length(yf_state.frames) >= YE_MAX_FRAMES then
+            channel.send(yf_ctx, yf_state)
+            give back no
+        end
+        set yf_state.frames to push(yf_state.frames, yf_frame)
+        channel.send(yf_ctx, yf_state)
+        give back yes
+    end
+
+    to ye_pop(yf_ctx)
+        import yq_engine
+        set yp_state to channel.receive(yf_ctx)
+        if length(yp_state.frames) is 0 then
+            channel.send(yf_ctx, yp_state)
             give back {}
         end
-        set yp_frame to ye_frames[length(ye_frames) - 1]
-        set ye_frames to yq_engine.ye_drop_last(ye_frames)
+        set yp_frame to yp_state.frames[length(yp_state.frames) - 1]
+        set yp_state.frames to yq_engine.ye_drop_last(yp_state.frames)
+        channel.send(yf_ctx, yp_state)
         give back yp_frame
     end
 
@@ -134,6 +239,7 @@ module YqEngine
 
     to ye_detect_format(yf_path, yf_text)
         import yq_engine
+        import jq_core
         if is_text(yf_path) then
             set yf_lower to text.lowercase(yf_path)
             if text.ends_with(yf_lower, ".json") then
@@ -149,6 +255,7 @@ module YqEngine
         if not is_text(yf_text) then
             give back "yaml"
         end
+        set yf_text to jq_core.jq_strip_bom(yf_text)
         set yf_clean to yq_engine.ye_trim(yf_text)
         if yf_clean is "" then
             give back "yaml"
@@ -160,7 +267,24 @@ module YqEngine
             give back "xml"
         end
         if yq_engine.ye_starts(yf_clean, "{") is yes or yq_engine.ye_starts(yf_clean, "[") is yes then
-            give back "json"
+            // Flow collections are valid in both JSON and YAML. Commit to
+            // JSON only when the whole input actually parses as JSON; YAML
+            // flow mappings/sequences such as {a: 1} or [a, b] fall back.
+            set yf_json to jq_core.jq_parse_stream(yf_text)
+            if yf_json is not nothing then
+                if length(yf_json.errors) is 0 and length(yf_json.records) > 0 then
+                    set yf_all_ok to yes
+                    for each yf_rec in yf_json.records
+                        if yf_rec.ok is no then
+                            set yf_all_ok to no
+                        end
+                    end
+                    if yf_all_ok is yes then
+                        give back "json"
+                    end
+                end
+            end
+            give back "yaml"
         end
         give back "yaml"
     end
@@ -202,7 +326,23 @@ module YqEngine
         import yq_yaml
         import yq_xml
         import jq_core
+        if not is_text(ypt_text) then
+            give back {ok: no, format: "yaml", docs: [], errors: [{message: "input must be text", line: 1, column: 1, source: ypt_source, index: 0}], message: "input must be text"}
+        end
+        if length(ypt_text) > YE_MAX_INPUT_CHARS then
+            give back {ok: no, format: "yaml", docs: [], errors: [{message: "input is larger than " + to_text(YE_MAX_INPUT_CHARS) + " characters", line: 1, column: 1, source: ypt_source, index: 0}], message: "input is larger than " + to_text(YE_MAX_INPUT_CHARS) + " characters"}
+        end
+        set ypt_bytes to 0
+        try
+            set ypt_bytes to jq_core.jq_utf8_byte_length(ypt_text)
+        catch error
+            set ypt_bytes to length(ypt_text)
+        end
+        if ypt_bytes > YE_MAX_INPUT_BYTES then
+            give back {ok: no, format: "yaml", docs: [], errors: [{message: "input is larger than " + to_text(YE_MAX_INPUT_BYTES) + " bytes", line: 1, column: 1, source: ypt_source, index: 0}], message: "input is larger than " + to_text(YE_MAX_INPUT_BYTES) + " bytes"}
+        end
         set ypt_fmt to yq_engine.ye_normalize_format(ypt_format)
+        set ypt_explicit to ypt_fmt is not ""
         if ypt_fmt is "" then
             set ypt_fmt to yq_engine.ye_detect_format(ypt_source, ypt_text)
         end
@@ -217,6 +357,14 @@ module YqEngine
                 set ypt_i to ypt_i + 1
             end
             if length(ypt_parsed.errors) > 0 then
+                if ypt_explicit is no then
+                    // Auto-detected JSON may actually be a valid YAML flow
+                    // collection; retry with YAML before reporting failure.
+                    set ypt_yaml_fallback to yq_yaml.yy_parse_documents(ypt_text)
+                    if ypt_yaml_fallback.ok is yes then
+                        give back {ok: yes, format: "yaml", docs: ypt_yaml_fallback.docs, errors: [], message: ""}
+                    end
+                end
                 give back {ok: no, format: "json", docs: ypt_docs, errors: yq_engine.ye_normalize_errors(ypt_parsed.errors, ypt_source), message: ypt_parsed.errors[0].message}
             end
             give back {ok: yes, format: "json", docs: ypt_docs, errors: [], message: ""}
@@ -347,22 +495,36 @@ module YqEngine
         set ys_start to nothing
         set ys_stop to nothing
         if ys_left is not "" then
-            if yq_engine.ye_is_int_text(ys_left) is no then
+            if yq_engine.ye_is_int_text(ys_left) is no or length(ys_left) > 10 then
+                give back {ok: no, start: nothing, stop: nothing, message: "slice start must be a bounded integer"}
+            end
+            try
+                set ys_start to math.floor(to_number(ys_left))
+            catch error
                 give back {ok: no, start: nothing, stop: nothing, message: "slice start must be an integer"}
             end
-            set ys_start to math.floor(to_number(ys_left))
         end
         if ys_right is not "" then
-            if yq_engine.ye_is_int_text(ys_right) is no then
+            if yq_engine.ye_is_int_text(ys_right) is no or length(ys_right) > 10 then
+                give back {ok: no, start: nothing, stop: nothing, message: "slice end must be a bounded integer"}
+            end
+            try
+                set ys_stop to math.floor(to_number(ys_right))
+            catch error
                 give back {ok: no, start: nothing, stop: nothing, message: "slice end must be an integer"}
             end
-            set ys_stop to math.floor(to_number(ys_right))
         end
         give back {ok: yes, start: ys_start, stop: ys_stop, message: ""}
     end
 
     to ye_parse_path(yp_text)
         import yq_engine
+        if not is_text(yp_text) then
+            give back {ok: no, segs: [], message: "path expression must be text"}
+        end
+        if length(yp_text) > YE_MAX_PATH_CHARS then
+            give back {ok: no, segs: [], message: "path expression exceeds " + to_text(YE_MAX_PATH_CHARS) + " characters"}
+        end
         set yp_source to yq_engine.ye_trim(yp_text)
         if yp_source is "" then
             give back {ok: no, segs: [], message: "empty path expression"}
@@ -426,8 +588,20 @@ module YqEngine
                         give back {ok: no, segs: yp_segs, message: yp_slice.message}
                     end
                     set yp_segs to push(yp_segs, {kind: "slice", start: yp_slice.start, stop: yp_slice.stop})
-                else if regex.is_match("^-?[0-9]+$", yp_content) is yes then
-                    set yp_segs to push(yp_segs, {kind: "index", index: to_number(yp_content)})
+                else if yq_engine.ye_is_int_text(yp_content) is yes then
+                    if length(yp_content) > 6 then
+                        give back {ok: no, segs: yp_segs, message: "path index exceeds the supported range"}
+                    end
+                    set yp_idx to 0
+                    try
+                        set yp_idx to to_number(yp_content)
+                    catch error
+                        give back {ok: no, segs: yp_segs, message: "invalid path index"}
+                    end
+                    if yp_idx < -YE_MAX_INDEX or yp_idx > YE_MAX_INDEX then
+                        give back {ok: no, segs: yp_segs, message: "path index exceeds the supported range"}
+                    end
+                    set yp_segs to push(yp_segs, {kind: "index", index: yp_idx})
                 else
                     give back {ok: no, segs: yp_segs, message: "unsupported path segment '[" + yp_content + "]'"}
                 end
@@ -450,6 +624,9 @@ module YqEngine
             else
                 give back {ok: no, segs: yp_segs, message: "unexpected character '" + yp_ch + "' in path expression"}
             end
+        end
+        if length(yp_segs) > YE_MAX_PATH_SEGS then
+            give back {ok: no, segs: [], message: "path expression exceeds " + to_text(YE_MAX_PATH_SEGS) + " segments"}
         end
         give back {ok: yes, segs: yp_segs, message: ""}
     end
@@ -485,11 +662,20 @@ module YqEngine
 
     to ye_resolve(yr_value, yr_segs)
         import yq_engine
+        if length(yr_segs) > YE_MAX_PATH_SEGS then
+            give back {ok: no, matches: [], message: "path expression exceeds " + to_text(YE_MAX_PATH_SEGS) + " segments"}
+        end
         set yr_states to [{value: yr_value, path: [], index: 0}]
+        set yr_head to 0
         set yr_out to []
-        while length(yr_states) > 0
-            set yr_state to yr_states[0]
-            set yr_states to yq_engine.ye_drop_first(yr_states)
+        set yr_visited to 0
+        while yr_head < length(yr_states)
+            set yr_visited to yr_visited + 1
+            if yr_visited > YE_MAX_STATES then
+                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+            end
+            set yr_state to yr_states[yr_head]
+            set yr_head to yr_head + 1
             if yr_state.index >= length(yr_segs) then
                 set yr_out to push(yr_out, {path: yr_state.path, value: yr_state.value})
             else
@@ -511,11 +697,17 @@ module YqEngine
                     if is_list(yr_state.value) then
                         set yr_i to 0
                         while yr_i < length(yr_state.value)
+                            if (length(yr_states) - yr_head) + length(yr_out) >= YE_MAX_STATES then
+                                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+                            end
                             set yr_states to push(yr_states, {value: yr_state.value[yr_i], path: push(yr_state.path, yr_i), index: yr_state.index + 1})
                             set yr_i to yr_i + 1
                         end
                     else if is_record(yr_state.value) then
                         for each yr_key in keys(yr_state.value)
+                            if (length(yr_states) - yr_head) + length(yr_out) >= YE_MAX_STATES then
+                                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+                            end
                             set yr_states to push(yr_states, {value: collections.field(yr_state.value, yr_key), path: push(yr_state.path, yr_key), index: yr_state.index + 1})
                         end
                     end
@@ -536,11 +728,11 @@ module YqEngine
                         if yr_stop > yr_len then
                             set yr_stop to yr_len
                         end
-                        if yr_start < 0 then
-                            set yr_start to 0
-                        end
                         set yr_si to yr_start
                         while yr_si < yr_stop
+                            if (length(yr_states) - yr_head) + length(yr_out) >= YE_MAX_STATES then
+                                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+                            end
                             set yr_states to push(yr_states, {value: yr_state.value[yr_si], path: push(yr_state.path, yr_si), index: yr_state.index + 1})
                             set yr_si to yr_si + 1
                         end
@@ -550,18 +742,27 @@ module YqEngine
                     if is_list(yr_state.value) then
                         set yr_di to 0
                         while yr_di < length(yr_state.value)
+                            if (length(yr_states) - yr_head) + length(yr_out) >= YE_MAX_STATES then
+                                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+                            end
                             set yr_states to push(yr_states, {value: yr_state.value[yr_di], path: push(yr_state.path, yr_di), index: yr_state.index + 1})
                             set yr_di to yr_di + 1
                         end
                     else if is_record(yr_state.value) then
                         for each yr_dkey in keys(yr_state.value)
+                            if (length(yr_states) - yr_head) + length(yr_out) >= YE_MAX_STATES then
+                                give back {ok: no, matches: [], message: "path expansion exceeds the state limit"}
+                            end
                             set yr_states to push(yr_states, {value: collections.field(yr_state.value, yr_dkey), path: push(yr_state.path, yr_dkey), index: yr_state.index + 1})
                         end
                     end
                 end
             end
         end
-        give back yr_out
+        if length(yr_out) > YE_MAX_STATES then
+            give back {ok: no, matches: [], message: "path resolution exceeds the state limit"}
+        end
+        give back {ok: yes, matches: yr_out, message: ""}
     end
 
     to ye_concrete_path(yc_segs)
@@ -609,7 +810,121 @@ module YqEngine
         give back {found: yes, value: yg_current}
     end
 
-    to ye_set_at(ys_value, ys_path, ys_new)
+    to ye_sync_nodes_for_child(ysn_record, ysn_key, ysn_value)
+        import yq_engine
+        if not is_record(ysn_record) then
+            give back ysn_record
+        end
+        if yq_engine.ye_has_key(ysn_record, "+nodes") is no then
+            give back ysn_record
+        end
+        if text.starts_with(ysn_key, "+") then
+            give back ysn_record
+        end
+        set ysn_nodes to collections.field(ysn_record, "+nodes")
+        if is_list(ysn_nodes) is no then
+            give back ysn_record
+        end
+        set ysn_out to []
+        set ysn_matched to 0
+        set ysn_index to 0
+        for each ysn_node in ysn_nodes
+            if is_record(ysn_node) and ysn_node.kind is "elem" and ysn_node.name is ysn_key then
+                if is_list(ysn_value) then
+                    if ysn_index < length(ysn_value) then
+                        set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value[ysn_index]})
+                    else
+                        set ysn_out to push(ysn_out, ysn_node)
+                    end
+                    set ysn_index to ysn_index + 1
+                else
+                    set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value})
+                end
+                set ysn_matched to ysn_matched + 1
+            else
+                set ysn_out to push(ysn_out, ysn_node)
+            end
+        end
+        if ysn_matched is 0 then
+            if is_list(ysn_value) then
+                for each ysn_item in ysn_value
+                    set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_item})
+                end
+            else
+                set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value})
+            end
+        end
+        set ysn_base to yq_engine.ye_record_without(ysn_record, "+nodes")
+        give back yq_engine.ye_set_raw_field(ysn_base, "+nodes", ysn_out)
+    end
+
+    to ye_set_raw_field(ysr_record, ysr_key, ysr_value)
+        import yq_yaml
+        give back yq_yaml.yy_obj_set(ysr_record, ysr_key, ysr_value)
+    end
+
+    to ye_sync_nodes_delete(ysd_record, ysd_key)
+        import yq_engine
+        if not is_record(ysd_record) then
+            give back ysd_record
+        end
+        if text.starts_with(ysd_key, "+") then
+            give back ysd_record
+        end
+        if yq_engine.ye_has_key(ysd_record, "+nodes") is no then
+            give back ysd_record
+        end
+        set ysd_nodes to collections.field(ysd_record, "+nodes")
+        if is_list(ysd_nodes) is no then
+            give back ysd_record
+        end
+        set ysd_out to []
+        for each ysd_node in ysd_nodes
+            if is_record(ysd_node) and ysd_node.kind is "elem" and ysd_node.name is ysd_key then
+                set ysd_dummy to yes
+            else
+                set ysd_out to push(ysd_out, ysd_node)
+            end
+        end
+        give back yq_engine.ye_set_raw_field(ysd_record, "+nodes", ysd_out)
+    end
+
+    to ye_concrete_path_error(ycp_doc, ycp_path)
+        import yq_engine
+        set ycp_cur to ycp_doc
+        set ycp_i to 0
+        while ycp_i < length(ycp_path)
+            set ycp_token to ycp_path[ycp_i]
+            if is_text(ycp_token) then
+                if is_record(ycp_cur) and yq_engine.ye_has_key(ycp_cur, ycp_token) then
+                    set ycp_cur to collections.field(ycp_cur, ycp_token)
+                else
+                    set ycp_cur to nothing
+                end
+            else
+                if ycp_token < 0 then
+                    if is_list(ycp_cur) is no then
+                        give back "out of bounds negative array index"
+                    end
+                    set ycp_pos to yq_engine.ye_normalize_index(ycp_token, length(ycp_cur))
+                    if ycp_pos < 0 or ycp_pos >= length(ycp_cur) then
+                        give back "out of bounds negative array index"
+                    end
+                    set ycp_cur to ycp_cur[ycp_pos]
+                else
+                    if is_list(ycp_cur) and ycp_token < length(ycp_cur) then
+                        set ycp_cur to ycp_cur[ycp_token]
+                    else
+                        set ycp_cur to nothing
+                    end
+                end
+            end
+            set ycp_i to ycp_i + 1
+        end
+        give back ""
+    end
+
+    to ye_set_at(ys_value, ys_path, ys_new, ye_ctx)
         import yq_engine
         import yq_yaml
         if length(ys_path) is 0 then
@@ -626,16 +941,17 @@ module YqEngine
             if yq_engine.ye_has_key(ys_record, ys_token) is yes then
                 set ys_child to collections.field(ys_record, ys_token)
             end
-            yq_engine.ye_push({value: ys_value, path: ys_path, new: ys_new, token: ys_token, rest: ys_rest, record: ys_record})
-            set ys_child to yq_engine.ye_set_at(ys_child, ys_rest, ys_new)
-            set ys_frame to yq_engine.ye_pop()
+            yq_engine.ye_push(ye_ctx, {value: ys_value, path: ys_path, new: ys_new, token: ys_token, rest: ys_rest, record: ys_record})
+            set ys_child to yq_engine.ye_set_at(ys_child, ys_rest, ys_new, ye_ctx)
+            set ys_frame to yq_engine.ye_pop(ye_ctx)
             set ys_value to ys_frame.value
             set ys_path to ys_frame.path
             set ys_new to ys_frame.new
             set ys_token to ys_frame.token
             set ys_rest to ys_frame.rest
             set ys_record to ys_frame.record
-            give back yq_yaml.yy_obj_set(ys_record, ys_token, ys_child)
+            set ys_updated to yq_yaml.yy_obj_set(ys_record, ys_token, ys_child)
+            give back yq_engine.ye_sync_nodes_for_child(ys_updated, ys_token, ys_child)
         end
         set ys_list to ys_value
         if is_list(ys_list) is no then
@@ -645,14 +961,17 @@ module YqEngine
         if ys_pos < 0 then
             set ys_pos to 0
         end
-        yq_engine.ye_push({value: ys_value, path: ys_path, new: ys_new, token: ys_token, rest: ys_rest, list: ys_list, pos: ys_pos})
+        if ys_pos > YE_MAX_INDEX then
+            set ys_pos to YE_MAX_INDEX
+        end
+        yq_engine.ye_push(ye_ctx, {value: ys_value, path: ys_path, new: ys_new, token: ys_token, rest: ys_rest, list: ys_list, pos: ys_pos})
         set ys_child2 to nothing
         if ys_pos < length(ys_list) then
-            set ys_child2 to yq_engine.ye_set_at(ys_list[ys_pos], ys_rest, ys_new)
+            set ys_child2 to yq_engine.ye_set_at(ys_list[ys_pos], ys_rest, ys_new, ye_ctx)
         else
-            set ys_child2 to yq_engine.ye_set_at(nothing, ys_rest, ys_new)
+            set ys_child2 to yq_engine.ye_set_at(nothing, ys_rest, ys_new, ye_ctx)
         end
-        set ys_frame2 to yq_engine.ye_pop()
+        set ys_frame2 to yq_engine.ye_pop(ye_ctx)
         set ys_value to ys_frame2.value
         set ys_path to ys_frame2.path
         set ys_new to ys_frame2.new
@@ -692,7 +1011,7 @@ module YqEngine
         give back collections.namedtuple(yrw_names, yrw_values)
     end
 
-    to ye_del_at(yd_value, yd_path)
+    to ye_del_at(yd_value, yd_path, ye_ctx)
         import yq_engine
         if length(yd_path) is 0 then
             give back {ok: yes, value: nothing, removed: yes}
@@ -707,11 +1026,13 @@ module YqEngine
                 give back {ok: yes, value: yd_value, removed: no}
             end
             if length(yd_rest) is 0 then
-                give back {ok: yes, value: yq_engine.ye_record_without(yd_value, yd_token), removed: yes}
+                set yd_removed to yq_engine.ye_record_without(yd_value, yd_token)
+                set yd_removed to yq_engine.ye_sync_nodes_delete(yd_removed, yd_token)
+                give back {ok: yes, value: yd_removed, removed: yes}
             end
-            yq_engine.ye_push({value: yd_value, path: yd_path, token: yd_token, rest: yd_rest})
-            set yd_child to yq_engine.ye_del_at(collections.field(yd_value, yd_token), yd_rest)
-            set yd_frame to yq_engine.ye_pop()
+            yq_engine.ye_push(ye_ctx, {value: yd_value, path: yd_path, token: yd_token, rest: yd_rest})
+            set yd_child to yq_engine.ye_del_at(collections.field(yd_value, yd_token), yd_rest, ye_ctx)
+            set yd_frame to yq_engine.ye_pop(ye_ctx)
             set yd_value to yd_frame.value
             set yd_path to yd_frame.path
             set yd_token to yd_frame.token
@@ -719,7 +1040,7 @@ module YqEngine
             if yd_child.ok is no then
                 give back yd_child
             end
-            set yd_out to yq_engine.ye_set_at(yd_value, [yd_token], yd_child.value)
+            set yd_out to yq_engine.ye_set_at(yd_value, [yd_token], yd_child.value, ye_ctx)
             give back {ok: yes, value: yd_out, removed: yd_child.removed}
         end
         if is_list(yd_value) is no then
@@ -740,9 +1061,9 @@ module YqEngine
             end
             give back {ok: yes, value: yd_list, removed: yes}
         end
-        yq_engine.ye_push({value: yd_value, path: yd_path, token: yd_token, rest: yd_rest, pos: yd_pos})
-        set yd_child2 to yq_engine.ye_del_at(yd_value[yd_pos], yd_rest)
-        set yd_frame2 to yq_engine.ye_pop()
+        yq_engine.ye_push(ye_ctx, {value: yd_value, path: yd_path, token: yd_token, rest: yd_rest, pos: yd_pos})
+        set yd_child2 to yq_engine.ye_del_at(yd_value[yd_pos], yd_rest, ye_ctx)
+        set yd_frame2 to yq_engine.ye_pop(ye_ctx)
         set yd_value to yd_frame2.value
         set yd_path to yd_frame2.path
         set yd_token to yd_frame2.token
@@ -768,16 +1089,16 @@ module YqEngine
     to ye_split_top(ys_text, ys_separator)
         import yq_engine
         set ys_parts to []
-        set ys_current to ""
+        set ys_chars to []
         set ys_i to 0
         set ys_depth to 0
         set ys_quote to ""
         while ys_i < length(ys_text)
             set ys_ch to text.slice(ys_text, ys_i, 1)
             if ys_quote is not "" then
-                set ys_current to ys_current + ys_ch
+                set ys_chars to push(ys_chars, ys_ch)
                 if ys_ch is "\\" and ys_quote is "\"" then
-                    set ys_current to ys_current + yq_engine.ye_char(ys_text, ys_i + 1)
+                    set ys_chars to push(ys_chars, yq_engine.ye_char(ys_text, ys_i + 1))
                     set ys_i to ys_i + 2
                 else if ys_ch is ys_quote then
                     set ys_quote to ""
@@ -787,39 +1108,51 @@ module YqEngine
                 end
             else if ys_ch is "\"" or ys_ch is "'" then
                 set ys_quote to ys_ch
-                set ys_current to ys_current + ys_ch
+                set ys_chars to push(ys_chars, ys_ch)
                 set ys_i to ys_i + 1
+            else if ys_ch is "#" then
+                set ys_chars to push(ys_chars, ys_ch)
+                set ys_i to ys_i + 1
+                set ys_comment_done to no
+                while ys_i < length(ys_text) and ys_comment_done is no
+                    set ys_comment_ch to text.slice(ys_text, ys_i, 1)
+                    set ys_chars to push(ys_chars, ys_comment_ch)
+                    set ys_i to ys_i + 1
+                    if ys_comment_ch is "\n" then
+                        set ys_comment_done to yes
+                    end
+                end
             else if ys_ch is "(" or ys_ch is "[" or ys_ch is "{" then
                 set ys_depth to ys_depth + 1
-                set ys_current to ys_current + ys_ch
+                set ys_chars to push(ys_chars, ys_ch)
                 set ys_i to ys_i + 1
             else if ys_ch is ")" or ys_ch is "]" or ys_ch is "}" then
                 set ys_depth to ys_depth - 1
-                set ys_current to ys_current + ys_ch
+                set ys_chars to push(ys_chars, ys_ch)
                 set ys_i to ys_i + 1
             else if ys_depth is 0 and ys_ch is ys_separator then
                 if ys_separator is "|" then
                     set ys_next_ch to yq_engine.ye_char(ys_text, ys_i + 1)
                     set ys_prev_ch to yq_engine.ye_char(ys_text, ys_i - 1)
                     if ys_next_ch is "=" or ys_next_ch is "|" or ys_prev_ch is "|" then
-                        set ys_current to ys_current + ys_ch
+                        set ys_chars to push(ys_chars, ys_ch)
                         set ys_i to ys_i + 1
                     else
-                        set ys_parts to push(ys_parts, yq_engine.ye_trim(ys_current))
-                        set ys_current to ""
+                        set ys_parts to push(ys_parts, yq_engine.ye_trim(text.join(ys_chars, "")))
+                        set ys_chars to []
                         set ys_i to ys_i + 1
                     end
                 else
-                    set ys_parts to push(ys_parts, yq_engine.ye_trim(ys_current))
-                    set ys_current to ""
+                    set ys_parts to push(ys_parts, yq_engine.ye_trim(text.join(ys_chars, "")))
+                    set ys_chars to []
                     set ys_i to ys_i + 1
                 end
             else
-                set ys_current to ys_current + ys_ch
+                set ys_chars to push(ys_chars, ys_ch)
                 set ys_i to ys_i + 1
             end
         end
-        set ys_parts to push(ys_parts, yq_engine.ye_trim(ys_current))
+        set ys_parts to push(ys_parts, yq_engine.ye_trim(text.join(ys_chars, "")))
         set ys_out to []
         for each ys_part in ys_parts
             if ys_part is not "" then
@@ -848,6 +1181,11 @@ module YqEngine
             else if yf_ch is "\"" or yf_ch is "'" then
                 set yf_quote to yf_ch
                 set yf_i to yf_i + 1
+            else if yf_ch is "#" then
+                set yf_i to yf_i + 1
+                while yf_i < length(yf_text) and text.slice(yf_text, yf_i, 1) is not "\n"
+                    set yf_i to yf_i + 1
+                end
             else if yf_ch is "(" or yf_ch is "[" or yf_ch is "{" then
                 set yf_depth to yf_depth + 1
                 set yf_i to yf_i + 1
@@ -880,15 +1218,15 @@ module YqEngine
     end
 
     to ye_normalize_stars(zust_text)
-        set zust_out to ""
+        set zust_parts to []
         set zust_i to 0
         set zust_quote to ""
         while zust_i < length(zust_text)
             set zust_ch to text.slice(zust_text, zust_i, 1)
             if zust_quote is not "" then
-                set zust_out to zust_out + zust_ch
+                set zust_parts to push(zust_parts, zust_ch)
                 if zust_ch is "\\" and zust_quote is "\"" then
-                    set zust_out to zust_out + yq_engine.ye_char(zust_text, zust_i + 1)
+                    set zust_parts to push(zust_parts, yq_engine.ye_char(zust_text, zust_i + 1))
                     set zust_i to zust_i + 2
                 else if zust_ch is zust_quote then
                     set zust_quote to ""
@@ -898,17 +1236,17 @@ module YqEngine
                 end
             else if zust_ch is "\"" or zust_ch is "'" then
                 set zust_quote to zust_ch
-                set zust_out to zust_out + zust_ch
+                set zust_parts to push(zust_parts, zust_ch)
                 set zust_i to zust_i + 1
             else if zust_ch is "[" and yq_engine.ye_char(zust_text, zust_i + 1) is "*" and yq_engine.ye_char(zust_text, zust_i + 2) is "]" then
-                set zust_out to zust_out + "[]"
+                set zust_parts to push(zust_parts, "[]")
                 set zust_i to zust_i + 3
             else
-                set zust_out to zust_out + zust_ch
+                set zust_parts to push(zust_parts, zust_ch)
                 set zust_i to zust_i + 1
             end
         end
-        give back zust_out
+        give back text.join(zust_parts, "")
     end
 
     to ye_eval_jq(yj_expression, yj_value)
@@ -922,33 +1260,113 @@ module YqEngine
         give back {ok: yes, values: yj_run.values, message: ""}
     end
 
+    to ye_number_ok(yno_value)
+        if not is_number(yno_value) then
+            give back no
+        end
+        // NaN is the only value that is not equal to itself. Reject it (and
+        // infinities) so non-finite values never reach JSON/YAML serializers.
+        try
+            if yno_value is not yno_value then
+                give back no
+            end
+        catch error of Error yno_equal_problem
+            give back no
+        end
+        try
+            set yno_text to to_text(yno_value)
+        catch error of Error yno_problem
+            give back no
+        end
+        if not is_text(yno_text) then
+            give back no
+        end
+        if length(yno_text) > YE_MAX_NUMBER_TEXT then
+            give back no
+        end
+        set yno_lower to text.lowercase(yno_text)
+        if text.contains(yno_lower, "nan") or text.contains(yno_lower, "inf") then
+            give back no
+        end
+        // Extra guard for runtimes that format infinities as a huge literal.
+        try
+            if yno_value > 1.7976931348623157e308 or yno_value < -1.7976931348623157e308 then
+                give back no
+            end
+        catch error of Error yno_range_problem
+            give back no
+        end
+        give back yes
+    end
+
+    to ye_checked_arith(yca_op, yca_left, yca_right)
+        import yq_engine
+        if not is_number(yca_left) or not is_number(yca_right) then
+            give back {ok: no, value: nothing, message: "arithmetic requires numbers"}
+        end
+        set yca_value to nothing
+        try
+            if yca_op is "+" then
+                set yca_value to yca_left + yca_right
+            else if yca_op is "-" then
+                set yca_value to yca_left - yca_right
+            else if yca_op is "*" then
+                set yca_value to yca_left * yca_right
+            else if yca_op is "/" then
+                if yca_right is 0 then
+                    give back {ok: no, value: nothing, message: "division by zero"}
+                end
+                set yca_value to yca_left / yca_right
+            else
+                give back {ok: no, value: nothing, message: "unsupported arithmetic operator"}
+            end
+        catch error of Error yca_problem
+            give back {ok: no, value: nothing, message: "arithmetic result is out of range"}
+        end
+        if yq_engine.ye_number_ok(yca_value) is no then
+            give back {ok: no, value: nothing, message: "arithmetic result is not a finite number"}
+        end
+        give back {ok: yes, value: yca_value, message: ""}
+    end
+
     to ye_combine(yc_op, yc_left, yc_right)
         import yq_engine
         import yq_yaml
         if yc_op is "+" then
             if is_list(yc_left) and is_list(yc_right) then
-                give back chain(yc_left, yc_right)
+                if length(yc_left) + length(yc_right) > YE_MAX_LIST_LENGTH then
+                    give back {ok: no, value: nothing, message: "list result exceeds " + to_text(YE_MAX_LIST_LENGTH) + " elements"}
+                end
+                give back {ok: yes, value: chain(yc_left, yc_right), message: ""}
             end
             if is_text(yc_left) and is_text(yc_right) then
-                give back yc_left + yc_right
+                if length(yc_left) + length(yc_right) > YE_MAX_STRING_LENGTH then
+                    give back {ok: no, value: nothing, message: "string result exceeds " + to_text(YE_MAX_STRING_LENGTH) + " characters"}
+                end
+                give back {ok: yes, value: yc_left + yc_right, message: ""}
+            end
+            if yc_left is nothing then
+                give back {ok: yes, value: yc_right, message: ""}
+            end
+            if yc_right is nothing then
+                give back {ok: yes, value: yc_left, message: ""}
             end
             if is_record(yc_left) and is_record(yc_right) then
-                set yc_out to {}
-                for each yc_key in keys(yc_left)
-                    set yc_out to yq_yaml.yy_obj_set(yc_out, yc_key, collections.field(yc_left, yc_key))
-                end
-                for each yc_key2 in keys(yc_right)
-                    set yc_out to yq_yaml.yy_obj_set(yc_out, yc_key2, collections.field(yc_right, yc_key2))
-                end
-                give back yc_out
+                give back {ok: yes, value: yq_yaml.yy_obj_merge_entries(yc_left, yc_right), message: ""}
             end
-            give back yc_left + yc_right
+            if is_number(yc_left) and is_number(yc_right) then
+                give back yq_engine.ye_checked_arith("+", yc_left, yc_right)
+            end
+            give back {ok: no, value: nothing, message: "cannot add " + to_text(type_of(yc_left)) + " and " + to_text(type_of(yc_right))}
         end
         if yc_op is "-" then
             if is_number(yc_left) and is_number(yc_right) then
-                give back yc_left - yc_right
+                give back yq_engine.ye_checked_arith("-", yc_left, yc_right)
             end
             if is_list(yc_left) and is_list(yc_right) then
+                if length(yc_left) * length(yc_right) > YE_MAX_LIST_SUBTRACT_OPS then
+                    give back {ok: no, value: nothing, message: "list subtraction is too large"}
+                end
                 set yc_rest to []
                 set yc_i to 0
                 while yc_i < length(yc_left)
@@ -965,35 +1383,59 @@ module YqEngine
                     end
                     set yc_i to yc_i + 1
                 end
-                give back yc_rest
+                give back {ok: yes, value: yc_rest, message: ""}
             end
-            give back yc_left - yc_right
+            give back {ok: no, value: nothing, message: "cannot subtract " + to_text(type_of(yc_left)) + " and " + to_text(type_of(yc_right))}
         end
         if yc_op is "*" then
             if is_record(yc_left) and is_record(yc_right) then
-                give back yq_engine.ye_merge_two(yc_left, yc_right, yes)
+                yq_engine.ye_ctx_reset(YE_SHARED_MERGE_CTX)
+                set yc_mval to yq_engine.ye_merge_two(yc_left, yc_right, yes, YE_SHARED_MERGE_CTX)
+                give back {ok: yes, value: yc_mval, message: ""}
             end
             if is_text(yc_left) and is_number(yc_right) then
-                set yc_repeat to ""
+                if math.floor(yc_right) is not yc_right or yc_right < 0 or yc_right > YE_MAX_STRING_REPEAT then
+                    give back {ok: no, value: nothing, message: "string repetition count must be an integer between 0 and " + to_text(YE_MAX_STRING_REPEAT)}
+                end
+                if length(yc_left) * yc_right > YE_MAX_STRING_LENGTH then
+                    give back {ok: no, value: nothing, message: "string result exceeds " + to_text(YE_MAX_STRING_LENGTH) + " characters"}
+                end
+                set yc_parts to []
                 set yc_r to 0
                 while yc_r < yc_right
-                    set yc_repeat to yc_repeat + yc_left
+                    set yc_parts to push(yc_parts, yc_left)
                     set yc_r to yc_r + 1
                 end
-                give back yc_repeat
+                give back {ok: yes, value: text.join(yc_parts, ""), message: ""}
             end
-            give back yc_left * yc_right
+            if is_number(yc_left) and is_number(yc_right) then
+                give back yq_engine.ye_checked_arith("*", yc_left, yc_right)
+            end
+            give back {ok: no, value: nothing, message: "cannot multiply " + to_text(type_of(yc_left)) + " and " + to_text(type_of(yc_right))}
         end
         if yc_op is "/" then
             if is_text(yc_left) and is_text(yc_right) then
-                give back text.split(yc_left, yc_right)
+                if yc_right is "" then
+                    give back {ok: no, value: nothing, message: "division by zero"}
+                end
+                set yc_split to yq_engine.ye_split_bounded(yc_left, yc_right)
+                if yc_split.ok is no then
+                    give back {ok: no, value: nothing, message: yc_split.message}
+                end
+                give back {ok: yes, value: yc_split.value, message: ""}
             end
-            give back yc_left / yc_right
+            if is_number(yc_left) and is_number(yc_right) then
+                if yc_right is 0 then
+                    give back {ok: no, value: nothing, message: "division by zero"}
+                end
+                give back yq_engine.ye_checked_arith("/", yc_left, yc_right)
+            end
+            give back {ok: no, value: nothing, message: "cannot divide " + to_text(type_of(yc_left)) + " by " + to_text(type_of(yc_right))}
         end
-        give back yc_right
+        give back {ok: no, value: nothing, message: "unsupported operator '" + to_text(yc_op) + "'"}
     end
 
-    to ye_apply_assignment(ya_doc, ya_part)
+    to ye_apply_assignment(ya_doc, ya_part, ya_ctx)
         import yq_engine
         set ya_found to yq_engine.ye_find_assignment(ya_part)
         if ya_found.found is no then
@@ -1009,7 +1451,20 @@ module YqEngine
             give back {ok: no, doc: ya_doc, mutated: yes, message: ya_parsed.message}
         end
         set ya_doc to ya_doc
-        set ya_targets to yq_engine.ye_resolve(ya_doc, ya_parsed.segs)
+        set ya_resolve to yq_engine.ye_resolve(ya_doc, ya_parsed.segs)
+        if ya_resolve.ok is no then
+            give back {ok: no, doc: ya_doc, mutated: yes, message: ya_resolve.message}
+        end
+        set ya_targets to ya_resolve.matches
+        if length(ya_targets) is 0 then
+            set ya_concrete0 to yq_engine.ye_concrete_path(ya_parsed.segs)
+            if ya_concrete0 is not nothing then
+                set ya_cerr0 to yq_engine.ye_concrete_path_error(ya_doc, ya_concrete0)
+                if ya_cerr0 is not "" then
+                    give back {ok: no, doc: ya_doc, mutated: yes, message: ya_cerr0}
+                end
+            end
+        end
         if ya_found.op is "=" then
             set ya_eval to yq_engine.ye_eval_jq(ya_right, ya_doc)
             if ya_eval.ok is no then
@@ -1022,13 +1477,17 @@ module YqEngine
             if length(ya_targets) is 0 then
                 set ya_concrete to yq_engine.ye_concrete_path(ya_parsed.segs)
                 if ya_concrete is not nothing then
-                    set ya_doc to yq_engine.ye_set_at(ya_doc, ya_concrete, ya_new)
+                    set ya_cerr to yq_engine.ye_concrete_path_error(ya_doc, ya_concrete)
+                    if ya_cerr is not "" then
+                        give back {ok: no, doc: ya_doc, mutated: yes, message: ya_cerr}
+                    end
+                    set ya_doc to yq_engine.ye_set_at(ya_doc, ya_concrete, ya_new, ya_ctx)
                 end
                 give back {ok: yes, doc: ya_doc, mutated: yes, message: ""}
             end
             set ya_t to 0
             while ya_t < length(ya_targets)
-                set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t].path, ya_new)
+                set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t].path, ya_new, ya_ctx)
                 set ya_t to ya_t + 1
             end
             give back {ok: yes, doc: ya_doc, mutated: yes, message: ""}
@@ -1052,7 +1511,7 @@ module YqEngine
                 if length(ya_eval2.values) > 0 then
                     set ya_new2 to ya_eval2.values[0]
                 end
-                set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t2].path, ya_new2)
+                set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t2].path, ya_new2, ya_ctx)
                 set ya_t2 to ya_t2 + 1
             end
             give back {ok: yes, doc: ya_doc, mutated: yes, message: ""}
@@ -1069,9 +1528,13 @@ module YqEngine
                 end
                 set ya_concrete3 to yq_engine.ye_concrete_path(ya_parsed.segs)
                 if ya_concrete3 is not nothing then
+                    set ya_cerr3 to yq_engine.ye_concrete_path_error(ya_doc, ya_concrete3)
+                    if ya_cerr3 is not "" then
+                        give back {ok: no, doc: ya_doc, mutated: yes, message: ya_cerr3}
+                    end
                     set ya_cur3m to yq_engine.ye_get_at(ya_doc, ya_concrete3)
                     if ya_cur3m.found is no or ya_cur3m.value is nothing or ya_cur3m.value is no then
-                        set ya_doc to yq_engine.ye_set_at(ya_doc, ya_concrete3, ya_new3m)
+                        set ya_doc to yq_engine.ye_set_at(ya_doc, ya_concrete3, ya_new3m, ya_ctx)
                     end
                 end
                 give back {ok: yes, doc: ya_doc, mutated: yes, message: ""}
@@ -1088,7 +1551,7 @@ module YqEngine
                     if length(ya_eval3.values) > 0 then
                         set ya_new3 to ya_eval3.values[0]
                     end
-                    set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t3].path, ya_new3)
+                    set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t3].path, ya_new3, ya_ctx)
                 end
                 set ya_t3 to ya_t3 + 1
             end
@@ -1121,14 +1584,127 @@ module YqEngine
             if length(ya_eval4.values) > 0 then
                 set ya_rhs4 to ya_eval4.values[0]
             end
-            set ya_new4 to yq_engine.ye_combine(ya_binop, ya_val4, ya_rhs4)
-            set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t4].path, ya_new4)
+            set ya_comb4 to yq_engine.ye_combine(ya_binop, ya_val4, ya_rhs4)
+            if ya_comb4.ok is no then
+                give back {ok: no, doc: ya_doc, mutated: yes, message: ya_comb4.message}
+            end
+            set ya_doc to yq_engine.ye_set_at(ya_doc, ya_targets[ya_t4].path, ya_comb4.value, ya_ctx)
             set ya_t4 to ya_t4 + 1
         end
         give back {ok: yes, doc: ya_doc, mutated: yes, message: ""}
     end
 
-    to ye_apply_del(yd_doc, yd_part)
+    to ye_group_add(yg_groups, yg_token, yg_rest)
+        set yg_out to []
+        set yg_found to no
+        for each yg_group in yg_groups
+            if yg_group.token is yg_token then
+                set yg_found to yes
+                set yg_paths to push(yg_group.paths, yg_rest)
+                set yg_remove to yg_group.remove
+                if length(yg_rest) is 0 then
+                    set yg_remove to yes
+                end
+                set yg_out to push(yg_out, {token: yg_group.token, paths: yg_paths, remove: yg_remove})
+            else
+                set yg_out to push(yg_out, yg_group)
+            end
+        end
+        if yg_found is no then
+            set yg_remove2 to no
+            if length(yg_rest) is 0 then
+                set yg_remove2 to yes
+            end
+            set yg_out to push(yg_out, {token: yg_token, paths: [yg_rest], remove: yg_remove2})
+        end
+        give back yg_out
+    end
+
+    to ye_group_find(yg_groups, yg_token)
+        for each yg_group in yg_groups
+            if yg_group.token is yg_token then
+                give back yg_group
+            end
+        end
+        give back nothing
+    end
+
+    to ye_del_many(ydm_value, ydm_paths)
+        import yq_engine
+        yq_engine.ye_ctx_reset(YE_SHARED_DEL_CTX)
+        give back yq_engine.ye_del_many_ctx(ydm_value, ydm_paths, YE_SHARED_DEL_CTX)
+    end
+
+    to ye_del_many_ctx(ydm_value, ydm_paths, ydm_ctx)
+        import yq_engine
+        import yq_yaml
+        if length(ydm_paths) is 0 then
+            give back ydm_value
+        end
+        set ydm_groups to []
+        for each ydm_path in ydm_paths
+            if length(ydm_path) is 0 then
+                give back nothing
+            end
+            set ydm_groups to yq_engine.ye_group_add(ydm_groups, ydm_path[0], yq_engine.ye_drop_first(ydm_path))
+        end
+        if is_record(ydm_value) then
+            set ydm_out to {}
+            for each ydm_key in keys(ydm_value)
+                set ydm_group to yq_engine.ye_group_find(ydm_groups, ydm_key)
+                if ydm_group is nothing then
+                    set ydm_out to yq_yaml.yy_obj_set(ydm_out, ydm_key, collections.field(ydm_value, ydm_key))
+                else if ydm_group.remove is no then
+                    yq_engine.ye_push(ydm_ctx, {value: ydm_value, paths: ydm_paths, groups: ydm_groups, out: ydm_out, key: ydm_key})
+                    set ydm_child to yq_engine.ye_del_many_ctx(collections.field(ydm_value, ydm_key), ydm_group.paths, ydm_ctx)
+                    set ydm_frame to yq_engine.ye_pop(ydm_ctx)
+                    set ydm_value to ydm_frame.value
+                    set ydm_paths to ydm_frame.paths
+                    set ydm_groups to ydm_frame.groups
+                    set ydm_out to ydm_frame.out
+                    set ydm_key to ydm_frame.key
+                    set ydm_out to yq_yaml.yy_obj_set(ydm_out, ydm_key, ydm_child)
+                end
+            end
+            set ydm_keys2 to keys(ydm_value)
+            for each ydm_key2 in ydm_keys2
+                set ydm_group2 to yq_engine.ye_group_find(ydm_groups, ydm_key2)
+                if ydm_group2 is not nothing and is_text(ydm_key2) and text.starts_with(ydm_key2, "+") is no then
+                    if ydm_group2.remove is yes then
+                        set ydm_out to yq_engine.ye_sync_nodes_delete(ydm_out, ydm_key2)
+                    else if is_record(ydm_out) and yq_engine.ye_has_key(ydm_out, ydm_key2) then
+                        set ydm_out to yq_engine.ye_sync_nodes_for_child(ydm_out, ydm_key2, collections.field(ydm_out, ydm_key2))
+                    end
+                end
+            end
+            give back ydm_out
+        end
+        if is_list(ydm_value) then
+            set ydm_out2 to []
+            set ydm_i to 0
+            while ydm_i < length(ydm_value)
+                set ydm_group2 to yq_engine.ye_group_find(ydm_groups, ydm_i)
+                if ydm_group2 is nothing then
+                    set ydm_out2 to push(ydm_out2, ydm_value[ydm_i])
+                else if ydm_group2.remove is no then
+                    yq_engine.ye_push(ydm_ctx, {value: ydm_value, paths: ydm_paths, groups: ydm_groups, out2: ydm_out2, i: ydm_i})
+                    set ydm_child2 to yq_engine.ye_del_many_ctx(ydm_value[ydm_i], ydm_group2.paths, ydm_ctx)
+                    set ydm_frame2 to yq_engine.ye_pop(ydm_ctx)
+                    set ydm_value to ydm_frame2.value
+                    set ydm_paths to ydm_frame2.paths
+                    set ydm_groups to ydm_frame2.groups
+                    set ydm_out2 to ydm_frame2.out2
+                    set ydm_i to ydm_frame2.i
+                    set ydm_out2 to push(ydm_out2, ydm_child2)
+                end
+                set ydm_i to ydm_i + 1
+            end
+            give back ydm_out2
+        end
+        give back ydm_value
+    end
+
+    to ye_apply_del(yd_doc, yd_part, yd_ctx)
         import yq_engine
         set yd_trim to yq_engine.ye_trim(yd_part)
         if yq_engine.ye_starts(yd_trim, "del(") is no then
@@ -1139,26 +1715,27 @@ module YqEngine
         end
         set yd_args to yq_engine.ye_trim(text.slice(yd_trim, 4, length(yd_trim) - 5))
         set yd_paths to yq_engine.ye_split_top(yd_args, ",")
-        set yd_doc to yd_doc
+        set yd_all_paths to []
         set yd_p to 0
         while yd_p < length(yd_paths)
             set yd_parsed to yq_engine.ye_parse_path(yd_paths[yd_p])
             if yd_parsed.ok is no then
                 give back {ok: no, doc: yd_doc, mutated: yes, message: yd_parsed.message}
             end
-            set yd_targets to yq_engine.ye_resolve(yd_doc, yd_parsed.segs)
-            set yd_t to 0
-            while yd_t < length(yd_targets)
-                set yd_deleted to yq_engine.ye_del_at(yd_doc, yd_targets[yd_t].path)
-                if yd_deleted.ok is no then
-                    give back {ok: no, doc: yd_doc, mutated: yes, message: yd_deleted.message}
+            set yd_resolved to yq_engine.ye_resolve(yd_doc, yd_parsed.segs)
+            if yd_resolved.ok is no then
+                give back {ok: no, doc: yd_doc, mutated: yes, message: yd_resolved.message}
+            end
+            for each yd_match in yd_resolved.matches
+                if length(yd_all_paths) >= YE_MAX_STATES then
+                    give back {ok: no, doc: yd_doc, mutated: yes, message: "deletion exceeds the target limit"}
                 end
-                set yd_doc to yd_deleted.value
-                set yd_t to yd_t + 1
+                set yd_all_paths to push(yd_all_paths, yd_match.path)
             end
             set yd_p to yd_p + 1
         end
-        give back {ok: yes, doc: yd_doc, mutated: yes, message: ""}
+        set yd_new_doc to yq_engine.ye_del_many(yd_doc, yd_all_paths)
+        give back {ok: yes, doc: yd_new_doc, mutated: yes, message: ""}
     end
 
     to ye_is_mutation(ym_expression)
@@ -1205,12 +1782,25 @@ module YqEngine
 
     to ye_eval_expression(f34_expression, f34_doc)
         import yq_engine
+        yq_engine.ye_ctx_reset(YE_SHARED_EVAL_CTX)
+        give back yq_engine.ye_eval_expression_ctx(f34_expression, f34_doc, YE_SHARED_EVAL_CTX)
+    end
+
+    to ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
+        import yq_engine
+        if not is_text(f34_expression) then
+            give back {ok: no, values: [], mutated: no, doc: f34_doc, message: "expression must be text", line: 1, column: 1}
+        end
         set f34_parts to yq_engine.ye_split_top(f34_expression, "|")
         if yq_engine.ye_is_mutation(f34_expression) is no then
             if yq_engine.ye_is_pure_path(f34_expression) is yes then
                 set f34_p to yq_engine.ye_parse_path(f34_expression)
                 if f34_p.ok is yes then
-                    set f34_matches to yq_engine.ye_resolve(f34_doc, f34_p.segs)
+                    set f34_resolved to yq_engine.ye_resolve(f34_doc, f34_p.segs)
+                    if f34_resolved.ok is no then
+                        give back {ok: no, values: [], mutated: no, doc: f34_doc, message: f34_resolved.message, line: 1, column: 1}
+                    end
+                    set f34_matches to f34_resolved.matches
                     if length(f34_matches) is 0 then
                         give back {ok: yes, values: [nothing], mutated: no, doc: f34_doc, message: "", line: 1, column: 1}
                     end
@@ -1233,14 +1823,14 @@ module YqEngine
         while f34_i < length(f34_parts)
             set f34_part to f34_parts[f34_i]
             if yq_engine.ye_starts(f34_part, "del(") is yes then
-                set f34_del to yq_engine.ye_apply_del(f34_current, f34_part)
+                set f34_del to yq_engine.ye_apply_del(f34_current, f34_part, f34_ctx)
                 if f34_del.ok is no then
                     give back {ok: no, values: [], mutated: yes, doc: f34_current, message: f34_del.message, line: 1, column: 1}
                 end
                 set f34_current to f34_del.doc
                 set f34_values to [f34_current]
             else if yq_engine.ye_find_assignment(f34_part).found is yes then
-                set f34_assign to yq_engine.ye_apply_assignment(f34_current, f34_part)
+                set f34_assign to yq_engine.ye_apply_assignment(f34_current, f34_part, f34_ctx)
                 if f34_assign.ok is no then
                     give back {ok: no, values: [], mutated: yes, doc: f34_current, message: f34_assign.message, line: 1, column: 1}
                 end
@@ -1264,19 +1854,12 @@ module YqEngine
     end
 
     // ---- merging -----------------------------------------------------------
-    to ye_merge_two(ym_left, ym_right, ym_deep)
+    to ye_merge_two(ym_left, ym_right, ym_deep, ye_ctx)
         import yq_engine
         import yq_yaml
         if ym_deep is no then
             if is_record(ym_left) and is_record(ym_right) then
-                set ym_out to {}
-                for each ym_key in keys(ym_left)
-                    set ym_out to yq_yaml.yy_obj_set(ym_out, ym_key, collections.field(ym_left, ym_key))
-                end
-                for each ym_key2 in keys(ym_right)
-                    set ym_out to yq_yaml.yy_obj_set(ym_out, ym_key2, collections.field(ym_right, ym_key2))
-                end
-                give back ym_out
+                give back yq_yaml.yy_obj_merge_entries(ym_left, ym_right)
             end
             give back ym_right
         end
@@ -1288,9 +1871,9 @@ module YqEngine
             for each ym_key2 in keys(ym_right)
                 set ym_right_value to collections.field(ym_right, ym_key2)
                 if yq_engine.ye_has_key(ym_out, ym_key2) is yes then
-                    yq_engine.ye_push({left: ym_left, right: ym_right, deep: ym_deep, out: ym_out, key2: ym_key2, rv: ym_right_value})
-                    set ym_child to yq_engine.ye_merge_two(collections.field(ym_out, ym_key2), ym_right_value, yes)
-                    set ym_frame to yq_engine.ye_pop()
+                    yq_engine.ye_push(ye_ctx, {left: ym_left, right: ym_right, deep: ym_deep, out: ym_out, key2: ym_key2, rv: ym_right_value})
+                    set ym_child to yq_engine.ye_merge_two(collections.field(ym_out, ym_key2), ym_right_value, yes, ye_ctx)
+                    set ym_frame to yq_engine.ye_pop(ye_ctx)
                     set ym_left to ym_frame.left
                     set ym_right to ym_frame.right
                     set ym_deep to ym_frame.deep
@@ -1312,13 +1895,15 @@ module YqEngine
 
     to ye_merge_documents(ym_docs, ym_deep)
         import yq_engine
+        yq_engine.ye_ctx_reset(YE_SHARED_MERGE_CTX)
+        set ym_ctx to YE_SHARED_MERGE_CTX
         if length(ym_docs) is 0 then
             give back []
         end
         set ym_current to ym_docs[0]
         set ym_i to 1
         while ym_i < length(ym_docs)
-            set ym_current to yq_engine.ye_merge_two(ym_current, ym_docs[ym_i], ym_deep)
+            set ym_current to yq_engine.ye_merge_two(ym_current, ym_docs[ym_i], ym_deep, ym_ctx)
             set ym_i to ym_i + 1
         end
         give back [ym_current]
@@ -1341,11 +1926,19 @@ module YqEngine
         end
         if ys_fmt is "yaml" then
             if ys_no_sep is no then
-                give back {ok: yes, output: yq_yaml.yy_stringify_documents(ys_docs), message: ""}
+                set ys_rendered to yq_yaml.yy_stringify_documents_checked(ys_docs)
+                if ys_rendered.ok is no then
+                    give back {ok: no, output: "", message: ys_rendered.message}
+                end
+                give back {ok: yes, output: ys_rendered.output, message: ""}
             end
             set ys_parts to []
             for each ys_doc in ys_docs
-                set ys_parts to push(ys_parts, yq_yaml.yy_stringify(ys_doc))
+                set ys_doc_rendered to yq_yaml.yy_stringify_checked(ys_doc)
+                if ys_doc_rendered.ok is no then
+                    give back {ok: no, output: "", message: ys_doc_rendered.message}
+                end
+                set ys_parts to push(ys_parts, ys_doc_rendered.output)
             end
             if length(ys_parts) is 0 then
                 give back {ok: yes, output: "", message: ""}

@@ -241,17 +241,40 @@ test "app-yq: in-place edits are atomic, preserve content on error and can back 
     expect second.ok to be yes
     expect files.read(path) to be "a: 5\nb:\n  c: 3\n"
     expect files.read(backup_path) to be "a: 5\nb:\n  c: 2\n"
-    set before to files.read(path)
-    set bad to yq_cli.yc_run_command(["-i", ".a = 9", "tests/fixtures/inplace_unit_bad.yaml"], "")
-    expect bad.ok to be no
-    expect bad.status to be 5
     set same to yq_cli.yc_run_command(["-i", ".a = 9", path], "")
     expect same.ok to be yes
+    expect same.mutated to be yes
+    expect files.read(path) to be "a: 9\nb:\n  c: 3\n"
+    set sentinel to path + ".yq.tmp.sentinel.0"
+    files.write(sentinel, "sentinel")
+    set raced to yq_cli.yc_run_command(["-i", ".a = 10", path], "")
+    expect raced.ok to be yes
+    expect files.read(path) to be "a: 10\nb:\n  c: 3\n"
+    expect files.read(sentinel) to be "sentinel"
+    set atomic_listing to path.list("tests/fixtures")
+    for each atomic_name in atomic_listing
+        if text.starts_with(atomic_name, "inplace_unit.yaml.yq.tmp.") is yes then
+            expect atomic_name to be "inplace_unit.yaml.yq.tmp.sentinel.0"
+        end
+    end
+    files.delete(sentinel)
+    set before to files.read(path)
+    set empty_suffix to yq_cli.yc_run_command(["-i", "--backup", "--backup-suffix=", ".a = 99", path], "")
+    expect empty_suffix.ok to be no
+    expect empty_suffix.status to be 2
+    expect files.read(path) to be before
+    set colliding_suffix to yq_cli.yc_run_command(["-i", "--backup", "--backup-suffix=.yq.tmp", ".a = 99", path], "")
+    expect colliding_suffix.ok to be no
+    expect files.read(path) to be before
+    set path_suffix to yq_cli.yc_run_command(["-i", "--backup", "--backup-suffix=bad/suffix", ".a = 99", path], "")
+    expect path_suffix.ok to be no
+    expect files.read(path) to be before
     set badpath to "tests/fixtures/inplace_unit_bad.yaml"
     files.write(badpath, "a:\n   b: 1\n  c: 2\n")
     set bad_before to files.read(badpath)
     set failed to yq_cli.yc_run_command(["-i", ".a = 1", badpath], "")
     expect failed.ok to be no
+    expect failed.status to be 5
     expect files.read(badpath) to be bad_before
     set stdin_edit to yq_cli.yc_run_command(["-i", ".a = 1", "-"], "a: 1\n")
     expect stdin_edit.status to be 2
@@ -305,4 +328,1318 @@ test "app-yq: flow and XML nesting limits are enforced"
     set xml_deep to yq_xml.xx_parse_documents(xml_text)
     expect xml_deep.ok to be no
     expect text.contains(xml_deep.errors[0].message, "nesting") to be yes
+end
+
+test "app-yq: duplicate YAML keys, duplicate XML attributes and invalid names are rejected"
+    import yq_yaml
+    import yq_xml
+    set dup_yaml to yq_yaml.yy_parse_documents("a: 1\na: 2\n")
+    expect dup_yaml.ok to be no
+    expect text.contains(dup_yaml.errors[0].message, "duplicate") to be yes
+    set dup_flow to yq_yaml.yy_parse_documents("x: {a: 1, a: 2}\n")
+    expect dup_flow.ok to be no
+    expect text.contains(dup_flow.errors[0].message, "duplicate") to be yes
+    set dup_xml to yq_xml.xx_parse_documents("<a x=\"1\" x=\"2\"/>")
+    expect dup_xml.ok to be no
+    expect text.contains(dup_xml.errors[0].message, "duplicate") to be yes
+    set bad_attr_name to yq_xml.xx_parse_documents("<a 1b=\"x\"/>")
+    expect bad_attr_name.ok to be no
+    set bad_elem_name to yq_xml.xx_parse_documents("<1a/>")
+    expect bad_elem_name.ok to be no
+    set empty_entity to yq_xml.xx_parse_documents("<a>&#;</a>")
+    expect empty_entity.ok to be no
+    set empty_hex_entity to yq_xml.xx_parse_documents("<a>&#x;</a>")
+    expect empty_hex_entity.ok to be no
+    set surrogate_entity to yq_xml.xx_parse_documents("<a>&#xD800;</a>")
+    expect surrogate_entity.ok to be no
+    set huge_entity to yq_xml.xx_parse_documents("<a>&#x110000;</a>")
+    expect huge_entity.ok to be no
+    set valid_entity to yq_xml.xx_parse_documents("<a>&#65;&#x1F600;</a>")
+    expect valid_entity.ok to be yes
+    expect length(valid_entity.docs[0].a) to be 2
+end
+
+test "app-yq: YAML anchors, aliases and unicode escapes are strict"
+    import yq_yaml
+    set anchored to yq_yaml.yy_parse_documents("a: &shared 7\nb: *shared\n")
+    expect anchored.ok to be yes
+    expect anchored.docs[0].a to be 7
+    expect anchored.docs[0].b to be 7
+    set bad_anchor to yq_yaml.yy_parse_documents("a: &\n")
+    expect bad_anchor.ok to be no
+    set unknown_alias to yq_yaml.yy_parse_documents("a: *missing\n")
+    expect unknown_alias.ok to be no
+    expect text.contains(unknown_alias.errors[0].message, "alias") to be yes
+    set pair to yq_yaml.yy_parse_documents("e: \"\\uD83D\\uDE00\"\n")
+    expect pair.ok to be yes
+    expect length(pair.docs[0].e) to be 1
+    set lone to yq_yaml.yy_parse_documents("e: \"\\uDE00\"\n")
+    expect lone.ok to be no
+    set bad_hex to yq_yaml.yy_parse_documents("e: \"\\u12G4\"\n")
+    expect bad_hex.ok to be no
+end
+
+test "app-yq: XML mixed content order is preserved and serialization validates names"
+    import yq_xml
+    set mixed to yq_xml.xx_parse_documents("<p>a<b/>c</p>")
+    expect mixed.ok to be yes
+    set pval to mixed.docs[0].p
+    set nodes to collections.field(pval, "+nodes")
+    expect length(nodes) to be 3
+    expect nodes[0].kind to be "text"
+    expect nodes[0].value to be "a"
+    expect nodes[1].kind to be "elem"
+    expect nodes[2].kind to be "text"
+    expect nodes[2].value to be "c"
+    set emitted to yq_xml.xx_stringify_checked(mixed.docs[0])
+    expect emitted.ok to be yes
+    expect text.contains(emitted.output, "<p>a<b></b>c</p>") to be yes
+    set bad_elem_rec to collections.namedtuple(["bad><x"], ["1"])
+    set bad_elem to yq_xml.xx_stringify_checked({root: bad_elem_rec})
+    expect bad_elem.ok to be no
+    set bad_lead_rec to collections.namedtuple(["1root"], ["x"])
+    set bad_lead to yq_xml.xx_stringify_checked({root: bad_lead_rec})
+    expect bad_lead.ok to be no
+    set bad_attr_rec to collections.namedtuple(["+@a\" onload=\"x"], ["1"])
+    set bad_attr to yq_xml.xx_stringify_checked({root: bad_attr_rec})
+    expect bad_attr.ok to be no
+    set good to yq_xml.xx_stringify_checked({root: {item: "safe & <ok>"}})
+    expect good.ok to be yes
+    expect text.contains(good.output, "safe &amp; &lt;ok&gt;") to be yes
+    set mixed_bad_rec to collections.namedtuple(["+content", "+nodes"], ["x", [{kind: "elem", name: "bad name", value: "1"}]])
+    set cli_bad to yq_xml.xx_stringify_checked({root: mixed_bad_rec})
+    expect cli_bad.ok to be no
+end
+
+test "app-yq: jq compatibility handles flatten, values, nan, has and tonumber"
+    import jq_cli
+    set flat to jq_cli.run_filter("flatten", [1, [2, [3, [4]]]])
+    expect flat.ok to be yes
+    expect flat.values[0] to be [1, 2, 3, 4]
+    set vals_null to jq_cli.run_filter("values", nothing)
+    expect vals_null.ok to be yes
+    expect length(vals_null.values) to be 0
+    set vals_num to jq_cli.run_filter("values", 1)
+    expect vals_num.ok to be yes
+    expect vals_num.values to be [1]
+    set nan_res to jq_cli.run_filter("nan", nothing)
+    expect nan_res.ok to be no
+    set has_frac to jq_cli.run_filter("has(1.5)", [1, 2])
+    expect has_frac.ok to be yes
+    expect has_frac.values to be [no]
+    set has_int to jq_cli.run_filter("has(1)", [1, 2])
+    expect has_int.values to be [yes]
+    set num_ok to jq_cli.run_filter("tonumber", "12.5")
+    expect num_ok.ok to be yes
+    expect num_ok.values to be [12.5]
+    set num_hex to jq_cli.run_filter("tonumber", "0x10")
+    expect num_hex.ok to be no
+    set num_lead to jq_cli.run_filter("tonumber", "01")
+    expect num_lead.ok to be no
+    set num_exp to jq_cli.run_filter("tonumber", "1e")
+    expect num_exp.ok to be no
+    set num_nan to jq_cli.run_filter("tonumber", "NaN")
+    expect num_nan.ok to be no
+end
+
+test "app-yq: object construction explosion is bounded"
+    import jq_cli
+    set filter to "{a:(1,2),b:(1,2),c:(1,2),d:(1,2),e:(1,2),f:(1,2),g:(1,2),h:(1,2),i:(1,2),j:(1,2),k:(1,2),l:(1,2),m:(1,2),n:(1,2)}"
+    set exploded to jq_cli.run_filter(filter, nothing)
+    expect exploded.ok to be no
+    expect text.contains(exploded.message, "object construction produced too many values") to be yes
+end
+
+test "app-yq: numeric CLI options and input limits are validated"
+    import yq_cli
+    import jq_cli
+    set bad_short to yq_cli.yc_run_command(["-I", "abc", ".a", "-"], "a: 1\n")
+    expect bad_short.ok to be no
+    expect bad_short.status to be 2
+    set bad_long to yq_cli.yc_run_command(["--indent=xx", ".a", "-"], "a: 1\n")
+    expect bad_long.ok to be no
+    expect bad_long.status to be 2
+    set bad_eq to yq_cli.yc_run_command(["-I=12x", ".a", "-"], "a: 1\n")
+    expect bad_eq.ok to be no
+    set too_big to yq_cli.yc_run_command(["-I", "65", ".a", "-"], "a: 1\n")
+    expect too_big.ok to be no
+    expect too_big.status to be 2
+    set char_err to yq_cli.yc_collect_inputs([], "abcd", {max_input_chars: 3, max_input_bytes: 100})
+    expect length(char_err.errors) to be 1
+    expect text.contains(char_err.errors[0].message, "characters") to be yes
+    set byte_err to yq_cli.yc_collect_inputs([], "\u00e9\u00e9\u00e9", {max_input_chars: 100, max_input_bytes: 4})
+    expect length(byte_err.errors) to be 1
+    expect text.contains(byte_err.errors[0].message, "bytes") to be yes
+    set opts to jq_cli.cli_default_options()
+    set opts.max_input_bytes to 2
+    set raw_limit to jq_cli.cli_run_bytes(".", [1, 2, 3], opts)
+    expect raw_limit.ok to be no
+    expect text.contains(raw_limit.message, "bytes") to be yes
+end
+
+test "app-yq: engine paths, arithmetic and multiple deletion are bounded and correct"
+    import yq_engine
+    set doc to {list: [0, 1, 2, 3], s: "a", n: 5}
+    set two_del to yq_engine.ye_eval_expression("del(.list[0], .list[1])", doc)
+    expect two_del.ok to be yes
+    expect two_del.values[0].list to be [2, 3]
+    set all_del to yq_engine.ye_eval_expression("del(.list[])", doc)
+    expect all_del.ok to be yes
+    expect all_del.values[0].list to be []
+    set huge_index to yq_engine.ye_eval_expression(".a[1000000000000] = 1", {})
+    expect huge_index.ok to be no
+    set long_path to yq_engine.ye_repeat(".a", 2100) + " = 1"
+    set chars_path to yq_engine.ye_eval_expression(long_path, {})
+    expect chars_path.ok to be no
+    set many_segs to yq_engine.ye_repeat(".a", 150) + " = 1"
+    set segs_path to yq_engine.ye_eval_expression(many_segs, {})
+    expect segs_path.ok to be no
+    set big_repeat to yq_engine.ye_eval_expression(".s *= 1000000000", doc)
+    expect big_repeat.ok to be no
+    set neg_repeat to yq_engine.ye_eval_expression(".s *= -1", doc)
+    expect neg_repeat.ok to be no
+    set frac_repeat to yq_engine.ye_eval_expression(".s *= 1.5", doc)
+    expect frac_repeat.ok to be no
+    set good_repeat to yq_engine.ye_eval_expression(".s *= 3", doc)
+    expect good_repeat.ok to be yes
+    expect good_repeat.values[0].s to be "aaa"
+    set div_zero to yq_engine.ye_eval_expression(".n /= 0", doc)
+    expect div_zero.ok to be no
+    set type_mismatch to yq_engine.ye_eval_expression(".s += 1", doc)
+    expect type_mismatch.ok to be no
+end
+
+test "app-yq: parser and evaluator state resets after failures"
+    import yq_yaml
+    import yq_xml
+    import jq_cli
+    set bad_y to yq_yaml.yy_parse_documents("a:\n   b: 1\n  c: 2\n")
+    expect bad_y.ok to be no
+    set good_y to yq_yaml.yy_parse_documents("a: 1\n")
+    expect good_y.ok to be yes
+    expect good_y.docs[0].a to be 1
+    set bad_x to yq_xml.xx_parse_documents("<a><b></a>")
+    expect bad_x.ok to be no
+    set good_x to yq_xml.xx_parse_documents("<a><b>1</b></a>")
+    expect good_x.ok to be yes
+    expect good_x.docs[0].a.b to be "1"
+    set bad_jq to jq_cli.run_filter(".[", [])
+    expect bad_jq.ok to be no
+    set good_jq to jq_cli.run_filter(".[0]", [7])
+    expect good_jq.ok to be yes
+    expect good_jq.values to be [7]
+    set bad_eval to jq_cli.run_filter(".[0]", {a: 1})
+    expect bad_eval.ok to be no
+    set good_eval to jq_cli.run_filter(".[0]", [8])
+    expect good_eval.ok to be yes
+    expect good_eval.values to be [8]
+end
+
+test "app-yq: XML output failures are not silently converted to YAML"
+    import yq_cli
+    set result to yq_cli.yc_run_command(["-o=xml", ".root = {\"bad name\": 1}", "-"], "<root/>")
+    expect result.ok to be no
+    expect text.contains(result.message, "element name") to be yes
+    expect text.contains(result.output, "bad name:") to be no
+end
+
+test "app-yq: YAML anchor state is isolated across documents, calls and failures"
+    import yq_yaml
+    set defined to yq_yaml.yy_parse_documents("a: &shared 1\n")
+    expect defined.ok to be yes
+    set cross_call to yq_yaml.yy_parse_documents("b: *shared\n")
+    expect cross_call.ok to be no
+    expect text.contains(cross_call.errors[0].message, "alias") to be yes
+    set cross_doc to yq_yaml.yy_parse_documents("---\na: &doc_anchor 2\n---\nb: *doc_anchor\n")
+    expect cross_doc.ok to be no
+    expect text.contains(cross_doc.errors[0].message, "alias") to be yes
+    set failed to yq_yaml.yy_parse_documents("a: &leaked 3\nb: *missing\n")
+    expect failed.ok to be no
+    set after_fail to yq_yaml.yy_parse_documents("c: *leaked\n")
+    expect after_fail.ok to be no
+    set same_doc to yq_yaml.yy_parse_documents("a: &okay 4\nb: *okay\n")
+    expect same_doc.ok to be yes
+    expect same_doc.docs[0].b to be 4
+end
+
+test "app-yq: wide YAML maps and XML attributes/children are breadth bounded"
+    import yq_yaml
+    import yq_xml
+    set lines to []
+    set i to 0
+    while i < 1100
+        set lines to push(lines, "k" + to_text(i) + ": " + to_text(i))
+        set i to i + 1
+    end
+    set wide_yaml to yq_yaml.yy_parse_documents(text.join(lines, "\n") + "\n")
+    expect wide_yaml.ok to be no
+    expect text.contains(wide_yaml.errors[0].message, "mapping exceeds") to be yes
+    set narrow_lines to []
+    set i to 0
+    while i < 50
+        set narrow_lines to push(narrow_lines, "k" + to_text(i) + ": " + to_text(i))
+        set i to i + 1
+    end
+    set narrow to yq_yaml.yy_parse_documents(text.join(narrow_lines, "\n") + "\n")
+    expect narrow.ok to be yes
+    expect narrow.docs[0].k49 to be 49
+    set attr_parts to ["<a"]
+    set i to 0
+    while i < 1100
+        set attr_parts to push(attr_parts, " a" + to_text(i) + "=\"v\"")
+        set i to i + 1
+    end
+    set attr_parts to push(attr_parts, "/>")
+    set wide_attrs to yq_xml.xx_parse_documents(text.join(attr_parts, ""))
+    expect wide_attrs.ok to be no
+    expect text.contains(wide_attrs.errors[0].message, "attributes") to be yes
+    set child_parts to ["<a>"]
+    set i to 0
+    while i < 1100
+        set child_parts to push(child_parts, "<c" + to_text(i) + "/>")
+        set i to i + 1
+    end
+    set child_parts to push(child_parts, "</a>")
+    set wide_children to yq_xml.xx_parse_documents(text.join(child_parts, ""))
+    expect wide_children.ok to be no
+    expect text.contains(wide_children.errors[0].message, "child elements") to be yes
+end
+
+test "app-yq: path resolution frontier is linear and state-bounded"
+    import yq_engine
+    set row to []
+    set j to 0
+    while j < 400
+        set row to push(row, j)
+        set j to j + 1
+    end
+    set matrix to []
+    set i to 0
+    while i < 400
+        set matrix to push(matrix, row)
+        set i to i + 1
+    end
+    set doc to {a: matrix}
+    set wide to yq_engine.ye_eval_expression(".a[][]", doc)
+    expect wide.ok to be no
+    expect text.contains(wide.message, "state limit") to be yes
+    set small to yq_engine.ye_eval_expression(".a[0][1]", doc)
+    expect small.ok to be yes
+    expect small.values to be [1]
+end
+
+test "app-yq: arithmetic overflow, numeric literals and list subtraction are guarded"
+    import yq_engine
+    import jq_cli
+    import jq_filter
+    import yq_yaml
+    import jq_core
+    set huge to yq_engine.ye_eval_expression(".n = 1e308", {})
+    expect huge.ok to be yes
+    set overflow to yq_engine.ye_eval_expression(".n *= 10", huge.values[0])
+    expect overflow.ok to be no
+    expect text.contains(overflow.message, "out of range") to be yes
+    set overflow2 to yq_engine.ye_eval_expression(".n += 1e308", huge.values[0])
+    expect overflow2.ok to be no
+    set lit_bad to jq_filter.jq_parse_filter("1e9999")
+    expect lit_bad.ok to be no
+    set yaml_bad to yq_yaml.yy_parse_documents("a: 1e9999\n")
+    expect yaml_bad.ok to be no
+    set yaml_long to yq_yaml.yy_parse_documents("a: " + yq_engine.ye_repeat("9", 250) + "\n")
+    expect yaml_long.ok to be no
+    set left to []
+    set i to 0
+    while i < 1100
+        set left to push(left, i)
+        set i to i + 1
+    end
+    set right to []
+    set i to 0
+    while i < 600
+        set right to push(right, i)
+        set i to i + 1
+    end
+    set sub_bad to yq_engine.ye_eval_expression(".a -= .b", {a: left, b: right})
+    expect sub_bad.ok to be no
+    expect text.contains(sub_bad.message, "list subtraction") to be yes
+end
+
+test "app-yq: reverse and repeated XML text scale linearly"
+    import jq_cli
+    import yq_engine
+    import yq_xml
+    set big to yq_engine.ye_repeat("ab", 50000)
+    set reversed to jq_cli.run_filter("reverse", big)
+    expect reversed.ok to be yes
+    expect length(reversed.values[0]) to be 100000
+    expect text.starts_with(reversed.values[0], "baba") to be yes
+    set parts to ["<a>"]
+    set i to 0
+    while i < 3000
+        set parts to push(parts, "<![CDATA[x]]>")
+        set i to i + 1
+    end
+    set parts to push(parts, "</a>")
+    set xml_text to text.join(parts, "")
+    set parsed to yq_xml.xx_parse_documents(xml_text)
+    expect parsed.ok to be yes
+    expect length(parsed.docs[0].a) to be 3000
+end
+
+test "app-yq: JSON BOM input and surrogate escapes are handled consistently"
+    import jq_cli
+    import yq_cli
+    import jq_core
+    set bom to bytes.text([239, 187, 191])
+    set json_text to bom + "{\"a\": 1}\n"
+    set stream to jq_cli.run_stream(".a", json_text)
+    expect stream.ok to be yes
+    expect stream.values to be [1]
+    set run_json_res to jq_cli.run_json(".a", bom + "{\"a\": 2}")
+    expect run_json_res.ok to be yes
+    expect run_json_res.values to be [2]
+    set engine_res to yq_cli.yc_run_command([".a", "-"], json_text)
+    expect engine_res.ok to be yes
+    expect engine_res.output to be "1"
+    set engine_auto to yq_cli.yc_run_command([".a", "-"], json_text)
+    expect engine_auto.ok to be yes
+    set nd to jq_core.jq_parse_ndjson(bom + "{\"a\": 3}\n")
+    expect nd.ok to be yes
+    expect nd.values[0].a to be 3
+    set pair to jq_core.jq_parse_json("\"\\uD83D\\uDE00\"")
+    expect pair.ok to be yes
+    set lone_high to jq_core.jq_parse_json("\"\\uD800\"")
+    expect lone_high.ok to be no
+    expect text.contains(lone_high.message, "surrogate") to be yes
+    set lone_low to jq_core.jq_parse_json("\"\\uDC00\"")
+    expect lone_low.ok to be no
+    set filter_lone to jq_cli.run_filter("\"\\uD800\"", nothing)
+    expect filter_lone.ok to be no
+end
+
+test "app-yq: string split, join, list concat and repeat helpers are bounded"
+    import yq_engine
+    import jq_cli
+    import jq_eval
+    set big to yq_engine.ye_repeat("aa", 50001)
+    expect length(big) to be 100002
+    set yq_split to yq_engine.ye_split_bounded(big, "a")
+    expect yq_split.ok to be no
+    expect text.contains(yq_split.message, "split") to be yes
+    set yq_empty_split to yq_engine.ye_split_bounded(big, "")
+    expect yq_empty_split.ok to be no
+    set yq_expr_split to yq_engine.ye_combine("/", big, "a")
+    expect yq_expr_split.ok to be no
+    expect text.contains(yq_expr_split.message, "split") to be yes
+    set jq_split to jq_cli.run_filter("split(\"a\")", big)
+    expect jq_split.ok to be no
+    expect text.contains(jq_split.message, "split") to be yes
+    set jq_empty_split to jq_cli.run_filter("split(\"\")", big)
+    expect jq_empty_split.ok to be no
+    set widish to []
+    set i to 0
+    while i < 50001
+        set widish to push(widish, i)
+        set i to i + 1
+    end
+    set yq_list_add to yq_engine.ye_eval_expression(".a + .a", {a: widish})
+    expect yq_list_add.ok to be no
+    expect text.contains(yq_list_add.message, "list result exceeds") to be yes
+    set yq_direct_add to yq_engine.ye_combine("+", widish, widish)
+    expect yq_direct_add.ok to be no
+    expect text.contains(yq_direct_add.message, "list result exceeds") to be yes
+    set jq_list_add to jq_cli.run_filter(". + .", widish)
+    expect jq_list_add.ok to be no
+    expect text.contains(jq_list_add.message, "list result exceeds") to be yes
+    set piece to yq_engine.ye_repeat("aaaaaaaaaa", 60000)
+    expect length(piece) to be 600000
+    set jq_string_add to jq_cli.run_filter(". + .", piece)
+    expect jq_string_add.ok to be no
+    expect text.contains(jq_string_add.message, "string result exceeds") to be yes
+    set jq_join_big to jq_cli.run_filter("join(\",\")", [piece, piece])
+    expect jq_join_big.ok to be no
+    expect text.contains(jq_join_big.message, "join result exceeds") to be yes
+    expect yq_engine.ye_repeat("x", 1000000000) to be ""
+    expect yq_engine.ye_repeat("xx", 600000) to be ""
+    expect yq_engine.ye_repeat("x", -1) to be ""
+    expect yq_engine.ye_repeat("x", 1.5) to be ""
+    expect length(yq_engine.ye_repeat("x", 100000)) to be 100000
+end
+
+test "app-yq: in-place backup collisions are rejected transactionally"
+    import yq_cli
+    set base to "tests/fixtures/inplace_collision_a.yaml"
+    set sibling to base + ".bak"
+    files.write(base, "a: 1\n")
+    files.write(sibling, "a: 2\n")
+    set collision to yq_cli.yc_run_command(["-i", "--backup", ".a = 9", base, sibling], "")
+    expect collision.ok to be no
+    expect text.contains(collision.message, "backup") to be yes
+    expect files.read(base) to be "a: 1\n"
+    expect files.read(sibling) to be "a: 2\n"
+    files.delete(base)
+    files.delete(sibling)
+    set existing to "tests/fixtures/inplace_existing.yaml"
+    set existing_backup to existing + ".bak"
+    files.write(existing, "a: 1\n")
+    files.write(existing_backup, "sentinel\n")
+    set preexisting to yq_cli.yc_run_command(["-i", "--backup", ".a = 7", existing], "")
+    expect preexisting.ok to be no
+    expect text.contains(preexisting.message, "backup") to be yes
+    expect files.read(existing) to be "a: 1\n"
+    expect files.read(existing_backup) to be "sentinel\n"
+    files.delete(existing)
+    files.delete(existing_backup)
+    set tx_good to "tests/fixtures/inplace_tx_good.yaml"
+    set tx_bad to "tests/fixtures/inplace_tx_bad.yaml"
+    files.write(tx_good, "a: 1\n")
+    files.write(tx_bad, "a:\n   b: 1\n  c: 2\n")
+    set tx_result to yq_cli.yc_run_command(["-i", ".a = 8", tx_good, tx_bad], "")
+    expect tx_result.ok to be no
+    expect files.read(tx_good) to be "a: 1\n"
+    expect files.read(tx_bad) to be "a:\n   b: 1\n  c: 2\n"
+    files.delete(tx_good)
+    files.delete(tx_bad)
+    set dup to "tests/fixtures/inplace_dup.yaml"
+    files.write(dup, "a: 1\n")
+    set dup_result to yq_cli.yc_run_command(["-i", "--backup", ".a = 6", dup, dup], "")
+    expect dup_result.ok to be no
+    expect text.contains(dup_result.message, "backup") to be yes
+    expect files.read(dup) to be "a: 1\n"
+    files.delete(dup)
+end
+
+test "app-yq: in-place temp namespace collisions are preserved and atomic writes leave no leftovers"
+    import yq_cli
+    set path to "tests/fixtures/inplace_noatomic.yaml"
+    set backup to path + ".bak"
+    files.write(path, "a: 1\n")
+    set direct to yq_cli.yc_run_command(["-i", "--no-atomic", ".a = 4", path], "")
+    expect direct.ok to be yes
+    expect direct.mutated to be yes
+    expect files.read(path) to be "a: 4\n"
+    // A real candidate-shaped name must not be confused with our temp file.
+    set collider to path + ".yq.tmp.fixedtoken.0"
+    files.write(collider, "keep")
+    set atomic_run to yq_cli.yc_run_command(["-i", ".a = 6", path], "")
+    expect atomic_run.ok to be yes
+    expect files.read(path) to be "a: 6\n"
+    expect files.read(collider) to be "keep"
+    set listing to path.list("tests/fixtures")
+    for each name in listing
+        if text.starts_with(name, "inplace_noatomic.yaml.yq.tmp.") is yes then
+            expect name to be "inplace_noatomic.yaml.yq.tmp.fixedtoken.0"
+        end
+    end
+    files.delete(collider)
+    set with_backup to yq_cli.yc_run_command(["-i", "--no-atomic", "--backup", ".a = 5", path], "")
+    expect with_backup.ok to be yes
+    expect files.read(path) to be "a: 5\n"
+    expect files.read(backup) to be "a: 6\n"
+    files.delete(path)
+    files.delete(backup)
+end
+
+test "app-yq: oversized real files are rejected from metadata before reading"
+    import yq_cli
+    import jq_cli
+    set path to "tests/fixtures/oversize_unit.yaml"
+    files.write(path, "12345")
+    set yq_result to yq_cli.yc_collect_inputs([path], "", {max_input_chars: 100, max_input_bytes: 4})
+    expect length(yq_result.inputs) to be 0
+    expect length(yq_result.errors) to be 1
+    expect text.contains(yq_result.errors[0].message, "larger than 4 bytes") to be yes
+    set jq_opts to jq_cli.cli_default_options()
+    set jq_opts.max_input_chars to 100
+    set jq_opts.max_input_bytes to 4
+    set jq_result to jq_cli.cli_collect_inputs([path], "", jq_opts)
+    expect length(jq_result.texts) to be 0
+    expect length(jq_result.errors) to be 1
+    expect text.contains(jq_result.errors[0].message, "larger than 4 bytes") to be yes
+    files.delete(path)
+end
+
+test "app-yq: XML serialization rejects malformed QNames and validates control characters"
+    import yq_xml
+    set q1 to collections.namedtuple(["a:b:c"], ["x"])
+    set bad1 to yq_xml.xx_stringify_checked({root: q1})
+    expect bad1.ok to be no
+    expect text.contains(bad1.message, "element name") to be yes
+    set q2 to collections.namedtuple(["a:"], ["x"])
+    set bad2 to yq_xml.xx_stringify_checked({root: q2})
+    expect bad2.ok to be no
+    set q3 to collections.namedtuple(["a::b"], ["x"])
+    set bad3 to yq_xml.xx_stringify_checked({root: q3})
+    expect bad3.ok to be no
+    set q4 to collections.namedtuple(["a:1"], ["x"])
+    set bad4 to yq_xml.xx_stringify_checked({root: q4})
+    expect bad4.ok to be no
+    set attr_bad to collections.namedtuple(["+@a:b:c"], ["x"])
+    set bad_attr to yq_xml.xx_stringify_checked({root: attr_bad})
+    expect bad_attr.ok to be no
+    expect text.contains(bad_attr.message, "attribute name") to be yes
+    set good_qname to collections.namedtuple(["p:item"], ["x"])
+    set good_attr_rec to collections.namedtuple(["+@xml:lang"], ["en"])
+    set good_qname_rec to collections.namedtuple(["p:item", "+@xml:lang"], ["x", "en"])
+    set valid_qname to yq_xml.xx_stringify_checked({root: good_qname_rec})
+    expect valid_qname.ok to be yes
+    set cr to bytes.text([13])
+    set ctrl to bytes.text([1])
+    set nonchar to bytes.text([239, 191, 191])
+    set cr_attr_rec to collections.namedtuple(["+@x"], ["a" + cr + "b"])
+    set cr_elem to yq_xml.xx_stringify_checked({root: {item: "a" + cr + "b"}})
+    expect cr_elem.ok to be yes
+    expect text.contains(cr_elem.output, "&#13;") to be yes
+    set reparsed to yq_xml.xx_parse_documents(cr_elem.output)
+    expect reparsed.ok to be yes
+    expect reparsed.docs[0].root.item to be "a" + cr + "b"
+    set cr_attr to yq_xml.xx_stringify_checked({root: cr_attr_rec})
+    expect cr_attr.ok to be yes
+    expect text.contains(cr_attr.output, "&#13;") to be yes
+    set reparsed_attr to yq_xml.xx_parse_documents(cr_attr.output)
+    expect reparsed_attr.ok to be yes
+    expect collections.field(reparsed_attr.docs[0].root, "+@x") to be "a" + cr + "b"
+    set bad_ctrl to yq_xml.xx_stringify_checked({root: {item: "a" + ctrl + "b"}})
+    expect bad_ctrl.ok to be no
+    expect text.contains(bad_ctrl.message, "control") to be yes
+    set bad_ctrl_attr_rec to collections.namedtuple(["+@x"], ["a" + ctrl + "b"])
+    set bad_ctrl_attr to yq_xml.xx_stringify_checked({root: bad_ctrl_attr_rec})
+    expect bad_ctrl_attr.ok to be no
+    set bad_nonchar to yq_xml.xx_stringify_checked({root: {item: "a" + nonchar + "b"}})
+    expect bad_nonchar.ok to be no
+    set bad_nonchar_parse to yq_xml.xx_parse_documents("<a>" + nonchar + "</a>")
+    expect bad_nonchar_parse.ok to be no
+    set raw_lt_double to yq_xml.xx_parse_documents("<a x=\"<\"/>")
+    expect raw_lt_double.ok to be no
+    set raw_lt_single to yq_xml.xx_parse_documents("<a x='<'/>")
+    expect raw_lt_single.ok to be no
+    set raw_lt_mid to yq_xml.xx_parse_documents("<a x=\"a<b\"/>")
+    expect raw_lt_mid.ok to be no
+end
+
+test "app-yq: XML child flooding, UTF-8 validation and invalid inputs are rejected"
+    import yq_xml
+    import yq_cli
+    set flood_parts to ["<a>"]
+    set flood_i to 0
+    while flood_i < 1025
+        set flood_parts to push(flood_parts, "<c/>")
+        set flood_i to flood_i + 1
+    end
+    set flood_parts to push(flood_parts, "</a>")
+    set flood to yq_xml.xx_parse_documents(text.join(flood_parts, ""))
+    expect flood.ok to be no
+    expect text.contains(flood.errors[0].message, "child elements") to be yes
+    set boundary_parts to ["<a>"]
+    set boundary_i to 0
+    while boundary_i < 1024
+        set boundary_parts to push(boundary_parts, "<c/>")
+        set boundary_i to boundary_i + 1
+    end
+    set boundary_parts to push(boundary_parts, "</a>")
+    set boundary to yq_xml.xx_parse_documents(text.join(boundary_parts, ""))
+    expect boundary.ok to be yes
+    expect length(boundary.docs[0].a.c) to be 1024
+    set many to []
+    set many_i to 0
+    while many_i < 1025
+        set many to push(many, "x")
+        set many_i to many_i + 1
+    end
+    set ser_flood to yq_xml.xx_stringify_checked({root: {item: many}})
+    expect ser_flood.ok to be no
+    expect text.contains(ser_flood.message, "child elements") to be yes
+    import jq_cli
+    set bad_byte_run to jq_cli.cli_run_bytes(".", [255, 254], jq_cli.cli_default_options())
+    expect bad_byte_run.ok to be no
+    expect text.contains(bad_byte_run.message, "UTF-8") to be yes
+    set truncated_run to jq_cli.cli_run_bytes(".", [226, 130], jq_cli.cli_default_options())
+    expect truncated_run.ok to be no
+    expect text.contains(truncated_run.message, "UTF-8") to be yes
+end
+
+test "app-yq: YAML parser rejects unsafe characters and serializer escapes them"
+    import yq_yaml
+    set ctrl to bytes.text([1])
+    set del to bytes.text([127])
+    set c1 to bytes.text([194, 128])
+    set bidi to bytes.text([226, 128, 174])
+    set zwsp to bytes.text([226, 128, 139])
+    set bom_mid to bytes.text([239, 187, 191])
+    set nonchar to bytes.text([239, 191, 190])
+    set bad_chars to [ctrl, del, c1, bidi, zwsp, bom_mid, nonchar]
+    for each bad_ch in bad_chars
+        set bad_parse to yq_yaml.yy_parse_documents("k: a" + bad_ch + "b\n")
+        expect bad_parse.ok to be no
+        expect text.contains(bad_parse.errors[0].message, "forbidden") to be yes
+        set value to "pre" + bad_ch + "post"
+        set emitted to yq_yaml.yy_stringify_documents([{k: value}])
+        expect text.contains(emitted, bad_ch) to be no
+        expect text.contains(emitted, "\\u") to be yes
+        set reparsed to yq_yaml.yy_parse_documents(emitted)
+        expect reparsed.ok to be no
+        expect text.contains(reparsed.errors[0].message, "forbidden") to be yes
+    end
+    set escaped_forbidden to ["k: \"\\u0001\"\n", "k: \"\\u007f\"\n", "k: \"\\u0080\"\n", "k: \"\\u202e\"\n", "k: \"\\ufffe\"\n", "k: \"\\b\"\n", "k: \"\\f\"\n"]
+    for each escaped_text in escaped_forbidden
+        set escaped_parse to yq_yaml.yy_parse_documents(escaped_text)
+        expect escaped_parse.ok to be no
+        expect text.contains(escaped_parse.errors[0].message, "forbidden") to be yes
+    end
+    set bom_leading to bytes.text([239, 187, 191]) + "a: 1\n"
+    set bom_ok to yq_yaml.yy_parse_documents(bom_leading)
+    expect bom_ok.ok to be yes
+    expect bom_ok.docs[0].a to be 1
+    set quoted_multi to {k: "line1" + ctrl + "\nline2"}
+    set quoted_out to yq_yaml.yy_stringify_documents([quoted_multi])
+    expect text.contains(quoted_out, ctrl) to be no
+    expect text.contains(quoted_out, "\\u0001") to be yes
+    set quoted_back to yq_yaml.yy_parse_documents(quoted_out)
+    expect quoted_back.ok to be no
+    expect text.contains(quoted_back.errors[0].message, "forbidden") to be yes
+end
+
+test "app-yq: YAML multiline trailing newlines and serializer depth failures are safe"
+    import yq_yaml
+    import yq_cli
+    set multiline_values to ["a\nb", "a\n", "a\n\n", "\n", "\n\n", "\n\n\n", "a\n\nb", "a\n\nb\n", "x\n\n\ny"]
+    for each multiline_value in multiline_values
+        set map_out to yq_yaml.yy_stringify_documents([{k: multiline_value}])
+        set map_parsed to yq_yaml.yy_parse_documents(map_out)
+        expect map_parsed.ok to be yes
+        expect map_parsed.docs[0].k to be multiline_value
+        set list_out to yq_yaml.yy_stringify_documents([[multiline_value]])
+        set list_parsed to yq_yaml.yy_parse_documents(list_out)
+        expect list_parsed.ok to be yes
+        expect list_parsed.docs[0][0] to be multiline_value
+        set root_out to yq_yaml.yy_stringify_documents([multiline_value])
+        set root_parsed to yq_yaml.yy_parse_documents(root_out)
+        expect root_parsed.ok to be yes
+        expect root_parsed.docs[0] to be multiline_value
+    end
+    set deep to "leaf"
+    set deep_i to 0
+    while deep_i < 520
+        set deep to [deep]
+        set deep_i to deep_i + 1
+    end
+    set deep_checked to yq_yaml.yy_stringify_checked(deep)
+    expect deep_checked.ok to be no
+    expect deep_checked.output to be ""
+    expect text.contains(deep_checked.message, "nesting depth") to be yes
+    expect yq_yaml.yy_stringify(deep) to be ""
+    set deep_docs to yq_yaml.yy_stringify_documents_checked([deep])
+    expect deep_docs.ok to be no
+    expect deep_docs.output to be ""
+    expect yq_yaml.yy_stringify_documents([deep]) to be ""
+    set rendered to yq_cli.yc_render([deep], "yaml", yq_cli.yc_default_options())
+    expect rendered.ok to be no
+    expect text.contains(rendered.errors[0].message, "nesting depth") to be yes
+    set shallow to "leaf"
+    set shallow_i to 0
+    while shallow_i < 8
+        set shallow to {next: shallow}
+        set shallow_i to shallow_i + 1
+    end
+    set shallow_checked to yq_yaml.yy_stringify_checked(shallow)
+    expect shallow_checked.ok to be yes
+end
+
+test "app-yq: symlink and non-regular paths are rejected and backups are atomic"
+    import yq_cli
+    import files
+    set defaults to yq_cli.yc_default_options()
+    set symlink_read to yq_cli.yc_collect_inputs(["modules"], "", defaults)
+    expect length(symlink_read.inputs) to be 0
+    expect length(symlink_read.errors) to be 1
+    expect text.contains(symlink_read.errors[0].message, "symlink or non-regular") to be yes
+    set dir_read to yq_cli.yc_collect_inputs(["tests/fixtures"], "", defaults)
+    expect length(dir_read.inputs) to be 0
+    expect text.contains(dir_read.errors[0].message, "symlink or non-regular") to be yes
+    set symlink_target to yq_cli.yc_target_open("modules")
+    expect symlink_target.ok to be no
+    expect text.contains(symlink_target.message, "symlink or non-regular") to be yes
+    set symlink_write to yq_cli.yc_write_inplace("modules", "a: 1\n", "a: 2\n", defaults)
+    expect symlink_write.ok to be no
+    expect text.contains(symlink_write.message, "symlink or non-regular") to be yes
+    set dir_write to yq_cli.yc_write_inplace("tests/fixtures", "a: 1\n", "a: 2\n", defaults)
+    expect dir_write.ok to be no
+    expect text.contains(dir_write.message, "symlink or non-regular") to be yes
+    set target to "tests/fixtures/inplace_direct_backup.yaml"
+    set backup to target + ".bak"
+    files.write(target, "a: 1\n")
+    files.write(backup, "sentinel\n")
+    set opts to {backup: yes, backup_suffix: ".bak", atomic: yes}
+    set preserved to yq_cli.yc_write_inplace(target, "a: 1\n", "a: 2\n", opts)
+    expect preserved.ok to be no
+    expect text.contains(preserved.message, "backup") to be yes
+    expect files.read(target) to be "a: 1\n"
+    expect files.read(backup) to be "sentinel\n"
+    files.delete(backup)
+    set created to yq_cli.yc_write_inplace(target, "a: 1\n", "a: 2\n", opts)
+    expect created.ok to be yes
+    expect created.changed to be yes
+    expect created.backup_created to be yes
+    expect created.backup_path to be backup
+    expect files.read(target) to be "a: 2\n"
+    expect files.read(backup) to be "a: 1\n"
+    set second to yq_cli.yc_write_inplace(target, "a: 2\n", "a: 3\n", opts)
+    expect second.ok to be no
+    expect files.read(target) to be "a: 2\n"
+    expect files.read(backup) to be "a: 1\n"
+    set fixtures_listing to path.list("tests/fixtures")
+    for each fixture_name in fixtures_listing
+        expect text.starts_with(fixture_name, "inplace_direct_backup.yaml.yq.tmp.") to be no
+    end
+    files.delete(target)
+    files.delete(backup)
+end
+
+
+test "app-yq: duplicate JSON object keys are rejected consistently"
+    import jq_core
+    import jq_cli
+    set dup to jq_core.jq_parse_json("{\"a\": 1, \"a\": 2}")
+    expect dup.ok to be no
+    expect text.contains(dup.message, "duplicate") to be yes
+    set escaped_dup to jq_core.jq_parse_json("{\"a\": 1, \"\\u0061\": 2}")
+    expect escaped_dup.ok to be no
+    expect text.contains(escaped_dup.message, "duplicate") to be yes
+    set nested_ok to jq_core.jq_parse_json("{\"a\": 1, \"b\": {\"c\": 2}}")
+    expect nested_ok.ok to be yes
+    set stream_dup to jq_core.jq_parse_stream("{\"a\": 1}\n{\"a\": 1, \"a\": 2}")
+    expect stream_dup.ok to be no
+    expect text.contains(stream_dup.errors[0].message, "duplicate") to be yes
+    set nd_dup to jq_core.jq_parse_ndjson("{\"a\": 1}\n{\"a\": 1, \"a\": 2}\n")
+    expect nd_dup.ok to be no
+    expect text.contains(nd_dup.errors[0].message, "duplicate") to be yes
+    set cli_dup to jq_cli.run_stream(".", "{\"a\": 1, \"a\": 2}")
+    expect cli_dup.ok to be no
+    expect text.contains(cli_dup.message, "duplicate") to be yes
+end
+
+test "app-yq: bounded stream readers reject oversized input incrementally"
+    import yq_cli
+    import jq_cli
+    import files
+    set stream_path to "tests/fixtures/stdin_stream_limit.txt"
+    files.write(stream_path, "ab\ncd\nef\n")
+    set h1 to files.open_lines(stream_path)
+    set char_res to yq_cli.yc_read_stream_limits(h1, 5, 100)
+    files.close(h1)
+    expect char_res.ok to be no
+    expect text.contains(char_res.message, "characters") to be yes
+    set h2 to files.open_lines(stream_path)
+    set byte_res to yq_cli.yc_read_stream_limits(h2, 100, 5)
+    files.close(h2)
+    expect byte_res.ok to be no
+    expect text.contains(byte_res.message, "bytes") to be yes
+    set h3 to files.open_lines(stream_path)
+    set jq_char_res to jq_cli.cli_read_stream_limits(h3, 5, 100)
+    files.close(h3)
+    expect jq_char_res.ok to be no
+    expect text.contains(jq_char_res.message, "characters") to be yes
+    set h4 to files.open_lines(stream_path)
+    set jq_byte_res to jq_cli.cli_read_stream_limits(h4, 100, 5)
+    files.close(h4)
+    expect jq_byte_res.ok to be no
+    expect text.contains(jq_byte_res.message, "bytes") to be yes
+    set h5 to files.open_lines(stream_path)
+    set good_res to yq_cli.yc_read_stream_limits(h5, 20, 20)
+    files.close(h5)
+    expect good_res.ok to be yes
+    expect good_res.text to be "ab\ncd\nef\n"
+    set h6 to files.open_lines(stream_path)
+    set good_jq to jq_cli.cli_read_stream_limits(h6, 20, 20)
+    files.close(h6)
+    expect good_jq.ok to be yes
+    expect good_jq.text to be "ab\ncd\nef\n"
+    files.delete(stream_path)
+end
+
+test "app-yq: YAML flow sequence flooding and line limits are bounded"
+    import yq_yaml
+    set flow_parts to ["a: ["]
+    set flow_i to 0
+    while flow_i < 10001
+        set flow_parts to push(flow_parts, "1,")
+        set flow_i to flow_i + 1
+    end
+    set flow_parts to push(flow_parts, "1]\n")
+    set flooded to yq_yaml.yy_parse_documents(text.join(flow_parts, ""))
+    expect flooded.ok to be no
+    expect text.contains(flooded.errors[0].message, "flow sequence exceeds") to be yes
+    set line_parts to []
+    set line_i to 0
+    while line_i < 20001
+        set line_parts to push(line_parts, "- x")
+        set line_i to line_i + 1
+    end
+    set lines_bad to yq_yaml.yy_parse_documents(text.join(line_parts, "\n") + "\n")
+    expect lines_bad.ok to be no
+    expect text.contains(lines_bad.message, "lines") to be yes
+end
+
+test "app-yq: numeric precision and token length are bounded consistently"
+    import jq_core
+    import jq_filter
+    import yq_yaml
+    import yq_engine
+    set long_num to yq_engine.ye_repeat("9", 600)
+    set json_prec to jq_core.jq_parse_json("{\"n\": 9007199254740993}")
+    expect json_prec.ok to be no
+    expect text.contains(json_prec.message, "precision") to be yes
+    set json_long to jq_core.jq_parse_json(long_num)
+    expect json_long.ok to be no
+    expect text.contains(json_long.message, "too long") to be yes
+    set json_ok to jq_core.jq_parse_json("{\"n\": 123456789012345}")
+    expect json_ok.ok to be yes
+    expect json_ok.value.n to be 123456789012345
+    set yaml_prec to yq_yaml.yy_parse_documents("a: 9007199254740993\n")
+    expect yaml_prec.ok to be no
+    expect text.contains(yaml_prec.message, "precision") to be yes
+    set yaml_long to yq_yaml.yy_parse_documents("a: " + long_num + "\n")
+    expect yaml_long.ok to be no
+    expect text.contains(yaml_long.message, "too long") to be yes
+    set yaml_ok to yq_yaml.yy_parse_documents("a: 12345\n")
+    expect yaml_ok.ok to be yes
+    expect yaml_ok.docs[0].a to be 12345
+    set filter_long to jq_filter.jq_parse_filter(long_num)
+    expect filter_long.ok to be no
+    expect text.contains(filter_long.message, "too long") to be yes
+    set filter_prec to jq_filter.jq_parse_filter("9007199254740993")
+    expect filter_prec.ok to be no
+    expect text.contains(filter_prec.message, "precision") to be yes
+end
+
+test "app-yq: builtin loops and step budgets are enforced"
+    import jq_eval
+    import jq_filter
+    set ctx1 to jq_eval.ev_new_ctx()
+    set item_err to jq_eval.ev_builtin_charge(ctx1, 100001)
+    expect text.contains(item_err, "items") to be yes
+    set ctx2 to jq_eval.ev_new_ctx()
+    set step_err to jq_eval.ev_builtin_charge(ctx2, 250001)
+    expect text.contains(step_err, "step") to be yes
+    set compiled to jq_filter.jq_parse_filter("contains([0,0,0])")
+    expect compiled.ok to be yes
+    set ctx3 to jq_eval.ev_new_ctx()
+    jq_eval.ev_charge(ctx3, 249990)
+    set guarded to jq_eval.ev_node(compiled.ast, [1, 1, 1, 1], [], 0, ctx3)
+    expect guarded.ok to be no
+    expect text.contains(guarded.message, "step") to be yes
+    set ctx4 to jq_eval.ev_new_ctx()
+    jq_eval.ev_charge(ctx4, 249998)
+    set join_charge to jq_eval.ev_builtin_arg("join", ",", ["a", "b", "c"], 0, ctx4)
+    expect join_charge.ok to be no
+    expect text.contains(join_charge.message, "step") to be yes
+    set ctx5 to jq_eval.ev_new_ctx()
+    jq_eval.ev_charge(ctx5, 249998)
+    set contains_charge to jq_eval.ev_builtin_arg("contains", [0], [[1], [2]], 0, ctx5)
+    expect contains_charge.ok to be no
+    expect text.contains(contains_charge.message, "step") to be yes
+end
+
+test "app-yq: XML escapes CDATA terminators and attribute whitespace losslessly"
+    import yq_xml
+    import jq_core
+    set text_ser to yq_xml.xx_stringify_checked({root: {item: "a]]>b"}})
+    expect text_ser.ok to be yes
+    expect text.contains(text_ser.output, "]]&gt;") to be yes
+    expect text.contains(text_ser.output, "]]>") to be no
+    set text_back to yq_xml.xx_parse_documents(text_ser.output)
+    expect text_back.ok to be yes
+    expect text_back.docs[0].root.item to be "a]]>b"
+    set attr_val to "line1\nline2\ttab"
+    set attr_rec to collections.namedtuple(["+@x"], [attr_val])
+    set attr_ser to yq_xml.xx_stringify_checked({root: attr_rec})
+    expect attr_ser.ok to be yes
+    expect text.contains(attr_ser.output, "&#10;") to be yes
+    expect text.contains(attr_ser.output, "&#9;") to be yes
+    set attr_back to yq_xml.xx_parse_documents(attr_ser.output)
+    expect attr_back.ok to be yes
+    expect collections.field(attr_back.docs[0].root, "+@x") to be attr_val
+    set many_groups to []
+    set group_items to []
+    set gi to 0
+    while gi < 1000
+        set group_items to push(group_items, "x")
+        set gi to gi + 1
+    end
+    set gg to 0
+    while gg < 9
+        set many_groups to push(many_groups, {h: group_items})
+        set gg to gg + 1
+    end
+    set crowded to yq_xml.xx_stringify_checked({root: {g: many_groups}})
+    expect crowded.ok to be no
+    expect text.contains(crowded.message, "nodes") to be yes
+    set big_text to "a"
+    set bi to 0
+    while bi < 22
+        set big_text to big_text + big_text
+        set bi to bi + 1
+    end
+    set huge_out to yq_xml.xx_stringify_checked({root: {item: big_text}})
+    expect huge_out.ok to be no
+    expect text.contains(huge_out.message, "output exceeds") to be yes
+end
+
+test "app-yq: ASCII case builtins leave non-ASCII characters unchanged"
+    import jq_cli
+    set down to jq_cli.run_filter("ascii_downcase", "ÄBC")
+    expect down.ok to be yes
+    expect down.values[0] to be "Äbc"
+    set up to jq_cli.run_filter("ascii_upcase", "äbc")
+    expect up.ok to be yes
+    expect up.values[0] to be "äBC"
+    set sharp to jq_cli.run_filter("ascii_upcase", "straße")
+    expect sharp.ok to be yes
+    expect sharp.values[0] to be "STRAßE"
+end
+
+test "app-yq: parser and evaluator contexts isolate interleaved fibers"
+    import yq_yaml
+    import jq_eval
+    import yq_xml
+    import yq_engine
+    import yq_ctx_workers
+    set ch_y to new channel(4)
+    set y1 to yq_yaml.yy_new_ctx()
+    set y2 to yq_yaml.yy_new_ctx()
+    yq_yaml.yy_serialize_set_error(y1, "first")
+    expect yq_yaml.yy_serialize_get_error(y2) to be ""
+    set fy1 to spawn yq_ctx_workers.yq_ctx_worker_yaml(y1, "a", ch_y)
+    set fy2 to spawn yq_ctx_workers.yq_ctx_worker_yaml(y2, "b", ch_y)
+    fiber.resume(fy1)
+    fiber.resume(fy2)
+    fiber.resume(fy1)
+    fiber.resume(fy2)
+    fiber.resume(fy1)
+    fiber.resume(fy2)
+    set yr1 to channel.receive(ch_y)
+    set yr2 to channel.receive(ch_y)
+    expect yr1 to be ["a-1", "a-2"]
+    expect yr2 to be ["b-1", "b-2"]
+    expect yq_yaml.yy_serialize_get_error(y1) to be "first"
+    expect yq_yaml.yy_serialize_get_error(y2) to be ""
+    set ch_e to new channel(4)
+    set e1 to jq_eval.ev_new_ctx()
+    set e2 to jq_eval.ev_new_ctx()
+    set fe1 to spawn yq_ctx_workers.yq_ctx_worker_eval(e1, "a", ch_e)
+    set fe2 to spawn yq_ctx_workers.yq_ctx_worker_eval(e2, "b", ch_e)
+    fiber.resume(fe1)
+    fiber.resume(fe2)
+    fiber.resume(fe1)
+    fiber.resume(fe2)
+    fiber.resume(fe1)
+    fiber.resume(fe2)
+    set er1 to channel.receive(ch_e)
+    set er2 to channel.receive(ch_e)
+    expect er1 to be [yes, 5, 8, "a-1"]
+    expect er2 to be [yes, 5, 8, "b-1"]
+    set ch_x to new channel(4)
+    set x1 to yq_xml.xx_new_ctx()
+    set x2 to yq_xml.xx_new_ctx()
+    set fx1 to spawn yq_ctx_workers.yq_ctx_worker_xml(x1, "a", ch_x)
+    set fx2 to spawn yq_ctx_workers.yq_ctx_worker_xml(x2, "b", ch_x)
+    fiber.resume(fx1)
+    fiber.resume(fx2)
+    fiber.resume(fx1)
+    fiber.resume(fx2)
+    fiber.resume(fx1)
+    fiber.resume(fx2)
+    set xr1 to channel.receive(ch_x)
+    set xr2 to channel.receive(ch_x)
+    expect xr1 to be ["a-1", "a-2"]
+    expect xr2 to be ["b-1", "b-2"]
+    set ch_g to new channel(4)
+    set g1 to yq_engine.ye_new_ctx()
+    set g2 to yq_engine.ye_new_ctx()
+    set fg1 to spawn yq_ctx_workers.yq_ctx_worker_engine(g1, "a", ch_g)
+    set fg2 to spawn yq_ctx_workers.yq_ctx_worker_engine(g2, "b", ch_g)
+    fiber.resume(fg1)
+    fiber.resume(fg2)
+    fiber.resume(fg1)
+    fiber.resume(fg2)
+    fiber.resume(fg1)
+    fiber.resume(fg2)
+    set gr1 to channel.receive(ch_g)
+    set gr2 to channel.receive(ch_g)
+    expect gr1 to be ["a-1", "a-2"]
+    expect gr2 to be ["b-1", "b-2"]
+    set p1 to yq_yaml.yy_parse_documents("a: 1\n")
+    set p2 to yq_xml.xx_parse_documents("<r><v>2</v></r>")
+    expect p1.ok to be yes
+    expect p2.ok to be yes
+    expect p1.docs[0].a to be 1
+    expect p2.docs[0].r.v to be "2"
+end
+
+test "app-yq: auto-detected YAML flow collections fall back from JSON sniffing"
+    import yq_engine
+    import yq_cli
+    set mapping to yq_engine.ye_parse_text("{a: 1, b: [x, y]}", "", "<stdin>")
+    expect mapping.ok to be yes
+    expect mapping.format to be "yaml"
+    expect mapping.docs[0].a to be 1
+    expect mapping.docs[0].b to be ["x", "y"]
+    set seq to yq_engine.ye_parse_text("[a, b]", "", "<stdin>")
+    expect seq.ok to be yes
+    expect seq.format to be "yaml"
+    expect seq.docs[0] to be ["a", "b"]
+    expect yq_engine.ye_detect_format("", "{a: 1}") to be "yaml"
+    expect yq_engine.ye_detect_format("", "{\"a\": 1}") to be "json"
+    set explicit to yq_engine.ye_parse_text("{a: 1}", "json", "x.json")
+    expect explicit.ok to be no
+    expect explicit.format to be "json"
+    set cli_flow to yq_cli.yc_run_command([".a", "-"], "{a: 1}\n")
+    expect cli_flow.ok to be yes
+    expect cli_flow.output to be "1"
+end
+
+test "app-yq: aggregate input file and byte budgets are enforced"
+    import yq_cli
+    set p1 to "tests/fixtures/budget_one.yaml"
+    set p2 to "tests/fixtures/budget_two.yaml"
+    files.write(p1, "a: 1\n")
+    files.write(p2, "b: 2\n")
+    set too_many to yq_cli.yc_collect_inputs([p1, p2], "", {max_input_chars: 100, max_input_bytes: 100, max_total_input_chars: 100, max_total_input_bytes: 100, max_input_files: 1})
+    expect length(too_many.errors) to be 1
+    expect text.contains(too_many.errors[0].message, "too many input files") to be yes
+    set total_bytes to yq_cli.yc_collect_inputs([p1, p2], "", {max_input_chars: 100, max_input_bytes: 100, max_total_input_chars: 100, max_total_input_bytes: 8})
+    expect length(total_bytes.inputs) to be 1
+    expect length(total_bytes.errors) to be 1
+    expect text.contains(total_bytes.errors[0].message, "total input") to be yes
+    expect text.contains(total_bytes.errors[0].message, "bytes") to be yes
+    set total_chars to yq_cli.yc_collect_inputs([], "abcdef", {max_input_chars: 100, max_input_bytes: 100, max_total_input_chars: 3, max_total_input_bytes: 100})
+    expect length(total_chars.inputs) to be 0
+    expect length(total_chars.errors) to be 1
+    expect text.contains(total_chars.errors[0].message, "total input") to be yes
+    files.delete(p1)
+    files.delete(p2)
+end
+
+test "app-yq: stream readers preserve exact bytes and reject on exact limits"
+    import yq_cli
+    import jq_cli
+    import files
+    set stream_path to "tests/fixtures/stream_exact.txt"
+    files.write(stream_path, "abc")
+    set h1 to files.open_lines(stream_path)
+    set exact to yq_cli.yc_read_stream_limits(h1, 3, 3)
+    files.close(h1)
+    expect exact.ok to be yes
+    expect exact.text to be "abc"
+    set h2 to files.open_lines(stream_path)
+    set too_small to yq_cli.yc_read_stream_limits(h2, 4, 2)
+    files.close(h2)
+    expect too_small.ok to be no
+    expect text.contains(too_small.message, "bytes") to be yes
+    set h3 to files.open_lines(stream_path)
+    set jq_exact to jq_cli.cli_read_stream_limits(h3, 3, 3)
+    files.close(h3)
+    expect jq_exact.ok to be yes
+    expect jq_exact.text to be "abc"
+    files.write(stream_path, "a\r\nb")
+    set h4 to files.open_lines(stream_path)
+    set crlf to yq_cli.yc_read_stream_limits(h4, 10, 10)
+    files.close(h4)
+    expect crlf.ok to be yes
+    expect crlf.text to be "a\r\nb"
+    files.write(stream_path, "aé")
+    set h5 to files.open_lines(stream_path)
+    set utf8_exact to yq_cli.yc_read_stream_limits(h5, 2, 3)
+    files.close(h5)
+    expect utf8_exact.ok to be yes
+    expect utf8_exact.text to be "aé"
+    set h6 to files.open_lines(stream_path)
+    set utf8_chars to yq_cli.yc_read_stream_limits(h6, 1, 3)
+    files.close(h6)
+    expect utf8_chars.ok to be no
+    set h7 to files.open_lines(stream_path)
+    set utf8_bytes to jq_cli.cli_read_stream_limits(h7, 2, 2)
+    files.close(h7)
+    expect utf8_bytes.ok to be no
+    files.delete(stream_path)
+end
+
+test "app-yq: negative array indexes reject out-of-bounds assignment and deletion"
+    import yq_engine
+    set good to yq_engine.ye_eval_expression(".a[-1] = 9", {a: [1, 2, 3]})
+    expect good.ok to be yes
+    expect good.values[0].a to be [1, 2, 9]
+    set bad to yq_engine.ye_eval_expression(".a[-5] = 9", {a: [1, 2, 3]})
+    expect bad.ok to be no
+    expect text.contains(bad.message, "negative") to be yes
+    set empty_bad to yq_engine.ye_eval_expression(".a[-1] = 9", {a: []})
+    expect empty_bad.ok to be no
+    set lookup to yq_engine.ye_eval_expression(".a[-5]", {a: [1, 2, 3]})
+    expect lookup.ok to be yes
+    expect lookup.values to be [nothing]
+    set deleted to yq_engine.ye_eval_expression("del(.a[-1])", {a: [1, 2, 3]})
+    expect deleted.ok to be yes
+    expect deleted.values[0].a to be [1, 2]
+    set del_bad to yq_engine.ye_eval_expression("del(.a[-5])", {a: [1, 2, 3]})
+    expect del_bad.ok to be yes
+    expect del_bad.values[0].a to be [1, 2, 3]
+    set upd to yq_engine.ye_eval_expression(".a[-1] |= . + 1", {a: [1, 2, 3]})
+    expect upd.ok to be yes
+    expect upd.values[0].a to be [1, 2, 4]
+    set upd_bad to yq_engine.ye_eval_expression(".a[-5] |= . + 1", {a: [1, 2, 3]})
+    expect upd_bad.ok to be no
+    set plus_bad to yq_engine.ye_eval_expression(".a[-5] += 1", {a: [1, 2, 3]})
+    expect plus_bad.ok to be no
+end
+
+test "app-yq: boolean options reject attached values"
+    import yq_cli
+    for each arg in ["--backup=yes", "--in-place=1", "--json-output=true", "--atomic=no", "--slurp=yes"]
+        set res to yq_cli.yc_run_command([arg, ".a", "-"], "a: 1\n")
+        expect res.ok to be no
+        expect res.status to be 2
+        expect text.contains(res.message, "does not take a value") to be yes
+    end
+    set eq_ok to yq_cli.yc_run_command(["--output-format=json", ".a", "-"], "a: 1\n")
+    expect eq_ok.ok to be yes
+end
+
+test "app-yq: XML mixed-content mutations stay synchronized with nodes"
+    import yq_xml
+    import yq_engine
+    set parsed to yq_xml.xx_parse_documents("<p>a<b/>c</p>")
+    expect parsed.ok to be yes
+    set updated to yq_engine.ye_eval_expression(".p.b = \"x\"", parsed.docs[0])
+    expect updated.ok to be yes
+    set emitted to yq_xml.xx_stringify_checked(updated.values[0])
+    expect emitted.ok to be yes
+    expect text.contains(emitted.output, "<p>a<b>x</b>c</p>") to be yes
+    set nested to yq_engine.ye_eval_expression(".p.b.x = 2", parsed.docs[0])
+    set nested_emitted to yq_xml.xx_stringify_checked(nested.values[0])
+    expect nested_emitted.ok to be yes
+    expect text.contains(nested_emitted.output, "<p>a<b><x>2</x></b>c</p>") to be yes
+    set removed to yq_engine.ye_eval_expression("del(.p.b)", parsed.docs[0])
+    set removed_emitted to yq_xml.xx_stringify_checked(removed.values[0])
+    expect removed_emitted.ok to be yes
+    expect text.contains(removed_emitted.output, "<p>ac</p>") to be yes
+    set added to yq_engine.ye_eval_expression(".p.z = \"d\"", parsed.docs[0])
+    set added_emitted to yq_xml.xx_stringify_checked(added.values[0])
+    expect added_emitted.ok to be yes
+    expect text.contains(added_emitted.output, "<z>d</z>") to be yes
+    set nested_doc to yq_xml.xx_parse_documents("<p>a<b><x>1</x></b>c</p>")
+    expect nested_doc.ok to be yes
+    set nested_del to yq_engine.ye_eval_expression("del(.p.b.x)", nested_doc.docs[0])
+    set nested_del_emitted to yq_xml.xx_stringify_checked(nested_del.values[0])
+    expect nested_del_emitted.ok to be yes
+    expect text.contains(nested_del_emitted.output, "<p>a<b></b>c</p>") to be yes
+end
+
+test "app-yq: YAML serializer escapes quotes linearly and enforces byte output budget"
+    import yq_yaml
+    set raw to "a\"b\\c\n\té"
+    set quoted to yq_yaml.yy_quote_text(raw)
+    expect text.starts_with(quoted, "\"") to be yes
+    expect text.ends_with(quoted, "\"") to be yes
+    expect text.contains(quoted, "\\\"") to be yes
+    expect text.contains(quoted, "\\\\") to be yes
+    expect text.contains(quoted, "\\n") to be yes
+    expect text.contains(quoted, "\\t") to be yes
+    expect text.contains(quoted, "é") to be yes
+    set parsed_quote to yq_yaml.yy_parse_documents("k: " + quoted + "\n")
+    expect parsed_quote.ok to be yes
+    expect parsed_quote.docs[0].k to be raw
+    set multiline to "line1\nline2\n\n"
+    set rendered_ml to yq_yaml.yy_stringify_checked(multiline)
+    expect rendered_ml.ok to be yes
+    set parsed_ml to yq_yaml.yy_parse_documents(rendered_ml.output + "\n")
+    expect parsed_ml.ok to be yes
+    expect parsed_ml.docs[0] to be multiline
+    set chunk to yq_yaml.yy_repeat("a", 900000)
+    set huge to yq_yaml.yy_stringify_checked([chunk, chunk, chunk, chunk, chunk])
+    expect huge.ok to be no
+    expect text.contains(huge.message, "output exceeds") to be yes
+    set huge_multi to yq_yaml.yy_stringify_documents_checked([{k: chunk}, {k: chunk}, {k: chunk}, {k: chunk}, {k: chunk}])
+    expect huge_multi.ok to be no
+end
+
+test "app-yq: repeated failed in-place operations do not exhaust descriptors"
+    import yq_cli
+    set path to "tests/fixtures/fd_cleanup.yaml"
+    files.write(path, "a: 1\n")
+    set backup to path + ".bak"
+    files.write(backup, "occupied\n")
+    set i to 0
+    while i < 32
+        set failed_backup to yq_cli.yc_run_command(["-i", "--backup", ".a = 3", path], "")
+        expect failed_backup.ok to be no
+        set bad_suffix to yq_cli.yc_run_command(["-i", "--backup", "--backup-suffix=.yq.tmp", ".a = 2", path], "")
+        expect bad_suffix.ok to be no
+        set bad_yaml to yq_cli.yc_run_command(["-i", ".a = 2", path], "")
+        expect bad_yaml.ok to be yes
+        set i to i + 1
+    end
+    set final to yq_cli.yc_run_command(["-i", ".a = 4", path], "")
+    expect final.ok to be yes
+    expect files.read(path) to be "a: 4\n"
+    expect files.read(backup) to be "occupied\n"
+    files.delete(path)
+    files.delete(backup)
+end
+
+test "app-yq: numeric arithmetic rejects non-finite results"
+    import yq_engine
+    import jq_cli
+    expect yq_engine.ye_number_ok(42) to be yes
+    expect yq_engine.ye_number_ok(1.5) to be yes
+    expect yq_engine.ye_number_ok("42") to be no
+    expect yq_engine.ye_number_ok(nothing) to be no
+    set div_zero to yq_engine.ye_checked_arith("/", 1, 0)
+    expect div_zero.ok to be no
+    expect text.contains(div_zero.message, "division by zero") to be yes
+    set overflowed to yq_engine.ye_checked_arith("*", 1.0e308, 10.0)
+    expect overflowed.ok to be no
+    set nan_run to jq_cli.run_filter("nan", nothing)
+    expect nan_run.ok to be no
+end
+
+test "app-yq: YAML alias expansion is node-bounded and detached"
+    import yq_yaml
+    import yq_engine
+    set anchored to yq_yaml.yy_parse_documents("a: &a {x: 1}\nb: *a\n")
+    expect anchored.ok to be yes
+    set mutated to yq_engine.ye_eval_expression(".b.x = 9", anchored.docs[0])
+    expect mutated.ok to be yes
+    expect mutated.values[0].a.x to be 1
+    expect mutated.values[0].b.x to be 9
+    set alias_bomb to "a0: &a0 [1,1,1,1,1,1,1,1,1,1]\n"
+    set ab_i to 1
+    while ab_i <= 4
+        set ab_prev to "a" + to_text(ab_i - 1)
+        set ab_refs to yq_yaml.yy_repeat("*" + ab_prev + ",", 9) + "*" + ab_prev
+        set alias_bomb to alias_bomb + "a" + to_text(ab_i) + ": &a" + to_text(ab_i) + " [" + ab_refs + "]\n"
+        set ab_i to ab_i + 1
+    end
+    set bomb_parse to yq_yaml.yy_parse_documents(alias_bomb)
+    expect bomb_parse.ok to be no
+    expect text.contains(bomb_parse.errors[0].message, "alias") to be yes
+end
+
+test "app-yq: backup suffixes reject unicode format and noncharacter controls"
+    import yq_cli
+    import files
+    set bad_suffixes to [bytes.text([1]), bytes.text([127]), bytes.text([194, 128]), bytes.text([226, 128, 174]), bytes.text([226, 128, 139]), bytes.text([239, 187, 191]), bytes.text([239, 191, 190])]
+    for each bad_suffix in bad_suffixes
+        set se to yq_cli.yc_backup_suffix_error(bad_suffix)
+        expect text.contains(se, "backup suffix") to be yes
+    end
+    expect yq_cli.yc_backup_suffix_error(".bak") to be ""
+    set path to "tests/fixtures/backup_unicode_suffix.yaml"
+    files.write(path, "a: 1\n")
+    set bidi to bytes.text([226, 128, 174])
+    set res to yq_cli.yc_run_command(["-i", "--backup", "--backup-suffix=" + bidi, ".a = 2", path], "")
+    expect res.ok to be no
+    expect text.contains(res.errors[0].message, "backup") to be yes
+    expect files.read(path) to be "a: 1\n"
+    expect files.exists(path + bidi) to be no
+    files.delete(path)
 end

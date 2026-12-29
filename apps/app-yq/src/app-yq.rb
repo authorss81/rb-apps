@@ -1,31 +1,15 @@
+import sys
 import yq_cli
 
-module AppYq
-    to helper(ay_x)
-        give back ay_x + 1
+set ay_result to yq_cli.main(sys.argv())
+set ay_status to 0
+if is_record(ay_result) then
+    if is_number(ay_result.exit_status) then
+        set ay_status to ay_result.exit_status
+    else if is_number(ay_result.status) then
+        set ay_status to ay_result.status
     end
-    to caller(ay_x)
-        give back helper(ay_x) + 1
-    end
-    to recur(ay_n)
-        if ay_n <= 0 then
-            give back 0
-        end
-        give back ay_n + recur(ay_n - 1)
-    end
-    to recur_forward(ay_n)
-        if ay_n <= 0 then
-            give back 0
-        end
-        give back ay_n + later(ay_n - 1)
-    end
-    to later(ay_n)
-        if ay_n <= 0 then
-            give back 0
-        end
-        give back ay_n + recur_forward(ay_n - 1)
-    end
-    export all
 end
-
-yq_cli.main(sys.argv())
+if ay_status is not 0 then
+    sys.exit(ay_status)
+end

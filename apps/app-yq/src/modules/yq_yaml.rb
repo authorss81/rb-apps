@@ -2,11 +2,32 @@
 //
 // The parser is a deterministic, indentation-driven recursive descent reader
 // for the YAML subset used by configuration files: block mappings and
-// sequences, flow collections, quoted and block scalars, comments, anchors and
-// aliases, and multi-document streams. Every failure carries a 1-based line and
+// sequences, flow collections, quoted and block scalars, comments, inline
+// anchors and aliases, and multi-document streams. Every failure carries a 1-based line and
 // column so the CLI can report a precise diagnostic.
+import jq_core
+
 module YqYaml
+    to yy_init_shared_ctx()
+        set yisc_ctx to new channel(1)
+        channel.send(yisc_ctx, {anchors: {}, frames: [], nodes: 0, alias_nodes: 0, serialize_error: "", serialize_bytes: 0, serialize_lines: 0})
+        give back yisc_ctx
+    end
     constant YY_MAX_DEPTH to 128
+    constant YY_MAX_FRAMES to 1024
+    constant YY_MAX_SERIALIZE_DEPTH to 512
+    constant YY_MAX_KEYS to 1024
+    constant YY_MAX_ITEMS to 10000
+    constant YY_MAX_NODES to 50000
+    constant YY_MAX_ALIAS_NODES to 1024
+    constant YY_MAX_DOCUMENTS to 1024
+    constant YY_MAX_LINES to 20000
+    constant YY_MAX_ANCHORS to 1024
+    constant YY_MAX_NUMBER_TEXT to 512
+    constant YY_MAX_REPEAT_CHARS to 16777216
+    constant YY_MAX_OUTPUT_BYTES to 4194304
+    constant YY_SHARED_PARSE_CTX to yy_init_shared_ctx()
+    constant YY_SHARED_SER_CTX to yy_init_shared_ctx()
 
     // ---- tiny text helpers ------------------------------------------------
     to yy_char(yc_text, yc_i)
@@ -20,13 +41,37 @@ module YqYaml
     end
 
     to yy_repeat(yrup_text, yrup_n)
-        set yrup_out to []
-        set yrup_i to 0
-        while yrup_i < yrup_n
-            set yrup_out to push(yrup_out, yrup_text)
-            set yrup_i to yrup_i + 1
+        import yq_yaml
+        if not is_text(yrup_text) or not is_number(yrup_n) then
+            give back ""
         end
-        give back text.join(yrup_out, "")
+        if yrup_n <= 0 then
+            give back ""
+        end
+        if math.floor(yrup_n) is not yrup_n then
+            give back ""
+        end
+        if length(yrup_text) > 0 then
+            if yrup_n > math.floor(YY_MAX_REPEAT_CHARS / length(yrup_text)) then
+                give back ""
+            end
+        end
+        if yrup_n > YY_MAX_REPEAT_CHARS then
+            give back ""
+        end
+        set yrup_out to ""
+        set yrup_chunk to yrup_text
+        set yrup_remaining to math.floor(yrup_n)
+        while yrup_remaining > 0
+            if yrup_remaining % 2 is 1 then
+                set yrup_out to yrup_out + yrup_chunk
+            end
+            set yrup_remaining to math.floor(yrup_remaining / 2)
+            if yrup_remaining > 0 then
+                set yrup_chunk to yrup_chunk + yrup_chunk
+            end
+        end
+        give back yrup_out
     end
 
     to yy_is_space_char(yisc_ch)
@@ -56,9 +101,234 @@ module YqYaml
         give back yy_trim_right(yy_trim_left(ytrm_text))
     end
 
+    to yy_is_noncharacter(yncc_code)
+        if yncc_code >= 61440 and yncc_code <= 63743 then
+            give back yes
+        end
+        if (yncc_code % 65536) is 65534 or (yncc_code % 65536) is 65535 then
+            give back yes
+        end
+        give back no
+    end
+
+    to yy_is_format_control(yfcc_code)
+        // C1 controls, soft hyphen, Arabic letter mark, Zh/ZW controls,
+        // bidi embedding/override/isolate marks, line/paragraph separators,
+        // word joiner/invisible operators, BOM and interlinear annotations.
+        if yfcc_code >= 128 and yfcc_code <= 159 then
+            give back yes
+        end
+        if yfcc_code is 173 or yfcc_code is 1564 or yfcc_code is 6158 then
+            give back yes
+        end
+        if yfcc_code >= 8203 and yfcc_code <= 8207 then
+            give back yes
+        end
+        if yfcc_code >= 8232 and yfcc_code <= 8238 then
+            give back yes
+        end
+        if yfcc_code >= 8288 and yfcc_code <= 8303 then
+            give back yes
+        end
+        if yfcc_code is 65279 then
+            give back yes
+        end
+        if yfcc_code >= 65529 and yfcc_code <= 65531 then
+            give back yes
+        end
+        give back no
+    end
+
+    to yy_text_validation_error(ytve_text, ytve_allow_ws)
+        import yq_yaml
+        if not is_text(ytve_text) then
+            give back "YAML input must be text"
+        end
+        set ytve_raw to nothing
+        try
+            set ytve_raw to bytes.from_text(ytve_text)
+        catch error
+            give back "YAML input is not valid UTF-8"
+        end
+        if not is_list(ytve_raw) then
+            give back "YAML input is not valid UTF-8"
+        end
+        set ytve_i to 0
+        set ytve_n to length(ytve_raw)
+        while ytve_i < ytve_n
+            set ytve_b0 to ytve_raw[ytve_i]
+            if ytve_b0 < 128 then
+                if ytve_b0 < 32 then
+                    if ytve_allow_ws is no or (ytve_b0 is not 9 and ytve_b0 is not 10 and ytve_b0 is not 13) then
+                        give back "YAML input contains a forbidden control character"
+                    end
+                else if ytve_b0 is 127 then
+                    give back "YAML input contains a forbidden control character"
+                end
+                set ytve_i to ytve_i + 1
+            else
+                set ytve_need to 0
+                if ytve_b0 >= 194 and ytve_b0 <= 223 then
+                    set ytve_need to 1
+                else if ytve_b0 >= 224 and ytve_b0 <= 239 then
+                    set ytve_need to 2
+                else if ytve_b0 >= 240 and ytve_b0 <= 244 then
+                    set ytve_need to 3
+                else
+                    give back "YAML input is not valid UTF-8"
+                end
+                if ytve_i + ytve_need >= ytve_n then
+                    give back "YAML input is not valid UTF-8"
+                end
+                set ytve_k to 1
+                while ytve_k <= ytve_need
+                    set ytve_cont to ytve_raw[ytve_i + ytve_k]
+                    if ytve_cont < 128 or ytve_cont > 191 then
+                        give back "YAML input is not valid UTF-8"
+                    end
+                    set ytve_k to ytve_k + 1
+                end
+                if ytve_need is 1 then
+                    set ytve_code to (ytve_b0 % 32) * 64 + (ytve_raw[ytve_i + 1] % 64)
+                else if ytve_need is 2 then
+                    if ytve_b0 is 224 and ytve_raw[ytve_i + 1] < 160 then
+                        give back "YAML input is not valid UTF-8"
+                    end
+                    if ytve_b0 is 237 and ytve_raw[ytve_i + 1] >= 160 then
+                        give back "YAML input contains an invalid surrogate"
+                    end
+                    set ytve_code to (ytve_b0 % 16) * 4096 + (ytve_raw[ytve_i + 1] % 64) * 64 + (ytve_raw[ytve_i + 2] % 64)
+                else
+                    if ytve_b0 is 240 and ytve_raw[ytve_i + 1] < 144 then
+                        give back "YAML input is not valid UTF-8"
+                    end
+                    if ytve_b0 is 244 and ytve_raw[ytve_i + 1] >= 144 then
+                        give back "YAML input is not valid UTF-8"
+                    end
+                    set ytve_code to (ytve_b0 % 8) * 262144 + (ytve_raw[ytve_i + 1] % 64) * 4096 + (ytve_raw[ytve_i + 2] % 64) * 64 + (ytve_raw[ytve_i + 3] % 64)
+                end
+                if ytve_code > 1114111 then
+                    give back "YAML input is not valid UTF-8"
+                end
+                if ytve_code >= 55296 and ytve_code <= 57343 then
+                    give back "YAML input contains an invalid surrogate"
+                end
+                if yq_yaml.yy_is_noncharacter(ytve_code) is yes then
+                    give back "YAML input contains a forbidden noncharacter"
+                end
+                if yq_yaml.yy_is_format_control(ytve_code) is yes then
+                    give back "YAML input contains a forbidden format or control character"
+                end
+                set ytve_i to ytve_i + ytve_need + 1
+            end
+        end
+        give back ""
+    end
+
+    to yy_u4(yu_code)
+        set yu_out to ""
+        set yu_i to 0
+        while yu_i < 4
+            set yu_d to yu_code % 16
+            set yu_out to text.slice("0123456789abcdef", yu_d, 1) + yu_out
+            set yu_code to math.floor(yu_code / 16)
+            set yu_i to yu_i + 1
+        end
+        give back "\\u" + yu_out
+    end
+
+    to yy_unicode_escape(yue_code)
+        if yue_code <= 65535 then
+            give back yy_u4(yue_code)
+        end
+        set yue_v to yue_code - 65536
+        set yue_hi to 55296 + math.floor(yue_v / 1024)
+        set yue_lo to 56320 + (yue_v % 1024)
+        give back yy_u4(yue_hi) + yy_u4(yue_lo)
+    end
+
+    to yy_quote_text(yqt_text)
+        import yq_yaml
+        set yqt_parts to ["\""]
+        set yqt_i to 0
+        while yqt_i < length(yqt_text)
+            set yqt_ch to text.slice(yqt_text, yqt_i, 1)
+            set yqt_raw to bytes.from_text(yqt_ch)
+            set yqt_b0 to yqt_raw[0]
+            if yqt_b0 < 128 then
+                if yqt_ch is "\"" then
+                    set yqt_parts to push(yqt_parts, "\\\"")
+                else if yqt_ch is "\\" then
+                    set yqt_parts to push(yqt_parts, "\\\\")
+                else if yqt_b0 is 8 then
+                    set yqt_parts to push(yqt_parts, "\\b")
+                else if yqt_b0 is 9 then
+                    set yqt_parts to push(yqt_parts, "\\t")
+                else if yqt_b0 is 10 then
+                    set yqt_parts to push(yqt_parts, "\\n")
+                else if yqt_b0 is 12 then
+                    set yqt_parts to push(yqt_parts, "\\f")
+                else if yqt_b0 is 13 then
+                    set yqt_parts to push(yqt_parts, "\\r")
+                else if yqt_b0 < 32 or yqt_b0 is 127 then
+                    set yqt_parts to push(yqt_parts, yq_yaml.yy_u4(yqt_b0))
+                else
+                    set yqt_parts to push(yqt_parts, yqt_ch)
+                end
+            else
+                set yqt_need to 0
+                if yqt_b0 >= 194 and yqt_b0 <= 223 then
+                    set yqt_need to 1
+                else if yqt_b0 >= 224 and yqt_b0 <= 239 then
+                    set yqt_need to 2
+                else
+                    set yqt_need to 3
+                end
+                if yqt_need is 1 then
+                    set yqt_code to (yqt_b0 % 32) * 64 + (yqt_raw[1] % 64)
+                else if yqt_need is 2 then
+                    set yqt_code to (yqt_b0 % 16) * 4096 + (yqt_raw[1] % 64) * 64 + (yqt_raw[2] % 64)
+                else
+                    set yqt_code to (yqt_b0 % 8) * 262144 + (yqt_raw[1] % 64) * 4096 + (yqt_raw[2] % 64) * 64 + (yqt_raw[3] % 64)
+                end
+                if yq_yaml.yy_is_format_control(yqt_code) is yes or yq_yaml.yy_is_noncharacter(yqt_code) is yes or (yqt_code >= 55296 and yqt_code <= 57343) then
+                    set yqt_parts to push(yqt_parts, yq_yaml.yy_unicode_escape(yqt_code))
+                else
+                    set yqt_parts to push(yqt_parts, yqt_ch)
+                end
+            end
+            set yqt_i to yqt_i + 1
+        end
+        set yqt_parts to push(yqt_parts, "\"")
+        give back text.join(yqt_parts, "")
+    end
+
+    to yy_hex4(yh_text, yh_start)
+        import yq_yaml
+        if yh_start < 0 or yh_start + 4 > length(yh_text) then
+            give back {ok: no, code: 0, message: "incomplete \\u escape in double-quoted string"}
+        end
+        set yh_hex to text.slice(yh_text, yh_start, 4)
+        set yh_code to 0
+        set yh_i to 0
+        while yh_i < 4
+            set yh_digit to text.index_of("0123456789abcdef", text.lowercase(text.slice(yh_hex, yh_i, 1)))
+            if yh_digit is nothing then
+                give back {ok: no, code: 0, message: "invalid \\u escape in double-quoted string"}
+            end
+            if yh_digit > 15 then
+                give back {ok: no, code: 0, message: "invalid \\u escape in double-quoted string"}
+            end
+            set yh_code to yh_code * 16 + yh_digit
+            set yh_i to yh_i + 1
+        end
+        give back {ok: yes, code: yh_code, message: ""}
+    end
+
     to yy_decode_double(yd_text, yd_start)
+        import yq_yaml
         set yd_i to yd_start + 1
-        set yd_out to ""
+        set yd_parts to []
         set yd_closed to no
         while yd_i < length(yd_text)
             set yd_ch to text.slice(yd_text, yd_i, 1)
@@ -74,63 +344,82 @@ module YqYaml
                 end
                 set yd_esc to text.slice(yd_text, yd_i, 1)
                 if yd_esc is "n" then
-                    set yd_out to yd_out + "\n"
+                    set yd_parts to push(yd_parts, "\n")
                     set yd_i to yd_i + 1
                 else if yd_esc is "t" then
-                    set yd_out to yd_out + "\t"
+                    set yd_parts to push(yd_parts, "\t")
                     set yd_i to yd_i + 1
                 else if yd_esc is "r" then
-                    set yd_out to yd_out + "\r"
+                    set yd_parts to push(yd_parts, "\r")
                     set yd_i to yd_i + 1
-                else if yd_esc is "b" then
-                    set yd_out to yd_out + bytes.text([8])
-                    set yd_i to yd_i + 1
-                else if yd_esc is "f" then
-                    set yd_out to yd_out + bytes.text([12])
-                    set yd_i to yd_i + 1
+                else if yd_esc is "b" or yd_esc is "f" then
+                    give back {ok: no, text: "", next: yd_i, message: "forbidden control character in escape"}
                 else if yd_esc is "\"" or yd_esc is "\\" or yd_esc is "/" then
-                    set yd_out to yd_out + yd_esc
+                    set yd_parts to push(yd_parts, yd_esc)
                     set yd_i to yd_i + 1
                 else if yd_esc is "u" then
-                    set yd_hex to text.slice(yd_text, yd_i + 1, 4)
-                    if length(yd_hex) is not 4 then
-                        give back {ok: no, text: "", next: yd_i, message: "incomplete \\u escape in double-quoted string"}
+                    set yd_h1 to yq_yaml.yy_hex4(yd_text, yd_i + 1)
+                    if yd_h1.ok is no then
+                        give back {ok: no, text: "", next: yd_i, message: yd_h1.message}
                     end
-                    set yd_code to 0
-                    set yd_bad to no
-                    set yd_h to 0
-                    while yd_h < 4
-                        set yd_digit to text.index_of("0123456789abcdef", text.lowercase(text.slice(yd_hex, yd_h, 1)))
-                        if yd_digit is nothing then
-                            set yd_bad to yes
-                        else if yd_digit > 15 then
-                            set yd_bad to yes
-                        else
-                            set yd_code to yd_code * 16 + yd_digit
+                    set yd_code to yd_h1.code
+                    if yd_code >= 55296 and yd_code <= 56319 then
+                        if text.slice(yd_text, yd_i + 5, 2) is not "\\u" then
+                            give back {ok: no, text: "", next: yd_i, message: "lone high surrogate in \\u escape"}
                         end
-                        set yd_h to yd_h + 1
+                        set yd_h2 to yq_yaml.yy_hex4(yd_text, yd_i + 7)
+                        if yd_h2.ok is no then
+                            give back {ok: no, text: "", next: yd_i, message: yd_h2.message}
+                        end
+                        if yd_h2.code < 56320 or yd_h2.code > 57343 then
+                            give back {ok: no, text: "", next: yd_i, message: "invalid low surrogate in \\u escape"}
+                        end
+                        set yd_code to 65536 + (yd_code - 55296) * 1024 + (yd_h2.code - 56320)
+                        set yd_i to yd_i + 11
+                    else if yd_code >= 56320 and yd_code <= 57343 then
+                        give back {ok: no, text: "", next: yd_i, message: "lone low surrogate in \\u escape"}
+                    else
+                        set yd_i to yd_i + 5
                     end
-                    if yd_bad is yes then
-                        give back {ok: no, text: "", next: yd_i, message: "invalid \\u escape in double-quoted string"}
+                    if yd_code < 32 and yd_code is not 9 and yd_code is not 10 and yd_code is not 13 then
+                        give back {ok: no, text: "", next: yd_i, message: "forbidden control character in \\u escape"}
                     end
-                    set yd_i to yd_i + 5
-                    set yd_out to yd_out + yy_utf8_text(yd_code)
+                    if yd_code is 127 or (yd_code >= 128 and yd_code <= 159) or yq_yaml.yy_is_format_control(yd_code) is yes then
+                        give back {ok: no, text: "", next: yd_i, message: "forbidden format or control character in \\u escape"}
+                    end
+                    if yq_yaml.yy_is_noncharacter(yd_code) is yes then
+                        give back {ok: no, text: "", next: yd_i, message: "forbidden noncharacter in \\u escape"}
+                    end
+                    set yd_utf to yq_yaml.yy_utf8_text(yd_code)
+                    if yd_utf is "" then
+                        give back {ok: no, text: "", next: yd_i, message: "invalid unicode scalar value in \\u escape"}
+                    end
+                    set yd_parts to push(yd_parts, yd_utf)
                 else
                     give back {ok: no, text: "", next: yd_i, message: "unsupported escape \\" + yd_esc + " in double-quoted string"}
                 end
             else
-                set yd_out to yd_out + yd_ch
+                set yd_parts to push(yd_parts, yd_ch)
                 set yd_i to yd_i + 1
             end
         end
         if yd_closed is no then
             give back {ok: no, text: "", next: yd_i, message: "unterminated double-quoted string"}
         end
-        give back {ok: yes, text: yd_out, next: yd_i, message: ""}
+        give back {ok: yes, text: text.join(yd_parts, ""), next: yd_i, message: ""}
     end
 
     to yy_utf8_text(yut_code)
-        if yut_code < 0 then
+        if not is_number(yut_code) then
+            give back ""
+        end
+        if math.floor(yut_code) is not yut_code then
+            give back ""
+        end
+        if yut_code < 0 or yut_code > 1114111 then
+            give back ""
+        end
+        if yut_code >= 55296 and yut_code <= 57343 then
             give back ""
         end
         if yut_code <= 127 then
@@ -156,18 +445,18 @@ module YqYaml
 
     to yy_decode_single(yds_text, yds_start)
         set yds_i to yds_start + 1
-        set yds_out to ""
+        set yds_parts to []
         while yds_i < length(yds_text)
             set yds_ch to text.slice(yds_text, yds_i, 1)
             if yds_ch is "'" then
                 if yy_char(yds_text, yds_i + 1) is "'" then
-                    set yds_out to yds_out + "'"
+                    set yds_parts to push(yds_parts, "'")
                     set yds_i to yds_i + 2
                 else
-                    give back {ok: yes, text: yds_out, next: yds_i + 1, message: ""}
+                    give back {ok: yes, text: text.join(yds_parts, ""), next: yds_i + 1, message: ""}
                 end
             else
-                set yds_out to yds_out + yds_ch
+                set yds_parts to push(yds_parts, yds_ch)
                 set yds_i to yds_i + 1
             end
         end
@@ -222,25 +511,375 @@ module YqYaml
     end
 
     to yy_is_number_text(ynt_text)
-        if regex.is_match(ynt_text, "^[-+]?(0|[1-9][0-9]*)$") is yes then
-            give back yes
+        import yq_yaml
+        if not is_text(ynt_text) then
+            give back no
         end
-        if regex.is_match(ynt_text, "^[-+]?(0|[1-9][0-9]*)[.][0-9]+([eE][-+]?[0-9]+)?$") is yes then
-            give back yes
+        set ynt_n to length(ynt_text)
+        if ynt_n is 0 then
+            give back no
         end
-        if regex.is_match(ynt_text, "^[-+]?(0|[1-9][0-9]*)[eE][-+]?[0-9]+$") is yes then
-            give back yes
+        set ynt_i to 0
+        set ynt_ch to yq_yaml.yy_char(ynt_text, 0)
+        if ynt_ch is not "+" and ynt_ch is not "-" and ynt_ch is not "." and text.contains("0123456789", ynt_ch) is no then
+            give back no
         end
-        if regex.is_match(ynt_text, "^[-+]?[.][0-9]+([eE][-+]?[0-9]+)?$") is yes then
+        if ynt_ch is "+" or ynt_ch is "-" then
+            set ynt_i to 1
+            if ynt_i >= ynt_n then
+                give back no
+            end
+        end
+        set ynt_whole to 0
+        while ynt_i < ynt_n and text.contains("0123456789", yq_yaml.yy_char(ynt_text, ynt_i)) is yes
+            set ynt_i to ynt_i + 1
+            set ynt_whole to ynt_whole + 1
+        end
+        set ynt_frac to 0
+        if ynt_i < ynt_n and yq_yaml.yy_char(ynt_text, ynt_i) is "." then
+            set ynt_i to ynt_i + 1
+            while ynt_i < ynt_n and text.contains("0123456789", yq_yaml.yy_char(ynt_text, ynt_i)) is yes
+                set ynt_i to ynt_i + 1
+                set ynt_frac to ynt_frac + 1
+            end
+        end
+        if ynt_whole + ynt_frac is 0 then
+            give back no
+        end
+        if ynt_i < ynt_n then
+            set ynt_exp to yq_yaml.yy_char(ynt_text, ynt_i)
+            if ynt_exp is not "e" and ynt_exp is not "E" then
+                give back no
+            end
+            set ynt_i to ynt_i + 1
+            if ynt_i < ynt_n then
+                set ynt_sign to yq_yaml.yy_char(ynt_text, ynt_i)
+                if ynt_sign is "+" or ynt_sign is "-" then
+                    set ynt_i to ynt_i + 1
+                end
+            end
+            if ynt_i >= ynt_n or text.contains("0123456789", yq_yaml.yy_char(ynt_text, ynt_i)) is no then
+                give back no
+            end
+            while ynt_i < ynt_n and text.contains("0123456789", yq_yaml.yy_char(ynt_text, ynt_i)) is yes
+                set ynt_i to ynt_i + 1
+            end
+        end
+        give back ynt_i is ynt_n
+    end
+
+    to yy_has_key(yh_record, yh_key)
+        import yq_yaml
+        for each yh_name in keys(yh_record)
+            if yh_name is yh_key then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to yy_anchor_count(ya_ctx)
+        import yq_yaml
+        set yac_state to channel.receive(ya_ctx)
+        set yac_count to length(keys(yac_state.anchors))
+        channel.send(ya_ctx, yac_state)
+        give back yac_count
+    end
+
+    to yy_anchor_set(ya_ctx, ya_name, ya_value)
+        import yq_yaml
+        set yas_state to channel.receive(ya_ctx)
+        if yq_yaml.yy_has_key(yas_state.anchors, ya_name) is no and length(keys(yas_state.anchors)) >= YY_MAX_ANCHORS then
+            channel.send(ya_ctx, yas_state)
+            give back yas_state.anchors
+        end
+        set yas_state.anchors to yq_yaml.yy_obj_set(yas_state.anchors, ya_name, ya_value)
+        channel.send(ya_ctx, yas_state)
+        give back yas_state.anchors
+    end
+
+    to yy_anchor_get(ya_ctx, ya_name)
+        import yq_yaml
+        set yag_state to channel.receive(ya_ctx)
+        set yag_found to {found: no, value: nothing}
+        for each ya_key in keys(yag_state.anchors)
+            if ya_key is ya_name then
+                set yag_found to {found: yes, value: collections.field(yag_state.anchors, ya_key)}
+            end
+        end
+        channel.send(ya_ctx, yag_state)
+        give back yag_found
+    end
+
+    to yy_alias_charge(yac_ctx)
+        import yq_yaml
+        set yac_state to channel.receive(yac_ctx)
+        if yac_state.alias_nodes + 1 > YY_MAX_ALIAS_NODES then
+            channel.send(yac_ctx, yac_state)
+            give back no
+        end
+        set yac_next_nodes to yac_state.nodes + 1
+        if yac_next_nodes > YY_MAX_NODES then
+            channel.send(yac_ctx, yac_state)
+            give back no
+        end
+        set yac_state.alias_nodes to yac_state.alias_nodes + 1
+        set yac_state.nodes to yac_next_nodes
+        channel.send(yac_ctx, yac_state)
+        give back yes
+    end
+
+    to yy_alias_expand(yxa_value, yxa_depth, yy_ctx)
+        import yq_yaml
+        if yxa_depth > YY_MAX_DEPTH then
+            give back {ok: no, value: nothing, message: "YAML alias expansion nesting exceeds " + to_text(YY_MAX_DEPTH)}
+        end
+        if yq_yaml.yy_alias_charge(yy_ctx) is no then
+            give back {ok: no, value: nothing, message: "YAML alias expansion exceeds " + to_text(YY_MAX_ALIAS_NODES) + " nodes"}
+        end
+        if is_list(yxa_value) then
+            if length(yxa_value) > YY_MAX_ITEMS then
+                give back {ok: no, value: nothing, message: "YAML alias expansion exceeds " + to_text(YY_MAX_ITEMS) + " items"}
+            end
+            set yxa_out to []
+            set yxa_i to 0
+            while yxa_i < length(yxa_value)
+                set yxa_childv to yxa_value[yxa_i]
+                if is_list(yxa_childv) is no and is_record(yxa_childv) is no then
+                    if yq_yaml.yy_alias_charge(yy_ctx) is no then
+                        give back {ok: no, value: nothing, message: "YAML alias expansion exceeds " + to_text(YY_MAX_ALIAS_NODES) + " nodes"}
+                    end
+                    set yxa_out to push(yxa_out, yxa_childv)
+                    set yxa_i to yxa_i + 1
+                else
+                    if yq_yaml.yy_push(yy_ctx, {alias_kind: "list", alias_value: yxa_value, alias_depth: yxa_depth, alias_out: yxa_out, alias_i: yxa_i}) is no then
+                        give back {ok: no, value: nothing, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES)}
+                    end
+                    set yxa_child to yq_yaml.yy_alias_expand(yxa_childv, yxa_depth + 1, yy_ctx)
+                    set yxa_frame to yq_yaml.yy_pop(yy_ctx)
+                    set yxa_value to yxa_frame.alias_value
+                    set yxa_depth to yxa_frame.alias_depth
+                    set yxa_out to yxa_frame.alias_out
+                    set yxa_i to yxa_frame.alias_i
+                    if yxa_child.ok is no then
+                        give back yxa_child
+                    end
+                    set yxa_out to push(yxa_out, yxa_child.value)
+                    set yxa_i to yxa_i + 1
+                end
+            end
+            give back {ok: yes, value: yxa_out, message: ""}
+        end
+        if is_record(yxa_value) then
+            set yxa_names to keys(yxa_value)
+            if length(yxa_names) > YY_MAX_KEYS then
+                give back {ok: no, value: nothing, message: "YAML alias expansion mapping exceeds " + to_text(YY_MAX_KEYS) + " keys"}
+            end
+            set yxa_vals to []
+            set yxa_ri to 0
+            while yxa_ri < length(yxa_names)
+                set yxa_childv to collections.field(yxa_value, yxa_names[yxa_ri])
+                if is_list(yxa_childv) is no and is_record(yxa_childv) is no then
+                    if yq_yaml.yy_alias_charge(yy_ctx) is no then
+                        give back {ok: no, value: nothing, message: "YAML alias expansion exceeds " + to_text(YY_MAX_ALIAS_NODES) + " nodes"}
+                    end
+                    set yxa_vals to push(yxa_vals, yxa_childv)
+                    set yxa_ri to yxa_ri + 1
+                else
+                    if yq_yaml.yy_push(yy_ctx, {alias_kind: "record", alias_value: yxa_value, alias_depth: yxa_depth, alias_names: yxa_names, alias_vals: yxa_vals, alias_i: yxa_ri}) is no then
+                        give back {ok: no, value: nothing, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES)}
+                    end
+                    set yxa_child to yq_yaml.yy_alias_expand(yxa_childv, yxa_depth + 1, yy_ctx)
+                    set yxa_frame to yq_yaml.yy_pop(yy_ctx)
+                    set yxa_value to yxa_frame.alias_value
+                    set yxa_depth to yxa_frame.alias_depth
+                    set yxa_names to yxa_frame.alias_names
+                    set yxa_vals to yxa_frame.alias_vals
+                    set yxa_ri to yxa_frame.alias_i
+                    if yxa_child.ok is no then
+                        give back yxa_child
+                    end
+                    set yxa_vals to push(yxa_vals, yxa_child.value)
+                    set yxa_ri to yxa_ri + 1
+                end
+            end
+            give back {ok: yes, value: collections.namedtuple(yxa_names, yxa_vals), message: ""}
+        end
+        give back {ok: yes, value: yxa_value, message: ""}
+    end
+
+    to yy_anchor_name_ok(ya_name)
+        import yq_yaml
+        if not is_text(ya_name) or ya_name is "" then
+            give back no
+        end
+        set ya_i to 0
+        while ya_i < length(ya_name)
+            set ya_ch to text.slice(ya_name, ya_i, 1)
+            if text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", ya_ch) is no then
+                give back no
+            end
+            set ya_i to ya_i + 1
+        end
+        give back yes
+    end
+
+    to yy_parse_number_text(ypnt_text)
+        import yq_yaml
+        import jq_core
+        if not is_text(ypnt_text) then
+            give back {ok: no, value: nothing, message: "invalid number literal"}
+        end
+        if length(ypnt_text) > YY_MAX_NUMBER_TEXT then
+            give back {ok: no, value: nothing, message: "number literal is too long"}
+        end
+        if yq_yaml.yy_is_number_text(ypnt_text) is no then
+            give back {ok: no, value: nothing, message: "invalid number literal"}
+        end
+        set ypnt_num_error to jq_core.jq_number_token_error(ypnt_text, YY_MAX_NUMBER_TEXT)
+        if ypnt_num_error is not "" then
+            give back {ok: no, value: nothing, message: ypnt_num_error}
+        end
+        set ypnt_value to nothing
+        try
+            set ypnt_value to to_number(ypnt_text)
+            if is_number(ypnt_value) is no then
+                give back {ok: no, value: nothing, message: "number literal is not finite"}
+            end
+        catch error of Error ypnt_problem
+            give back {ok: no, value: nothing, message: "number literal is out of range"}
+        end
+        give back {ok: yes, value: ypnt_value, message: ""}
+    end
+
+    to yy_entries_index(yoe_entries, yoe_key)
+        set yoe_i to 0
+        while yoe_i < length(yoe_entries)
+            if yoe_entries[yoe_i].key is yoe_key then
+                give back yoe_i
+            end
+            set yoe_i to yoe_i + 1
+        end
+        give back -1
+    end
+
+    to yy_entries_has(yoe_entries, yoe_key)
+        import yq_yaml
+        if yq_yaml.yy_entries_index(yoe_entries, yoe_key) >= 0 then
             give back yes
         end
         give back no
     end
 
-    to yy_scalar(ys_text)
+    to yy_entries_put(yoe_entries, yoe_key, yoe_value)
+        import yq_yaml
+        set yoe_idx to yq_yaml.yy_entries_index(yoe_entries, yoe_key)
+        if yoe_idx < 0 then
+            give back push(yoe_entries, {key: yoe_key, value: yoe_value})
+        end
+        set yoe_out to []
+        set yoe_i to 0
+        while yoe_i < length(yoe_entries)
+            if yoe_i is yoe_idx then
+                set yoe_out to push(yoe_out, {key: yoe_key, value: yoe_value})
+            else
+                set yoe_out to push(yoe_out, yoe_entries[yoe_i])
+            end
+            set yoe_i to yoe_i + 1
+        end
+        give back yoe_out
+    end
+
+    to yy_obj_from_entries(yoef_entries)
+        set yoef_names to []
+        set yoef_values to []
+        for each yoef_entry in yoef_entries
+            set yoef_names to push(yoef_names, yoef_entry.key)
+            set yoef_values to push(yoef_values, yoef_entry.value)
+        end
+        give back collections.namedtuple(yoef_names, yoef_values)
+    end
+
+    to yy_obj_merge_entries(yome_left, yome_right)
+        import yq_yaml
+        set yome_entries to []
+        for each yome_key in keys(yome_left)
+            set yome_entries to push(yome_entries, {key: yome_key, value: collections.field(yome_left, yome_key)})
+        end
+        for each yome_key2 in keys(yome_right)
+            set yome_entries to yq_yaml.yy_entries_put(yome_entries, yome_key2, collections.field(yome_right, yome_key2))
+        end
+        give back yq_yaml.yy_obj_from_entries(yome_entries)
+    end
+
+    to yy_scalar(ys_text, yy_ctx)
+        import yq_yaml
+        if yq_yaml.yy_charge_node(yy_ctx) is no then
+            give back {ok: no, value: nothing, message: "YAML document exceeds " + to_text(YY_MAX_NODES) + " nodes"}
+        end
         set ys_clean to yy_trim(yy_strip_comment(ys_text))
         if ys_clean is "" then
-            give back nothing
+            give back {ok: yes, value: nothing, message: ""}
+        end
+        if text.starts_with(ys_clean, "&") then
+            set ys_sep to -1
+            set ys_si to 1
+            while ys_si < length(ys_clean)
+                if yy_is_space_char(text.slice(ys_clean, ys_si, 1)) is yes then
+                    set ys_sep to ys_si
+                    break
+                end
+                set ys_si to ys_si + 1
+            end
+            if ys_sep < 1 then
+                give back {ok: no, value: nothing, message: "anchor requires an inline value"}
+            end
+            set ys_aname to text.slice(ys_clean, 1, ys_sep - 1)
+            if yy_anchor_name_ok(ys_aname) is no then
+                give back {ok: no, value: nothing, message: "invalid anchor name '&" + ys_aname + "'"}
+            end
+            set ys_arest to yy_trim(text.slice(ys_clean, ys_sep, length(ys_clean) - ys_sep))
+            if ys_arest is "" then
+                give back {ok: no, value: nothing, message: "anchor requires an inline value"}
+            end
+            set ys_aval to nothing
+            set ys_arest_first to text.slice(ys_arest, 0, 1)
+            if ys_arest_first is "[" or ys_arest_first is "{" then
+                set ys_flow_aval to yq_yaml.yy_flow_value(ys_arest, 0, 0, yy_ctx)
+                if ys_flow_aval.ok is no then
+                    give back {ok: no, value: nothing, message: ys_flow_aval.message}
+                end
+                if yq_yaml.yy_trim(text.slice(ys_arest, ys_flow_aval.next, length(ys_arest) - ys_flow_aval.next)) is not "" then
+                    give back {ok: no, value: nothing, message: "unexpected trailing text after flow collection"}
+                end
+                set ys_aval to {ok: yes, value: ys_flow_aval.value, message: ""}
+            else
+                set ys_aval to yq_yaml.yy_scalar(ys_arest, yy_ctx)
+            end
+            if ys_aval.ok is no then
+                give back ys_aval
+            end
+            set ys_aprev to yq_yaml.yy_anchor_get(yy_ctx, ys_aname)
+            if ys_aprev.found is no and yq_yaml.yy_anchor_count(yy_ctx) >= YY_MAX_ANCHORS then
+                give back {ok: no, value: nothing, message: "YAML anchors exceed " + to_text(YY_MAX_ANCHORS)}
+            end
+            yq_yaml.yy_anchor_set(yy_ctx, ys_aname, ys_aval.value)
+            give back ys_aval
+        end
+        if text.starts_with(ys_clean, "*") then
+            set ys_alias to yy_trim(text.slice(ys_clean, 1, length(ys_clean) - 1))
+            if yy_anchor_name_ok(ys_alias) is no then
+                give back {ok: no, value: nothing, message: "invalid alias '*" + ys_alias + "'"}
+            end
+            set ys_aget to yq_yaml.yy_anchor_get(yy_ctx, ys_alias)
+            if ys_aget.found is no then
+                give back {ok: no, value: nothing, message: "unknown alias '*" + ys_alias + "'"}
+            end
+            set ys_expanded to yq_yaml.yy_alias_expand(ys_aget.value, 0, yy_ctx)
+            if ys_expanded.ok is no then
+                give back {ok: no, value: nothing, message: ys_expanded.message}
+            end
+            give back {ok: yes, value: ys_expanded.value, message: ""}
         end
         if text.starts_with(ys_clean, "\"") then
             set ys_decoded to yy_decode_double(ys_clean, 0)
@@ -272,11 +911,11 @@ module YqYaml
             give back {ok: yes, value: no, message: ""}
         end
         if yy_is_number_text(ys_clean) is yes then
-            try
-                give back {ok: yes, value: to_number(ys_clean), message: ""}
-            catch error of Error ys_problem
-                give back {ok: no, value: nothing, message: "invalid number '" + ys_clean + "'"}
+            set ys_num to yy_parse_number_text(ys_clean)
+            if ys_num.ok is no then
+                give back {ok: no, value: nothing, message: ys_num.message + " '" + ys_clean + "'"}
             end
+            give back {ok: yes, value: ys_num.value, message: ""}
         end
         give back {ok: yes, value: ys_clean, message: ""}
     end
@@ -288,12 +927,18 @@ module YqYaml
             if yk_d.ok is no then
                 give back {ok: no, key: "", message: yk_d.message}
             end
+            if yy_trim(text.slice(yk_clean, yk_d.next, length(yk_clean) - yk_d.next)) is not "" then
+                give back {ok: no, key: "", message: "unexpected trailing text after quoted key"}
+            end
             give back {ok: yes, key: yk_d.text, message: ""}
         end
         if text.starts_with(yk_clean, "'") then
             set yk_s to yy_decode_single(yk_clean, 0)
             if yk_s.ok is no then
                 give back {ok: no, key: "", message: yk_s.message}
+            end
+            if yy_trim(text.slice(yk_clean, yk_s.next, length(yk_clean) - yk_s.next)) is not "" then
+                give back {ok: no, key: "", message: "unexpected trailing text after quoted key"}
             end
             give back {ok: yes, key: yk_s.text, message: ""}
         end
@@ -361,10 +1006,13 @@ module YqYaml
     end
 
     // ---- flow collections --------------------------------------------------
-    to yy_flow_value(yf_text, yf_i, yf_depth)
+    to yy_flow_value(yf_text, yf_i, yf_depth, yy_ctx)
         import yq_yaml
         if yf_depth > YY_MAX_DEPTH then
             give back {ok: no, value: nothing, next: yf_i, message: "flow collection nesting exceeds " + to_text(YY_MAX_DEPTH)}
+        end
+        if yq_yaml.yy_charge_node(yy_ctx) is no then
+            give back {ok: no, value: nothing, next: yf_i, message: "YAML document exceeds " + to_text(YY_MAX_NODES) + " nodes"}
         end
         set yf_i to yq_yaml.yy_skip_flow_space(yf_text, yf_i)
         if yf_i >= length(yf_text) then
@@ -379,9 +1027,14 @@ module YqYaml
             end
             set yf_go to yes
             while yf_go is yes
-                yq_yaml.yy_push({text: yf_text, i: yf_i, depth: yf_depth, items: yf_items, go: yf_go})
-                set yf_item to yq_yaml.yy_flow_value(yf_text, yf_i, yf_depth + 1)
-                set yf_frame to yq_yaml.yy_pop()
+                if length(yf_items) >= YY_MAX_ITEMS then
+                    give back {ok: no, value: nothing, next: yf_i, message: "flow sequence exceeds " + to_text(YY_MAX_ITEMS) + " items"}
+                end
+                if yq_yaml.yy_push(yy_ctx, {text: yf_text, i: yf_i, depth: yf_depth, items: yf_items, go: yf_go}) is no then
+                    give back {ok: no, value: nothing, next: yf_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES)}
+                end
+                set yf_item to yq_yaml.yy_flow_value(yf_text, yf_i, yf_depth + 1, yy_ctx)
+                set yf_frame to yq_yaml.yy_pop(yy_ctx)
                 set yf_text to yf_frame.text
                 set yf_i to yf_frame.i
                 set yf_depth to yf_frame.depth
@@ -409,13 +1062,16 @@ module YqYaml
             give back {ok: yes, value: yf_items, next: yf_i, message: ""}
         end
         if yf_ch is "{" then
-            set yf_out to {}
+            set yf_entries to []
             set yf_i to yq_yaml.yy_skip_flow_space(yf_text, yf_i + 1)
             if text.slice(yf_text, yf_i, 1) is "}" then
                 give back {ok: yes, value: {}, next: yf_i + 1, message: ""}
             end
             set yf_go to yes
             while yf_go is yes
+                if length(yf_entries) >= YY_MAX_KEYS then
+                    give back {ok: no, value: nothing, next: yf_i, message: "mapping exceeds " + to_text(YY_MAX_KEYS) + " keys"}
+                end
                 set yf_key_start to yf_i
                 set yf_key to ""
                 if text.slice(yf_text, yf_i, 1) is "\"" then
@@ -443,19 +1099,27 @@ module YqYaml
                 if text.slice(yf_text, yf_i, 1) is not ":" then
                     give back {ok: no, value: nothing, next: yf_i, message: "expected ':' in flow mapping"}
                 end
-                yq_yaml.yy_push({text: yf_text, i: yf_i, depth: yf_depth, out: yf_out, key: yf_key, go: yf_go})
-                set yf_val to yq_yaml.yy_flow_value(yf_text, yf_i + 1, yf_depth + 1)
-                set yf_frame to yq_yaml.yy_pop()
+                if yq_yaml.yy_push(yy_ctx, {text: yf_text, i: yf_i, depth: yf_depth, out: yf_entries, key: yf_key, go: yf_go}) is no then
+                    give back {ok: no, value: nothing, next: yf_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES)}
+                end
+                set yf_val to yq_yaml.yy_flow_value(yf_text, yf_i + 1, yf_depth + 1, yy_ctx)
+                set yf_frame to yq_yaml.yy_pop(yy_ctx)
                 set yf_text to yf_frame.text
                 set yf_i to yf_frame.i
                 set yf_depth to yf_frame.depth
-                set yf_out to yf_frame.out
+                set yf_entries to yf_frame.out
                 set yf_key to yf_frame.key
                 set yf_go to yf_frame.go
                 if yf_val.ok is no then
                     give back yf_val
                 end
-                set yf_out to yq_yaml.yy_obj_set(yf_out, yf_key, yf_val.value)
+                if length(yf_entries) >= YY_MAX_KEYS then
+                    give back {ok: no, value: nothing, next: yf_i, message: "mapping exceeds " + to_text(YY_MAX_KEYS) + " keys"}
+                end
+                if yq_yaml.yy_entries_has(yf_entries, yf_key) is yes then
+                    give back {ok: no, value: nothing, next: yf_i, message: "duplicate mapping key '" + to_text(yf_key) + "'"}
+                end
+                set yf_entries to push(yf_entries, {key: yf_key, value: yf_val.value})
                 set yf_i to yq_yaml.yy_skip_flow_space(yf_text, yf_val.next)
                 set yf_sep to text.slice(yf_text, yf_i, 1)
                 if yf_sep is "," then
@@ -471,7 +1135,7 @@ module YqYaml
                     give back {ok: no, value: nothing, next: yf_i, message: "expected ',' or '}' in flow mapping"}
                 end
             end
-            give back {ok: yes, value: yf_out, next: yf_i, message: ""}
+            give back {ok: yes, value: yq_yaml.yy_obj_from_entries(yf_entries), next: yf_i, message: ""}
         end
         if yf_ch is "\"" then
             set yf_d to yq_yaml.yy_decode_double(yf_text, yf_i)
@@ -496,7 +1160,7 @@ module YqYaml
             set yf_end to yf_end + 1
         end
         set yf_plain to yq_yaml.yy_trim(text.slice(yf_text, yf_i, yf_end - yf_i))
-        set yf_scalar to yq_yaml.yy_scalar(yf_plain)
+        set yf_scalar to yq_yaml.yy_scalar(yf_plain, yy_ctx)
         if yf_scalar.ok is no then
             give back {ok: no, value: nothing, next: yf_end, message: yf_scalar.message}
         end
@@ -516,7 +1180,7 @@ module YqYaml
         give back ysf_j
     end
 
-    to yy_parse_inline(yi_text, yi_line, yi_column)
+    to yy_parse_inline(yi_text, yi_line, yi_column, yy_ctx)
         import yq_yaml
         set yi_clean to yq_yaml.yy_trim(yq_yaml.yy_strip_comment(yi_text))
         if yi_clean is "" then
@@ -524,7 +1188,7 @@ module YqYaml
         end
         set yi_first to text.slice(yi_clean, 0, 1)
         if yi_first is "[" or yi_first is "{" then
-            set yi_flow to yq_yaml.yy_flow_value(yi_clean, 0, 0)
+            set yi_flow to yq_yaml.yy_flow_value(yi_clean, 0, 0, yy_ctx)
             if yi_flow.ok is no then
                 give back {ok: no, value: nothing, message: yi_flow.message, line: yi_line, column: yi_column + yi_flow.next}
             end
@@ -533,7 +1197,7 @@ module YqYaml
             end
             give back {ok: yes, value: yi_flow.value, message: "", line: yi_line, column: yi_column}
         end
-        set yi_scalar to yq_yaml.yy_scalar(yi_clean)
+        set yi_scalar to yq_yaml.yy_scalar(yi_clean, yy_ctx)
         give back {ok: yi_scalar.ok, value: yi_scalar.value, message: yi_scalar.message, line: yi_line, column: yi_column}
     end
 
@@ -559,7 +1223,57 @@ module YqYaml
     end
 
     // ---- recursion frame stack --------------------------------------------
-    set yy_frames to []
+    to yy_new_ctx()
+        import yq_yaml
+        give back yq_yaml.yy_new_ctx_from_nodes(0)
+    end
+    to yy_new_ctx_from_nodes(ync_start_nodes)
+        set ync_ctx to new channel(1)
+        channel.send(ync_ctx, {anchors: {}, frames: [], nodes: ync_start_nodes, alias_nodes: 0, serialize_error: "", serialize_bytes: 0, serialize_lines: 0})
+        give back ync_ctx
+    end
+    to yy_ctx_reset(ync_ctx, ync_start_nodes)
+        set ync_state to channel.receive(ync_ctx)
+        set ync_state.anchors to {}
+        set ync_state.frames to []
+        set ync_state.nodes to ync_start_nodes
+        set ync_state.alias_nodes to 0
+        set ync_state.serialize_error to ""
+        set ync_state.serialize_bytes to 0
+        set ync_state.serialize_lines to 0
+        channel.send(ync_ctx, ync_state)
+        give back ync_ctx
+    end
+    to yy_ctx_nodes(ycn_nodes_ctx)
+        set ycn_nodes_state to channel.receive(ycn_nodes_ctx)
+        set ycn_node_count to ycn_nodes_state.nodes
+        channel.send(ycn_nodes_ctx, ycn_nodes_state)
+        give back ycn_node_count
+    end
+    to yy_charge_node(ycn_ctx)
+        import yq_yaml
+        set ycn_state to channel.receive(ycn_ctx)
+        set ycn_next to ycn_state.nodes + 1
+        if ycn_next > YY_MAX_NODES then
+            channel.send(ycn_ctx, ycn_state)
+            give back no
+        end
+        set ycn_state.nodes to ycn_next
+        channel.send(ycn_ctx, ycn_state)
+        give back yes
+    end
+    to yy_serialize_get_error(ysge_ctx)
+        set ysge_state to channel.receive(ysge_ctx)
+        set ysge_error to ysge_state.serialize_error
+        channel.send(ysge_ctx, ysge_state)
+        give back ysge_error
+    end
+    to yy_serialize_set_error(ysse_ctx, ysse_message)
+        set ysse_state to channel.receive(ysse_ctx)
+        set ysse_state.serialize_error to ysse_message
+        channel.send(ysse_ctx, ysse_state)
+        give back ysse_message
+    end
 
     to yy_drop_last(ydl_items)
         import yq_yaml
@@ -572,19 +1286,29 @@ module YqYaml
         give back ydl_out
     end
 
-    to yy_push(yp_frame)
+    to yy_push(yy_ctx, yp_frame)
         import yq_yaml
-        set yy_frames to push(yy_frames, yp_frame)
-        give back nothing
+        set yp_state to channel.receive(yy_ctx)
+        if length(yp_state.frames) >= YY_MAX_FRAMES then
+            channel.send(yy_ctx, yp_state)
+            give back no
+        end
+        set yp_state.frames to push(yp_state.frames, yp_frame)
+        channel.send(yy_ctx, yp_state)
+        give back yes
     end
 
-    to yy_pop()
+    to yy_pop(yy_ctx)
         import yq_yaml
-        if length(yy_frames) is 0 then
+        set ypop_state to channel.receive(yy_ctx)
+        set ypop_n to length(ypop_state.frames)
+        if ypop_n is 0 then
+            channel.send(yy_ctx, ypop_state)
             give back {}
         end
-        set ypop_frame to yy_frames[length(yy_frames) - 1]
-        set yy_frames to yq_yaml.yy_drop_last(yy_frames)
+        set ypop_frame to ypop_state.frames[ypop_n - 1]
+        set ypop_state.frames to yq_yaml.yy_drop_last(ypop_state.frames)
+        channel.send(yy_ctx, ypop_state)
         give back ypop_frame
     end
 
@@ -619,20 +1343,46 @@ module YqYaml
 
     to yy_make_lines(yml_text)
         import yq_yaml
+        if not is_text(yml_text) then
+            give back {ok: no, lines: [], message: "YAML input must be text"}
+        end
         set yml_normal to text.replace(yml_text, "\r\n", "\n")
         set yml_normal to text.replace(yml_normal, "\r", "\n")
         if text.starts_with(yml_normal, bytes.text([239, 187, 191])) then
             set yml_normal to text.slice(yml_normal, 1, length(yml_normal) - 1)
         end
-        set yml_raw to text.split(yml_normal, "\n")
+        if length(yml_normal) > YY_MAX_REPEAT_CHARS then
+            give back {ok: no, lines: [], message: "YAML input is larger than " + to_text(YY_MAX_REPEAT_CHARS) + " characters"}
+        end
+        set yml_scan_err to yq_yaml.yy_text_validation_error(yml_normal, yes)
+        if yml_scan_err is not "" then
+            give back {ok: no, lines: [], message: yml_scan_err}
+        end
+        set yml_line_bound to text.count(yml_normal, "\n") + 1
+        if text.ends_with(yml_normal, "\n") then
+            set yml_line_bound to yml_line_bound - 1
+        end
+        if yml_line_bound > YY_MAX_LINES then
+            give back {ok: no, lines: [], message: "YAML input exceeds " + to_text(YY_MAX_LINES) + " lines"}
+        end
+        set yml_parts to text.split(yml_normal, "\n")
+        if text.ends_with(yml_normal, "\n") and length(yml_parts) > 0 then
+            set yml_parts to yq_yaml.yy_drop_last(yml_parts)
+        end
         set yml_out to []
         set yml_n to 0
-        for each yml_line in yml_raw
+        for each yml_line in yml_parts
             set yml_n to yml_n + 1
             set yml_expanded to yq_yaml.yy_expand_compact(yml_line, yml_n)
-            set yml_out to chain(yml_out, yml_expanded)
+            if yml_expanded.ok is no then
+                give back {ok: no, lines: [], message: yml_expanded.message}
+            end
+            if length(yml_out) + length(yml_expanded.lines) > YY_MAX_LINES then
+                give back {ok: no, lines: [], message: "YAML input exceeds " + to_text(YY_MAX_LINES) + " lines"}
+            end
+            set yml_out to chain(yml_out, yml_expanded.lines)
         end
-        give back yml_out
+        give back {ok: yes, lines: yml_out, message: ""}
     end
 
     to yy_expand_compact(yec_text, yec_number)
@@ -644,6 +1394,7 @@ module YqYaml
         set yec_rest to text.slice(yec_text, yec_lead, length(yec_text) - yec_lead)
         set yec_out to []
         set yec_go to yes
+        set yec_depth to 0
         while yec_go is yes
             if not text.starts_with(yec_rest, "-") then
                 set yec_go to no
@@ -660,6 +1411,10 @@ module YqYaml
             end
             set yec_after to text.slice(yec_rest, 2, length(yec_rest) - 2)
             if text.starts_with(yec_after, "-") is yes and (length(yec_after) is 1 or yq_yaml.yy_is_space_char(yq_yaml.yy_char(yec_after, 1)) is yes) then
+                set yec_depth to yec_depth + 1
+                if yec_depth > YY_MAX_DEPTH then
+                    give back {ok: no, lines: [], message: "YAML compact nesting exceeds " + to_text(YY_MAX_DEPTH)}
+                end
                 set yec_out to push(yec_out, {text: yec_indent + "-", number: yec_number})
                 set yec_indent to yec_indent + "  "
                 set yec_rest to yec_after
@@ -668,12 +1423,16 @@ module YqYaml
             end
         end
         set yec_out to push(yec_out, {text: yec_indent + yec_rest, number: yec_number})
-        give back yec_out
+        give back {ok: yes, lines: yec_out, message: ""}
     end
 
     to yy_split_documents(ysd_text)
         import yq_yaml
-        set ysd_lines to yq_yaml.yy_make_lines(ysd_text)
+        set ysd_made to yq_yaml.yy_make_lines(ysd_text)
+        if ysd_made.ok is no then
+            give back {ok: no, docs: [], message: ysd_made.message}
+        end
+        set ysd_lines to ysd_made.lines
         set ysd_docs to []
         set ysd_current to []
         set ysd_started to no
@@ -681,6 +1440,9 @@ module YqYaml
             set ysd_clean to yq_yaml.yy_trim(yq_yaml.yy_strip_comment(ysd_line.text))
             if yq_yaml.yy_is_doc_start(ysd_line.text) is yes then
                 if ysd_started is yes or yq_yaml.yy_has_content(ysd_current) is yes then
+                    if length(ysd_docs) >= YY_MAX_DOCUMENTS then
+                        give back {ok: no, docs: [], message: "YAML stream exceeds " + to_text(YY_MAX_DOCUMENTS) + " documents"}
+                    end
                     set ysd_docs to push(ysd_docs, ysd_current)
                 end
                 set ysd_current to []
@@ -691,6 +1453,9 @@ module YqYaml
                 end
             else if yq_yaml.yy_is_doc_end(ysd_line.text) is yes then
                 if ysd_started is yes or yq_yaml.yy_has_content(ysd_current) is yes then
+                    if length(ysd_docs) >= YY_MAX_DOCUMENTS then
+                        give back {ok: no, docs: [], message: "YAML stream exceeds " + to_text(YY_MAX_DOCUMENTS) + " documents"}
+                    end
                     set ysd_docs to push(ysd_docs, ysd_current)
                 end
                 set ysd_current to []
@@ -700,9 +1465,12 @@ module YqYaml
             end
         end
         if ysd_started is yes or yq_yaml.yy_has_content(ysd_current) is yes then
+            if length(ysd_docs) >= YY_MAX_DOCUMENTS then
+                give back {ok: no, docs: [], message: "YAML stream exceeds " + to_text(YY_MAX_DOCUMENTS) + " documents"}
+            end
             set ysd_docs to push(ysd_docs, ysd_current)
         end
-        give back ysd_docs
+        give back {ok: yes, docs: ysd_docs, message: ""}
     end
 
     to yy_is_doc_start(yds_text)
@@ -744,7 +1512,7 @@ module YqYaml
     end
 
     // ---- block parsing -----------------------------------------------------
-    to yy_parse_block(yb_lines, yb_start, yb_min, yb_depth)
+    to yy_parse_block(yb_lines, yb_start, yb_min, yb_depth, yy_ctx)
         import yq_yaml
         if yb_depth > YY_MAX_DEPTH then
             give back {ok: no, value: nothing, next: yb_start, message: "YAML nesting exceeds " + to_text(YY_MAX_DEPTH), line: 1, column: 1}
@@ -761,21 +1529,31 @@ module YqYaml
             give back {ok: yes, value: nothing, next: yb_j, message: "", line: yb_info.number, column: yb_info.indent + 1}
         end
         set yb_content to yq_yaml.yy_trim(yq_yaml.yy_strip_comment(yb_info.content))
+        if yq_yaml.yy_is_block_header(yb_content) is yes then
+            set yb_block to yq_yaml.yy_parse_block_scalar(yb_lines, yb_j + 1, yb_info.indent, yb_content)
+            if yb_block.ok is no then
+                give back {ok: no, value: nothing, next: yb_block.next, message: yb_block.message, line: yb_info.number, column: yb_info.indent + 1}
+            end
+            give back {ok: yes, value: yb_block.value, next: yb_block.next, message: "", line: yb_info.number, column: yb_info.indent + 1}
+        end
         if yq_yaml.yy_is_seq_item(yb_content) is yes then
-            give back yq_yaml.yy_parse_seq(yb_lines, yb_j, yb_info.indent, yb_depth)
+            give back yq_yaml.yy_parse_seq(yb_lines, yb_j, yb_info.indent, yb_depth, yy_ctx)
         end
         if yq_yaml.yy_map_separator(yb_content) >= 0 then
-            give back yq_yaml.yy_parse_map(yb_lines, yb_j, yb_info.indent, yb_depth)
+            give back yq_yaml.yy_parse_map(yb_lines, yb_j, yb_info.indent, yb_depth, yy_ctx)
         end
-        set yb_inline to yq_yaml.yy_parse_inline(yb_info.content, yb_info.number, yb_info.indent + 1)
+        set yb_inline to yq_yaml.yy_parse_inline(yb_info.content, yb_info.number, yb_info.indent + 1, yy_ctx)
         if yb_inline.ok is no then
             give back {ok: no, value: nothing, next: yb_j + 1, message: yb_inline.message, line: yb_inline.line, column: yb_inline.column}
         end
         give back {ok: yes, value: yb_inline.value, next: yb_j + 1, message: "", line: yb_info.number, column: yb_info.indent + 1}
     end
 
-    to yy_parse_map_entry(yme_lines, yme_index, yme_indent, yme_content, yme_depth)
+    to yy_parse_map_entry(yme_lines, yme_index, yme_indent, yme_content, yme_depth, yy_ctx)
         import yq_yaml
+        if yq_yaml.yy_charge_node(yy_ctx) is no then
+            give back {ok: no, key: "", value: nothing, next: yme_index + 1, message: "YAML document exceeds " + to_text(YY_MAX_NODES) + " nodes", line: yme_lines[yme_index].number, column: yme_indent + 1}
+        end
         set yme_sep to yq_yaml.yy_map_separator(yme_content)
         if yme_sep < 0 then
             give back {ok: no, key: "", value: nothing, next: yme_index + 1, message: "expected 'key: value'", line: yme_lines[yme_index].number, column: yme_indent + 1}
@@ -798,9 +1576,11 @@ module YqYaml
                 end
                 set yme_child_content to yq_yaml.yy_trim(yq_yaml.yy_strip_comment(yme_child_info.content))
                 if yme_child_info.indent > yme_indent or (yme_child_info.indent is yme_indent and yq_yaml.yy_is_seq_item(yme_child_content) is yes) then
-                    yq_yaml.yy_push({lines: yme_lines, index: yme_index, indent: yme_indent, key: yme_key, line: yme_line})
-                    set yme_child to yq_yaml.yy_parse_block(yme_lines, yme_index + 1, yme_indent, yme_depth + 1)
-                    set yme_frame to yq_yaml.yy_pop()
+                    if yq_yaml.yy_push(yy_ctx, {lines: yme_lines, index: yme_index, indent: yme_indent, key: yme_key, line: yme_line}) is no then
+                        give back {ok: no, key: yme_key, value: nothing, next: yme_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: yme_line, column: yme_indent + 1}
+                    end
+                    set yme_child to yq_yaml.yy_parse_block(yme_lines, yme_index + 1, yme_indent, yme_depth + 1, yy_ctx)
+                    set yme_frame to yq_yaml.yy_pop(yy_ctx)
                     set yme_lines to yme_frame.lines
                     set yme_index to yme_frame.index
                     set yme_indent to yme_frame.indent
@@ -822,16 +1602,16 @@ module YqYaml
             end
             give back {ok: yes, key: yme_key, value: yme_block.value, next: yme_block.next, message: "", line: yme_line, column: yme_indent + 1}
         end
-        set yme_inline to yq_yaml.yy_parse_inline(yme_value_text, yme_line, yme_indent + yme_sep + 2)
+        set yme_inline to yq_yaml.yy_parse_inline(yme_value_text, yme_line, yme_indent + yme_sep + 2, yy_ctx)
         if yme_inline.ok is no then
             give back {ok: no, key: yme_key, value: nothing, next: yme_index + 1, message: yme_inline.message, line: yme_inline.line, column: yme_inline.column}
         end
         give back {ok: yes, key: yme_key, value: yme_inline.value, next: yme_index + 1, message: "", line: yme_line, column: yme_indent + 1}
     end
 
-    to yy_parse_map(ym_lines, ym_start, ym_indent, ym_depth)
+    to yy_parse_map(ym_lines, ym_start, ym_indent, ym_depth, yy_ctx)
         import yq_yaml
-        set ym_out to {}
+        set ym_out to []
         set ym_i to ym_start
         while ym_i < length(ym_lines)
             set ym_i to yq_yaml.yy_next_sig(ym_lines, ym_i)
@@ -852,9 +1632,11 @@ module YqYaml
             if yq_yaml.yy_is_seq_item(ym_content) is yes then
                 break
             end
-            yq_yaml.yy_push({lines: ym_lines, i: ym_i, indent: ym_indent, depth: ym_depth, out: ym_out})
-            set ym_entry to yq_yaml.yy_parse_map_entry(ym_lines, ym_i, ym_indent, ym_content, ym_depth)
-            set ym_frame to yq_yaml.yy_pop()
+            if yq_yaml.yy_push(yy_ctx, {lines: ym_lines, i: ym_i, indent: ym_indent, depth: ym_depth, out: ym_out}) is no then
+                give back {ok: no, value: nothing, next: ym_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ym_info.number, column: ym_info.indent + 1}
+            end
+            set ym_entry to yq_yaml.yy_parse_map_entry(ym_lines, ym_i, ym_indent, ym_content, ym_depth, yy_ctx)
+            set ym_frame to yq_yaml.yy_pop(yy_ctx)
             set ym_lines to ym_frame.lines
             set ym_i to ym_frame.i
             set ym_indent to ym_frame.indent
@@ -863,14 +1645,23 @@ module YqYaml
             if ym_entry.ok is no then
                 give back {ok: no, value: nothing, next: ym_entry.next, message: ym_entry.message, line: ym_entry.line, column: ym_entry.column}
             end
-            set ym_out to yq_yaml.yy_obj_set(ym_out, ym_entry.key, ym_entry.value)
+            if length(ym_out) >= YY_MAX_KEYS then
+                give back {ok: no, value: nothing, next: ym_i, message: "mapping exceeds " + to_text(YY_MAX_KEYS) + " keys", line: ym_entry.line, column: ym_indent + 1}
+            end
+            if yq_yaml.yy_entries_has(ym_out, ym_entry.key) is yes then
+                give back {ok: no, value: nothing, next: ym_i, message: "duplicate mapping key '" + to_text(ym_entry.key) + "'", line: ym_entry.line, column: ym_indent + 1}
+            end
+            set ym_out to push(ym_out, {key: ym_entry.key, value: ym_entry.value})
             set ym_i to ym_entry.next
         end
-        give back {ok: yes, value: ym_out, next: ym_i, message: "", line: 1, column: 1}
+        give back {ok: yes, value: yq_yaml.yy_obj_from_entries(ym_out), next: ym_i, message: "", line: 1, column: 1}
     end
 
-    to yy_parse_seq_item(ysi_lines, ysi_index, ysi_indent, ysi_depth)
+    to yy_parse_seq_item(ysi_lines, ysi_index, ysi_indent, ysi_depth, yy_ctx)
         import yq_yaml
+        if yq_yaml.yy_charge_node(yy_ctx) is no then
+            give back {ok: no, value: nothing, next: ysi_index + 1, message: "YAML document exceeds " + to_text(YY_MAX_NODES) + " nodes", line: ysi_index + 1, column: ysi_indent + 1}
+        end
         set ysi_info to yq_yaml.yy_line_info(ysi_lines, ysi_index)
         if ysi_info.ok is no then
             give back {ok: no, value: nothing, next: ysi_index + 1, message: ysi_info.message, line: ysi_info.number, column: ysi_info.indent + 1}
@@ -891,9 +1682,11 @@ module YqYaml
                     give back {ok: no, value: nothing, next: ysi_j, message: ysi_ci.message, line: ysi_ci.number, column: ysi_ci.indent + 1}
                 end
                 if ysi_ci.indent > ysi_indent then
-                    yq_yaml.yy_push({lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth})
-                    set ysi_child to yq_yaml.yy_parse_block(ysi_lines, ysi_index + 1, ysi_indent + 1, ysi_depth + 1)
-                    set ysi_frame to yq_yaml.yy_pop()
+                    if yq_yaml.yy_push(yy_ctx, {lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth}) is no then
+                        give back {ok: no, value: nothing, next: ysi_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ysi_info.number, column: ysi_indent + 1}
+                    end
+                    set ysi_child to yq_yaml.yy_parse_block(ysi_lines, ysi_index + 1, ysi_indent + 1, ysi_depth + 1, yy_ctx)
+                    set ysi_frame to yq_yaml.yy_pop(yy_ctx)
                     set ysi_lines to ysi_frame.lines
                     set ysi_index to ysi_frame.index
                     set ysi_indent to ysi_frame.indent
@@ -906,11 +1699,20 @@ module YqYaml
             end
             give back {ok: yes, value: nothing, next: ysi_index + 1, message: "", line: ysi_info.number, column: ysi_indent + 1}
         end
+        if yq_yaml.yy_is_block_header(ysi_content) is yes then
+            set ysi_block to yq_yaml.yy_parse_block_scalar(ysi_lines, ysi_index + 1, ysi_indent, ysi_content)
+            if ysi_block.ok is no then
+                give back {ok: no, value: nothing, next: ysi_block.next, message: ysi_block.message, line: ysi_info.number, column: ysi_indent + 1}
+            end
+            give back {ok: yes, value: ysi_block.value, next: ysi_block.next, message: "", line: ysi_info.number, column: ysi_indent + 1}
+        end
         if yq_yaml.yy_map_separator(ysi_content) >= 0 then
-            set ysi_out to {}
-            yq_yaml.yy_push({lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth, out: ysi_out, content: ysi_content, child_indent: ysi_child_indent})
-            set ysi_first to yq_yaml.yy_parse_map_entry(ysi_lines, ysi_index, ysi_child_indent, ysi_content, ysi_depth + 1)
-            set ysi_frame to yq_yaml.yy_pop()
+            set ysi_out to []
+            if yq_yaml.yy_push(yy_ctx, {lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth, out: ysi_out, content: ysi_content, child_indent: ysi_child_indent}) is no then
+                give back {ok: no, value: nothing, next: ysi_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ysi_info.number, column: ysi_indent + 1}
+            end
+            set ysi_first to yq_yaml.yy_parse_map_entry(ysi_lines, ysi_index, ysi_child_indent, ysi_content, ysi_depth + 1, yy_ctx)
+            set ysi_frame to yq_yaml.yy_pop(yy_ctx)
             set ysi_lines to ysi_frame.lines
             set ysi_index to ysi_frame.index
             set ysi_indent to ysi_frame.indent
@@ -921,15 +1723,15 @@ module YqYaml
             if ysi_first.ok is no then
                 give back {ok: no, value: nothing, next: ysi_first.next, message: ysi_first.message, line: ysi_first.line, column: ysi_first.column}
             end
-            set ysi_out to yq_yaml.yy_obj_set(ysi_out, ysi_first.key, ysi_first.value)
+            set ysi_out to push(ysi_out, {key: ysi_first.key, value: ysi_first.value})
             set ysi_i to ysi_first.next
-            set ysi_map to yq_yaml.yy_parse_map_continue(ysi_lines, ysi_i, ysi_child_indent, ysi_depth + 1, ysi_out)
+            set ysi_map to yq_yaml.yy_parse_map_continue(ysi_lines, ysi_i, ysi_child_indent, ysi_depth + 1, ysi_out, yy_ctx)
             if ysi_map.ok is no then
                 give back ysi_map
             end
             give back {ok: yes, value: ysi_map.value, next: ysi_map.next, message: "", line: ysi_info.number, column: ysi_indent + 1}
         end
-        set ysi_inline to yq_yaml.yy_parse_inline(ysi_left, ysi_info.number, ysi_indent + 1)
+        set ysi_inline to yq_yaml.yy_parse_inline(ysi_left, ysi_info.number, ysi_indent + 1, yy_ctx)
         if ysi_inline.ok is no then
             give back {ok: no, value: nothing, next: ysi_index + 1, message: ysi_inline.message, line: ysi_inline.line, column: ysi_inline.column}
         end
@@ -943,7 +1745,7 @@ module YqYaml
         give back {ok: yes, value: ysi_inline.value, next: ysi_index + 1, message: "", line: ysi_info.number, column: ysi_indent + 1}
     end
 
-    to yy_parse_map_continue(ymc_lines, ymc_start, ymc_indent, ymc_depth, ymc_out)
+    to yy_parse_map_continue(ymc_lines, ymc_start, ymc_indent, ymc_depth, ymc_out, yy_ctx)
         import yq_yaml
         set ymc_out2 to ymc_out
         set ymc_i to ymc_start
@@ -966,9 +1768,11 @@ module YqYaml
             if yq_yaml.yy_is_seq_item(ymc_content) is yes then
                 break
             end
-            yq_yaml.yy_push({lines: ymc_lines, i: ymc_i, indent: ymc_indent, depth: ymc_depth, out: ymc_out2})
-            set ymc_entry to yq_yaml.yy_parse_map_entry(ymc_lines, ymc_i, ymc_indent, ymc_content, ymc_depth)
-            set ymc_frame to yq_yaml.yy_pop()
+            if yq_yaml.yy_push(yy_ctx, {lines: ymc_lines, i: ymc_i, indent: ymc_indent, depth: ymc_depth, out: ymc_out2}) is no then
+                give back {ok: no, value: nothing, next: ymc_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ymc_info.number, column: ymc_info.indent + 1}
+            end
+            set ymc_entry to yq_yaml.yy_parse_map_entry(ymc_lines, ymc_i, ymc_indent, ymc_content, ymc_depth, yy_ctx)
+            set ymc_frame to yq_yaml.yy_pop(yy_ctx)
             set ymc_lines to ymc_frame.lines
             set ymc_i to ymc_frame.i
             set ymc_indent to ymc_frame.indent
@@ -977,13 +1781,19 @@ module YqYaml
             if ymc_entry.ok is no then
                 give back {ok: no, value: nothing, next: ymc_entry.next, message: ymc_entry.message, line: ymc_entry.line, column: ymc_entry.column}
             end
-            set ymc_out2 to yq_yaml.yy_obj_set(ymc_out2, ymc_entry.key, ymc_entry.value)
+            if length(ymc_out2) >= YY_MAX_KEYS then
+                give back {ok: no, value: nothing, next: ymc_i, message: "mapping exceeds " + to_text(YY_MAX_KEYS) + " keys", line: ymc_entry.line, column: ymc_indent + 1}
+            end
+            if yq_yaml.yy_entries_has(ymc_out2, ymc_entry.key) is yes then
+                give back {ok: no, value: nothing, next: ymc_i, message: "duplicate mapping key '" + to_text(ymc_entry.key) + "'", line: ymc_entry.line, column: ymc_indent + 1}
+            end
+            set ymc_out2 to push(ymc_out2, {key: ymc_entry.key, value: ymc_entry.value})
             set ymc_i to ymc_entry.next
         end
-        give back {ok: yes, value: ymc_out2, next: ymc_i, message: "", line: 1, column: 1}
+        give back {ok: yes, value: yq_yaml.yy_obj_from_entries(ymc_out2), next: ymc_i, message: "", line: 1, column: 1}
     end
 
-    to yy_parse_seq(ys_lines, ys_start, ys_indent, ys_depth)
+    to yy_parse_seq(ys_lines, ys_start, ys_indent, ys_depth, yy_ctx)
         import yq_yaml
         set ys_out to []
         set ys_i to ys_start
@@ -1005,9 +1815,14 @@ module YqYaml
             if yq_yaml.yy_is_seq_item(yq_yaml.yy_trim(yq_yaml.yy_strip_comment(ys_info.content))) is no then
                 break
             end
-            yq_yaml.yy_push({lines: ys_lines, i: ys_i, indent: ys_indent, depth: ys_depth, out: ys_out})
-            set ys_item to yq_yaml.yy_parse_seq_item(ys_lines, ys_i, ys_indent, ys_depth)
-            set ys_frame to yq_yaml.yy_pop()
+            if length(ys_out) >= YY_MAX_ITEMS then
+                give back {ok: no, value: nothing, next: ys_i, message: "sequence exceeds " + to_text(YY_MAX_ITEMS) + " items", line: ys_info.number, column: ys_info.indent + 1}
+            end
+            if yq_yaml.yy_push(yy_ctx, {lines: ys_lines, i: ys_i, indent: ys_indent, depth: ys_depth, out: ys_out}) is no then
+                give back {ok: no, value: nothing, next: ys_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ys_info.number, column: ys_info.indent + 1}
+            end
+            set ys_item to yq_yaml.yy_parse_seq_item(ys_lines, ys_i, ys_indent, ys_depth, yy_ctx)
+            set ys_frame to yq_yaml.yy_pop(yy_ctx)
             set ys_lines to ys_frame.lines
             set ys_i to ys_frame.i
             set ys_indent to ys_frame.indent
@@ -1115,21 +1930,21 @@ module YqYaml
         if ybs_style is "|" then
             set ybs_value to text.join(ybs_texts, "\n")
         else
-            set ybs_folded to ""
+            set ybs_fold_parts to []
             set ybs_prev_blank to yes
             for each ybs_line in ybs_texts
                 if ybs_line is "" then
-                    set ybs_folded to ybs_folded + "\n"
+                    set ybs_fold_parts to push(ybs_fold_parts, "\n")
                     set ybs_prev_blank to yes
                 else
                     if ybs_prev_blank is no then
-                        set ybs_folded to ybs_folded + " "
+                        set ybs_fold_parts to push(ybs_fold_parts, " ")
                     end
-                    set ybs_folded to ybs_folded + ybs_line
+                    set ybs_fold_parts to push(ybs_fold_parts, ybs_line)
                     set ybs_prev_blank to no
                 end
             end
-            set ybs_value to ybs_folded
+            set ybs_value to text.join(ybs_fold_parts, "")
         end
         if ybs_chomp is "clip" then
             set ybs_value to yy_trim_right_newlines(ybs_value) + "\n"
@@ -1155,16 +1970,24 @@ module YqYaml
         if not is_text(ypd_text) then
             give back {ok: no, docs: [], records: [], errors: [{message: "YAML input must be text", line: 1, column: 1}], message: "YAML input must be text"}
         end
-        set ypd_segments to yq_yaml.yy_split_documents(ypd_text)
+        set ypd_split to yq_yaml.yy_split_documents(ypd_text)
+        if ypd_split.ok is no then
+            give back {ok: no, docs: [], records: [], errors: [{message: ypd_split.message, line: 1, column: 1}], message: ypd_split.message}
+        end
+        set ypd_segments to ypd_split.docs
         set ypd_docs to []
         set ypd_records to []
         set ypd_error to nothing
+        set ypd_nodes_used to 0
         for each ypd_segment in ypd_segments
             if yq_yaml.yy_has_content(ypd_segment) is no then
                 set ypd_docs to push(ypd_docs, nothing)
                 set ypd_records to push(ypd_records, {ok: yes, value: nothing, line: 1})
             else
-                set ypd_parsed to yq_yaml.yy_parse_block(ypd_segment, 0, 0, 0)
+                yq_yaml.yy_ctx_reset(YY_SHARED_PARSE_CTX, ypd_nodes_used)
+                set ypd_ctx to YY_SHARED_PARSE_CTX
+                set ypd_parsed to yq_yaml.yy_parse_block(ypd_segment, 0, 0, 0, ypd_ctx)
+                set ypd_nodes_used to yq_yaml.yy_ctx_nodes(ypd_ctx)
                 if ypd_parsed.ok is no then
                     set ypd_error to {message: ypd_parsed.message, line: ypd_parsed.line, column: ypd_parsed.column}
                 else
@@ -1191,6 +2014,42 @@ module YqYaml
     end
 
     // ---- serialization -----------------------------------------------------
+    to yy_text_block_safe(ytbs_text)
+        import yq_yaml
+        if not is_text(ytbs_text) then
+            give back no
+        end
+        if yq_yaml.yy_text_validation_error(ytbs_text, yes) is not "" then
+            give back no
+        end
+        if text.contains(ytbs_text, "\r") or text.contains(ytbs_text, "\t") then
+            give back no
+        end
+        for each ytbs_line in text.split(ytbs_text, "\n")
+            if ytbs_line is not "" and yy_trim(ytbs_line) is "" then
+                give back no
+            end
+        end
+        give back yes
+    end
+
+    to yy_render_text(yrt_text)
+        import yq_yaml
+        if yrt_text is "" then
+            give back "\"\""
+        end
+        if text.contains(yrt_text, "\n") then
+            if yq_yaml.yy_text_block_safe(yrt_text) is yes then
+                give back yq_yaml.yy_render_multiline(yrt_text)
+            end
+            give back yq_yaml.yy_quote_text(yrt_text)
+        end
+        if yq_yaml.yy_plain_safe(yrt_text) is yes then
+            give back yrt_text
+        end
+        give back yq_yaml.yy_quote_text(yrt_text)
+    end
+
     to yy_render_scalar(ysr_value)
         if ysr_value is nothing then
             give back "null"
@@ -1205,22 +2064,17 @@ module YqYaml
             give back to_text(ysr_value)
         end
         if is_text(ysr_value) then
-            if ysr_value is "" then
-                give back "\"\""
-            end
-            if text.contains(ysr_value, "\n") then
-                give back yy_render_multiline(ysr_value)
-            end
-            if yy_plain_safe(ysr_value) is yes then
-                give back ysr_value
-            end
-            give back json.stringify(ysr_value)
+            give back yy_render_text(ysr_value)
         end
-        give back json.stringify(ysr_value)
+        give back yy_quote_text(to_text(ysr_value))
     end
 
     to yy_plain_safe(yps_text)
+        import yq_yaml
         if yps_text is "" then
+            give back no
+        end
+        if yq_yaml.yy_text_validation_error(yps_text, yes) is not "" then
             give back no
         end
         if yy_trim(yps_text) is not yps_text then
@@ -1252,24 +2106,48 @@ module YqYaml
         if ylt_text is "false" or ylt_text is "False" or ylt_text is "FALSE" then
             give back yes
         end
+        if length(ylt_text) > YY_MAX_NUMBER_TEXT then
+            give back no
+        end
         give back yy_is_number_text(ylt_text)
     end
 
-    to yy_render_multiline(ym_text)
-        set ym_lines to text.split(ym_text, "\n")
-        if length(ym_lines) > 0 then
-            if ym_lines[length(ym_lines) - 1] is "" then
-                set ym_lines to yq_yaml.yy_drop_last(ym_lines)
-            end
+    to yy_multiline_parts(ymp_text)
+        set ymp_trailing to 0
+        set ymp_end to length(ymp_text)
+        while ymp_end > 0 and yy_char(ymp_text, ymp_end - 1) is "\n"
+            set ymp_trailing to ymp_trailing + 1
+            set ymp_end to ymp_end - 1
         end
-        set ym_out to ["|"]
-        for each ym_line in ym_lines
+        set ymp_base to text.slice(ymp_text, 0, ymp_end)
+        if ymp_trailing is 0 then
+            give back {header: "|2-", lines: text.split(ymp_text, "\n")}
+        end
+        if ymp_trailing is 1 then
+            give back {header: "|2", lines: text.split(ymp_base, "\n")}
+        end
+        set ymp_all to text.split(ymp_text, "\n")
+        set ymp_lines to []
+        set ymp_i to 0
+        while ymp_i < length(ymp_all) - 1
+            set ymp_lines to push(ymp_lines, ymp_all[ymp_i])
+            set ymp_i to ymp_i + 1
+        end
+        give back {header: "|2+", lines: ymp_lines}
+    end
+
+    to yy_render_multiline(ym_text)
+        import yq_yaml
+        set ym_parts to yq_yaml.yy_multiline_parts(ym_text)
+        set ym_out to [ym_parts.header]
+        for each ym_line in ym_parts.lines
             set ym_out to push(ym_out, "  " + ym_line)
         end
         give back text.join(ym_out, "\n")
     end
 
     to yy_key_text( yk_value )
+        import yq_yaml
         set yk_text to yk_value
         if yk_text is "" then
             give back "\"\""
@@ -1277,92 +2155,126 @@ module YqYaml
         if yy_plain_safe(yk_text) is yes then
             give back yk_text
         end
-        give back json.stringify(yk_text)
+        give back yq_yaml.yy_quote_text(yk_text)
     end
 
-    to yy_emit_block(yeb_value, yeb_indent, yeb_lines)
+    to yy_push_line(ypl_lines, ypl_line, ypl_ctx)
         import yq_yaml
-        set yeb_pad to yq_yaml.yy_repeat(" ", yeb_indent)
-        if is_record(yeb_value) then
-            set yeb_keys to keys(yeb_value)
-            if length(yeb_keys) is 0 then
-                give back push(yeb_lines, yeb_pad + "{}")
-            end
-            set yeb_out to yeb_lines
-            set yeb_i to 0
-            while yeb_i < length(yeb_keys)
-                set yeb_key to yeb_keys[yeb_i]
-                set yeb_child to collections.field(yeb_value, yeb_key)
-                set yeb_key_text to yq_yaml.yy_key_text(yeb_key)
-                if yq_yaml.yy_is_container_scalar(yeb_child) is yes then
-                    set yeb_out to push(yeb_out, yeb_pad + yeb_key_text + ": " + yq_yaml.yy_render_scalar(yeb_child))
-                else if yq_yaml.yy_is_empty_container(yeb_child) is yes then
-                    set yeb_out to push(yeb_out, yeb_pad + yeb_key_text + ": " + yq_yaml.yy_empty_container_text(yeb_child))
-                else if yq_yaml.yy_is_multiline_text(yeb_child) is yes then
-                    set yeb_out to push(yeb_out, yeb_pad + yeb_key_text + ": |")
-                    set yeb_mlines to text.split(yeb_child, "\n")
-                    if length(yeb_mlines) > 0 then
-                        if yeb_mlines[length(yeb_mlines) - 1] is "" then
-                            set yeb_mlines to yq_yaml.yy_drop_last(yeb_mlines)
+        set ypl_state to channel.receive(ypl_ctx)
+        set ypl_line_bytes to 0
+        try
+            set ypl_line_bytes to length(bytes.from_text(ypl_line))
+        catch error
+            set ypl_line_bytes to length(ypl_line)
+        end
+        set ypl_add to ypl_line_bytes
+        if ypl_state.serialize_lines > 0 then
+            set ypl_add to ypl_add + 1
+        end
+        set ypl_next to ypl_state.serialize_bytes + ypl_add
+        if ypl_next > YY_MAX_OUTPUT_BYTES then
+            channel.send(ypl_ctx, ypl_state)
+            yq_yaml.yy_serialize_set_error(ypl_ctx, "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes")
+            give back ypl_lines
+        end
+        set ypl_state.serialize_bytes to ypl_next
+        set ypl_state.serialize_lines to ypl_state.serialize_lines + 1
+        channel.send(ypl_ctx, ypl_state)
+        give back push(ypl_lines, ypl_line)
+    end
+
+    to yy_output_bytes(yob_text)
+        try
+            give back length(bytes.from_text(yob_text))
+        catch error
+            give back length(yob_text)
+        end
+    end
+
+    to yy_emit_block(yeb_value, yeb_indent, yeb_lines, yy_ctx)
+        import yq_yaml
+        // Iterative emitter: recursion in Redblue shares caller locals through
+        // dynamic scoping, so an explicit linked task stack keeps traversal
+        // order and depth accounting deterministic without clobbering frames.
+        set yeb_out to yeb_lines
+        set yeb_stack to {empty: no, task: {kind: "block", value: yeb_value, indent: yeb_indent, depth: 0}, next: {empty: yes, task: {}, next: nothing}}
+        while yeb_stack.empty is no and yq_yaml.yy_serialize_get_error(yy_ctx) is ""
+            set yeb_task to yeb_stack.task
+            set yeb_stack to yeb_stack.next
+            if yeb_task.kind is "line" then
+                set yeb_out to yq_yaml.yy_push_line(yeb_out, yeb_task.text, yy_ctx)
+            else
+                set yeb_d to yeb_task.depth
+                if yeb_d >= YY_MAX_SERIALIZE_DEPTH then
+                    yq_yaml.yy_serialize_set_error(yy_ctx, "YAML serializer nesting depth exceeds " + to_text(YY_MAX_SERIALIZE_DEPTH))
+                else
+                    set yeb_v to yeb_task.value
+                    set yeb_ind to yeb_task.indent
+                    set yeb_pad to yq_yaml.yy_repeat(" ", yeb_ind)
+                    if is_record(yeb_v) then
+                        set yeb_keys to keys(yeb_v)
+                        if length(yeb_keys) is 0 then
+                            set yeb_out to yq_yaml.yy_push_line(yeb_out, yeb_pad + "{}", yy_ctx)
+                        else
+                            set yeb_i to length(yeb_keys) - 1
+                            while yeb_i >= 0
+                                set yeb_key to yeb_keys[yeb_i]
+                                set yeb_child to collections.field(yeb_v, yeb_key)
+                                set yeb_key_text to yq_yaml.yy_key_text(yeb_key)
+                                if yq_yaml.yy_is_multiline_text(yeb_child) is yes and yq_yaml.yy_text_block_safe(yeb_child) is yes then
+                                    set yeb_parts to yq_yaml.yy_multiline_parts(yeb_child)
+                                    set yeb_ml_pad to yq_yaml.yy_repeat(" ", yeb_ind + 2)
+                                    set yeb_mi to length(yeb_parts.lines) - 1
+                                    while yeb_mi >= 0
+                                        set yeb_stack to {empty: no, task: {kind: "line", text: yeb_ml_pad + yeb_parts.lines[yeb_mi], indent: 0, depth: 0}, next: yeb_stack}
+                                        set yeb_mi to yeb_mi - 1
+                                    end
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + yeb_key_text + ": " + yeb_parts.header, indent: 0, depth: 0}, next: yeb_stack}
+                                else if yq_yaml.yy_is_container_scalar(yeb_child) is yes then
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + yeb_key_text + ": " + yq_yaml.yy_render_scalar(yeb_child), indent: 0, depth: 0}, next: yeb_stack}
+                                else if yq_yaml.yy_is_empty_container(yeb_child) is yes then
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + yeb_key_text + ": " + yq_yaml.yy_empty_container_text(yeb_child), indent: 0, depth: 0}, next: yeb_stack}
+                                else
+                                    set yeb_stack to {empty: no, task: {kind: "block", value: yeb_child, indent: yeb_ind + 2, depth: yeb_d + 1}, next: yeb_stack}
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + yeb_key_text + ":", indent: 0, depth: 0}, next: yeb_stack}
+                                end
+                                set yeb_i to yeb_i - 1
+                            end
                         end
+                    else if is_list(yeb_v) then
+                        if length(yeb_v) is 0 then
+                            set yeb_out to yq_yaml.yy_push_line(yeb_out, yeb_pad + "[]", yy_ctx)
+                        else
+                            set yeb_i to length(yeb_v) - 1
+                            while yeb_i >= 0
+                                set yeb_child to yeb_v[yeb_i]
+                                if yq_yaml.yy_is_multiline_text(yeb_child) is yes and yq_yaml.yy_text_block_safe(yeb_child) is yes then
+                                    set yeb_parts to yq_yaml.yy_multiline_parts(yeb_child)
+                                    set yeb_ml_pad to yq_yaml.yy_repeat(" ", yeb_ind + 2)
+                                    set yeb_mi to length(yeb_parts.lines) - 1
+                                    while yeb_mi >= 0
+                                        set yeb_stack to {empty: no, task: {kind: "line", text: yeb_ml_pad + yeb_parts.lines[yeb_mi], indent: 0, depth: 0}, next: yeb_stack}
+                                        set yeb_mi to yeb_mi - 1
+                                    end
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + "- " + yeb_parts.header, indent: 0, depth: 0}, next: yeb_stack}
+                                else if yq_yaml.yy_is_container_scalar(yeb_child) is yes then
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + "- " + yq_yaml.yy_render_scalar(yeb_child), indent: 0, depth: 0}, next: yeb_stack}
+                                else if yq_yaml.yy_is_empty_container(yeb_child) is yes then
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + "- " + yq_yaml.yy_empty_container_text(yeb_child), indent: 0, depth: 0}, next: yeb_stack}
+                                else
+                                    set yeb_stack to {empty: no, task: {kind: "block", value: yeb_child, indent: yeb_ind + 2, depth: yeb_d + 1}, next: yeb_stack}
+                                    set yeb_stack to {empty: no, task: {kind: "line", text: yeb_pad + "-", indent: 0, depth: 0}, next: yeb_stack}
+                                end
+                                set yeb_i to yeb_i - 1
+                            end
+                        end
+                    else
+                        set yeb_out to yq_yaml.yy_push_line(yeb_out, yeb_pad + yq_yaml.yy_render_scalar(yeb_v), yy_ctx)
                     end
-                    set yeb_mi to 0
-                    while yeb_mi < length(yeb_mlines)
-                        set yeb_out to push(yeb_out, yq_yaml.yy_repeat(" ", yeb_indent + 2) + yeb_mlines[yeb_mi])
-                        set yeb_mi to yeb_mi + 1
-                    end
-                else
-                    set yeb_out to push(yeb_out, yeb_pad + yeb_key_text + ":")
-                    yq_yaml.yy_push({value: yeb_value, indent: yeb_indent, lines: yeb_lines, out: yeb_out, key: yeb_key, child: yeb_child, key_text: yeb_key_text, keys: yeb_keys, i: yeb_i, pad: yeb_pad})
-                    set yeb_tmp to yq_yaml.yy_emit_block(yeb_child, yeb_indent + 2, yeb_out)
-                    set yeb_frame to yq_yaml.yy_pop()
-                    set yeb_value to yeb_frame.value
-                    set yeb_indent to yeb_frame.indent
-                    set yeb_lines to yeb_frame.lines
-                    set yeb_out to yeb_frame.out
-                    set yeb_key to yeb_frame.key
-                    set yeb_child to yeb_frame.child
-                    set yeb_key_text to yeb_frame.key_text
-                    set yeb_keys to yeb_frame.keys
-                    set yeb_i to yeb_frame.i
-                    set yeb_pad to yeb_frame.pad
-                    set yeb_out to yeb_tmp
                 end
-                set yeb_i to yeb_i + 1
             end
-            give back yeb_out
         end
-        if is_list(yeb_value) then
-            if length(yeb_value) is 0 then
-                give back push(yeb_lines, yeb_pad + "[]")
-            end
-            set yeb_out to yeb_lines
-            set yeb_i to 0
-            while yeb_i < length(yeb_value)
-                set yeb_child to yeb_value[yeb_i]
-                if yq_yaml.yy_is_container_scalar(yeb_child) is yes then
-                    set yeb_out to push(yeb_out, yeb_pad + "- " + yq_yaml.yy_render_scalar(yeb_child))
-                else if yq_yaml.yy_is_empty_container(yeb_child) is yes then
-                    set yeb_out to push(yeb_out, yeb_pad + "- " + yq_yaml.yy_empty_container_text(yeb_child))
-                else
-                    set yeb_out to push(yeb_out, yeb_pad + "-")
-                    yq_yaml.yy_push({value: yeb_value, indent: yeb_indent, lines: yeb_lines, out: yeb_out, child: yeb_child, i: yeb_i, pad: yeb_pad})
-                    set yeb_tmp to yq_yaml.yy_emit_block(yeb_child, yeb_indent + 2, yeb_out)
-                    set yeb_frame to yq_yaml.yy_pop()
-                    set yeb_value to yeb_frame.value
-                    set yeb_indent to yeb_frame.indent
-                    set yeb_lines to yeb_frame.lines
-                    set yeb_out to yeb_frame.out
-                    set yeb_child to yeb_frame.child
-                    set yeb_i to yeb_frame.i
-                    set yeb_pad to yeb_frame.pad
-                    set yeb_out to yeb_tmp
-                end
-                set yeb_i to yeb_i + 1
-            end
-            give back yeb_out
-        end
-        give back push(yeb_lines, yeb_pad + yq_yaml.yy_render_scalar(yeb_value))
+        give back yeb_out
     end
 
     to yy_is_multiline_text(ymt_value)
@@ -1406,66 +2318,148 @@ module YqYaml
         give back "{}"
     end
 
-    to yy_stringify(ysf_value)
+    to yy_preflight_overflow(yyb_value)
+        import yq_yaml
+        // Fast lower-bound scan using UTF-8 byte lengths. Serialized YAML is
+        // never smaller than the raw text bytes it contains, so an oversized
+        // tree can be rejected before expensive per-character validation.
+        set yyb_stack to [yyb_value]
+        set yyb_i to 0
+        set yyb_total to 0
+        while yyb_i < length(yyb_stack)
+            set yyb_cur to yyb_stack[yyb_i]
+            set yyb_i to yyb_i + 1
+            if is_text(yyb_cur) then
+                set yyb_total to yyb_total + yq_yaml.yy_output_bytes(yyb_cur)
+            else if is_record(yyb_cur) then
+                for each yyb_key in keys(yyb_cur)
+                    set yyb_total to yyb_total + yq_yaml.yy_output_bytes(yyb_key) + 1
+                    set yyb_stack to push(yyb_stack, collections.field(yyb_cur, yyb_key))
+                end
+            else if is_list(yyb_cur) then
+                for each yyb_item in yyb_cur
+                    set yyb_stack to push(yyb_stack, yyb_item)
+                end
+            end
+            if yyb_total > YY_MAX_OUTPUT_BYTES then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to yy_stringify_checked(ysf_value)
         import yq_yaml
         if ysf_value is nothing then
-            give back "null"
+            give back {ok: yes, output: "null", message: ""}
         end
         if ysf_value is yes then
-            give back "true"
+            give back {ok: yes, output: "true", message: ""}
         end
         if ysf_value is no then
-            give back "false"
+            give back {ok: yes, output: "false", message: ""}
         end
         if is_number(ysf_value) then
-            give back to_text(ysf_value)
+            give back {ok: yes, output: to_text(ysf_value), message: ""}
         end
         if is_text(ysf_value) then
-            if text.contains(ysf_value, "\n") then
-                set ysf_lines to text.split(ysf_value, "\n")
-                if length(ysf_lines) > 0 then
-                    if ysf_lines[length(ysf_lines) - 1] is "" then
-                        set ysf_lines to yq_yaml.yy_drop_last(ysf_lines)
-                    end
-                end
-                set ysf_out to ["|"]
-                for each ysf_line in ysf_lines
-                    set ysf_out to push(ysf_out, "  " + ysf_line)
-                end
-                give back text.join(ysf_out, "\n")
+            if yq_yaml.yy_output_bytes(ysf_value) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
             end
-            if yq_yaml.yy_plain_safe(ysf_value) is yes then
-                give back ysf_value
+            set ysf_text_out to yq_yaml.yy_render_text(ysf_value)
+            if yq_yaml.yy_output_bytes(ysf_text_out) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
             end
-            give back json.stringify(ysf_value)
+            give back {ok: yes, output: ysf_text_out, message: ""}
         end
         if is_list(ysf_value) then
-            set ysf_lines to yq_yaml.yy_emit_block(ysf_value, 0, [])
-            give back text.join(ysf_lines, "\n")
+            if yq_yaml.yy_preflight_overflow(ysf_value) is yes then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            yq_yaml.yy_ctx_reset(YY_SHARED_SER_CTX, 0)
+            set yy_ctx to YY_SHARED_SER_CTX
+            set ysf_lines to yq_yaml.yy_emit_block(ysf_value, 0, [], yy_ctx)
+            set ysf_error to yq_yaml.yy_serialize_get_error(yy_ctx)
+            if ysf_error is not "" then
+                give back {ok: no, output: "", message: ysf_error}
+            end
+            set ysf_joined to text.join(ysf_lines, "\n")
+            if yq_yaml.yy_output_bytes(ysf_joined) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            give back {ok: yes, output: ysf_joined, message: ""}
         end
         if is_record(ysf_value) then
-            set ysf_lines to yq_yaml.yy_emit_block(ysf_value, 0, [])
-            give back text.join(ysf_lines, "\n")
+            if yq_yaml.yy_preflight_overflow(ysf_value) is yes then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            yq_yaml.yy_ctx_reset(YY_SHARED_SER_CTX, 0)
+            set yy_ctx2 to YY_SHARED_SER_CTX
+            set ysf_lines2 to yq_yaml.yy_emit_block(ysf_value, 0, [], yy_ctx2)
+            set ysf_error2 to yq_yaml.yy_serialize_get_error(yy_ctx2)
+            if ysf_error2 is not "" then
+                give back {ok: no, output: "", message: ysf_error2}
+            end
+            set ysf_joined2 to text.join(ysf_lines2, "\n")
+            if yq_yaml.yy_output_bytes(ysf_joined2) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            give back {ok: yes, output: ysf_joined2, message: ""}
         end
-        give back json.stringify(ysf_value)
+        give back {ok: yes, output: yq_yaml.yy_quote_text(to_text(ysf_value)), message: ""}
+    end
+
+    to yy_stringify(ysf_value)
+        import yq_yaml
+        set ysf_checked to yq_yaml.yy_stringify_checked(ysf_value)
+        give back ysf_checked.output
+    end
+
+    to yy_stringify_documents_checked(ysd_value)
+        import yq_yaml
+        if yq_yaml.yy_preflight_overflow(ysd_value) is yes then
+            give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+        end
+        if not is_list(ysd_value) then
+            set ysd_one to yq_yaml.yy_stringify_checked(ysd_value)
+            if ysd_one.ok is no then
+                give back {ok: no, output: "", message: ysd_one.message}
+            end
+            set ysd_one_out to ysd_one.output + "\n"
+            if yq_yaml.yy_output_bytes(ysd_one_out) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            give back {ok: yes, output: ysd_one_out, message: ""}
+        end
+        set ysd_parts to []
+        for each ysd_doc in ysd_value
+            set ysd_doc_res to yq_yaml.yy_stringify_checked(ysd_doc)
+            if ysd_doc_res.ok is no then
+                give back {ok: no, output: "", message: ysd_doc_res.message}
+            end
+            set ysd_parts to push(ysd_parts, ysd_doc_res.output)
+        end
+        if length(ysd_parts) is 0 then
+            give back {ok: yes, output: "", message: ""}
+        end
+        if length(ysd_parts) is 1 then
+            set ysd_single to ysd_parts[0] + "\n"
+            if yq_yaml.yy_output_bytes(ysd_single) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            end
+            give back {ok: yes, output: ysd_single, message: ""}
+        end
+        set ysd_joined to "---\n" + text.join(ysd_parts, "\n---\n") + "\n"
+        if yq_yaml.yy_output_bytes(ysd_joined) > YY_MAX_OUTPUT_BYTES then
+            give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+        end
+        give back {ok: yes, output: ysd_joined, message: ""}
     end
 
     to yy_stringify_documents(ysd_value)
         import yq_yaml
-        if not is_list(ysd_value) then
-            give back yq_yaml.yy_stringify(ysd_value) + "\n"
-        end
-        set ysd_parts to []
-        for each ysd_doc in ysd_value
-            set ysd_parts to push(ysd_parts, yq_yaml.yy_stringify(ysd_doc))
-        end
-        if length(ysd_parts) is 0 then
-            give back ""
-        end
-        if length(ysd_parts) is 1 then
-            give back ysd_parts[0] + "\n"
-        end
-        give back "---\n" + text.join(ysd_parts, "\n---\n") + "\n"
+        set ysd_checked to yq_yaml.yy_stringify_documents_checked(ysd_value)
+        give back ysd_checked.output
     end
 
     export all

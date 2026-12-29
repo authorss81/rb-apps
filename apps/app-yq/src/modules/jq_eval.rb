@@ -1,13 +1,67 @@
 import jq_core
 
 module JqEval
+    to ev_init_shared_ctx()
+        set eisc_ctx to new channel(1)
+        channel.send(eisc_ctx, {frames: [], steps: 0})
+        give back eisc_ctx
+    end
     constant EV_MAX_STEPS to 250000
     constant EV_MAX_DEPTH to 512
     constant EV_MAX_SORT_ITEMS to 200000
+    constant EV_MAX_OBJECT_VARIANTS to 1024
+    constant EV_MAX_OBJECT_KEYS to 1024
+    constant EV_MAX_FLATTEN_ITEMS to 200000
+    constant EV_MAX_STRING_CHARS to 1000000
+    constant EV_MAX_LIST_ITEMS to 100000
+    constant EV_MAX_SPLIT_PARTS to 100000
+    constant EV_MAX_JOIN_CHARS to 1000000
+    constant EV_MAX_NUMBER_TEXT to 512
+    constant EV_SHARED_EVAL_CTX to ev_init_shared_ctx()
+    constant EV_SHARED_CONTAINS_CTX to ev_init_shared_ctx()
 
-    set ev_frames to []
-    set ev_steps to 0
-
+    to ev_new_ctx()
+        set evnc_ctx to new channel(1)
+        channel.send(evnc_ctx, {frames: [], steps: 0})
+        give back evnc_ctx
+    end
+    to ev_ctx_reset(evrc_ctx)
+        set evrc_state to channel.receive(evrc_ctx)
+        set evrc_state.frames to []
+        set evrc_state.steps to 0
+        channel.send(evrc_ctx, evrc_state)
+        give back evrc_ctx
+    end
+    to ev_ctx_load(evcl_ctx)
+        set evcl_state to channel.receive(evcl_ctx)
+        channel.send(evcl_ctx, evcl_state)
+        give back evcl_state
+    end
+    to ev_ctx_store(evcs_ctx, evcs_state)
+        channel.send(evcs_ctx, evcs_state)
+        give back evcs_state
+    end
+    to ev_charge(evch_ctx, evch_amount)
+        import jq_eval
+        set evch_state to channel.receive(evch_ctx)
+        set evch_next to evch_state.steps + evch_amount
+        set evch_state.steps to evch_next
+        channel.send(evch_ctx, evch_state)
+        if evch_next > EV_MAX_STEPS then
+            give back no
+        end
+        give back yes
+    end
+    to ev_builtin_charge(evbc_ctx, evbc_count)
+        import jq_eval
+        if jq_eval.ev_charge(evbc_ctx, evbc_count) is no then
+            give back "filter exceeded the maximum step count"
+        end
+        if evbc_count > EV_MAX_LIST_ITEMS then
+            give back "input exceeds " + to_text(EV_MAX_LIST_ITEMS) + " items"
+        end
+        give back ""
+    end
     to ev_drop_last(evd_items)
         import jq_eval
         set evd_out to []
@@ -18,26 +72,29 @@ module JqEval
         end
         give back evd_out
     end
-    to ev_push(evp_frame)
+    to ev_push(evc_ctx, evp_frame)
         import jq_eval
-        set ev_frames to push(ev_frames, evp_frame)
-        give back nothing
+        set evp_state to channel.receive(evc_ctx)
+        if length(evp_state.frames) >= EV_MAX_DEPTH * 4 then
+            channel.send(evc_ctx, evp_state)
+            give back no
+        end
+        set evp_state.frames to push(evp_state.frames, evp_frame)
+        channel.send(evc_ctx, evp_state)
+        give back yes
     end
-    to ev_pop()
+    to ev_pop(evc_ctx)
         import jq_eval
-        set evp_n to length(ev_frames)
+        set evp_state to channel.receive(evc_ctx)
+        set evp_n to length(evp_state.frames)
         if evp_n is 0 then
+            channel.send(evc_ctx, evp_state)
             give back {}
         end
-        set evp_frame to ev_frames[evp_n - 1]
-        set ev_frames to jq_eval.ev_drop_last(ev_frames)
+        set evp_frame to evp_state.frames[evp_n - 1]
+        set evp_state.frames to jq_eval.ev_drop_last(evp_state.frames)
+        channel.send(evc_ctx, evp_state)
         give back evp_frame
-    end
-    to ev_reset()
-        import jq_eval
-        set ev_steps to 0
-        set ev_frames to []
-        give back nothing
     end
     to ev_ok(evok_values)
         import jq_eval
@@ -139,6 +196,13 @@ module JqEval
             set evos_values to push(evos_values, evos_value)
         end
         give back collections.namedtuple(evos_names, evos_values)
+    end
+    to ev_obj_set_checked(evosc_record, evosc_key, evosc_value)
+        import jq_eval
+        if is_record(evosc_record) and jq_eval.ev_has(evosc_record, evosc_key) is no and length(keys(evosc_record)) >= EV_MAX_OBJECT_KEYS then
+            give back {ok: no, value: evosc_record, message: "object exceeds " + to_text(EV_MAX_OBJECT_KEYS) + " keys"}
+        end
+        give back {ok: yes, value: jq_eval.ev_obj_set(evosc_record, evosc_key, evosc_value), message: ""}
     end
     to ev_to_text(evtt_value)
         import jq_eval
@@ -275,6 +339,14 @@ module JqEval
         if not is_number(evsa_value) then
             give back {ok: no, value: nothing, message: "number is out of range"}
         end
+        try
+            set evsa_text to to_text(evsa_value)
+        catch error of Error evsa_finite_problem
+            give back {ok: no, value: nothing, message: "number is not finite"}
+        end
+        if length(evsa_text) > EV_MAX_NUMBER_TEXT then
+            give back {ok: no, value: nothing, message: "number is out of range"}
+        end
         give back {ok: yes, value: evsa_value, message: ""}
     end
     to ev_plus(evpl_a, evpl_b)
@@ -289,15 +361,25 @@ module JqEval
             give back jq_eval.ev_safe_arith("+", evpl_a, evpl_b)
         end
         if is_text(evpl_a) and is_text(evpl_b) then
+            if length(evpl_a) + length(evpl_b) > EV_MAX_STRING_CHARS then
+                give back {ok: no, value: nothing, message: "string result exceeds " + to_text(EV_MAX_STRING_CHARS) + " characters"}
+            end
             give back {ok: yes, value: evpl_a + evpl_b, message: ""}
         end
         if is_list(evpl_a) and is_list(evpl_b) then
+            if length(evpl_a) + length(evpl_b) > EV_MAX_LIST_ITEMS then
+                give back {ok: no, value: nothing, message: "list result exceeds " + to_text(EV_MAX_LIST_ITEMS) + " elements"}
+            end
             give back {ok: yes, value: chain(evpl_a, evpl_b), message: ""}
         end
         if is_record(evpl_a) and is_record(evpl_b) then
             set evpl_out to evpl_a
             for each evpl_key in keys(evpl_b)
-                set evpl_out to jq_eval.ev_obj_set(evpl_out, evpl_key, collections.field(evpl_b, evpl_key))
+                set evpl_set to jq_eval.ev_obj_set_checked(evpl_out, evpl_key, collections.field(evpl_b, evpl_key))
+                if evpl_set.ok is no then
+                    give back {ok: no, value: nothing, message: evpl_set.message}
+                end
+                set evpl_out to evpl_set.value
             end
             give back {ok: yes, value: evpl_out, message: ""}
         end
@@ -444,48 +526,83 @@ module JqEval
     end
     to ev_contains_deep(evcd_container, evcd_wanted)
         import jq_eval
+        jq_eval.ev_ctx_reset(EV_SHARED_CONTAINS_CTX)
+        set evcd_ctx to EV_SHARED_CONTAINS_CTX
+        set evcd_result to jq_eval.ev_contains_deep_checked(evcd_container, evcd_wanted, evcd_ctx, 0)
+        give back evcd_result.value
+    end
+    to ev_contains_deep_checked(evcd_container, evcd_wanted, evcd_ctx, evcd_depth)
+        import jq_eval
+        if evcd_depth > EV_MAX_DEPTH then
+            give back {ok: no, value: no, message: "contains exceeded the maximum depth"}
+        end
+        if jq_eval.ev_charge(evcd_ctx, 1) is no then
+            give back {ok: no, value: no, message: "filter exceeded the maximum step count"}
+        end
         if is_text(evcd_container) and is_text(evcd_wanted) then
-            give back text.contains(evcd_container, evcd_wanted)
+            give back {ok: yes, value: text.contains(evcd_container, evcd_wanted), message: ""}
         end
         if is_list(evcd_container) then
             if is_list(evcd_wanted) then
                 set evcd_i to 0
                 while evcd_i < length(evcd_wanted)
                     set evcd_found to no
-                    for each evcd_item in evcd_container
-                        if jq_eval.ev_contains_deep(evcd_item, evcd_wanted[evcd_i]) then
+                    set evcd_j to 0
+                    while evcd_j < length(evcd_container)
+                        set evcd_child to jq_eval.ev_contains_deep_checked(evcd_container[evcd_j], evcd_wanted[evcd_i], evcd_ctx, evcd_depth + 1)
+                        if evcd_child.ok is no then
+                            give back evcd_child
+                        end
+                        if evcd_child.value is yes then
                             set evcd_found to yes
+                            set evcd_j to length(evcd_container)
+                        else
+                            set evcd_j to evcd_j + 1
                         end
                     end
                     if evcd_found is no then
-                        give back no
+                        give back {ok: yes, value: no, message: ""}
                     end
                     set evcd_i to evcd_i + 1
                 end
-                give back yes
+                give back {ok: yes, value: yes, message: ""}
             end
-            for each evcd_item in evcd_container
-                if jq_eval.ev_contains_deep(evcd_item, evcd_wanted) then
-                    give back yes
+            set evcd_j to 0
+            while evcd_j < length(evcd_container)
+                set evcd_child2 to jq_eval.ev_contains_deep_checked(evcd_container[evcd_j], evcd_wanted, evcd_ctx, evcd_depth + 1)
+                if evcd_child2.ok is no then
+                    give back evcd_child2
                 end
+                if evcd_child2.value is yes then
+                    give back {ok: yes, value: yes, message: ""}
+                end
+                set evcd_j to evcd_j + 1
             end
-            give back no
+            give back {ok: yes, value: no, message: ""}
         end
         if is_record(evcd_container) then
             if not is_record(evcd_wanted) then
-                give back no
+                give back {ok: yes, value: no, message: ""}
             end
-            for each evcd_key in keys(evcd_wanted)
+            set evcd_keys to keys(evcd_wanted)
+            set evcd_ki to 0
+            while evcd_ki < length(evcd_keys)
+                set evcd_key to evcd_keys[evcd_ki]
                 if jq_eval.ev_has(evcd_container, evcd_key) is no then
-                    give back no
+                    give back {ok: yes, value: no, message: ""}
                 end
-                if jq_eval.ev_contains_deep(collections.field(evcd_container, evcd_key), collections.field(evcd_wanted, evcd_key)) is no then
-                    give back no
+                set evcd_child3 to jq_eval.ev_contains_deep_checked(collections.field(evcd_container, evcd_key), collections.field(evcd_wanted, evcd_key), evcd_ctx, evcd_depth + 1)
+                if evcd_child3.ok is no then
+                    give back evcd_child3
                 end
+                if evcd_child3.value is no then
+                    give back {ok: yes, value: no, message: ""}
+                end
+                set evcd_ki to evcd_ki + 1
             end
-            give back yes
+            give back {ok: yes, value: yes, message: ""}
         end
-        give back jq_eval.ev_equal(evcd_container, evcd_wanted)
+        give back {ok: yes, value: jq_eval.ev_equal(evcd_container, evcd_wanted), message: ""}
     end
     to ev_entries(evet_record)
         import jq_eval
@@ -499,6 +616,9 @@ module JqEval
         import jq_eval
         if not is_list(evfe_entries) then
             give back {ok: no, value: nothing, message: "from_entries needs an array"}
+        end
+        if length(evfe_entries) > EV_MAX_LIST_ITEMS then
+            give back {ok: no, value: nothing, message: "from_entries input exceeds " + to_text(EV_MAX_LIST_ITEMS) + " items"}
         end
         set evfe_out to {}
         for each evfe_entry in evfe_entries
@@ -522,7 +642,11 @@ module JqEval
             if not is_text(evfe_key) then
                 give back {ok: no, value: nothing, message: "from_entries needs string keys"}
             end
-            set evfe_out to jq_eval.ev_obj_set(evfe_out, evfe_key, evfe_value)
+            set evfe_set to jq_eval.ev_obj_set_checked(evfe_out, evfe_key, evfe_value)
+            if evfe_set.ok is no then
+                give back {ok: no, value: nothing, message: evfe_set.message}
+            end
+            set evfe_out to evfe_set.value
         end
         give back {ok: yes, value: evfe_out, message: ""}
     end
@@ -663,21 +787,185 @@ module JqEval
         end
         give back {ok: yes, values: jq_eval.ev_unique_values(evuvc_values), message: ""}
     end
-    to ev_flatten_one(evfl_values)
+    to ev_flatten_all(evfla_values)
         import jq_eval
-        set evfl_out to []
-        for each evfl_value in evfl_values
-            if is_list(evfl_value) then
-                for each evfl_inner in evfl_value
-                    set evfl_out to push(evfl_out, evfl_inner)
+        set evfla_stack to []
+        set evfla_i to length(evfla_values) - 1
+        while evfla_i >= 0
+            set evfla_stack to push(evfla_stack, {value: evfla_values[evfla_i], depth: 1})
+            set evfla_i to evfla_i - 1
+        end
+        set evfla_out to []
+        while length(evfla_stack) > 0
+            set evfla_top to evfla_stack[length(evfla_stack) - 1]
+            set evfla_stack to jq_eval.ev_drop_last(evfla_stack)
+            if evfla_top.depth > EV_MAX_DEPTH then
+                give back {ok: no, values: [], message: "flatten exceeded the maximum depth"}
+            end
+            if is_list(evfla_top.value) then
+                if length(evfla_stack) + length(evfla_top.value) > EV_MAX_FLATTEN_ITEMS then
+                    give back {ok: no, values: [], message: "flatten result is too large"}
+                end
+                set evfla_j to length(evfla_top.value) - 1
+                while evfla_j >= 0
+                    set evfla_stack to push(evfla_stack, {value: evfla_top.value[evfla_j], depth: evfla_top.depth + 1})
+                    set evfla_j to evfla_j - 1
                 end
             else
-                set evfl_out to push(evfl_out, evfl_value)
+                if length(evfla_out) >= EV_MAX_FLATTEN_ITEMS then
+                    give back {ok: no, values: [], message: "flatten result is too large"}
+                end
+                set evfla_out to push(evfla_out, evfla_top.value)
             end
         end
-        give back evfl_out
+        give back {ok: yes, values: evfla_out, message: ""}
     end
-    to ev_builtin_noarg(evbn_name, evbn_input, evbn_pos)
+
+    to ev_parse_number_text(evpnt_text)
+        import jq_eval
+        if not is_text(evpnt_text) or evpnt_text is "" then
+            give back {ok: no, value: nothing}
+        end
+        set evpnt_i to 0
+        set evpnt_n to length(evpnt_text)
+        if text.slice(evpnt_text, 0, 1) is "-" then
+            set evpnt_i to 1
+            if evpnt_i >= evpnt_n then
+                give back {ok: no, value: nothing}
+            end
+        end
+        set evpnt_ch to text.slice(evpnt_text, evpnt_i, 1)
+        if evpnt_ch is "0" then
+            set evpnt_i to evpnt_i + 1
+            if evpnt_i < evpnt_n then
+                set evpnt_next to text.slice(evpnt_text, evpnt_i, 1)
+                if evpnt_next is not "." and evpnt_next is not "e" and evpnt_next is not "E" then
+                    give back {ok: no, value: nothing}
+                end
+            end
+        else if text.contains("123456789", evpnt_ch) then
+            while evpnt_i < evpnt_n
+                if text.contains("0123456789", text.slice(evpnt_text, evpnt_i, 1)) is no then
+                    break
+                end
+                set evpnt_i to evpnt_i + 1
+            end
+        else
+            give back {ok: no, value: nothing}
+        end
+        if evpnt_i < evpnt_n then
+            if text.slice(evpnt_text, evpnt_i, 1) is "." then
+                set evpnt_i to evpnt_i + 1
+                if evpnt_i >= evpnt_n then
+                    give back {ok: no, value: nothing}
+                end
+                if text.contains("0123456789", text.slice(evpnt_text, evpnt_i, 1)) is no then
+                    give back {ok: no, value: nothing}
+                end
+                while evpnt_i < evpnt_n
+                    if text.contains("0123456789", text.slice(evpnt_text, evpnt_i, 1)) is no then
+                        break
+                    end
+                    set evpnt_i to evpnt_i + 1
+                end
+            end
+        end
+        if evpnt_i < evpnt_n then
+            set evpnt_exp to text.slice(evpnt_text, evpnt_i, 1)
+            if evpnt_exp is "e" or evpnt_exp is "E" then
+                set evpnt_i to evpnt_i + 1
+                if evpnt_i < evpnt_n then
+                    set evpnt_sign to text.slice(evpnt_text, evpnt_i, 1)
+                    if evpnt_sign is "+" or evpnt_sign is "-" then
+                        set evpnt_i to evpnt_i + 1
+                    end
+                end
+                if evpnt_i >= evpnt_n then
+                    give back {ok: no, value: nothing}
+                end
+                if text.contains("0123456789", text.slice(evpnt_text, evpnt_i, 1)) is no then
+                    give back {ok: no, value: nothing}
+                end
+                while evpnt_i < evpnt_n
+                    if text.contains("0123456789", text.slice(evpnt_text, evpnt_i, 1)) is no then
+                        break
+                    end
+                    set evpnt_i to evpnt_i + 1
+                end
+            end
+        end
+        if evpnt_i is not evpnt_n then
+            give back {ok: no, value: nothing}
+        end
+        import jq_core
+        if length(evpnt_text) > EV_MAX_NUMBER_TEXT then
+            give back {ok: no, value: nothing}
+        end
+        set evpnt_num_error to jq_core.jq_number_token_error(evpnt_text, EV_MAX_NUMBER_TEXT)
+        if evpnt_num_error is not "" then
+            give back {ok: no, value: nothing}
+        end
+        set evpnt_value to nothing
+        try
+            set evpnt_value to to_number(evpnt_text)
+        catch error
+            give back {ok: no, value: nothing}
+        end
+        if not is_number(evpnt_value) then
+            give back {ok: no, value: nothing}
+        end
+        give back {ok: yes, value: evpnt_value}
+    end
+
+    to ev_reverse_text(ert_text)
+        import jq_eval
+        if not is_text(ert_text) then
+            give back ""
+        end
+        set ert_n to length(ert_text)
+        set ert_parts to []
+        set ert_start to 0
+        while ert_start < ert_n
+            set ert_len to 256
+            if ert_start + ert_len > ert_n then
+                set ert_len to ert_n - ert_start
+            end
+            set ert_chunk to text.slice(ert_text, ert_start, ert_len)
+            set ert_rev to ""
+            set ert_j to length(ert_chunk) - 1
+            while ert_j >= 0
+                set ert_rev to ert_rev + text.slice(ert_chunk, ert_j, 1)
+                set ert_j to ert_j - 1
+            end
+            set ert_parts to push(ert_parts, ert_rev)
+            set ert_start to ert_start + ert_len
+        end
+        give back text.join(reverse(ert_parts), "")
+    end
+    to ev_ascii_case(evac_text, evac_upper)
+        import jq_eval
+        set evac_out to ""
+        set evac_i to 0
+        set evac_n to length(evac_text)
+        while evac_i < evac_n
+            set evac_ch to text.slice(evac_text, evac_i, 1)
+            if evac_upper is yes then
+                if text.contains("abcdefghijklmnopqrstuvwxyz", evac_ch) then
+                    set evac_pos to text.index_of("abcdefghijklmnopqrstuvwxyz", evac_ch)
+                    set evac_ch to text.slice("ABCDEFGHIJKLMNOPQRSTUVWXYZ", evac_pos, 1)
+                end
+            else
+                if text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", evac_ch) then
+                    set evac_pos to text.index_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ", evac_ch)
+                    set evac_ch to text.slice("abcdefghijklmnopqrstuvwxyz", evac_pos, 1)
+                end
+            end
+            set evac_out to evac_out + evac_ch
+            set evac_i to evac_i + 1
+        end
+        give back evac_out
+    end
+    to ev_builtin_noarg(evbn_name, evbn_input, evbn_pos, evbn_ctx)
         import jq_eval
         import jq_core
         if evbn_name is "empty" then
@@ -712,11 +1000,11 @@ module JqEval
             if not is_text(evbn_input) then
                 give back jq_eval.ev_err("tonumber needs a string or number", evbn_pos)
             end
-            try
-                give back jq_eval.ev_ok([to_number(text.trim(evbn_input))])
-            catch error
+            set evbn_num to jq_eval.ev_parse_number_text(text.trim(evbn_input))
+            if evbn_num.ok is no then
                 give back jq_eval.ev_err("cannot parse number", evbn_pos)
             end
+            give back jq_eval.ev_ok([evbn_num.value])
         end
         if evbn_name is "length" then
             if evbn_input is nothing then
@@ -735,9 +1023,18 @@ module JqEval
         end
         if evbn_name is "keys" then
             if is_record(evbn_input) then
-                give back jq_eval.ev_ok([jq_eval.ev_sort_values(keys(evbn_input))])
+                set evbn_keys to keys(evbn_input)
+                set evbn_charge to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_keys))
+                if evbn_charge is not "" then
+                    give back jq_eval.ev_err(evbn_charge, evbn_pos)
+                end
+                give back jq_eval.ev_ok([jq_eval.ev_sort_values(evbn_keys)])
             end
             if is_list(evbn_input) then
+                set evbn_charge2 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+                if evbn_charge2 is not "" then
+                    give back jq_eval.ev_err(evbn_charge2, evbn_pos)
+                end
                 set evbn_out to []
                 set evbn_i to 0
                 while evbn_i < length(evbn_input)
@@ -749,47 +1046,55 @@ module JqEval
             give back jq_eval.ev_err("keys needs an object or array", evbn_pos)
         end
         if evbn_name is "values" then
-            if is_record(evbn_input) then
-                give back jq_eval.ev_ok(jq_eval.ev_obj_values(evbn_input))
+            if evbn_input is nothing then
+                give back jq_eval.ev_ok([])
             end
-            give back jq_eval.ev_err("values needs an object", evbn_pos)
+            give back jq_eval.ev_ok([evbn_input])
         end
         if evbn_name is "add" then
             if not is_list(evbn_input) then
                 give back jq_eval.ev_err("add needs an array", evbn_pos)
             end
+            set evbn_charge3 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge3 is not "" then
+                give back jq_eval.ev_err(evbn_charge3, evbn_pos)
+            end
             set evbn_state to nothing
-            for each evbn_item in evbn_input
-                set evbn_sum to jq_eval.ev_plus(evbn_state, evbn_item)
+            set evbn_ai to 0
+            while evbn_ai < length(evbn_input)
+                set evbn_sum to jq_eval.ev_plus(evbn_state, evbn_input[evbn_ai])
                 if evbn_sum.ok is no then
                     give back jq_eval.ev_err(evbn_sum.message, evbn_pos)
                 end
                 set evbn_state to evbn_sum.value
+                set evbn_ai to evbn_ai + 1
             end
             give back jq_eval.ev_ok([evbn_state])
         end
         if evbn_name is "reverse" then
             if is_text(evbn_input) then
-                set evbn_out to ""
-                set evbn_i to length(evbn_input) - 1
-                while evbn_i >= 0
-                    set evbn_out to evbn_out + text.slice(evbn_input, evbn_i, 1)
-                    set evbn_i to evbn_i - 1
+                set evbn_charge4 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+                if evbn_charge4 is not "" then
+                    give back jq_eval.ev_err(evbn_charge4, evbn_pos)
                 end
-                give back jq_eval.ev_ok([evbn_out])
+                give back jq_eval.ev_ok([jq_eval.ev_reverse_text(evbn_input)])
             end
             if is_list(evbn_input) then
-                set evbn_out to []
-                set evbn_i to length(evbn_input) - 1
-                while evbn_i >= 0
-                    set evbn_out to push(evbn_out, evbn_input[evbn_i])
-                    set evbn_i to evbn_i - 1
+                set evbn_charge5 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+                if evbn_charge5 is not "" then
+                    give back jq_eval.ev_err(evbn_charge5, evbn_pos)
                 end
-                give back jq_eval.ev_ok([evbn_out])
+                give back jq_eval.ev_ok([reverse(evbn_input)])
             end
             give back jq_eval.ev_err("reverse needs an array or string", evbn_pos)
         end
         if evbn_name is "sort" then
+            if is_list(evbn_input) then
+                set evbn_charge6 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+                if evbn_charge6 is not "" then
+                    give back jq_eval.ev_err(evbn_charge6, evbn_pos)
+                end
+            end
             set evbn_sorted to jq_eval.ev_sort_values_checked(evbn_input, EV_MAX_SORT_ITEMS)
             if evbn_sorted.ok is no then
                 give back jq_eval.ev_err(evbn_sorted.message, evbn_pos)
@@ -797,6 +1102,12 @@ module JqEval
             give back jq_eval.ev_ok([evbn_sorted.values])
         end
         if evbn_name is "unique" then
+            if is_list(evbn_input) then
+                set evbn_charge7 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+                if evbn_charge7 is not "" then
+                    give back jq_eval.ev_err(evbn_charge7, evbn_pos)
+                end
+            end
             set evbn_unique to jq_eval.ev_unique_values_checked(evbn_input, EV_MAX_SORT_ITEMS)
             if evbn_unique.ok is no then
                 give back jq_eval.ev_err(evbn_unique.message, evbn_pos)
@@ -810,14 +1121,21 @@ module JqEval
             if length(evbn_input) is 0 then
                 give back jq_eval.ev_ok([nothing])
             end
+            set evbn_charge8 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge8 is not "" then
+                give back jq_eval.ev_err(evbn_charge8, evbn_pos)
+            end
             set evbn_best to evbn_input[0]
-            for each evbn_item in evbn_input
+            set evbn_mi to 0
+            while evbn_mi < length(evbn_input)
+                set evbn_item to evbn_input[evbn_mi]
                 if evbn_name is "min" and jq_eval.ev_less(evbn_item, evbn_best) then
                     set evbn_best to evbn_item
                 end
                 if evbn_name is "max" and jq_eval.ev_less(evbn_best, evbn_item) then
                     set evbn_best to evbn_item
                 end
+                set evbn_mi to evbn_mi + 1
             end
             give back jq_eval.ev_ok([evbn_best])
         end
@@ -850,13 +1168,21 @@ module JqEval
             if not is_text(evbn_input) then
                 give back jq_eval.ev_err("ascii_downcase needs text", evbn_pos)
             end
-            give back jq_eval.ev_ok([text.lowercase(evbn_input)])
+            set evbn_charge9 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge9 is not "" then
+                give back jq_eval.ev_err(evbn_charge9, evbn_pos)
+            end
+            give back jq_eval.ev_ok([jq_eval.ev_ascii_case(evbn_input, no)])
         end
         if evbn_name is "ascii_upcase" then
             if not is_text(evbn_input) then
                 give back jq_eval.ev_err("ascii_upcase needs text", evbn_pos)
             end
-            give back jq_eval.ev_ok([text.uppercase(evbn_input)])
+            set evbn_charge10 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge10 is not "" then
+                give back jq_eval.ev_err(evbn_charge10, evbn_pos)
+            end
+            give back jq_eval.ev_ok([jq_eval.ev_ascii_case(evbn_input, yes)])
         end
         if evbn_name is "first" then
             if is_list(evbn_input) then
@@ -880,17 +1206,33 @@ module JqEval
             if not is_list(evbn_input) then
                 give back jq_eval.ev_err("flatten needs an array", evbn_pos)
             end
-            give back jq_eval.ev_ok([jq_eval.ev_flatten_one(evbn_input)])
+            set evbn_charge11 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge11 is not "" then
+                give back jq_eval.ev_err(evbn_charge11, evbn_pos)
+            end
+            set evbn_flat to jq_eval.ev_flatten_all(evbn_input)
+            if evbn_flat.ok is no then
+                give back jq_eval.ev_err(evbn_flat.message, evbn_pos)
+            end
+            give back jq_eval.ev_ok([evbn_flat.values])
         end
         if evbn_name is "to_entries" then
             if not is_record(evbn_input) then
                 give back jq_eval.ev_err("to_entries needs an object", evbn_pos)
+            end
+            set evbn_charge12 to jq_eval.ev_builtin_charge(evbn_ctx, length(keys(evbn_input)))
+            if evbn_charge12 is not "" then
+                give back jq_eval.ev_err(evbn_charge12, evbn_pos)
             end
             give back jq_eval.ev_ok([jq_eval.ev_entries(evbn_input)])
         end
         if evbn_name is "from_entries" then
             if not is_list(evbn_input) then
                 give back jq_eval.ev_err("from_entries needs an array", evbn_pos)
+            end
+            set evbn_charge13 to jq_eval.ev_builtin_charge(evbn_ctx, length(evbn_input))
+            if evbn_charge13 is not "" then
+                give back jq_eval.ev_err(evbn_charge13, evbn_pos)
             end
             set evbn_entries_result to jq_eval.ev_from_entries(evbn_input)
             if evbn_entries_result.ok is no then
@@ -906,7 +1248,7 @@ module JqEval
         end
         give back jq_eval.ev_err("unknown function '" + evbn_name + "'", evbn_pos)
     end
-    to ev_builtin_arg(evbg_name, evbg_arg, evbg_input, evbg_pos)
+    to ev_builtin_arg(evbg_name, evbg_arg, evbg_input, evbg_pos, evbg_ctx)
         import jq_eval
         if evbg_name is "error" then
             if is_text(evbg_arg) then
@@ -919,6 +1261,9 @@ module JqEval
                 give back jq_eval.ev_ok([jq_eval.ev_has(evbg_input, evbg_arg)])
             end
             if is_list(evbg_input) and is_number(evbg_arg) then
+                if math.floor(evbg_arg) is not evbg_arg then
+                    give back jq_eval.ev_ok([no])
+                end
                 give back jq_eval.ev_ok([evbg_arg >= 0 and evbg_arg < length(evbg_input)])
             end
             give back jq_eval.ev_ok([no])
@@ -927,8 +1272,27 @@ module JqEval
             if is_text(evbg_input) and is_text(evbg_arg) then
                 give back jq_eval.ev_ok([text.contains(evbg_input, evbg_arg)])
             end
-            if is_list(evbg_input) or is_record(evbg_input) then
-                give back jq_eval.ev_ok([jq_eval.ev_contains_deep(evbg_input, evbg_arg)])
+            if is_list(evbg_input) then
+                set evbg_charge to jq_eval.ev_builtin_charge(evbg_ctx, length(evbg_input))
+                if evbg_charge is not "" then
+                    give back jq_eval.ev_err(evbg_charge, evbg_pos)
+                end
+                set evbg_cd to jq_eval.ev_contains_deep_checked(evbg_input, evbg_arg, evbg_ctx, 0)
+                if evbg_cd.ok is no then
+                    give back jq_eval.ev_err(evbg_cd.message, evbg_pos)
+                end
+                give back jq_eval.ev_ok([evbg_cd.value])
+            end
+            if is_record(evbg_input) then
+                set evbg_charge2 to jq_eval.ev_builtin_charge(evbg_ctx, length(keys(evbg_input)))
+                if evbg_charge2 is not "" then
+                    give back jq_eval.ev_err(evbg_charge2, evbg_pos)
+                end
+                set evbg_cd2 to jq_eval.ev_contains_deep_checked(evbg_input, evbg_arg, evbg_ctx, 0)
+                if evbg_cd2.ok is no then
+                    give back jq_eval.ev_err(evbg_cd2.message, evbg_pos)
+                end
+                give back jq_eval.ev_ok([evbg_cd2.value])
             end
             give back jq_eval.ev_err("contains is not supported for " + jq_eval.ev_type(evbg_input), evbg_pos)
         end
@@ -946,6 +1310,12 @@ module JqEval
                 give back jq_eval.ev_err("split needs two strings", evbg_pos)
             end
             if evbg_arg is "" then
+                if length(evbg_input) > EV_MAX_SPLIT_PARTS then
+                    give back jq_eval.ev_err("split result exceeds " + to_text(EV_MAX_SPLIT_PARTS) + " parts", evbg_pos)
+                end
+                if jq_eval.ev_charge(evbg_ctx, length(evbg_input)) is no then
+                    give back jq_eval.ev_err("filter exceeded the maximum step count", evbg_pos)
+                end
                 set evbg_chars to []
                 set evbg_i to 0
                 while evbg_i < length(evbg_input)
@@ -954,11 +1324,21 @@ module JqEval
                 end
                 give back jq_eval.ev_ok([evbg_chars])
             end
+            if jq_eval.ev_charge(evbg_ctx, length(evbg_input)) is no then
+                give back jq_eval.ev_err("filter exceeded the maximum step count", evbg_pos)
+            end
+            set evbg_count to text.count(evbg_input, evbg_arg) + 1
+            if evbg_count > EV_MAX_SPLIT_PARTS then
+                give back jq_eval.ev_err("split result exceeds " + to_text(EV_MAX_SPLIT_PARTS) + " parts", evbg_pos)
+            end
             set evbg_split to nothing
             try
                 set evbg_split to text.split(evbg_input, evbg_arg)
             catch error of Error evbg_problem
                 give back jq_eval.ev_err("split could not process these strings", evbg_pos)
+            end
+            if length(evbg_split) > EV_MAX_SPLIT_PARTS then
+                give back jq_eval.ev_err("split result exceeds " + to_text(EV_MAX_SPLIT_PARTS) + " parts", evbg_pos)
             end
             give back jq_eval.ev_ok([evbg_split])
         end
@@ -966,9 +1346,24 @@ module JqEval
             if not is_list(evbg_input) or not is_text(evbg_arg) then
                 give back jq_eval.ev_err("join needs an array and a separator", evbg_pos)
             end
+            set evbg_charge to jq_eval.ev_builtin_charge(evbg_ctx, length(evbg_input))
+            if evbg_charge is not "" then
+                give back jq_eval.ev_err(evbg_charge, evbg_pos)
+            end
             set evbg_texts to []
-            for each evbg_item in evbg_input
-                set evbg_texts to push(evbg_texts, jq_eval.ev_to_text(evbg_item))
+            set evbg_join_chars to 0
+            set evbg_ji to 0
+            while evbg_ji < length(evbg_input)
+                set evbg_item_text to jq_eval.ev_to_text(evbg_input[evbg_ji])
+                if length(evbg_texts) > 0 then
+                    set evbg_join_chars to evbg_join_chars + length(evbg_arg)
+                end
+                set evbg_join_chars to evbg_join_chars + length(evbg_item_text)
+                if evbg_join_chars > EV_MAX_JOIN_CHARS then
+                    give back jq_eval.ev_err("join result exceeds " + to_text(EV_MAX_JOIN_CHARS) + " characters", evbg_pos)
+                end
+                set evbg_texts to push(evbg_texts, evbg_item_text)
+                set evbg_ji to evbg_ji + 1
             end
             give back jq_eval.ev_ok([text.join(evbg_texts, evbg_arg)])
         end
@@ -1002,10 +1397,9 @@ module JqEval
         end
         give back jq_eval.ev_err("unknown function '" + evbg_name + "'", evbg_pos)
     end
-    to ev_node(evn_node, evn_input, evn_env, evn_depth)
+    to ev_node(evn_node, evn_input, evn_env, evn_depth, evn_ctx)
         import jq_eval
-        set ev_steps to ev_steps + 1
-        if ev_steps > EV_MAX_STEPS then
+        if jq_eval.ev_charge(evn_ctx, 1) is no then
             give back jq_eval.ev_err("filter exceeded the maximum step count", 0)
         end
         if evn_depth > EV_MAX_DEPTH then
@@ -1027,9 +1421,9 @@ module JqEval
             give back jq_eval.ev_ok([evn_found.value])
         end
         if evn_kind is "field" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1049,9 +1443,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "index" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1060,9 +1454,9 @@ module JqEval
             if evn_base_res.ok is no then
                 give back evn_base_res
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res})
-            set evn_idx_res to jq_eval.ev_node(evn_node.index, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res})
+            set evn_idx_res to jq_eval.ev_node(evn_node.index, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1085,9 +1479,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "slice" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1098,9 +1492,9 @@ module JqEval
             end
             set evn_start_vals to [nothing]
             if evn_node.start is not nothing then
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res})
-                set evn_start_res to jq_eval.ev_node(evn_node.start, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res})
+                set evn_start_res to jq_eval.ev_node(evn_node.start, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1114,9 +1508,9 @@ module JqEval
             end
             set evn_stop_vals to [nothing]
             if evn_node.stop is not nothing then
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res, start_vals: evn_start_vals})
-                set evn_stop_res to jq_eval.ev_node(evn_node.stop, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, base_res: evn_base_res, start_vals: evn_start_vals})
+                set evn_stop_res to jq_eval.ev_node(evn_node.stop, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1144,9 +1538,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "iterate" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_base_res to jq_eval.ev_node(evn_node.base, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1166,9 +1560,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "optional" then
-            jq_eval.ev_push({pos: evn_pos})
-            set evn_inner to jq_eval.ev_node(evn_node.expr, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {pos: evn_pos})
+            set evn_inner to jq_eval.ev_node(evn_node.expr, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_pos to evn_frame.pos
             if evn_inner.ok is no then
                 give back jq_eval.ev_ok([])
@@ -1179,9 +1573,9 @@ module JqEval
             set evn_collected to []
             set evn_i to 0
             while evn_i < length(evn_node.elems)
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, collected: evn_collected, i: evn_i})
-                set evn_elem_res to jq_eval.ev_node(evn_node.elems[evn_i], evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, collected: evn_collected, i: evn_i})
+                set evn_elem_res to jq_eval.ev_node(evn_node.elems[evn_i], evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1204,9 +1598,9 @@ module JqEval
                 set evn_entry to evn_node.entries[evn_i]
                 set evn_keys to [evn_entry.key]
                 if evn_entry.dynamic is yes then
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, objects: evn_objects, i: evn_i, entry: evn_entry})
-                    set evn_key_res to jq_eval.ev_node(evn_entry.key, evn_input, evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, objects: evn_objects, i: evn_i, entry: evn_entry})
+                    set evn_key_res to jq_eval.ev_node(evn_entry.key, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1220,9 +1614,9 @@ module JqEval
                     end
                     set evn_keys to evn_key_res.values
                 end
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, objects: evn_objects, i: evn_i, entry: evn_entry, keys: evn_keys})
-                set evn_value_res to jq_eval.ev_node(evn_entry.value, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, objects: evn_objects, i: evn_i, entry: evn_entry, keys: evn_keys})
+                set evn_value_res to jq_eval.ev_node(evn_entry.value, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1242,7 +1636,14 @@ module JqEval
                             give back jq_eval.ev_err("object keys must be strings", evn_pos)
                         end
                         for each evn_value in evn_value_res.values
-                            set evn_next_objects to push(evn_next_objects, jq_eval.ev_obj_set(evn_obj, evn_key, evn_value))
+                            if length(evn_next_objects) >= EV_MAX_OBJECT_VARIANTS then
+                                give back jq_eval.ev_err("object construction produced too many values", evn_pos)
+                            end
+                            set evn_set to jq_eval.ev_obj_set_checked(evn_obj, evn_key, evn_value)
+                            if evn_set.ok is no then
+                                give back jq_eval.ev_err(evn_set.message, evn_pos)
+                            end
+                            set evn_next_objects to push(evn_next_objects, evn_set.value)
                         end
                     end
                 end
@@ -1252,9 +1653,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_objects)
         end
         if evn_kind is "pipe" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1266,9 +1667,9 @@ module JqEval
             set evn_out to []
             set evn_i to 0
             while evn_i < length(evn_left_res.values)
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res, out: evn_out, i: evn_i})
-                set evn_right_res to jq_eval.ev_node(evn_node.right, evn_left_res.values[evn_i], evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res, out: evn_out, i: evn_i})
+                set evn_right_res to jq_eval.ev_node(evn_node.right, evn_left_res.values[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1286,9 +1687,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "comma" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1297,9 +1698,9 @@ module JqEval
             if evn_left_res.ok is no then
                 give back evn_left_res
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
-            set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
+            set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1309,12 +1710,15 @@ module JqEval
             if evn_right_res.ok is no then
                 give back evn_right_res
             end
+            if length(evn_left_res.values) + length(evn_right_res.values) > EV_MAX_LIST_ITEMS then
+                give back jq_eval.ev_err("result stream exceeds " + to_text(EV_MAX_LIST_ITEMS) + " values", evn_pos)
+            end
             give back jq_eval.ev_ok(chain(evn_left_res.values, evn_right_res.values))
         end
         if evn_kind is "binary" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1333,9 +1737,9 @@ module JqEval
                 if length(evn_alt) > 0 then
                     give back jq_eval.ev_ok(evn_alt)
                 end
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
-                set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
+                set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1344,9 +1748,9 @@ module JqEval
                 set evn_left_res to evn_frame.left_res
                 give back evn_right_res
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
-            set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res})
+            set evn_right_res to jq_eval.ev_node(evn_node.right, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1382,9 +1786,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "unary" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_inner_res to jq_eval.ev_node(evn_node.expr, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_inner_res to jq_eval.ev_node(evn_node.expr, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1411,9 +1815,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "as" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_left_res to jq_eval.ev_node(evn_node.left, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1426,9 +1830,9 @@ module JqEval
             set evn_i to 0
             while evn_i < length(evn_left_res.values)
                 set evn_env2 to jq_eval.ev_env_set(evn_env, evn_node.name, evn_left_res.values[evn_i])
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res, out: evn_out, i: evn_i})
-                set evn_body_res to jq_eval.ev_node(evn_node.body, evn_input, evn_env2, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, left_res: evn_left_res, out: evn_out, i: evn_i})
+                set evn_body_res to jq_eval.ev_node(evn_node.body, evn_input, evn_env2, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1446,9 +1850,9 @@ module JqEval
             give back jq_eval.ev_ok(evn_out)
         end
         if evn_kind is "reduce" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_iter_res to jq_eval.ev_node(evn_node.iterable, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_iter_res to jq_eval.ev_node(evn_node.iterable, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1457,9 +1861,9 @@ module JqEval
             if evn_iter_res.ok is no then
                 give back evn_iter_res
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, iter_res: evn_iter_res})
-            set evn_init_res to jq_eval.ev_node(evn_node.init, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, iter_res: evn_iter_res})
+            set evn_init_res to jq_eval.ev_node(evn_node.init, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1476,9 +1880,9 @@ module JqEval
             set evn_i to 0
             while evn_i < length(evn_iter_res.values)
                 set evn_env2 to jq_eval.ev_env_set(evn_env, evn_node.name, evn_iter_res.values[evn_i])
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, iter_res: evn_iter_res, init_res: evn_init_res, state: evn_state, i: evn_i})
-                set evn_update_res to jq_eval.ev_node(evn_node.update, evn_state, evn_env2, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, iter_res: evn_iter_res, init_res: evn_init_res, state: evn_state, i: evn_i})
+                set evn_update_res to jq_eval.ev_node(evn_node.update, evn_state, evn_env2, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1500,9 +1904,9 @@ module JqEval
             give back jq_eval.ev_ok([evn_state])
         end
         if evn_kind is "if" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_cond_res to jq_eval.ev_node(evn_node.branches[0].cond, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_cond_res to jq_eval.ev_node(evn_node.branches[0].cond, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1518,9 +1922,9 @@ module JqEval
             end
             if evn_cond_value is yes then
                 set evn_taken to yes
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-                set evn_branch_res to jq_eval.ev_node(evn_node.branches[0].body, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                set evn_branch_res to jq_eval.ev_node(evn_node.branches[0].body, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1530,9 +1934,9 @@ module JqEval
             end
             set evn_i to 1
             while evn_i < length(evn_node.branches)
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, taken: evn_taken, i: evn_i})
-                set evn_branch_cond to jq_eval.ev_node(evn_node.branches[evn_i].cond, evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, taken: evn_taken, i: evn_i})
+                set evn_branch_cond to jq_eval.ev_node(evn_node.branches[evn_i].cond, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1549,9 +1953,9 @@ module JqEval
                 end
                 if evn_cond_value is yes then
                     set evn_taken to yes
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-                    set evn_branch_res to jq_eval.ev_node(evn_node.branches[evn_i].body, evn_input, evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                    set evn_branch_res to jq_eval.ev_node(evn_node.branches[evn_i].body, evn_input, evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1561,15 +1965,15 @@ module JqEval
                 end
                 set evn_i to evn_i + 1
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_else_res to jq_eval.ev_node(evn_node.otherwise, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_else_res to jq_eval.ev_node(evn_node.otherwise, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             give back evn_else_res
         end
         if evn_kind is "try" then
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_body_res to jq_eval.ev_node(evn_node.body, evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_body_res to jq_eval.ev_node(evn_node.body, evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -1581,27 +1985,31 @@ module JqEval
             if evn_node.handler is nothing then
                 give back jq_eval.ev_ok([])
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_handler_res to jq_eval.ev_node(evn_node.handler, evn_body_res.message, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_handler_res to jq_eval.ev_node(evn_node.handler, evn_body_res.message, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             give back evn_handler_res
         end
         if evn_kind is "call" then
             set evn_name to evn_node.name
             set evn_args to evn_node.args
             if length(evn_args) is 0 then
-                give back jq_eval.ev_builtin_noarg(evn_name, evn_input, evn_pos)
+                give back jq_eval.ev_builtin_noarg(evn_name, evn_input, evn_pos, evn_ctx)
             end
             if evn_name is "map" then
                 if not is_list(evn_input) then
                     give back jq_eval.ev_err("map needs an array", evn_pos)
                 end
+                set evn_map_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                if evn_map_charge is not "" then
+                    give back jq_eval.ev_err(evn_map_charge, evn_pos)
+                end
                 set evn_out to []
                 set evn_i to 0
                 while evn_i < length(evn_input)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, i: evn_i})
-                    set evn_item_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, i: evn_i})
+                    set evn_item_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1621,12 +2029,16 @@ module JqEval
             end
             if evn_name is "map_values" then
                 if is_list(evn_input) then
+                    set evn_mapv_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                    if evn_mapv_charge is not "" then
+                        give back jq_eval.ev_err(evn_mapv_charge, evn_pos)
+                    end
                     set evn_out to []
                     set evn_i to 0
                     while evn_i < length(evn_input)
-                        jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, i: evn_i})
-                        set evn_item_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1)
-                        set evn_frame to jq_eval.ev_pop()
+                        jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, i: evn_i})
+                        set evn_item_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                        set evn_frame to jq_eval.ev_pop(evn_ctx)
                         set evn_node to evn_frame.node
                         set evn_input to evn_frame.input
                         set evn_env to evn_frame.env
@@ -1647,11 +2059,15 @@ module JqEval
                     give back jq_eval.ev_ok([evn_out])
                 end
                 if is_record(evn_input) then
+                    set evn_mapvr_charge to jq_eval.ev_builtin_charge(evn_ctx, length(keys(evn_input)))
+                    if evn_mapvr_charge is not "" then
+                        give back jq_eval.ev_err(evn_mapvr_charge, evn_pos)
+                    end
                     set evn_out to {}
                     for each evn_key in keys(evn_input)
-                        jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, key: evn_key})
-                        set evn_item_res to jq_eval.ev_node(evn_args[0], collections.field(evn_input, evn_key), evn_env, evn_depth + 1)
-                        set evn_frame to jq_eval.ev_pop()
+                        jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, out: evn_out, key: evn_key})
+                        set evn_item_res to jq_eval.ev_node(evn_args[0], collections.field(evn_input, evn_key), evn_env, evn_depth + 1, evn_ctx)
+                        set evn_frame to jq_eval.ev_pop(evn_ctx)
                         set evn_node to evn_frame.node
                         set evn_input to evn_frame.input
                         set evn_env to evn_frame.env
@@ -1665,7 +2081,11 @@ module JqEval
                             give back evn_item_res
                         end
                         if length(evn_item_res.values) > 0 then
-                            set evn_out to jq_eval.ev_obj_set(evn_out, evn_key, evn_item_res.values[0])
+                            set evn_map_set to jq_eval.ev_obj_set_checked(evn_out, evn_key, evn_item_res.values[0])
+                            if evn_map_set.ok is no then
+                                give back jq_eval.ev_err(evn_map_set.message, evn_pos)
+                            end
+                            set evn_out to evn_map_set.value
                         end
                     end
                     give back jq_eval.ev_ok([evn_out])
@@ -1673,9 +2093,9 @@ module JqEval
                 give back jq_eval.ev_err("map_values needs an array or object", evn_pos)
             end
             if evn_name is "select" then
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-                set evn_cond_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                set evn_cond_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1697,9 +2117,9 @@ module JqEval
                 set evn_numbers to []
                 set evn_i to 0
                 while evn_i < length(evn_args)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, numbers: evn_numbers, i: evn_i})
-                    set evn_arg_res to jq_eval.ev_node(evn_args[evn_i], evn_input, evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, numbers: evn_numbers, i: evn_i})
+                    set evn_arg_res to jq_eval.ev_node(evn_args[evn_i], evn_input, evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1742,8 +2162,11 @@ module JqEval
                 set evn_guard to 0
                 while (evn_step > 0 and evn_value < evn_to) or (evn_step < 0 and evn_value > evn_to)
                     set evn_guard to evn_guard + 1
-                    if evn_guard > EV_MAX_STEPS then
+                    if evn_guard > EV_MAX_LIST_ITEMS then
                         give back jq_eval.ev_err("range exceeded the maximum output count", evn_pos)
+                    end
+                    if jq_eval.ev_charge(evn_ctx, 1) is no then
+                        give back jq_eval.ev_err("filter exceeded the maximum step count", evn_pos)
                     end
                     set evn_out to push(evn_out, evn_value)
                     set evn_next_value to jq_eval.ev_safe_arith("+", evn_value, evn_step)
@@ -1761,12 +2184,16 @@ module JqEval
                 if length(evn_input) > EV_MAX_SORT_ITEMS then
                     give back jq_eval.ev_err("sort_by input is too large", evn_pos)
                 end
+                set evn_sb_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                if evn_sb_charge is not "" then
+                    give back jq_eval.ev_err(evn_sb_charge, evn_pos)
+                end
                 set evn_pairs to []
                 set evn_i to 0
                 while evn_i < length(evn_input)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, pairs: evn_pairs, i: evn_i})
-                    set evn_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, pairs: evn_pairs, i: evn_i})
+                    set evn_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1800,12 +2227,16 @@ module JqEval
                 if length(evn_input) > EV_MAX_SORT_ITEMS then
                     give back jq_eval.ev_err("unique_by input is too large", evn_pos)
                 end
+                set evn_ub_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                if evn_ub_charge is not "" then
+                    give back jq_eval.ev_err(evn_ub_charge, evn_pos)
+                end
                 set evn_pairs to []
                 set evn_i to 0
                 while evn_i < length(evn_input)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, pairs: evn_pairs, i: evn_i})
-                    set evn_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, pairs: evn_pairs, i: evn_i})
+                    set evn_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1845,12 +2276,16 @@ module JqEval
                 if length(evn_input) > EV_MAX_SORT_ITEMS then
                     give back jq_eval.ev_err("group_by input is too large", evn_pos)
                 end
+                set evn_gb_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                if evn_gb_charge is not "" then
+                    give back jq_eval.ev_err(evn_gb_charge, evn_pos)
+                end
                 set evn_group_pairs to []
                 set evn_i to 0
                 while evn_i < length(evn_input)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, group_pairs: evn_group_pairs, i: evn_i})
-                    set evn_group_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, group_pairs: evn_group_pairs, i: evn_i})
+                    set evn_group_key_res to jq_eval.ev_node(evn_args[0], evn_input[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1896,13 +2331,17 @@ module JqEval
                 if not is_record(evn_input) then
                     give back jq_eval.ev_err("with_entries needs an object", evn_pos)
                 end
+                set evn_we_charge to jq_eval.ev_builtin_charge(evn_ctx, length(keys(evn_input)))
+                if evn_we_charge is not "" then
+                    give back jq_eval.ev_err(evn_we_charge, evn_pos)
+                end
                 set evn_entries to jq_eval.ev_entries(evn_input)
                 set evn_out_entries to []
                 set evn_i to 0
                 while evn_i < length(evn_entries)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, entries: evn_entries, out_entries: evn_out_entries, i: evn_i})
-                    set evn_entry_res to jq_eval.ev_node(evn_args[0], evn_entries[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, entries: evn_entries, out_entries: evn_out_entries, i: evn_i})
+                    set evn_entry_res to jq_eval.ev_node(evn_args[0], evn_entries[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1916,6 +2355,9 @@ module JqEval
                     if evn_entry_res.ok is no then
                         give back evn_entry_res
                     end
+                    if length(evn_out_entries) + length(evn_entry_res.values) > EV_MAX_LIST_ITEMS then
+                        give back jq_eval.ev_err("with_entries result exceeds " + to_text(EV_MAX_LIST_ITEMS) + " entries", evn_pos)
+                    end
                     set evn_out_entries to chain(evn_out_entries, evn_entry_res.values)
                     set evn_i to evn_i + 1
                 end
@@ -1928,6 +2370,10 @@ module JqEval
             if evn_name is "any" or evn_name is "all" then
                 set evn_values to []
                 if is_list(evn_input) then
+                    set evn_any_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_input))
+                    if evn_any_charge is not "" then
+                        give back jq_eval.ev_err(evn_any_charge, evn_pos)
+                    end
                     set evn_values to evn_input
                 else
                     set evn_values to [evn_input]
@@ -1935,9 +2381,9 @@ module JqEval
                 set evn_out_values to []
                 set evn_i to 0
                 while evn_i < length(evn_values)
-                    jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, values: evn_values, out_values: evn_out_values, i: evn_i})
-                    set evn_item_res to jq_eval.ev_node(evn_args[0], evn_values[evn_i], evn_env, evn_depth + 1)
-                    set evn_frame to jq_eval.ev_pop()
+                    jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, values: evn_values, out_values: evn_out_values, i: evn_i})
+                    set evn_item_res to jq_eval.ev_node(evn_args[0], evn_values[evn_i], evn_env, evn_depth + 1, evn_ctx)
+                    set evn_frame to jq_eval.ev_pop(evn_ctx)
                     set evn_node to evn_frame.node
                     set evn_input to evn_frame.input
                     set evn_env to evn_frame.env
@@ -1969,9 +2415,9 @@ module JqEval
                 if length(evn_args) < 2 then
                     give back jq_eval.ev_err(evn_name + " needs two arguments", evn_pos)
                 end
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-                set evn_n_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+                set evn_n_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -1983,12 +2429,14 @@ module JqEval
                     give back evn_n_res
                 end
                 set evn_n to 0
-                if length(evn_n_res.values) > 0 and is_number(evn_n_res.values[0]) then
-                    set evn_n to evn_n_res.values[0]
+                if length(evn_n_res.values) > 0 then
+                    if is_number(evn_n_res.values[0]) then
+                        set evn_n to evn_n_res.values[0]
+                    end
                 end
-                jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, n: evn_n})
-                set evn_filter_res to jq_eval.ev_node(evn_args[1], evn_input, evn_env, evn_depth + 1)
-                set evn_frame to jq_eval.ev_pop()
+                jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos, n: evn_n})
+                set evn_filter_res to jq_eval.ev_node(evn_args[1], evn_input, evn_env, evn_depth + 1, evn_ctx)
+                set evn_frame to jq_eval.ev_pop(evn_ctx)
                 set evn_node to evn_frame.node
                 set evn_input to evn_frame.input
                 set evn_env to evn_frame.env
@@ -2001,6 +2449,10 @@ module JqEval
                     give back evn_filter_res
                 end
                 set evn_out to []
+                set evn_ls_charge to jq_eval.ev_builtin_charge(evn_ctx, length(evn_filter_res.values))
+                if evn_ls_charge is not "" then
+                    give back jq_eval.ev_err(evn_ls_charge, evn_pos)
+                end
                 set evn_i to 0
                 while evn_i < length(evn_filter_res.values)
                     if evn_name is "limit" and evn_i < evn_n then
@@ -2013,9 +2465,9 @@ module JqEval
                 end
                 give back jq_eval.ev_ok(evn_out)
             end
-            jq_eval.ev_push({node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
-            set evn_arg_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1)
-            set evn_frame to jq_eval.ev_pop()
+            jq_eval.ev_push(evn_ctx, {node: evn_node, input: evn_input, env: evn_env, depth: evn_depth, pos: evn_pos})
+            set evn_arg_res to jq_eval.ev_node(evn_args[0], evn_input, evn_env, evn_depth + 1, evn_ctx)
+            set evn_frame to jq_eval.ev_pop(evn_ctx)
             set evn_node to evn_frame.node
             set evn_input to evn_frame.input
             set evn_env to evn_frame.env
@@ -2029,19 +2481,19 @@ module JqEval
             if length(evn_arg_res.values) is 0 then
                 give back jq_eval.ev_err("function argument produced no values", evn_pos)
             end
-            give back jq_eval.ev_builtin_arg(evn_name, evn_arg_res.values[0], evn_input, evn_pos)
+            give back jq_eval.ev_builtin_arg(evn_name, evn_arg_res.values[0], evn_input, evn_pos, evn_ctx)
         end
         give back jq_eval.ev_err("unknown AST node '" + evn_kind + "'", evn_pos)
     end
     to evaluate(evl_ast, evl_input)
         import jq_eval
         import jq_core
-        jq_eval.ev_reset()
+        jq_eval.ev_ctx_reset(EV_SHARED_EVAL_CTX)
+        set evl_ctx to EV_SHARED_EVAL_CTX
         set evl_result to nothing
         try
-            set evl_result to jq_eval.ev_node(evl_ast, evl_input, [], 0)
+            set evl_result to jq_eval.ev_node(evl_ast, evl_input, [], 0, evl_ctx)
         catch error of Error evl_problem
-            set ev_frames to []
             give back {ok: no, values: [], message: jq_core.jq_clean_problem(evl_problem.message), offset: 0}
         end
         give back evl_result
