@@ -5429,7 +5429,8 @@ test "goaccess: oversized raw identities are bounded and collision resistant"
     expect generated_collision is not id_a to be yes
     expect length(bytes.from_text(generated_collision)) <= 512 to be yes
     expect goaccess_core.raw_field_identity(nothing, 512) is not "" to be yes
-    expect goaccess_core.raw_field_identity("a", 0) is not goaccess_core.raw_field_identity("b", 0) to be yes
+    expect goaccess_core.raw_field_identity("a", 0) to be ""
+    expect goaccess_core.raw_field_identity("b", 0) to be ""
     set path_prefix to "/" + text.pad("", 2047, "p")
     set path_a to path_prefix + "a"
     set path_b to path_prefix + "b"
@@ -6121,4 +6122,117 @@ test "goaccess: adversarial review regressions for intake canonicalization race 
             end
         end
     end
+end
+test "goaccess: public helper caps and tokenizer reject newline-injected fields"
+    import goaccess_core
+    set oversized to text.pad("", 65537, "x")
+    expect goaccess_core.date_key("2000-10-10") to be 20001010
+    expect goaccess_core.date_key(oversized) to be 0
+    expect goaccess_core.parse_time("10/Oct/2000:13:55:36 -0700").ok to be yes
+    expect goaccess_core.parse_time(oversized).ok to be no
+    expect goaccess_core.parse_time("10/Oct/2000:13:55:36 -0700" + oversized).ok to be no
+    expect goaccess_core.referrer_site("https://example.com/start") to be "example.com"
+    expect goaccess_core.referrer_site("https://example.com/" + oversized) to be "-"
+    set quoted_break to goaccess_core.split_log_tokens_result("a \"line\nbreak\" b")
+    expect quoted_break.ok to be no
+    expect quoted_break.tokens to be []
+    set quoted_cr to goaccess_core.split_log_tokens_result("a \"line\rbreak\" b")
+    expect quoted_cr.ok to be no
+    set bracketed_break to goaccess_core.split_log_tokens_result("a [10/Oct/2000:13:55:36\n-0700] b")
+    expect bracketed_break.ok to be no
+    expect bracketed_break.tokens to be []
+    set bracketed_cr to goaccess_core.split_log_tokens_result("[10/Oct/2000:13:55:36\r-0700]")
+    expect bracketed_cr.ok to be no
+    set clean_tokens to goaccess_core.split_log_tokens("a \"b c\" [d e] f")
+    expect clean_tokens to be ["a", "b c", "d e", "f"]
+end
+test "goaccess: tiny raw identity caps stay bounded and escape reserved markers"
+    import goaccess_core
+    set over to text.pad("", 80, "x") + "a"
+    for each cap in [0, 1, 2, 5, 9, 16, 32, 33]
+        set marker to goaccess_core.raw_field_identity(over, cap)
+        expect length(bytes.from_text(marker)) <= cap to be yes
+        expect goaccess_core.raw_field_identity(over, cap) to be marker
+    end
+    set tagged_literal to "~nontext-" + text.pad("", 8, "a")
+    set escaped_tagged to goaccess_core.raw_field_identity(tagged_literal, 20)
+    expect escaped_tagged is not tagged_literal to be yes
+    expect length(bytes.from_text(escaped_tagged)) <= 20 to be yes
+    set small_gen to goaccess_core.raw_field_identity(text.pad("", 40, "z"), 16)
+    set small_again to goaccess_core.raw_field_identity(small_gen, 16)
+    expect small_again is not small_gen to be yes
+    expect length(bytes.from_text(small_again)) <= 16 to be yes
+    expect goaccess_core.raw_field_identity("a", 0) to be ""
+    expect goaccess_core.raw_field_identity("b", 0) to be ""
+end
+test "goaccess: collection unwrapping only unwraps the runtime map wrapper shape"
+    import goaccess_core
+    set m to collections.defaultdict(nothing)
+    set stored to {value: 42, other: "keep"}
+    set m to goaccess_core.map_put(m, "p", stored)
+    set fetched to goaccess_core.map_get(m, "p")
+    expect is_record(fetched) to be yes
+    expect fetched.value to be 42
+    expect fetched.other to be "keep"
+    set m to goaccess_core.map_put(m, "solo", {value: 7})
+    set solo_fetched to goaccess_core.map_get(m, "solo")
+    expect is_record(solo_fetched) to be yes
+    expect solo_fetched.value to be 7
+    set m to goaccess_core.map_put(m, "fake", {value: 1, dict: 2})
+    set fake_fetched to goaccess_core.map_get(m, "fake")
+    expect is_record(fake_fetched) to be yes
+    expect fake_fetched.value to be 1
+    expect goaccess_core.map_get(m, "missing") is nothing to be yes
+    expect goaccess_core.map_has_key(m, "p") to be yes
+    expect goaccess_core.map_has_key(m, "missing") to be no
+end
+test "goaccess: JSON validator rejects parser differential edge cases"
+    import goaccess_core
+    for each valid_json in ["{\"a\":1}\t \r\n", "{\"a\":\"\\uD800\\uDC00\"}", "{\"a\":9007199254740992}", "{\"a\":-0.0}", "[{\"\\u0062\":1},{\"b\":2}]"]
+        expect goaccess_core.json_structure_valid(valid_json).ok to be yes
+    end
+    for each invalid_json in ["{\"\\u0061\":1,\"\\u0061\":2}", "[{\"a\":1,\"a\":2}]", "{\"a\":\"raw\rline\"}", "{\"a\":1}{\"b\":2}", "{\"a\":\"\\uDC00\\uD800\"}", "{\"a\":\"\\uD800\\u0041\"}", "{\"a\":1e309}", "{\"a\":-1e309}", "{\"a\":1.0e+999999}", "{\"outer\":[{\"k\":1,\"k\":2}]}"]
+        expect goaccess_core.json_structure_valid(invalid_json).ok to be no
+    end
+end
+test "goaccess: private file strict mode proof fails closed and priming is a reduced contract"
+    import goaccess_core
+    set bare_stat to {kind: "file", is_symlink: no, size: 12}
+    set strict_missing to goaccess_core.private_file_mode_proof(bare_stat, no)
+    expect strict_missing.ok to be no
+    expect strict_missing.mode_known to be no
+    expect strict_missing.mode_verified to be no
+    expect text.contains(strict_missing.message, "fails closed") to be yes
+    set strict_meta_yes to goaccess_core.private_file_mode_proof(bare_stat, yes)
+    expect strict_meta_yes.ok to be no
+    expect strict_meta_yes.mode_known to be no
+    set strict_symlink to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: yes, mode: 384}, yes)
+    expect strict_symlink.ok to be no
+    set strict_0600 to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: no, mode: 384}, yes)
+    expect strict_0600.ok to be yes
+    expect strict_0600.mode_verified to be yes
+    expect strict_0600.mode_known to be yes
+    set strict_0644 to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: no, mode: 420}, yes)
+    expect strict_0644.ok to be no
+    expect strict_0644.mode_known to be yes
+    expect strict_0644.mode_verified to be yes
+    set priming_available to goaccess_core.private_file_priming_available()
+    set priming_proof to goaccess_core.private_file_priming_proof(bare_stat, no)
+    if priming_available is yes then
+        expect priming_proof.ok to be yes
+    else
+        expect priming_proof.ok to be no
+    end
+    expect priming_proof.mode_verified to be no
+    expect priming_proof.mode_known to be no
+    set priming_wrong_mode to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 420}, yes)
+    expect priming_wrong_mode.ok to be no
+    set status to goaccess_core.checkpoint_hardening_status()
+    expect status.production_safe to be no
+    expect status.release_blocked to be yes
+    expect status.crypto_release_blocked to be yes
+    expect status.native_crypto_available to be no
+    expect status.aead_available to be no
+    expect status.private_file_fallback to be no
+    expect status.private_file_fail_closed to be yes
 end

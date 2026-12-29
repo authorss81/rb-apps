@@ -494,7 +494,16 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    closed with no umask-inherited fallback (the status reports
    `private_file_fallback: no`, `private_file_fail_closed: yes`,
    `mode_enforced: yes`, and `mode_metadata_available: no` because numeric
-   mode metadata is not exposed by `path.lstat`).
+   mode metadata is not exposed by `path.lstat`). The strict mode proof fails
+   closed whenever numeric mode metadata is missing; only the separate
+   documented procfs-priming creation contract can proceed without metadata,
+   and it always reports `mode_verified: no`. The JSON structure validator
+   rejects duplicate keys, unpaired surrogate escapes, non-finite or oversized
+   numbers, raw control bytes, excessive nesting, and trailing data before
+   `json.parse` runs. Exported parsing helpers enforce `MAX_LOG_LINE_BYTES`,
+   the tokenizer rejects embedded CR/LF inside quoted or bracketed fields, and
+   generated raw field identities always fit their configured byte ceiling
+   (including caps below 33 bytes).
    `/proc/self/fd` is used for descriptor identity checks (failing
    closed on pin/discovery errors whenever procfs is available) with
    canonical-path fallback only when procfs is unavailable, and a narrow

@@ -86,6 +86,9 @@ module Goaccess
     constant UNSAFE_CODEPOINT_RANGES to [0, 31, 127, 159, 173, 173, 768, 879, 1155, 1161, 1425, 1469, 1471, 1471, 1473, 1474, 1476, 1477, 1479, 1479, 1536, 1541, 1552, 1562, 1564, 1564, 1611, 1631, 1648, 1648, 1750, 1757, 1759, 1764, 1767, 1768, 1770, 1773, 1807, 1807, 1809, 1809, 1840, 1866, 1958, 1968, 2027, 2035, 2045, 2045, 2070, 2073, 2075, 2083, 2085, 2087, 2089, 2093, 2137, 2139, 2192, 2193, 2199, 2207, 2250, 2307, 2362, 2364, 2366, 2383, 2385, 2391, 2402, 2403, 2433, 2435, 2492, 2492, 2494, 2500, 2503, 2504, 2507, 2509, 2519, 2519, 2530, 2531, 2558, 2558, 2561, 2563, 2620, 2620, 2622, 2626, 2631, 2632, 2635, 2637, 2641, 2641, 2672, 2673, 2677, 2677, 2689, 2691, 2748, 2748, 2750, 2757, 2759, 2761, 2763, 2765, 2786, 2787, 2810, 2815, 2817, 2819, 2876, 2876, 2878, 2884, 2887, 2888, 2891, 2893, 2901, 2903, 2914, 2915, 2946, 2946, 3006, 3010, 3014, 3016, 3018, 3021, 3031, 3031, 3072, 3076, 3132, 3132, 3134, 3140, 3142, 3144, 3146, 3149, 3157, 3158, 3170, 3171, 3201, 3203, 3260, 3260, 3262, 3268, 3270, 3272, 3274, 3277, 3285, 3286, 3298, 3299, 3315, 3315, 3328, 3331, 3387, 3388, 3390, 3396, 3398, 3400, 3402, 3405, 3415, 3415, 3426, 3427, 3457, 3459, 3530, 3530, 3535, 3540, 3542, 3542, 3544, 3551, 3570, 3571, 3633, 3633, 3636, 3642, 3655, 3662, 3761, 3761, 3764, 3772, 3784, 3790, 3864, 3865, 3893, 3893, 3895, 3895, 3897, 3897, 3902, 3903, 3953, 3972, 3974, 3975, 3981, 3991, 3993, 4028, 4038, 4038, 4139, 4158, 4182, 4185, 4190, 4192, 4194, 4196, 4199, 4205, 4209, 4212, 4226, 4237, 4239, 4239, 4250, 4253, 4447, 4448, 4957, 4959, 5906, 5909, 5938, 5940, 5970, 5971, 6002, 6003, 6068, 6099, 6109, 6109, 6155, 6159, 6277, 6278, 6313, 6313, 6432, 6443, 6448, 6459, 6679, 6683, 6741, 6750, 6752, 6780, 6783, 6783, 6832, 6862, 6912, 6916, 6964, 6980, 7019, 7027, 7040, 7042, 7073, 7085, 7142, 7155, 7204, 7223, 7376, 7378, 7380, 7400, 7405, 7405, 7412, 7412, 7415, 7417, 7616, 7679, 8203, 8207, 8232, 8238, 8288, 8292, 8294, 8303, 8400, 8432, 11503, 11505, 11647, 11647, 11744, 11775, 12330, 12335, 12441, 12442, 12644, 12644, 42607, 42610, 42612, 42621, 42654, 42655, 42736, 42737, 43010, 43010, 43014, 43014, 43019, 43019, 43043, 43047, 43052, 43052, 43136, 43137, 43188, 43205, 43232, 43249, 43263, 43263, 43302, 43309, 43335, 43347, 43392, 43395, 43443, 43456, 43493, 43493, 43561, 43574, 43587, 43587, 43596, 43597, 43643, 43645, 43696, 43696, 43698, 43700, 43703, 43704, 43710, 43711, 43713, 43713, 43755, 43759, 43765, 43766, 44003, 44010, 44012, 44013, 55296, 57343, 64286, 64286, 64976, 65007, 65024, 65039, 65056, 65071, 65279, 65279, 65440, 65440, 65520, 65531, 65533, 65533, 65534, 65535, 66045, 66045, 66272, 66272, 66422, 66426, 68097, 68099, 68101, 68102, 68108, 68111, 68152, 68154, 68159, 68159, 68325, 68326, 68900, 68903, 68969, 68973, 69291, 69292, 69372, 69375, 69446, 69456, 69506, 69509, 69632, 69634, 69688, 69702, 69744, 69744, 69747, 69748, 69759, 69762, 69808, 69818, 69821, 69821, 69826, 69826, 69837, 69837, 69888, 69890, 69927, 69940, 69957, 69958, 70003, 70003, 70016, 70018, 70067, 70080, 70089, 70092, 70094, 70095, 70188, 70199, 70206, 70206, 70209, 70209, 70367, 70378, 70400, 70403, 70459, 70460, 70462, 70468, 70471, 70472, 70475, 70477, 70487, 70487, 70498, 70499, 70502, 70508, 70512, 70516, 70584, 70592, 70594, 70594, 70597, 70597, 70599, 70602, 70604, 70608, 70610, 70610, 70625, 70626, 70709, 70726, 70750, 70750, 70832, 70851, 71087, 71093, 71096, 71104, 71132, 71133, 71216, 71232, 71339, 71351, 71453, 71467, 71724, 71738, 71984, 71989, 71991, 71992, 71995, 71998, 72000, 72000, 72002, 72003, 72145, 72151, 72154, 72160, 72164, 72164, 72193, 72202, 72243, 72249, 72251, 72254, 72263, 72263, 72273, 72283, 72330, 72345, 72751, 72758, 72760, 72767, 72850, 72871, 72873, 72886, 73009, 73014, 73018, 73018, 73020, 73021, 73023, 73029, 73031, 73031, 73098, 73102, 73104, 73105, 73107, 73111, 73459, 73462, 73472, 73473, 73475, 73475, 73524, 73530, 73534, 73538, 73562, 73562, 78896, 78912, 78919, 78933, 90398, 90415, 92912, 92916, 92976, 92982, 94031, 94031, 94033, 94087, 94095, 94098, 94180, 94180, 94192, 94193, 113821, 113822, 113824, 113827, 118528, 118573, 118576, 118598, 119141, 119145, 119149, 119170, 119173, 119179, 119210, 119213, 119362, 119364, 121344, 121398, 121403, 121452, 121461, 121461, 121476, 121476, 121499, 121503, 121505, 121519, 122880, 122886, 122888, 122904, 122907, 122913, 122915, 122916, 122918, 122922, 123023, 123023, 123184, 123190, 123566, 123566, 123628, 123631, 124140, 124143, 124398, 124399, 125136, 125142, 125252, 125258, 131070, 131071, 196606, 196607, 262142, 262143, 327678, 327679, 393214, 393215, 458750, 458751, 524286, 524287, 589822, 589823, 655358, 655359, 720894, 720895, 786430, 786431, 851966, 851967, 917502, 921599, 983038, 983039, 1048574, 1048575, 1114110, 1114111]
     constant NUL_BYTE to bytes.text([0])
     constant PANEL_ORDER to ["visitors", "requests", "hosts", "files", "static", "not_found", "referrers", "referrer_sites", "user_agents", "browsers", "operating_systems", "status_codes", "methods", "mime_types", "hours"]
+    constant MAX_CHECKPOINT_KDF_CACHE_ENTRIES to 256
+    set checkpoint_kdf_cache to collections.defaultdict(nothing)
+    set checkpoint_kdf_cache_count to 0
     to checkpoint_lstat(cls_path)
         try
             set cls_stat to path.lstat(cls_path)
@@ -113,8 +116,13 @@ module Goaccess
         if not is_record(fmma_stat) then
             give back no
         end
-        set fmma_mode to record_field_value(fmma_stat, "mode", nothing)
-        if not is_number(fmma_mode) or not is_finite_number(fmma_mode) then
+        set fmma_mode to nothing
+        for each fmma_name in keys(fmma_stat)
+            if fmma_name is "mode" then
+                set fmma_mode to collections.field(fmma_stat, "mode")
+            end
+        end
+        if not is_number(fmma_mode) or fmma_mode is not fmma_mode then
             give back no
         end
         if fmma_mode < 0 or fmma_mode > 4294967295 or math.floor(fmma_mode) is not fmma_mode then
@@ -128,8 +136,13 @@ module Goaccess
         if not is_record(pmpb_stat) then
             give back nothing
         end
-        set pmpb_mode to record_field_value(pmpb_stat, "mode", nothing)
-        if not is_number(pmpb_mode) or not is_finite_number(pmpb_mode) then
+        set pmpb_mode to nothing
+        for each pmpb_name in keys(pmpb_stat)
+            if pmpb_name is "mode" then
+                set pmpb_mode to collections.field(pmpb_stat, "mode")
+            end
+        end
+        if not is_number(pmpb_mode) or pmpb_mode is not pmpb_mode then
             give back nothing
         end
         if pmpb_mode < 0 or pmpb_mode > 4294967295 or math.floor(pmpb_mode) is not pmpb_mode then
@@ -152,11 +165,12 @@ module Goaccess
         give back no
     end
     to private_file_mode_proof(cpf_stat, cpf_metadata_available)
-        // Fail closed whenever numeric mode metadata is exposed: only exact
-        // owner-only 0600 permission bits prove confidentiality. When this
-        // runtime omits lstat mode metadata, the proof is explicitly the
-        // kernel procfs priming contract (source mode 0600 applied before the
-        // read error); callers must surface mode_verified: no in status.
+        // Strict, fail-closed confidentiality proof: only exact owner-only
+        // 0600 permission bits from real numeric mode metadata prove the
+        // file cannot be read or modified by another local user. Missing
+        // metadata is an unverifiable proof and is rejected, never treated
+        // as success. The private-creation path may only proceed under the
+        // separate explicit procfs-priming reduced contract below.
         if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
         end
@@ -169,6 +183,29 @@ module Goaccess
         end
         if cpf_metadata_available is yes then
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode metadata is unavailable"}
+        end
+        give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode metadata is unavailable: unverifiable 0600 fails closed"}
+    end
+    to private_file_priming_proof(cpf_stat, cpf_metadata_available)
+        // Creation-time reduced contract for runtimes whose lstat omits mode
+        // metadata. If metadata is exposed, the strict proof is authoritative
+        // and must pass. Without metadata, only Linux /proc/self/mem priming
+        // provides the 0600 mode, so that path is accepted only while the
+        // priming primitive is present and the caller has verified the
+        // private-directory/umask contract; status still reports
+        // mode_verified: no and the strict proof always fails closed.
+        set pfpp_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
+        if pfpp_strict.mode_known is yes then
+            give back pfpp_strict
+        end
+        if cpf_metadata_available is yes then
+            give back pfpp_strict
+        end
+        if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
+        end
+        if private_file_priming_available() is not yes then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming primitive is unavailable"}
         end
         give back {ok: yes, mode_verified: no, mode_known: no, message: ""}
     end
@@ -446,6 +483,13 @@ module Goaccess
         if length(stb_text) > stb_limit then
             set stb_text to slice_safe(stb_text, 0, stb_limit)
         end
+        // Fast path for printable ASCII: the overwhelmingly common case needs
+        // no UTF-8 decoding, unsafe-codepoint scan, or list rebuilding. The
+        // regex is anchored and linear, and every matched code point is one
+        // byte so the already-sliced text satisfies the byte budget.
+        if regex.is_match(stb_text, "\\A[ -~]*\\z") then
+            give back stb_text
+        end
         set stb_bytes to []
         try
             set stb_bytes to bytes.from_text(stb_text)
@@ -662,6 +706,13 @@ module Goaccess
         if not is_text(ri_rp_text) or ri_rp_text is "" then
             give back no
         end
+        // The leading-tilde namespace is reserved for all generated markers
+        // (`~<hex>`, `~nontext-...`, `~invalid-cap-...`). Escaping every
+        // literal that starts with tilde prevents tiny-cap tagged markers from
+        // colliding with attacker-supplied literal values.
+        if text.starts_with(ri_rp_text, "~") then
+            give back yes
+        end
         if ri_rp_limit > 64 then
             set ri_rp_tilde to text.last_index_of(ri_rp_text, "~")
             if is_number(ri_rp_tilde) then
@@ -684,14 +735,39 @@ module Goaccess
         end
         give back no
     end
+    to raw_identity_fit_marker(ri_fm_tag, ri_fm_digest, ri_fm_limit)
+        // Every generated identity must respect the caller's byte ceiling.
+        // For tiny caps use the longest prefix of the reserved namespace and
+        // digest that fits; zero width can only produce the empty marker.
+        if ri_fm_limit <= 0 then
+            give back ""
+        end
+        set ri_fm_prefix to "~" + ri_fm_tag
+        if ri_fm_limit <= length(ri_fm_prefix) then
+            give back slice_safe(ri_fm_prefix, 0, ri_fm_limit)
+        end
+        set ri_fm_remaining to ri_fm_limit - length(ri_fm_prefix)
+        give back ri_fm_prefix + slice_safe(ri_fm_digest, 0, ri_fm_remaining)
+    end
     to raw_field_identity(rfi_value, rfi_max)
         // Preserve lossless raw identity for bounded fields, but cap and
         // sanitize oversized bytes so hostile 64 KiB fields cannot amplify
         // per-panel visitor indexes and checkpoint state. Generated identities
         // use a reserved marker namespace; literals matching that namespace are
         // escaped so an attacker cannot submit a generated identity verbatim to
-        // collide with a distinct raw value. Non-text values and invalid/zero
-        // caps receive deterministic non-empty identities instead of collapsing.
+        // collide with a distinct raw value. Every return value (including
+        // non-text, invalid-cap, zero-cap and tiny-cap markers) respects the
+        // configured finite byte ceiling.
+        set rfi_limit to 512
+        set rfi_limit_known to no
+        if is_finite_number(rfi_max) then
+            if rfi_max >= 0 then
+                set rfi_limit to math.floor(rfi_max)
+                set rfi_limit_known to yes
+            end
+        else if rfi_max is nothing then
+            set rfi_limit_known to yes
+        end
         if not is_text(rfi_value) then
             set rfi_nontext to ""
             try
@@ -699,23 +775,23 @@ module Goaccess
             catch rfi_nontext_error
                 set rfi_nontext to "<unprintable>"
             end
-            give back "~nontext-" + hash_sha256("goaccess-raw-nontext-v1\n" + rfi_nontext)
-        end
-        set rfi_limit to 512
-        if is_finite_number(rfi_max) then
-            if rfi_max < 0 then
-                give back "~invalid-cap-" + hash_sha256("goaccess-raw-identity-v1\n" + rfi_value)
+            set rfi_nontext_digest to hash_sha256("goaccess-raw-nontext-v1\n" + rfi_nontext)
+            if rfi_limit_known is no then
+                give back "~nontext-" + rfi_nontext_digest
             end
-            set rfi_limit to math.floor(rfi_max)
-        else if rfi_max is not nothing then
-            give back "~invalid-cap-" + hash_sha256("goaccess-raw-identity-v1\n" + rfi_value)
+            give back raw_identity_fit_marker("nontext-", rfi_nontext_digest, rfi_limit)
+        end
+        if rfi_limit_known is no then
+            set rfi_invalid_digest to hash_sha256("goaccess-raw-identity-v1\n" + rfi_value)
+            give back "~invalid-cap-" + rfi_invalid_digest
         end
         if rfi_limit is 0 then
-            give back "~zero-cap-" + hash_sha256("goaccess-raw-identity-v1\n" + rfi_value)
+            give back ""
         end
         set rfi_size to text_byte_length_safe(rfi_value)
         if rfi_size < 0 then
-            give back "~nontext-" + hash_sha256("goaccess-raw-nontext-v1\n" + rfi_value)
+            set rfi_nontext_digest to hash_sha256("goaccess-raw-nontext-v1\n" + rfi_value)
+            give back raw_identity_fit_marker("nontext-", rfi_nontext_digest, rfi_limit)
         end
         set rfi_digest to hash_sha256("goaccess-raw-identity-v1\n" + rfi_value)
         if rfi_size <= rfi_limit then
@@ -728,23 +804,10 @@ module Goaccess
                 set rfi_lit_prefix to sanitize_display(rfi_value, rfi_lit_prefix_limit)
                 give back rfi_lit_prefix + "~" + rfi_literal_digest + "!"
             end
-            if rfi_limit < 33 then
-                // Caps too small to carry a 128-bit digest use the fixed-width
-                // full SHA-256 reserved identity independent of display width.
-                // This rejects unsafe-small truncated keys instead of allowing
-                // only 2^(4*(limit-1)) colliding identities.
-                give back "~" + rfi_literal_digest
-            end
-            give back "~" + slice_safe(rfi_literal_digest, 0, rfi_limit - 1)
+            give back raw_identity_fit_marker("", rfi_literal_digest, rfi_limit)
         end
         if rfi_limit <= 64 then
-            // Never truncate a generated identity below 128 bits: caps below
-            // 33 use the fixed-width full 64-hex SHA-256 marker independent of
-            // display width, while 33..64 retain at least 128 bits (up to 252).
-            if rfi_limit < 33 then
-                give back "~" + rfi_digest
-            end
-            give back "~" + slice_safe(rfi_digest, 0, rfi_limit - 1)
+            give back raw_identity_fit_marker("", rfi_digest, rfi_limit)
         end
         set rfi_prefix_limit to rfi_limit - 65
         set rfi_prefix to sanitize_display(rfi_value, rfi_prefix_limit)
@@ -935,6 +998,10 @@ module Goaccess
     end
     to date_key(dtk_date)
         if not is_text(dtk_date) then
+            give back 0
+        end
+        set dtk_size to text_byte_length_safe(dtk_date)
+        if dtk_size < 0 or dtk_size > MAX_LOG_LINE_BYTES then
             give back 0
         end
         give back number_or(text.replace(dtk_date, "-", ""), 0)
@@ -1309,6 +1376,13 @@ module Goaccess
         if not is_text(pat_value) then
             give back {ok: no, message: "timestamp is not text"}
         end
+        set pat_size to text_byte_length_safe(pat_value)
+        if pat_size < 0 then
+            give back {ok: no, message: "timestamp is not valid UTF-8"}
+        end
+        if pat_size > MAX_LOG_LINE_BYTES then
+            give back {ok: no, message: "timestamp is too long"}
+        end
         if text.index_of(pat_value, "\n") is not nothing or text.index_of(pat_value, "\r") is not nothing then
             give back {ok: no, message: "timestamp contains control characters"}
         end
@@ -1587,6 +1661,9 @@ module Goaccess
                 set sltr_closed to no
                 while sltr_index < sltr_size
                     set sltr_inner to byte_value_safe(sltr_bytes[sltr_index])
+                    if sltr_inner is 10 or sltr_inner is 13 then
+                        give back {ok: no, tokens: [], message: "quoted field contains embedded newline characters"}
+                    end
                     if sltr_inner is 92 and sltr_index + 1 < sltr_size then
                         set sltr_next to byte_value_safe(sltr_bytes[sltr_index + 1])
                         if sltr_next is 34 or sltr_next is 92 then
@@ -1627,6 +1704,9 @@ module Goaccess
                 set sltr_closed to no
                 while sltr_index < sltr_size
                     set sltr_inner to byte_value_safe(sltr_bytes[sltr_index])
+                    if sltr_inner is 10 or sltr_inner is 13 then
+                        give back {ok: no, tokens: [], message: "bracketed field contains embedded newline characters"}
+                    end
                     if sltr_inner is 93 then
                         set sltr_index to sltr_index + 1
                         set sltr_closed to yes
@@ -1816,6 +1896,10 @@ module Goaccess
     end
     to referrer_site(rfs_referrer)
         if not is_text(rfs_referrer) or rfs_referrer is "-" or rfs_referrer is "" then
+            give back "-"
+        end
+        set rfs_size to text_byte_length_safe(rfs_referrer)
+        if rfs_size < 0 or rfs_size > MAX_LOG_LINE_BYTES then
             give back "-"
         end
         set rfs_value to rfs_referrer
@@ -2075,10 +2159,35 @@ module Goaccess
         give back lad_result
     end
     to unwrap_collection_value(ucv_value)
+        // collections.get returns the runtime wrapper `{value, dict}` where
+        // `dict` is the backing map. Only unwrap that exact shape; arbitrary
+        // stored records containing a `value` field must pass through intact.
         if is_record(ucv_value) then
-            for each ucv_name in keys(ucv_value)
-                if ucv_name is "value" then
-                    give back collections.field(ucv_value, "value")
+            set ucv_keys to keys(ucv_value)
+            if length(ucv_keys) is 2 then
+                set ucv_has_value to no
+                set ucv_has_dict to no
+                for each ucv_name in ucv_keys
+                    if ucv_name is "value" then
+                        set ucv_has_value to yes
+                    else if ucv_name is "dict" then
+                        set ucv_has_dict to yes
+                    end
+                end
+                if ucv_has_value is yes and ucv_has_dict is yes then
+                    set ucv_dict to record_field_value(ucv_value, "dict", nothing)
+                    if is_record(ucv_dict) then
+                        set ucv_entries to record_field_value(ucv_dict, "entries", nothing)
+                        set ucv_has_factory to no
+                        for each ucv_dict_name in keys(ucv_dict)
+                            if ucv_dict_name is "factory" then
+                                set ucv_has_factory to yes
+                            end
+                        end
+                        if is_list(ucv_entries) and ucv_has_factory is yes then
+                            give back record_field_value(ucv_value, "value", nothing)
+                        end
+                    end
                 end
             end
         end
@@ -4842,7 +4951,7 @@ module Goaccess
         set cpe_anchored_stat to checkpoint_lstat(cpe_anchored)
         set cpe_path_stat to checkpoint_lstat(cpe_path)
         set cpe_metadata_available to private_file_mode_metadata_available()
-        set cpe_proof to private_file_mode_proof(cpe_anchored_stat, cpe_metadata_available)
+        set cpe_proof to private_file_priming_proof(cpe_anchored_stat, cpe_metadata_available)
         set cpe_identity_ok to no
         if cpe_pinned_ok is yes and same_file_safe_pst(cpe_anchored, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_anchored) is yes and path_real_text(cpe_path) is not "" and path_parent_has_symlink_for_private(cpe_path) is no and path_is_symlink_entry(cpe_path) is no and path_is_symlink_entry(cpe_anchored) is no then
             set cpe_identity_ok to yes
@@ -5995,6 +6104,16 @@ module Goaccess
         if not is_list(ckdk_salt_bytes) or length(ckdk_salt_bytes) is 0 then
             give back ""
         end
+        // PBKDF2 is deterministic, so memoize the derived key per (key, salt)
+        // within this process. The cache is bounded and only stores successful
+        // fixed-length outputs; validation failures still fail closed below.
+        set ckdk_cache_key to ckdk_key + "|" + hex.encode(ckdk_salt_bytes)
+        set ckdk_cached to map_get(checkpoint_kdf_cache, ckdk_cache_key)
+        if is_text(ckdk_cached) then
+            if length(ckdk_cached) is 64 then
+                give back ckdk_cached
+            end
+        end
         set ckdk_pads to checkpoint_hmac_pads(bytes.from_text(ckdk_key))
         if not is_record(ckdk_pads) or ckdk_pads.ok is not yes then
             give back ""
@@ -6022,16 +6141,53 @@ module Goaccess
             if length(ckdk_u) is not 32 then
                 give back ""
             end
-            set ckdk_next to []
-            set ckdk_j to 0
-            while ckdk_j < 32
-                append("ckdk_next", ckdk_xor_table[ckdk_result[ckdk_j] * 256 + ckdk_u[ckdk_j]])
-                set ckdk_j to ckdk_j + 1
-            end
-            set ckdk_result to ckdk_next
+            set ckdk_result to [
+                ckdk_xor_table[ckdk_result[0] * 256 + ckdk_u[0]],
+                ckdk_xor_table[ckdk_result[1] * 256 + ckdk_u[1]],
+                ckdk_xor_table[ckdk_result[2] * 256 + ckdk_u[2]],
+                ckdk_xor_table[ckdk_result[3] * 256 + ckdk_u[3]],
+                ckdk_xor_table[ckdk_result[4] * 256 + ckdk_u[4]],
+                ckdk_xor_table[ckdk_result[5] * 256 + ckdk_u[5]],
+                ckdk_xor_table[ckdk_result[6] * 256 + ckdk_u[6]],
+                ckdk_xor_table[ckdk_result[7] * 256 + ckdk_u[7]],
+                ckdk_xor_table[ckdk_result[8] * 256 + ckdk_u[8]],
+                ckdk_xor_table[ckdk_result[9] * 256 + ckdk_u[9]],
+                ckdk_xor_table[ckdk_result[10] * 256 + ckdk_u[10]],
+                ckdk_xor_table[ckdk_result[11] * 256 + ckdk_u[11]],
+                ckdk_xor_table[ckdk_result[12] * 256 + ckdk_u[12]],
+                ckdk_xor_table[ckdk_result[13] * 256 + ckdk_u[13]],
+                ckdk_xor_table[ckdk_result[14] * 256 + ckdk_u[14]],
+                ckdk_xor_table[ckdk_result[15] * 256 + ckdk_u[15]],
+                ckdk_xor_table[ckdk_result[16] * 256 + ckdk_u[16]],
+                ckdk_xor_table[ckdk_result[17] * 256 + ckdk_u[17]],
+                ckdk_xor_table[ckdk_result[18] * 256 + ckdk_u[18]],
+                ckdk_xor_table[ckdk_result[19] * 256 + ckdk_u[19]],
+                ckdk_xor_table[ckdk_result[20] * 256 + ckdk_u[20]],
+                ckdk_xor_table[ckdk_result[21] * 256 + ckdk_u[21]],
+                ckdk_xor_table[ckdk_result[22] * 256 + ckdk_u[22]],
+                ckdk_xor_table[ckdk_result[23] * 256 + ckdk_u[23]],
+                ckdk_xor_table[ckdk_result[24] * 256 + ckdk_u[24]],
+                ckdk_xor_table[ckdk_result[25] * 256 + ckdk_u[25]],
+                ckdk_xor_table[ckdk_result[26] * 256 + ckdk_u[26]],
+                ckdk_xor_table[ckdk_result[27] * 256 + ckdk_u[27]],
+                ckdk_xor_table[ckdk_result[28] * 256 + ckdk_u[28]],
+                ckdk_xor_table[ckdk_result[29] * 256 + ckdk_u[29]],
+                ckdk_xor_table[ckdk_result[30] * 256 + ckdk_u[30]],
+                ckdk_xor_table[ckdk_result[31] * 256 + ckdk_u[31]],
+            ]
             set ckdk_i to ckdk_i + 1
         end
-        give back hex.encode(ckdk_result)
+        set ckdk_encoded to hex.encode(ckdk_result)
+        if length(ckdk_encoded) is not 64 then
+            give back ""
+        end
+        if checkpoint_kdf_cache_count >= MAX_CHECKPOINT_KDF_CACHE_ENTRIES then
+            set checkpoint_kdf_cache to collections.defaultdict(nothing)
+            set checkpoint_kdf_cache_count to 0
+        end
+        set checkpoint_kdf_cache to map_put(checkpoint_kdf_cache, ckdk_cache_key, ckdk_encoded)
+        set checkpoint_kdf_cache_count to checkpoint_kdf_cache_count + 1
+        give back ckdk_encoded
     end
     to checkpoint_derive_key_salted(ckdk_key, ckdk_salt_hex)
         if not is_text(ckdk_salt_hex) or length(ckdk_salt_hex) is not 32 then
