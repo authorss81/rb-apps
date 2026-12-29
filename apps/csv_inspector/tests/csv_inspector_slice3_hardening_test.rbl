@@ -108,6 +108,11 @@ test "slice3h: lock release verifies both pid and session"
     expect CsvInspector.release_lock_session(lock_path, pid, "session-b").ok to be no
     expect contains(CsvInspector.release_lock_session(lock_path, pid, "session-b").message, "session") to be yes
     expect files.exists(lock_path) to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid, nothing).ok to be no
+    expect CsvInspector.release_lock_session(lock_path, pid, "").ok to be no
+    expect CsvInspector.release_lock_session(lock_path, pid, "   ").ok to be no
+    expect CsvInspector.release_lock_session(lock_path, pid, 42).ok to be no
+    expect files.exists(lock_path) to be yes
     expect CsvInspector.release_lock_session(lock_path, pid, "session-a").ok to be yes
     expect files.exists(lock_path) to be no
     expect CsvInspector.release_lock_session(lock_path, pid, "session-a").ok to be yes
@@ -319,13 +324,23 @@ test "slice3h: lock sessions are unique and malformed locks are not reclaimed or
     set refused_release to CsvInspector.release_lock_session(lock_path, pid, session_a)
     expect refused_release.ok to be no
     expect files.exists(lock_path) to be yes
-    expect CsvInspector.release_lock(lock_path, pid).ok to be yes
-    expect files.exists(lock_path) to be no
+    set refused_generic_release to CsvInspector.release_lock(lock_path, pid)
+    expect refused_generic_release.ok to be no
+    expect contains(refused_generic_release.message, "verify") to be yes
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
     files.write(lock_path, json.stringify({pid: pid}) + "\n")
     set bad_owner to CsvInspector.acquire_lock(lock_path, pid, session_a, "/proc")
     expect bad_owner.ok to be no
     expect contains(bad_owner.message, "malformed") to be yes
-    expect CsvInspector.release_lock(lock_path, pid).ok to be yes
+    set refused_bad_owner_release to CsvInspector.release_lock(lock_path, pid)
+    expect refused_bad_owner_release.ok to be no
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
+    files.write(lock_path, "not json\n")
+    expect CsvInspector.release_lock(lock_path, pid).ok to be no
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
     if files.exists(lock_path) then
         files.delete(lock_path)
     end

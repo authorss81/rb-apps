@@ -305,8 +305,9 @@ test "hardening: cooperative locks block a live owner and reclaim stale owners"
     expect malformed_owner.ok to be yes
     files.write(lock_path, "not json\n")
     expect CsvInspector.lock_stale(lock_path, "/proc") to be yes
-    expect CsvInspector.release_lock(lock_path, pid).ok to be yes
-    expect files.exists(lock_path) to be no
+    expect CsvInspector.release_lock(lock_path, pid).ok to be no
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
     expect CsvInspector.default_lock_path("x.json") to be "x.json.lock"
 end
 
@@ -715,18 +716,32 @@ test "hardening: snapshot backup cannot overwrite input or load file"
     end
 end
 
-test "hardening: negative snapshot options are normalized and round trip"
+test "hardening: invalid snapshot offset and limit are rejected while optional values round trip"
     import CsvInspector
     set path to "tests/csv_inspector_hardening_neg_options.json"
-    if files.exists(path) then
-        files.delete(path)
+    for each name in path.list("tests")
+        if starts_with(name, "csv_inspector_hardening_neg_options") then
+            files.delete(path.join("tests", name))
+        end
     end
-    set saved to CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {saved_options: {limit: -2, offset: -3, max_width: -4, lock_timeout: -1, lock_poll: -2, unknown: yes}})
+    set table to CsvInspector.parse("a\n1\n")
+    set rejected_limit to CsvInspector.save_snapshot(path, table, {saved_options: {limit: -2}})
+    expect rejected_limit.ok to be no
+    expect contains(rejected_limit.message, "invalid snapshot limit option") to be yes
+    expect files.exists(path) to be no
+    set rejected_offset to CsvInspector.save_snapshot(path, table, {saved_options: {offset: -3}})
+    expect rejected_offset.ok to be no
+    expect contains(rejected_offset.message, "invalid snapshot offset option") to be yes
+    expect files.exists(path) to be no
+    set rejected_fraction to CsvInspector.save_snapshot(path, table, {saved_options: {limit: 1.5}})
+    expect rejected_fraction.ok to be no
+    expect contains(rejected_fraction.message, "invalid snapshot limit option") to be yes
+    expect files.exists(path) to be no
+    set saved to CsvInspector.save_snapshot(path, table, {saved_options: {max_width: -4, lock_timeout: -1, lock_poll: -2, unknown: yes}})
     expect saved.ok to be yes
     set loaded to CsvInspector.load_snapshot(path)
     expect loaded.ok to be yes
-    expect loaded.payload.options.limit to be 0
-    expect loaded.payload.options.offset to be 0
+    expect loaded.payload.options.max_width to be 24
     expect loaded.payload.options.lock_timeout to be 0
     expect loaded.payload.options.lock_poll to be 0.05
     files.delete(path)

@@ -104,9 +104,9 @@ quotes, or control characters (including NUL) are rejected.
 ## Snapshots and persistence
 
 `--save FILE` normalizes the table to a rectangular text shape, serializes it as
-JSON, prefixes it with a 64-character tag (an unkeyed SHA-256 checksum by
-default, or a domain-separated HMAC-SHA256 tag when
-`CSV_INSPECTOR_SNAPSHOT_KEY` is set in the process environment), reserves a
+JSON, prefixes it with a 64-character unkeyed SHA-256 checksum (keyed snapshot
+mode currently fails closed to unkeyed snapshots because Redblue exposes no
+bounded environment lookup or streaming file read; see the ledger), reserves a
 unique temporary file with `files.create_exclusive` (PID, time, nanoseconds,
 counter, and UUID), and renames it over `FILE`. The key is never written into
 the snapshot; the HMAC implementation is pure Redblue over `hash_sha256` and
@@ -147,18 +147,26 @@ default `--recover` restores the old behavior. Only files that look like
 snapshots (64 hex characters, a space, and a snapshot-shaped body) are
 quarantined; `--load` never renames an arbitrary non-snapshot file. Snapshots
 preserve headers, rows, source path, delimiter, header mode, and a JSON summary
-of the options used to create them. When `CSV_INSPECTOR_SNAPSHOT_KEY` is unset,
-the checksum and `source_hash` are unkeyed SHA-256 digests and snapshots are
-explicitly marked untrusted (`authenticated: no`, `integrity_only: yes`): they
+of the options used to create them. The checksum and `source_hash` are
+unkeyed SHA-256 digests and snapshots are explicitly marked untrusted
+(`authenticated: no`, `integrity_only: yes`) when no key is configured: they
 detect accidental corruption and stale-table mismatches but not deliberate
-forgery. When the environment key is set, both tags are keyed HMAC-SHA256 tags
-for the snapshot body and table under distinct domain-separation prefixes, and
-loads require the matching key (forged or unkeyed snapshots are rejected).
-Digest comparisons validate and compare fixed 64-byte hex digests without early
-exit; `secure_text_equal` remains only as a fixed-work non-hashing compatibility
-helper and is not an authentication primitive. Native core HMAC remains
-unavailable, so keyed snapshots rely on the app-level HMAC implementation and
-an external key source (see the ledger).
+forgery. When `CSV_INSPECTOR_SNAPSHOT_KEY` is set, `process_env` streams
+`/proc/self/environ` line-by-line with per-line and aggregate byte limits
+(1 MiB, 4096 entries, 256-character variable names), and snapshots are
+authenticated with pure-Redblue domain-separated HMAC-SHA256 tags
+(`authenticated: yes`, `trust: keyed-hmac`, `hmac-sha256`); keys longer than
+64 bytes follow the RFC 2104 SHA-256 key-hashing path. Explicit
+`*_with_key` helpers (`format_snapshot_with_key`, `load_snapshot_with_key`,
+`snapshot_security_policy_with_key`, `snapshot_checksum_with_key`,
+`snapshot_table_hash_with_key`) let callers and tests exercise keyed mode
+without environment mutation, and forged/unkeyed bodies fail checksum or
+table-hash verification in keyed mode. HMAC and checksum inputs are bounded by
+UTF-8 byte length before hashing, and digest comparisons validate and compare
+fixed 64-byte hex digests without early exit; `secure_text_equal` is a bounded
+4096-character compatibility helper that hashes both inputs before a fixed-size
+digest comparison and is not an authentication primitive. Native core HMAC,
+bounded line reads, and atomic key lookup remain unavailable (see the ledger).
 
 Because Redblue exposes no `fsync`, the final rename is atomic with respect to
 other processes but cannot be forced to stable storage before the command
@@ -189,15 +197,23 @@ restore the tombstone if it changed rather than deleting a replacement lock.
 `files.create_exclusive` exist, so the obvious symlink and alias attacks are
 blocked, and bounded reads pre/post-check `lstat`, realpath, file kind, size,
 and byte length, open a handle, bind it to a `/proc/self/fd/N` entry via
-`path.readlink` and `path.same_file`, and read the payload through that
-descriptor path. Because core cannot read the handle's own descriptor identity
-or `fstat` it, the binding falls back to scanning `/proc/self/fd` for a
-same-inode descriptor; if another descriptor already references the same file
-that fallback can be ambiguous, and an open-time symlink/FIFO/device swap or
-growth during whole-file read remains a `[BLOCKED_BY_CORE]` residual.
-Practical reader tests cover exact CRLF/no-final-newline reads, exact byte
-limits, invalid limits, missing/symlink/directory/device paths, invalid UTF-8
-rejection, and descriptor-count cleanup under repeated success/failure. Redblue
+`path.readlink` and `path.same_file`, and stream the payload through a separate
+handle opened from that descriptor path using `files.open_lines`/`files.next_line`
+with per-line and aggregate byte caps enforced before appending. Unambiguous
+separator layouts (all-LF without trailing newline, single-line LF/CRLF/no
+newline, all-CRLF with trailing newline) are reconstructed exactly from line
+contents and byte footprint; ambiguous mixed-separator layouts recheck metadata
+and descriptor binding and then use a bounded whole-file fallback because core
+exposes no raw chunk/byte-offset reader. Because core cannot read the handle's
+own descriptor identity or `fstat` it, the binding falls back to scanning
+`/proc/self/fd` for a same-inode descriptor; if another descriptor already
+references the same file that fallback can be ambiguous, `files.next_line`
+allocates one physical line before the app-level cap can reject it, and an
+open-time symlink/FIFO/device swap or growth during the ambiguous fallback
+read remains a `[BLOCKED_BY_CORE]` residual. Practical reader tests cover exact
+CRLF/mixed/no-final-newline reads, exact byte limits, invalid limits,
+missing/symlink/directory/device paths, invalid UTF-8 rejection, and
+descriptor-count cleanup under repeated success/failure. Redblue
 still has no advisory file lock, conditional unlink/CAS, thread, or select API:
  after a stale owner or release
 owner is verified, another process can still replace the lock by path between
@@ -253,9 +269,13 @@ reader checks, malformed quote/row flood rejection, kernel non-finite number
 exclusion, oversize snapshot rejection, `.bak` alias protection, lock wait
 contention, and end-to-end command runs. Review and edge hardening suites add
 malformed decimal/repeat helper records, huge-digit sort/statistics work-budget
-fail-closed checks, exact keyed HMAC vectors and keyed/unkeyed snapshot
-semantics, bounded reader newline/limit/UTF-8/descriptor-cleanup cases, and
-scalar-table container rejection. The regression suite adds overflow stats, 500 duplicate
+fail-closed checks, exact HMAC vectors including >64-byte keys, bounded
+process-environment lookup and keyed snapshot authentication/tamper rejection
+via explicit key helpers, unkeyed snapshot semantics, finite JSON budget and
+normalization-width validation, deep-copy isolation beyond depth 64, exact
+trailing-LF/control preflight accounting, bounded streaming reader
+newline/limit/UTF-8/descriptor-cleanup cases, and scalar-table container
+rejection. The regression suite adds overflow stats, 500 duplicate
 headers, 3,000-row sorting, 30,000-row unique reduction, whole-row separator
 collisions, space delimiters, fractional limits, non-text parsing, formula
 sanitization, non-snapshot load preservation, symlinked temp resistance, lock
@@ -279,19 +299,26 @@ for delimited and Unicode input.
   from creating a lock, but stale-lock reclamation still checks then deletes by
   path, so a race remains between the stale-owner check and deletion.
 - No `O_NOFOLLOW`/`fstat` open flags or descriptor-relative unlink/CAS, and
-  `files.read` buffers a whole payload and there is no handle `fstat` or
-  streaming reader. Bounded readers use `path.lstat`, `path.realpath`, and
-  `path.same_file` before and after opening, bind the opened handle through
-  `/proc/self/fd/N` (with an inode-scan fallback that can be ambiguous if another
-  descriptor already references the file), read from the descriptor path, and
-  verify regular-file kind, size, and post-read byte length; open-time
-  symlink/FIFO/device swaps and growth during the whole-file read remain
-  `[BLOCKED_BY_CORE]` residuals. Lock deletion and
-  stale reclamation use tombstone rename plus owner re-verification, with the
-  check-to-rename race remaining documented.
-- No native keyed MAC/HMAC API. Unkeyed snapshots are explicitly untrusted;
-  optional keyed mode uses a pure-Redblue HMAC-SHA256 implementation with key
-  material supplied through `CSV_INSPECTOR_SNAPSHOT_KEY`.
+  `files.read` buffers a whole payload while `files.next_line` allocates a
+  single complete line; there is no handle `fstat` or raw byte-chunk reader.
+  Bounded readers use `path.lstat`, `path.realpath`, and `path.same_file`
+  before and after opening, bind the opened handle through `/proc/self/fd/N`
+  (with an inode-scan fallback that can be ambiguous if another descriptor
+  already references the file), stream line-by-line from the descriptor path
+  with per-line/aggregate byte caps, reconstruct unambiguous separator layouts
+  exactly, and use a metadata/descriptor-rechecked whole-file fallback only for
+  ambiguous mixed-separator layouts; they verify regular-file kind, size, and
+  post-read byte length. Open-time symlink/FIFO/device swaps, allocation of an
+  oversized single line, and growth during the ambiguous fallback read remain
+  `[BLOCKED_BY_CORE]` residuals. Lock deletion and stale reclamation use
+  tombstone rename plus owner re-verification, with the check-to-rename race
+  remaining documented.
+- No native keyed MAC/HMAC API and no `process.environ` or bounded raw-chunk
+  reader. Pure-Redblue HMAC-SHA256 keyed snapshots work when
+  `CSV_INSPECTOR_SNAPSHOT_KEY` is set; `/proc/self/environ` is read through
+  `files.open_lines`/`files.next_line` with 1 MiB/4096-entry caps, but core still
+  allocates the environment's single long line before the app-level cap can
+  reject an oversized environment. Unkeyed snapshots are explicitly untrusted.
 - No process-spawn/mkfifo API in the Redblue test harness, so true multi-process
   lock contention, FIFO-with-timeout, concurrent rename/symlink-swap, and
   grow-after-open races remain untested in-app and documented as
@@ -299,8 +326,10 @@ for delimited and Unicode input.
   fixture, practical bounded-reader/descriptor-cleanup checks, and host shell
   runs for CLI exit status (`sys.exit` is used by the entry point; failures exit
   1 and successful commands exit 0).
-- No keyed MAC/HMAC API, so snapshot checksums detect corruption and stale-table
-  mismatches but not deliberate forgery.
+- No native keyed MAC/HMAC API or secure external key-management service;
+  pure-Redblue keyed snapshots are available only when the caller provides
+  `CSV_INSPECTOR_SNAPSHOT_KEY` in the process environment or uses explicit
+  `*_with_key` API helpers.
 - PID liveness uses Linux `/proc` and `/proc/<pid>/stat` start time; on
   platforms without `/proc` the lock treats owners as stale and cannot detect a
   live one.
