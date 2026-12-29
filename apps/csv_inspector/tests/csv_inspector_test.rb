@@ -112,11 +112,13 @@ test "filter numeric comparisons and empty checks work"
     expect length(CsvInspector.filter_rows(table, "age", "greater than or equal to", "40").rows) to be 1
 end
 
-test "filter unknown column leaves the table unchanged"
+test "filter unknown column fails closed"
     import CsvInspector
     set table to CsvInspector.parse("a\n1\n2\n")
     set filtered to CsvInspector.filter_rows(table, "nope", "equals", "1")
-    expect length(filtered.rows) to be 2
+    expect filtered.ok to be no
+    expect length(filtered.rows) to be 0
+    expect contains(filtered.message, "unknown column") to be yes
 end
 
 test "apply filters combines conditions with and"
@@ -167,12 +169,13 @@ test "sort rows is stable for equal values and case insensitive for text"
     expect by_name.rows[4][0] to be "Eve"
 end
 
-test "sort unknown column leaves the table unchanged"
+test "sort unknown column fails closed"
     import CsvInspector
     set table to CsvInspector.parse("a\n2\n1\n")
     set sorted to CsvInspector.sort_rows(table, "nope", no)
-    expect sorted.rows[0] to be ["2"]
-    expect sorted.rows[1] to be ["1"]
+    expect sorted.ok to be no
+    expect length(sorted.rows) to be 0
+    expect contains(sorted.message, "unknown column") to be yes
 end
 
 test "stats summarize numeric and text columns"

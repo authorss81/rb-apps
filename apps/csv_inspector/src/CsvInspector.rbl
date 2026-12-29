@@ -13,6 +13,7 @@ module CsvInspector
     constant MAX_LOCK_ATTEMPTS to 5000
     constant UNSAFE_TEXT_PATTERN to "[\u0000-\u001F\u007F-\u009F\u034F\u061C\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB󠀀-󠁿]"
     constant MAX_INPUT_BYTES to 67108864
+    constant MAX_READ_BYTES to 67108864
     constant MAX_SNAPSHOT_BYTES to 16777216
     constant MAX_SNAPSHOT_DEPTH to 64
     constant MAX_SNAPSHOT_ROWS to 1000000
@@ -25,6 +26,437 @@ module CsvInspector
     constant MAX_PARSE_ERRORS to 100000
     constant MAX_PARSE_CELLS to 200000
     constant MAX_RENDER_WIDTH to 4096
+    constant MAX_RENDER_BYTES to 16777216
+    constant MAX_RENDER_CELL_CHARS to 65536
+    constant UNICODE_ZERO_WIDTH_RANGES to [
+            [173, 173],
+            [768, 879],
+            [1155, 1161],
+            [1425, 1469],
+            [1471, 1471],
+            [1473, 1474],
+            [1476, 1477],
+            [1479, 1479],
+            [1536, 1541],
+            [1552, 1562],
+            [1564, 1564],
+            [1611, 1631],
+            [1648, 1648],
+            [1750, 1757],
+            [1759, 1764],
+            [1767, 1768],
+            [1770, 1773],
+            [1807, 1807],
+            [1809, 1809],
+            [1840, 1866],
+            [1958, 1968],
+            [2027, 2035],
+            [2045, 2045],
+            [2070, 2073],
+            [2075, 2083],
+            [2085, 2087],
+            [2089, 2093],
+            [2137, 2139],
+            [2192, 2193],
+            [2199, 2207],
+            [2250, 2306],
+            [2362, 2362],
+            [2364, 2364],
+            [2369, 2376],
+            [2381, 2381],
+            [2385, 2391],
+            [2402, 2403],
+            [2433, 2433],
+            [2492, 2492],
+            [2497, 2500],
+            [2509, 2509],
+            [2530, 2531],
+            [2558, 2558],
+            [2561, 2562],
+            [2620, 2620],
+            [2625, 2626],
+            [2631, 2632],
+            [2635, 2637],
+            [2641, 2641],
+            [2672, 2673],
+            [2677, 2677],
+            [2689, 2690],
+            [2748, 2748],
+            [2753, 2757],
+            [2759, 2760],
+            [2765, 2765],
+            [2786, 2787],
+            [2810, 2815],
+            [2817, 2817],
+            [2876, 2876],
+            [2879, 2879],
+            [2881, 2884],
+            [2893, 2893],
+            [2901, 2902],
+            [2914, 2915],
+            [2946, 2946],
+            [3008, 3008],
+            [3021, 3021],
+            [3072, 3072],
+            [3076, 3076],
+            [3132, 3132],
+            [3134, 3136],
+            [3142, 3144],
+            [3146, 3149],
+            [3157, 3158],
+            [3170, 3171],
+            [3201, 3201],
+            [3260, 3260],
+            [3263, 3263],
+            [3270, 3270],
+            [3276, 3277],
+            [3298, 3299],
+            [3328, 3329],
+            [3387, 3388],
+            [3393, 3396],
+            [3405, 3405],
+            [3426, 3427],
+            [3457, 3457],
+            [3530, 3530],
+            [3538, 3540],
+            [3542, 3542],
+            [3633, 3633],
+            [3636, 3642],
+            [3655, 3662],
+            [3761, 3761],
+            [3764, 3772],
+            [3784, 3790],
+            [3864, 3865],
+            [3893, 3893],
+            [3895, 3895],
+            [3897, 3897],
+            [3953, 3966],
+            [3968, 3972],
+            [3974, 3975],
+            [3981, 3991],
+            [3993, 4028],
+            [4038, 4038],
+            [4141, 4144],
+            [4146, 4151],
+            [4153, 4154],
+            [4157, 4158],
+            [4184, 4185],
+            [4190, 4192],
+            [4209, 4212],
+            [4226, 4226],
+            [4229, 4230],
+            [4237, 4237],
+            [4253, 4253],
+            [4448, 4607],
+            [4957, 4959],
+            [5906, 5908],
+            [5938, 5939],
+            [5970, 5971],
+            [6002, 6003],
+            [6068, 6069],
+            [6071, 6077],
+            [6086, 6086],
+            [6089, 6099],
+            [6109, 6109],
+            [6155, 6159],
+            [6277, 6278],
+            [6313, 6313],
+            [6432, 6434],
+            [6439, 6440],
+            [6450, 6450],
+            [6457, 6459],
+            [6679, 6680],
+            [6683, 6683],
+            [6742, 6742],
+            [6744, 6750],
+            [6752, 6752],
+            [6754, 6754],
+            [6757, 6764],
+            [6771, 6780],
+            [6783, 6783],
+            [6832, 6862],
+            [6912, 6915],
+            [6964, 6964],
+            [6966, 6970],
+            [6972, 6972],
+            [6978, 6978],
+            [7019, 7027],
+            [7040, 7041],
+            [7074, 7077],
+            [7080, 7081],
+            [7083, 7085],
+            [7142, 7142],
+            [7144, 7145],
+            [7149, 7149],
+            [7151, 7153],
+            [7212, 7219],
+            [7222, 7223],
+            [7376, 7378],
+            [7380, 7392],
+            [7394, 7400],
+            [7405, 7405],
+            [7412, 7412],
+            [7416, 7417],
+            [7616, 7679],
+            [8203, 8207],
+            [8232, 8239],
+            [8288, 8292],
+            [8294, 8303],
+            [8400, 8432],
+            [11503, 11505],
+            [11647, 11647],
+            [11744, 11775],
+            [12330, 12333],
+            [12441, 12442],
+            [42607, 42610],
+            [42612, 42621],
+            [42654, 42655],
+            [42736, 42737],
+            [43010, 43010],
+            [43014, 43014],
+            [43019, 43019],
+            [43045, 43046],
+            [43052, 43052],
+            [43204, 43205],
+            [43232, 43249],
+            [43263, 43263],
+            [43302, 43309],
+            [43335, 43345],
+            [43392, 43394],
+            [43443, 43443],
+            [43446, 43449],
+            [43452, 43453],
+            [43493, 43493],
+            [43561, 43566],
+            [43569, 43570],
+            [43573, 43574],
+            [43587, 43587],
+            [43596, 43596],
+            [43644, 43644],
+            [43696, 43696],
+            [43698, 43700],
+            [43703, 43704],
+            [43710, 43711],
+            [43713, 43713],
+            [43756, 43757],
+            [43766, 43766],
+            [44005, 44005],
+            [44008, 44008],
+            [44013, 44013],
+            [55216, 55295],
+            [64286, 64286],
+            [65024, 65039],
+            [65056, 65071],
+            [65279, 65279],
+            [65529, 65531],
+            [66045, 66045],
+            [66272, 66272],
+            [66422, 66426],
+            [68097, 68099],
+            [68101, 68102],
+            [68108, 68111],
+            [68152, 68154],
+            [68159, 68159],
+            [68325, 68326],
+            [68900, 68903],
+            [68969, 68973],
+            [69291, 69292],
+            [69372, 69375],
+            [69446, 69456],
+            [69506, 69509],
+            [69633, 69633],
+            [69688, 69702],
+            [69744, 69744],
+            [69747, 69748],
+            [69759, 69761],
+            [69811, 69814],
+            [69817, 69818],
+            [69821, 69821],
+            [69826, 69826],
+            [69837, 69837],
+            [69888, 69890],
+            [69927, 69931],
+            [69933, 69940],
+            [70003, 70003],
+            [70016, 70017],
+            [70070, 70078],
+            [70089, 70092],
+            [70095, 70095],
+            [70191, 70193],
+            [70196, 70196],
+            [70198, 70199],
+            [70206, 70206],
+            [70209, 70209],
+            [70367, 70367],
+            [70371, 70378],
+            [70400, 70401],
+            [70459, 70460],
+            [70464, 70464],
+            [70502, 70508],
+            [70512, 70516],
+            [70587, 70592],
+            [70606, 70606],
+            [70608, 70608],
+            [70610, 70610],
+            [70625, 70626],
+            [70712, 70719],
+            [70722, 70724],
+            [70726, 70726],
+            [70750, 70750],
+            [70835, 70840],
+            [70842, 70842],
+            [70847, 70848],
+            [70850, 70851],
+            [71090, 71093],
+            [71100, 71101],
+            [71103, 71104],
+            [71132, 71133],
+            [71219, 71226],
+            [71229, 71229],
+            [71231, 71232],
+            [71339, 71339],
+            [71341, 71341],
+            [71344, 71349],
+            [71351, 71351],
+            [71453, 71453],
+            [71455, 71455],
+            [71458, 71461],
+            [71463, 71467],
+            [71727, 71735],
+            [71737, 71738],
+            [71995, 71996],
+            [71998, 71998],
+            [72003, 72003],
+            [72148, 72151],
+            [72154, 72155],
+            [72160, 72160],
+            [72193, 72202],
+            [72243, 72248],
+            [72251, 72254],
+            [72263, 72263],
+            [72273, 72278],
+            [72281, 72283],
+            [72330, 72342],
+            [72344, 72345],
+            [72752, 72758],
+            [72760, 72765],
+            [72767, 72767],
+            [72850, 72871],
+            [72874, 72880],
+            [72882, 72883],
+            [72885, 72886],
+            [73009, 73014],
+            [73018, 73018],
+            [73020, 73021],
+            [73023, 73029],
+            [73031, 73031],
+            [73104, 73105],
+            [73109, 73109],
+            [73111, 73111],
+            [73459, 73460],
+            [73472, 73473],
+            [73526, 73530],
+            [73536, 73536],
+            [73538, 73538],
+            [73562, 73562],
+            [78896, 78912],
+            [78919, 78933],
+            [90398, 90409],
+            [90413, 90415],
+            [92912, 92916],
+            [92976, 92982],
+            [94031, 94031],
+            [94095, 94098],
+            [94180, 94180],
+            [113821, 113822],
+            [113824, 113827],
+            [118528, 118573],
+            [118576, 118598],
+            [119143, 119145],
+            [119155, 119170],
+            [119173, 119179],
+            [119210, 119213],
+            [119362, 119364],
+            [121344, 121398],
+            [121403, 121452],
+            [121461, 121461],
+            [121476, 121476],
+            [121499, 121503],
+            [121505, 121519],
+            [122880, 122886],
+            [122888, 122904],
+            [122907, 122913],
+            [122915, 122916],
+            [122918, 122922],
+            [123023, 123023],
+            [123184, 123190],
+            [123566, 123566],
+            [123628, 123631],
+            [124140, 124143],
+            [124398, 124399],
+            [125136, 125142],
+            [125252, 125258],
+            [917505, 917505],
+            [917536, 917631],
+            [917760, 917999],
+            [127995, 127999]
+        ]
+    constant UNICODE_WIDE_RANGES to [
+            [4352, 4447],
+            [8986, 8987],
+            [9001, 9002],
+            [9193, 9196],
+            [9200, 9200],
+            [9203, 9203],
+            [9725, 9726],
+            [9728, 10175],
+            [11035, 11036],
+            [11088, 11088],
+            [11093, 11093],
+            [11904, 11929],
+            [11931, 12019],
+            [12032, 12245],
+            [12272, 12329],
+            [12334, 12350],
+            [12353, 12438],
+            [12443, 12543],
+            [12549, 12591],
+            [12593, 12686],
+            [12688, 12773],
+            [12783, 12830],
+            [12832, 12871],
+            [12880, 42124],
+            [42128, 42182],
+            [43360, 43388],
+            [44032, 55203],
+            [63744, 64255],
+            [65040, 65049],
+            [65072, 65106],
+            [65108, 65126],
+            [65128, 65131],
+            [65281, 65376],
+            [65504, 65510],
+            [94176, 94179],
+            [94192, 94193],
+            [94208, 100343],
+            [100352, 101589],
+            [101631, 101640],
+            [110576, 110579],
+            [110581, 110587],
+            [110589, 110590],
+            [110592, 110882],
+            [110898, 110898],
+            [110928, 110930],
+            [110933, 110933],
+            [110948, 110951],
+            [110960, 111355],
+            [119552, 119638],
+            [119648, 119670],
+            [126976, 129791],
+            [131072, 196605],
+            [196608, 262141]
+        ]
+
     constant MAX_LOCK_BYTES to 65536
     constant MAX_FILTERS to 1000
     constant MAX_FILTER_WORK to 100000
@@ -155,7 +587,13 @@ module CsvInspector
         if trim(h_path) is "" then
             give back {ok: no, text: "", message: "no file path given"}
         end
-        if not is_number(h_max_bytes) or CsvInspector.is_finite_number(h_max_bytes) is no or h_max_bytes < 0 then
+        if not is_number(h_max_bytes) then
+            give back {ok: no, text: "", message: "invalid size limit: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        if CsvInspector.is_finite_number(h_max_bytes) is no then
+            give back {ok: no, text: "", message: "invalid size limit: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        if h_max_bytes < 0 or math.floor(h_max_bytes) is not h_max_bytes or h_max_bytes > MAX_READ_BYTES then
             give back {ok: no, text: "", message: "invalid size limit: " + CsvInspector.escape_for_terminal(h_path)}
         end
         set h_stat to CsvInspector.lstat_optional(h_path)
@@ -172,7 +610,10 @@ module CsvInspector
         if h_expected_size is nothing then
             give back {ok: no, text: "", message: "cannot verify file size: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        if not is_number(h_expected_size) or CsvInspector.is_finite_number(h_expected_size) is no or h_expected_size < 0 then
+        if not is_number(h_expected_size) then
+            give back {ok: no, text: "", message: "cannot verify file size: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        if CsvInspector.is_finite_number(h_expected_size) is no or h_expected_size < 0 then
             give back {ok: no, text: "", message: "cannot verify file size: " + CsvInspector.escape_for_terminal(h_path)}
         end
         if h_expected_size > h_max_bytes then
@@ -219,11 +660,11 @@ module CsvInspector
         if h_handle is nothing then
             give back {ok: no, text: "", message: "cannot read file: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        // Bind the newly opened handle to its /proc/self/fd entry and read
-        // through that descriptor path so a swap-and-restore of the pathname
-        // cannot redirect the payload after the pre-open checks. Core still
-        // lacks O_NOFOLLOW/fstat open flags; an open-time FIFO/symlink swap
-        // remains a documented BLOCKED_BY_CORE residual.
+        // Bind the newly opened handle to its /proc/self/fd entry when
+        // possible. Descriptor numbers may be reused between path.list calls,
+        // so fall back to scanning by filesystem identity. Core still lacks
+        // O_NOFOLLOW/fstat/streaming APIs; open-time FIFO, replacement, and
+        // descriptor-swap races remain documented BLOCKED_BY_CORE residuals.
         set h_fd_path to CsvInspector.find_new_bound_descriptor(h_real, h_before_fds)
         if h_fd_path is "" then
             set h_fd_path to CsvInspector.find_bound_descriptor(h_real)
@@ -254,6 +695,9 @@ module CsvInspector
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: "file identity changed while opening: " + CsvInspector.escape_for_terminal(h_path)}
         end
+        // Read through the bound descriptor path rather than reopening by
+        // pathname. The read itself is not streaming because core has no
+        // bounded-read primitive; size is checked before and after.
         set h_text to ""
         try
             set h_text to files.read(h_fd_path)
@@ -273,17 +717,20 @@ module CsvInspector
         if h_post_bound is no then
             give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        if length(bytes.from_text(h_text)) > h_max_bytes then
+        set h_bytes_read to nothing
+        try
+            set h_bytes_read to length(bytes.from_text(h_text))
+        catch h_bytes_error
+            give back {ok: no, text: "", message: "cannot read file: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        if h_bytes_read > h_max_bytes then
             give back {ok: no, text: "", message: "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        if length(bytes.from_text(h_text)) is not h_expected_size then
+        if h_bytes_read is not h_expected_size then
             give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
         end
         set h_after to CsvInspector.lstat_optional(h_path)
-        if h_after is nothing then
-            give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-        end
-        if h_after.is_symlink is yes or h_after.kind is not "file" then
+        if h_after is nothing or h_after.is_symlink is yes or h_after.kind is not "file" then
             give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
         end
         if h_after.size is not h_expected_size then
@@ -292,27 +739,263 @@ module CsvInspector
         if h_after.size > h_max_bytes then
             give back {ok: no, text: "", message: "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)}
         end
+        set h_after_real to ""
+        try
+            set h_after_real to to_text(path.realpath(h_path))
+        catch h_after_error
+            set h_after_real to ""
+        end
+        if h_after_real is not h_real then
+            give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
+        end
         give back {ok: yes, text: h_text, message: ""}
+    end
+
+    to snapshot_security_policy()
+        if CsvInspector.snapshot_key() is not "" then
+            give back {
+                authenticated: yes,
+                integrity_only: no,
+                untrusted: no,
+                trust: "keyed-hmac",
+                algorithm: "hmac-sha256",
+                message: "snapshots are authenticated with HMAC-SHA256 using key material outside the snapshot"
+            }
+        end
+        give back {
+            authenticated: no,
+            integrity_only: yes,
+            untrusted: yes,
+            trust: "untrusted",
+            algorithm: "unkeyed-sha256",
+            message: "snapshots are untrusted input: the checksum detects corruption and stale tables, not deliberate forgery; set CSV_INSPECTOR_SNAPSHOT_KEY for keyed HMAC authentication"
+        }
+    end
+
+    to process_env(pe_name)
+        if not is_text(pe_name) or pe_name is "" then
+            give back ""
+        end
+        if length(pe_name) > 256 then
+            give back ""
+        end
+        if text.index_of(pe_name, "=") is not nothing then
+            give back ""
+        end
+        set pe_path to "/proc/self/environ"
+        set pe_meta to CsvInspector.lstat_optional(pe_path)
+        if pe_meta is nothing or pe_meta.is_symlink is yes or pe_meta.kind is not "file" then
+            give back ""
+        end
+        if pe_meta.size is not nothing then
+            if not is_number(pe_meta.size) then
+                give back ""
+            end
+            if CsvInspector.is_finite_number(pe_meta.size) is no or pe_meta.size > 1048576 then
+                give back ""
+            end
+        end
+        set pe_text to ""
+        try
+            set pe_text to files.read(pe_path)
+        catch pe_error
+            give back ""
+        end
+        if not is_text(pe_text) or length(bytes.from_text(pe_text)) > 1048576 then
+            give back ""
+        end
+        set pe_entries to split(pe_text, "\u0000")
+        if length(pe_entries) > 8192 then
+            give back ""
+        end
+        for each pe_entry in pe_entries
+            if is_text(pe_entry) and starts_with(pe_entry, pe_name + "=") then
+                set pe_value to text.slice(pe_entry, length(pe_name) + 1, length(pe_entry) - length(pe_name) - 1)
+                if is_text(pe_value) is no then
+                    give back ""
+                end
+                if text.index_of(pe_value, "\u0000") is not nothing then
+                    give back ""
+                end
+                give back pe_value
+            end
+        end
+        give back ""
+    end
+
+    to snapshot_key()
+        set sk_value to CsvInspector.process_env("CSV_INSPECTOR_SNAPSHOT_KEY")
+        if not is_text(sk_value) or sk_value is "" then
+            give back ""
+        end
+        if length(sk_value) > 4096 then
+            give back ""
+        end
+        give back sk_value
+    end
+
+    to snapshot_hmac_xor_byte(shx_left, shx_right)
+        set shx_a to 0
+        if is_number(shx_left) and CsvInspector.is_finite_number(shx_left) is yes then
+            set shx_a to math.floor(shx_left) % 256
+            if shx_a < 0 then
+                set shx_a to shx_a + 256
+            end
+        end
+        set shx_b to 0
+        if is_number(shx_right) and CsvInspector.is_finite_number(shx_right) is yes then
+            set shx_b to math.floor(shx_right) % 256
+            if shx_b < 0 then
+                set shx_b to shx_b + 256
+            end
+        end
+        set shx_result to 0
+        set shx_place to 1
+        while shx_a > 0 or shx_b > 0
+            set shx_a_bit to shx_a % 2
+            set shx_b_bit to shx_b % 2
+            if shx_a_bit is not shx_b_bit then
+                set shx_result to shx_result + shx_place
+            end
+            set shx_a to math.floor(shx_a / 2)
+            set shx_b to math.floor(shx_b / 2)
+            set shx_place to shx_place * 2
+        end
+        give back shx_result
+    end
+
+    to snapshot_hmac_sha256(shm_key_text, shm_message)
+        if not is_text(shm_key_text) or shm_key_text is "" or not is_text(shm_message) then
+            give back ""
+        end
+        if length(bytes.from_text(shm_key_text)) > 4096 or length(bytes.from_text(shm_message)) > 33554432 then
+            give back ""
+        end
+        set shm_key to []
+        set shm_message_bytes to []
+        try
+            set shm_key to bytes.from_text(shm_key_text)
+            set shm_message_bytes to bytes.from_text(shm_message)
+            if length(shm_key) > 64 then
+                set shm_key to hex.decode(hash.sha256(shm_key))
+            end
+        catch shm_error
+            give back ""
+        end
+        while length(shm_key) < 64
+            append("shm_key", 0)
+        end
+        set shm_ipad to []
+        set shm_opad to []
+        set shm_i to 0
+        while shm_i < 64
+            append("shm_ipad", CsvInspector.snapshot_hmac_xor_byte(shm_key[shm_i], 54))
+            append("shm_opad", CsvInspector.snapshot_hmac_xor_byte(shm_key[shm_i], 92))
+            set shm_i to shm_i + 1
+        end
+        try
+            set shm_inner_hex to hash_sha256(chain(shm_ipad, shm_message_bytes))
+            set shm_inner to hex.decode(shm_inner_hex)
+            give back hash_sha256(chain(shm_opad, shm_inner))
+        catch shm_error2
+            give back ""
+        end
+    end
+
+    to snapshot_checksum(body_text)
+        set sc_key to CsvInspector.snapshot_key()
+        if sc_key is not "" then
+            set sc_tag to CsvInspector.snapshot_hmac_sha256(sc_key, "csv_inspector-snapshot-keyed-v1\n" + body_text)
+            if sc_tag is "" then
+                give back ""
+            end
+            give back lowercase(sc_tag)
+        end
+        set sc_hash to ""
+        try
+            set sc_hash to lowercase(to_text(hash_sha256(body_text)))
+        catch sc_error
+            give back ""
+        end
+        give back sc_hash
+    end
+
+    to snapshot_table_hash(table_text)
+        set sth_key to CsvInspector.snapshot_key()
+        if sth_key is not "" then
+            set sth_tag to CsvInspector.snapshot_hmac_sha256(sth_key, "csv_inspector-table-keyed-v1\n" + table_text)
+            if sth_tag is "" then
+                give back ""
+            end
+            give back lowercase(sth_tag)
+        end
+        set sth_hash to ""
+        try
+            set sth_hash to lowercase(to_text(hash_sha256(table_text)))
+        catch sth_error
+            give back ""
+        end
+        give back sth_hash
+    end
+
+    to checksum_digest_equal(cd_left, cd_right)
+        if CsvInspector.is_sha256_hex(cd_left) is no or CsvInspector.is_sha256_hex(cd_right) is no then
+            give back no
+        end
+        set cd_l to lowercase(cd_left)
+        set cd_r to lowercase(cd_right)
+        set cd_lb to bytes.from_text(cd_l)
+        set cd_rb to bytes.from_text(cd_r)
+        if length(cd_lb) is not 64 or length(cd_rb) is not 64 then
+            give back no
+        end
+        set cd_diff to 0
+        set cd_i to 0
+        while cd_i < 64
+            set cd_diff to cd_diff + math.abs(cd_lb[cd_i] - cd_rb[cd_i])
+            set cd_i to cd_i + 1
+        end
+        give back cd_diff is 0
     end
 
     to secure_text_equal(h_left, h_right)
         if not is_text(h_left) or not is_text(h_right) then
             give back no
         end
-        set h_lb to bytes.from_text(h_left)
-        set h_rb to bytes.from_text(h_right)
-        set h_ll to length(h_lb)
-        set h_rl to length(h_rb)
-        set h_limit to h_ll
-        if h_rl < h_limit then
-            set h_limit to h_rl
+        // Deprecated compatibility helper: fixed-work equality over the
+        // maximum input length without hashing arbitrary input. This is not
+        // an authentication primitive; snapshot integrity uses
+        // checksum_digest_equal on public digests and uses keyed HMAC when
+        // CSV_INSPECTOR_SNAPSHOT_KEY is configured.
+        set h_lb to []
+        set h_rb to []
+        try
+            set h_lb to bytes.from_text(h_left)
+            set h_rb to bytes.from_text(h_right)
+        catch h_bytes_error
+            give back no
         end
-        // Fold the length difference into the accumulator and scan the full
-        // common prefix without an early return or per-byte control branch.
-        set h_diff to math.abs(h_ll - h_rl)
+        set h_limit to length(h_lb)
+        if length(h_rb) > h_limit then
+            set h_limit to length(h_rb)
+        end
+        set h_diff to 0
+        if length(h_lb) is not length(h_rb) then
+            set h_diff to 1
+        end
         set h_i to 0
         while h_i < h_limit
-            set h_diff to h_diff + math.abs(h_lb[h_i] - h_rb[h_i])
+            set h_lbyte to 0
+            set h_rbyte to 0
+            if h_i < length(h_lb) then
+                set h_lbyte to h_lb[h_i]
+            end
+            if h_i < length(h_rb) then
+                set h_rbyte to h_rb[h_i]
+            end
+            if h_lbyte is not h_rbyte then
+                set h_diff to 1
+            end
             set h_i to h_i + 1
         end
         give back h_diff is 0
@@ -450,26 +1133,35 @@ module CsvInspector
 
     to parse(f0_text)
         if is_text(f0_text) is no then
-            give back {headers: [], rows: []}
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input is not text"}], message: "input is not text", delimiter: ",", record_count: 0, width: 0}
         end
         set f0_ci_table to nothing
         try
             set f0_ci_table to CsvInspector.parse_with_options(f0_text, {delimiter: ","})
         catch error
-            give back {headers: [], rows: []}
+            set f0_ci_message to "cannot parse CSV: " + CsvInspector.escape_for_terminal(to_text(error))
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: f0_ci_message}], message: f0_ci_message, delimiter: ",", record_count: 0, width: 0}
         end
-        if f0_ci_table is nothing or f0_ci_table.ok is no then
-            give back {headers: [], rows: []}
+        if f0_ci_table is nothing or not is_record(f0_ci_table) then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "cannot parse CSV"}], message: "cannot parse CSV", delimiter: ",", record_count: 0, width: 0}
         end
-        give back {headers: f0_ci_table.headers, rows: f0_ci_table.rows}
+        if f0_ci_table.ok is no then
+            give back f0_ci_table
+        end
+        give back f0_ci_table
     end
 
     to load(f1_path)
         set f1_ci_read to CsvInspector.read_text_bounded(f1_path, MAX_INPUT_BYTES)
         if f1_ci_read.ok is no then
-            give back {headers: [], rows: []}
+            set f1_ci_message to "cannot read " + CsvInspector.escape_for_terminal(to_text(f1_path)) + ": " + CsvInspector.escape_for_terminal(to_text(f1_ci_read.message))
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: f1_ci_message}], message: f1_ci_message, delimiter: ",", record_count: 0, width: 0}
         end
-        give back CsvInspector.parse(f1_ci_read.text)
+        set f1_ci_parsed to CsvInspector.parse(f1_ci_read.text)
+        if f1_ci_parsed is nothing or not is_record(f1_ci_parsed) then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "cannot parse CSV"}], message: "cannot parse CSV", delimiter: ",", record_count: 0, width: 0}
+        end
+        give back f1_ci_parsed
     end
 
     to strip_bom(f2_text)
@@ -580,17 +1272,17 @@ module CsvInspector
     end
 
     to column_index(f9_ci_table, f9_ci_name)
-        if f9_ci_table is nothing or not is_record(f9_ci_table) then
-            give back nothing
-        end
-        if not is_list(f9_ci_table.headers) then
+        if CsvInspector.table_shape_valid(f9_ci_table) is no then
             give back nothing
         end
         set f9_ci_wanted to lowercase(trim(to_text(f9_ci_name)))
         set f9_ci_i to 0
         while f9_ci_i < length(f9_ci_table.headers)
-            if lowercase(f9_ci_table.headers[f9_ci_i]) is f9_ci_wanted then
-                give back f9_ci_i
+            set f9_ci_header to f9_ci_table.headers[f9_ci_i]
+            if is_text(f9_ci_header) then
+                if lowercase(f9_ci_header) is f9_ci_wanted then
+                    give back f9_ci_i
+                end
             end
             set f9_ci_i to f9_ci_i + 1
         end
@@ -612,23 +1304,94 @@ module CsvInspector
         give back f10_ci_out
     end
 
+    to copy_record_value(cv_value, cv_depth)
+        if cv_depth > MAX_SNAPSHOT_DEPTH then
+            give back cv_value
+        end
+        if is_list(cv_value) then
+            set cv_out to []
+            for each cv_item in cv_value
+                append("cv_out", CsvInspector.copy_record_value(cv_item, cv_depth + 1))
+            end
+            give back cv_out
+        end
+        if is_record(cv_value) then
+            set cv_keys to keys(cv_value)
+            set cv_vals to []
+            for each cv_key in cv_keys
+                append("cv_vals", CsvInspector.copy_record_value(collections.field(cv_value, cv_key), cv_depth + 1))
+            end
+            give back collections.namedtuple(cv_keys, cv_vals)
+        end
+        give back cv_value
+    end
+
+    to copy_table_list(cl_list, cl_depth)
+        if not is_list(cl_list) then
+            give back []
+        end
+        set cl_out to []
+        for each cl_item in cl_list
+            append("cl_out", CsvInspector.copy_record_value(cl_item, cl_depth))
+        end
+        give back cl_out
+    end
+
+    to copy_table_rows(cr_rows)
+        if not is_list(cr_rows) then
+            give back []
+        end
+        set cr_out to []
+        for each cr_row in cr_rows
+            append("cr_out", CsvInspector.copy_table_list(cr_row, 1))
+        end
+        give back cr_out
+    end
+
     to preserve_table_metadata(h_source, h_result)
         if not is_record(h_result) or not is_record(h_source) then
             give back h_result
         end
-        if h_result.errors is nothing and h_source.errors is not nothing then
-            set h_result.errors to h_source.errors
+        set h_out to {
+            headers: CsvInspector.copy_table_list(h_result.headers, 0),
+            rows: CsvInspector.copy_table_rows(h_result.rows)
+        }
+        if h_result.errors is not nothing then
+            set h_out.errors to CsvInspector.copy_record_value(h_result.errors, 0)
+        else if h_source.errors is not nothing then
+            set h_out.errors to CsvInspector.copy_record_value(h_source.errors, 0)
         end
-        if h_result.ok is nothing and h_source.ok is not nothing then
-            set h_result.ok to h_source.ok
+        if h_result.ok is not nothing then
+            set h_out.ok to h_result.ok
+        else if h_source.ok is not nothing then
+            set h_out.ok to h_source.ok
         end
-        if h_result.message is nothing and h_source.message is not nothing then
-            set h_result.message to h_source.message
+        if h_result.message is not nothing then
+            set h_out.message to h_result.message
+        else if h_source.message is not nothing then
+            set h_out.message to h_source.message
         end
-        if h_result.delimiter is nothing and h_source.delimiter is not nothing then
-            set h_result.delimiter to h_source.delimiter
+        if h_result.delimiter is not nothing then
+            set h_out.delimiter to h_result.delimiter
+        else if h_source.delimiter is not nothing then
+            set h_out.delimiter to h_source.delimiter
         end
-        give back h_result
+        give back h_out
+    end
+
+    to scalar_cell_valid(h2_value)
+        if is_text(h2_value) then
+            give back yes
+        end
+        if is_number(h2_value) then
+            // Reject NaN and +/-Infinity before they reach sorting, filtering,
+            // statistics, or serialization.
+            give back CsvInspector.is_finite_number(h2_value)
+        end
+        if h2_value is yes or h2_value is no or h2_value is nothing then
+            give back yes
+        end
+        give back no
     end
 
     to table_shape_valid(h2_table)
@@ -638,10 +1401,16 @@ module CsvInspector
         if not is_list(h2_table.headers) or not is_list(h2_table.rows) then
             give back no
         end
-        for each h2_header in h2_table.headers
-            if is_list(h2_header) or is_record(h2_header) then
+        set h2_i to 0
+        while h2_i < length(h2_table.headers)
+            set h2_header to h2_table.headers[h2_i]
+            if not is_text(h2_header) then
                 give back no
             end
+            if trim(h2_header) is "" then
+                give back no
+            end
+            set h2_i to h2_i + 1
         end
         set h2_index to 0
         set h2_total to length(h2_table.rows)
@@ -651,8 +1420,16 @@ module CsvInspector
                 set h2_stop to h2_total
             end
             while h2_index < h2_stop
-                if not is_list(h2_table.rows[h2_index]) then
+                set h2_row to h2_table.rows[h2_index]
+                if not is_list(h2_row) then
                     give back no
+                end
+                set h2_cell_index to 0
+                while h2_cell_index < length(h2_row)
+                    if CsvInspector.scalar_cell_valid(h2_row[h2_cell_index]) is no then
+                        give back no
+                    end
+                    set h2_cell_index to h2_cell_index + 1
                 end
                 set h2_index to h2_index + 1
             end
@@ -662,6 +1439,10 @@ module CsvInspector
 
     to invalid_table_result(h2_message)
         give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_message}], message: h2_message}
+    end
+
+    to table_error_result(et_table, et_message)
+        give back CsvInspector.preserve_table_metadata(et_table, {headers: et_table.headers, rows: [], errors: [{row: 0, message: et_message}], ok: no, message: et_message})
     end
 
     to select_columns(f11_ci_table, f11_names)
@@ -749,18 +1530,19 @@ module CsvInspector
         end
         set f14_ci_index to CsvInspector.column_index(f14_ci_table, f14_ci_column)
         if f14_ci_index is nothing then
-            give back f14_ci_table
+            set f14_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(f14_ci_column))
+            give back CsvInspector.table_error_result(f14_ci_table, f14_ci_message)
         end
         set f14_ci_op to CsvInspector.normalize_operator(f14_ci_operator)
         set f14_ci_wanted to to_text(f14_ci_value)
         if length(f14_ci_wanted) > MAX_FILTER_CELL_CHARS then
-            give back {headers: f14_ci_table.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
         set f14_ci_lower_wanted to lowercase(f14_ci_wanted)
         set f14_ci_out to []
         set f14_ci_total to length(f14_ci_table.rows)
         if f14_ci_total > MAX_FILTER_WORK then
-            give back {headers: f14_ci_table.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
         set f14_ci_work to 0
         set f14_ci_i to 0
@@ -773,11 +1555,11 @@ module CsvInspector
                 set f14_row to f14_ci_table.rows[f14_ci_i]
                 set f14_ci_cell to to_text(CsvInspector.cell(f14_row, f14_ci_index))
                 if length(f14_ci_cell) > MAX_FILTER_CELL_CHARS then
-                    give back {headers: f14_ci_table.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                    give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
                 end
                 set f14_ci_work to f14_ci_work + length(f14_ci_cell) + length(f14_ci_wanted) + 1
                 if f14_ci_work > MAX_FILTER_BYTE_WORK then
-                    give back {headers: f14_ci_table.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                    give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
                 end
                 if CsvInspector.row_matches_prepared(f14_ci_cell, f14_ci_op, f14_ci_wanted, f14_ci_lower_wanted) then
                     append("f14_ci_out", f14_row)
@@ -821,37 +1603,43 @@ module CsvInspector
             give back CsvInspector.invalid_table_result("invalid table for apply_filters")
         end
         set f15_ci_result to f15_ci_table
-        if f15_ci_filters is nothing or not is_list(f15_ci_filters) then
-            give back f15_ci_result
+        if f15_ci_filters is nothing then
+            give back CsvInspector.preserve_table_metadata(f15_ci_table, {headers: f15_ci_table.headers, rows: f15_ci_table.rows})
+        end
+        if not is_list(f15_ci_filters) then
+            give back CsvInspector.table_error_result(f15_ci_result, "invalid filter specification")
         end
         if length(f15_ci_filters) > MAX_FILTERS then
-            give back {headers: f15_ci_result.headers, rows: [], errors: [{row: 0, message: "too many filters"}], ok: no, message: "too many filters"}
+            give back CsvInspector.table_error_result(f15_ci_result, "too many filters")
         end
         set f15_ci_work to 0
         set f15_ci_bytes to 0
         for each f15_spec in f15_ci_filters
+            if CsvInspector.filter_spec_valid(f15_spec) is no then
+                give back CsvInspector.table_error_result(f15_ci_result, "invalid filter specification")
+            end
             if CsvInspector.filter_spec_valid(f15_spec) is yes then
                 set f15_ci_rows to length(f15_ci_result.rows)
                 if f15_ci_work + f15_ci_rows > MAX_FILTER_WORK then
                     // Fail closed rather than returning a partially filtered
                     // allowlist that could leak rows.
-                    give back {headers: f15_ci_result.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                    give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                 end
                 set f15_ci_work to f15_ci_work + f15_ci_rows
                 set f15_ci_index to CsvInspector.column_index(f15_ci_result, f15_spec.column)
                 if f15_ci_index is not nothing then
                     set f15_ci_wanted_text to to_text(f15_spec.value)
                     if length(f15_ci_wanted_text) > MAX_FILTER_CELL_CHARS then
-                        give back {headers: f15_ci_result.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                        give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                     end
                     for each f15_scan_row in f15_ci_result.rows
                         set f15_scan_cell to to_text(CsvInspector.cell(f15_scan_row, f15_ci_index))
                         if length(f15_scan_cell) > MAX_FILTER_CELL_CHARS then
-                            give back {headers: f15_ci_result.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                            give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                         end
                         set f15_ci_bytes to f15_ci_bytes + length(f15_scan_cell) + length(f15_ci_wanted_text) + 1
                         if f15_ci_bytes > MAX_FILTER_BYTE_WORK then
-                            give back {headers: f15_ci_result.headers, rows: [], errors: [{row: 0, message: "filter work budget exceeded"}], ok: no, message: "filter work budget exceeded"}
+                            give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                         end
                     end
                 end
@@ -1052,17 +1840,17 @@ module CsvInspector
         give back 1
     end
 
-    to unsigned_mul_text(um_left, um_right)
+    to unsigned_mul_text_checked(um_left, um_right)
         set um_a to CsvInspector.int_text_abs(CsvInspector.int_text_normalize(um_left))
         set um_b to CsvInspector.int_text_abs(CsvInspector.int_text_normalize(um_right))
         if um_a is "0" or um_b is "0" then
-            give back "0"
+            give back {ok: yes, text: "0"}
         end
         if length(um_a) > MAX_NUMERIC_DIGITS or length(um_b) > MAX_NUMERIC_DIGITS then
-            give back "0"
+            give back {ok: no, text: nothing}
         end
         if length(um_a) * length(um_b) > MAX_DECIMAL_WORK then
-            give back "0"
+            give back {ok: no, text: nothing}
         end
         set um_result to "0"
         set um_shift to 0
@@ -1096,7 +1884,17 @@ module CsvInspector
             set um_shift to um_shift + 1
             set um_li to um_li - 1
         end
-        give back CsvInspector.int_text_normalize(um_result)
+        give back {ok: yes, text: CsvInspector.int_text_normalize(um_result)}
+    end
+
+    to unsigned_mul_text(um_left, um_right)
+        // Legacy string-only compatibility wrapper. Production arithmetic uses
+        // unsigned_mul_text_checked so budget/overflow failures stay explicit.
+        set um_checked to CsvInspector.unsigned_mul_text_checked(um_left, um_right)
+        if um_checked.ok is yes then
+            give back um_checked.text
+        end
+        give back "0"
     end
 
     to unsigned_sub_text(us_left, us_right)
@@ -1190,30 +1988,120 @@ module CsvInspector
     end
 
     to repeat_zero_text(rz_count)
+        // Fail closed on non-finite, fractional, negative, or oversized counts.
+        // Doubling builds the padding in O(n) total character work instead of
+        // quadratic one-character concatenation.
+        if not is_number(rz_count) or CsvInspector.is_finite_number(rz_count) is no then
+            give back ""
+        end
+        if math.floor(rz_count) is not rz_count then
+            give back ""
+        end
         if rz_count <= 0 then
             give back ""
         end
-        set rz_parts to []
-        set rz_done to 0
-        while rz_done < rz_count
-            set rz_step to rz_count - rz_done
-            if rz_step > 4096 then
-                set rz_step to 4096
-            end
-            set rz_chunk to ""
-            set rz_i to 0
-            while rz_i < rz_step
-                set rz_chunk to rz_chunk + "0"
-                set rz_i to rz_i + 1
-            end
-            append("rz_parts", rz_chunk)
-            set rz_done to rz_done + rz_step
+        if rz_count > MAX_NUMERIC_DIGITS then
+            give back ""
         end
-        give back text.join(rz_parts, "")
+        set rz_chunk to "0"
+        while length(rz_chunk) < rz_count
+            set rz_chunk to rz_chunk + rz_chunk
+        end
+        if length(rz_chunk) > rz_count then
+            set rz_chunk to text.slice(rz_chunk, 0, rz_count)
+        end
+        give back rz_chunk
+    end
+
+    to decimal_digits_valid(dv_text)
+        if not is_text(dv_text) then
+            give back no
+        end
+        set dv_i to 0
+        while dv_i < length(dv_text)
+            if text.index_of("0123456789", text.slice(dv_text, dv_i, 1)) is nothing then
+                give back no
+            end
+            set dv_i to dv_i + 1
+        end
+        give back yes
+    end
+
+    to signed_int_text_valid(si_text)
+        if not is_text(si_text) or si_text is "" then
+            give back no
+        end
+        set si_start to 0
+        if starts_with(si_text, "-") or starts_with(si_text, "+") then
+            set si_start to 1
+        end
+        if si_start >= length(si_text) then
+            give back no
+        end
+        set si_body to text.slice(si_text, si_start, length(si_text) - si_start)
+        give back CsvInspector.decimal_digits_valid(si_body)
+    end
+
+    to decimal_parts_valid(dp_parts)
+        if not is_record(dp_parts) then
+            give back no
+        end
+        if not is_number(dp_parts.sign) or CsvInspector.is_finite_number(dp_parts.sign) is no then
+            give back no
+        end
+        if math.floor(dp_parts.sign) is not dp_parts.sign then
+            give back no
+        end
+        if dp_parts.sign is not -1 and dp_parts.sign is not 0 and dp_parts.sign is not 1 then
+            give back no
+        end
+        if not is_text(dp_parts.digits) then
+            give back no
+        end
+        if length(dp_parts.digits) > MAX_NUMERIC_DIGITS then
+            give back no
+        end
+        if dp_parts.sign is 0 then
+            if dp_parts.digits is not "" then
+                give back no
+            end
+        else
+            if dp_parts.digits is "" or CsvInspector.decimal_digits_valid(dp_parts.digits) is no then
+                give back no
+            end
+            // Canonical nonzero records start with the most significant
+            // nonzero digit. Rejecting leading zero also rejects zero values
+            // carrying a negative/positive sign (negative zero).
+            if starts_with(dp_parts.digits, "0") then
+                give back no
+            end
+        end
+        if not is_number(dp_parts.exp_num) or CsvInspector.is_finite_number(dp_parts.exp_num) is no then
+            give back no
+        end
+        if math.floor(dp_parts.exp_num) is not dp_parts.exp_num then
+            give back no
+        end
+        if math.abs(dp_parts.exp_num) > 1000000000 then
+            give back no
+        end
+        if not is_text(dp_parts.exp_text) then
+            give back no
+        end
+        if length(dp_parts.exp_text) > 32 or CsvInspector.signed_int_text_valid(dp_parts.exp_text) is no then
+            give back no
+        end
+        if CsvInspector.int_text_compare(dp_parts.exp_text, to_text(dp_parts.exp_num)) is not 0 then
+            give back no
+        end
+        give back yes
     end
 
     to decimal_parts_add(dpa_left, dpa_right)
-        if length(to_text(dpa_left.digits)) > MAX_NUMERIC_DIGITS or length(to_text(dpa_right.digits)) > MAX_NUMERIC_DIGITS then
+        if CsvInspector.decimal_parts_valid(dpa_left) is no or CsvInspector.decimal_parts_valid(dpa_right) is no then
+            give back {ok: no}
+        end
+        if length(dpa_left.digits) > MAX_NUMERIC_DIGITS or length(dpa_right.digits) > MAX_NUMERIC_DIGITS then
             give back {ok: no}
         end
         if dpa_left.sign is 0 then
@@ -1265,14 +2153,23 @@ module CsvInspector
             set dpa_min to dpa_min + 1
         end
         set dpa_exp to dpa_min + length(dpa_mag) - 1
+        if math.abs(dpa_exp) > 1000000000 then
+            give back {ok: no}
+        end
         give back {ok: yes, sign: dpa_sign, digits: dpa_mag, exp_num: dpa_exp, exp_text: to_text(dpa_exp)}
     end
 
     to decimal_parts_to_text(dpt_parts)
-        if dpt_parts.sign is 0 or dpt_parts.digits is "" then
+        if CsvInspector.decimal_parts_valid(dpt_parts) is no then
+            give back nothing
+        end
+        if dpt_parts.sign is 0 then
             give back "0"
         end
-        if length(to_text(dpt_parts.digits)) > MAX_NUMERIC_DIGITS then
+        if dpt_parts.digits is "" then
+            give back nothing
+        end
+        if length(dpt_parts.digits) > MAX_NUMERIC_DIGITS then
             give back nothing
         end
         if dpt_parts.exp_num is nothing then
@@ -1303,6 +2200,9 @@ module CsvInspector
     end
 
     to decimal_parts_mul(dpm_left, dpm_right)
+        if CsvInspector.decimal_parts_valid(dpm_left) is no or CsvInspector.decimal_parts_valid(dpm_right) is no then
+            give back {ok: no}
+        end
         if dpm_left.sign is 0 or dpm_right.sign is 0 then
             give back {ok: yes, sign: 0, digits: "", exp_num: 0, exp_text: "0"}
         end
@@ -1314,16 +2214,20 @@ module CsvInspector
         else
             set dpm_sign to -1
         end
-        set dpm_left_len to length(to_text(dpm_left.digits))
-        set dpm_right_len to length(to_text(dpm_right.digits))
+        set dpm_left_len to length(dpm_left.digits)
+        set dpm_right_len to length(dpm_right.digits)
         if dpm_left_len > MAX_NUMERIC_DIGITS or dpm_right_len > MAX_NUMERIC_DIGITS then
             give back {ok: no}
         end
         if dpm_left_len * dpm_right_len > MAX_DECIMAL_WORK then
             give back {ok: no}
         end
-        set dpm_digits to CsvInspector.unsigned_mul_text(dpm_left.digits, dpm_right.digits)
-        if dpm_digits is "" then
+        set dpm_mul to CsvInspector.unsigned_mul_text_checked(dpm_left.digits, dpm_right.digits)
+        if dpm_mul.ok is no then
+            give back {ok: no}
+        end
+        set dpm_digits to dpm_mul.text
+        if not is_text(dpm_digits) or dpm_digits is "" then
             give back {ok: no}
         end
         if dpm_digits is "0" then
@@ -1332,20 +2236,21 @@ module CsvInspector
         set dpm_exp to dpm_left.exp_num + dpm_right.exp_num + length(dpm_digits) - dpm_left_len - dpm_right_len + 1
         while length(dpm_digits) > 1 and ends_with(dpm_digits, "0")
             set dpm_digits to text.slice(dpm_digits, 0, length(dpm_digits) - 1)
-            set dpm_exp to dpm_exp + 1
+        end
+        if math.abs(dpm_exp) > 1000000000 then
+            give back {ok: no}
         end
         give back {ok: yes, sign: dpm_sign, digits: dpm_digits, exp_num: dpm_exp, exp_text: to_text(dpm_exp)}
     end
 
     to decimal_parts_negate(dpn_parts)
+        if CsvInspector.decimal_parts_valid(dpn_parts) is no then
+            give back {ok: no}
+        end
         if dpn_parts.sign is 0 then
-            give back dpn_parts
+            give back {ok: yes, sign: 0, digits: "", exp_num: 0, exp_text: "0"}
         end
-        set dpn_exp_text to dpn_parts.exp_text
-        if dpn_exp_text is nothing then
-            set dpn_exp_text to "0"
-        end
-        give back {ok: yes, sign: -dpn_parts.sign, digits: dpn_parts.digits, exp_num: dpn_parts.exp_num, exp_text: dpn_exp_text}
+        give back {ok: yes, sign: -dpn_parts.sign, digits: dpn_parts.digits, exp_num: dpn_parts.exp_num, exp_text: dpn_parts.exp_text}
     end
 
     to decimal_sum_text(values)
@@ -1371,16 +2276,75 @@ module CsvInspector
     end
 
     to decimal_divide_text(div_parts, div_count)
+        if CsvInspector.decimal_parts_valid(div_parts) is no then
+            give back {ok: no, text: nothing}
+        end
+        if not is_record(div_parts) then
+            give back {ok: no, text: nothing}
+        end
+        if not is_number(div_parts.sign) then
+            give back {ok: no, text: nothing}
+        end
+        if CsvInspector.is_finite_number(div_parts.sign) is no then
+            give back {ok: no, text: nothing}
+        end
+        if math.floor(div_parts.sign) is not div_parts.sign then
+            give back {ok: no, text: nothing}
+        end
+        if div_parts.sign is not -1 and div_parts.sign is not 0 and div_parts.sign is not 1 then
+            give back {ok: no, text: nothing}
+        end
+        if not is_text(div_parts.digits) then
+            give back {ok: no, text: nothing}
+        end
+        if length(div_parts.digits) > MAX_NUMERIC_DIGITS then
+            give back {ok: no, text: nothing}
+        end
+        if div_parts.sign is not 0 then
+            if div_parts.digits is "" then
+                give back {ok: no, text: nothing}
+            end
+            set div_digits_ok to no
+            try
+                if regex.is_match(div_parts.digits, "^[0-9]+$") is yes then
+                    set div_digits_ok to yes
+                end
+            catch div_digits_error
+                set div_digits_ok to no
+            end
+            if div_digits_ok is no then
+                give back {ok: no, text: nothing}
+            end
+        end
+        if not is_number(div_parts.exp_num) then
+            give back {ok: no, text: nothing}
+        end
+        if CsvInspector.is_finite_number(div_parts.exp_num) is no then
+            give back {ok: no, text: nothing}
+        end
+        if math.floor(div_parts.exp_num) is not div_parts.exp_num then
+            give back {ok: no, text: nothing}
+        end
+        if not is_number(div_count) then
+            give back {ok: no, text: nothing}
+        end
+        if CsvInspector.is_finite_number(div_count) is no then
+            give back {ok: no, text: nothing}
+        end
+        if math.floor(div_count) is not div_count then
+            give back {ok: no, text: nothing}
+        end
+        if div_count <= 0 then
+            give back {ok: no, text: nothing}
+        end
+        // Keep carry*10+digit inside the exact IEEE-754 integer range.
+        if div_count > 900719925474099 then
+            give back {ok: no, text: nothing}
+        end
         if div_parts.sign is 0 then
             give back {ok: yes, text: "0"}
         end
-        if div_parts.exp_num is nothing then
-            give back {ok: no, text: nothing}
-        end
-        if not is_number(div_count) or div_count <= 0 then
-            give back {ok: no, text: nothing}
-        end
-        set div_divisor to math.floor(div_count)
+        set div_divisor to div_count
         if div_divisor <= 0 then
             give back {ok: no, text: nothing}
         end
@@ -1431,12 +2395,27 @@ module CsvInspector
         give back {ok: yes, text: div_text}
     end
 
-    to sort_numeric_raws(values)
+    to sort_numeric_raws_checked(values)
         if not is_list(values) or length(values) < 2 then
-            give back values
+            give back {ok: yes, values: values}
         end
-        set snr_out to values
-        set snr_size to length(snr_out)
+        // Parse each numeric key once and compare digit strings directly, with
+        // a width-aware total comparison budget that fails closed.
+        set snr_items to []
+        for each snr_raw in values
+            set snr_parts to CsvInspector.numeric_parts(snr_raw)
+            set snr_width to 1
+            if snr_parts.ok is yes then
+                if length(snr_parts.digits) > snr_width then
+                    set snr_width to length(snr_parts.digits)
+                end
+            else
+                set snr_width to length(to_text(snr_raw))
+            end
+            append("snr_items", {raw: snr_raw, parts: snr_parts, width: snr_width})
+        end
+        set snr_size to length(snr_items)
+        set snr_work to 0
         set snr_width to 1
         while snr_width < snr_size
             set snr_next to []
@@ -1453,32 +2432,58 @@ module CsvInspector
                 set snr_l to snr_start
                 set snr_r to snr_mid
                 while snr_l < snr_mid and snr_r < snr_stop
-                    set snr_cmp to CsvInspector.numeric_text_compare(snr_out[snr_l], snr_out[snr_r])
-                    if snr_cmp is nothing then
-                        set snr_cmp to CsvInspector.compare_text(snr_out[snr_l], snr_out[snr_r])
+                    set snr_left to snr_items[snr_l]
+                    set snr_right to snr_items[snr_r]
+                    set snr_cost to snr_left.width + snr_right.width + 1
+                    set snr_work to snr_work + snr_cost
+                    if snr_work > MAX_SORT_WORK then
+                        give back {ok: no, values: values}
+                    end
+                    set snr_cmp to 0
+                    if snr_left.parts.ok is yes and snr_right.parts.ok is yes then
+                        set snr_cmp to CsvInspector.numeric_parts_compare(snr_left.parts, snr_right.parts)
+                    else
+                        set snr_cmp to CsvInspector.compare_text(snr_left.raw, snr_right.raw)
                     end
                     if snr_cmp <= 0 then
-                        append("snr_next", snr_out[snr_l])
+                        append("snr_next", snr_left)
                         set snr_l to snr_l + 1
                     else
-                        append("snr_next", snr_out[snr_r])
+                        append("snr_next", snr_right)
                         set snr_r to snr_r + 1
                     end
                 end
                 while snr_l < snr_mid
-                    append("snr_next", snr_out[snr_l])
+                    append("snr_next", snr_items[snr_l])
                     set snr_l to snr_l + 1
                 end
                 while snr_r < snr_stop
-                    append("snr_next", snr_out[snr_r])
+                    append("snr_next", snr_items[snr_r])
                     set snr_r to snr_r + 1
                 end
                 set snr_start to snr_stop
             end
-            set snr_out to snr_next
+            set snr_items to snr_next
             set snr_width to snr_width * 2
         end
-        give back snr_out
+        set snr_out to []
+        for each snr_item in snr_items
+            append("snr_out", snr_item.raw)
+        end
+        give back {ok: yes, values: snr_out}
+    end
+
+    to sort_numeric_raws(values)
+        set snr_checked to CsvInspector.sort_numeric_raws_checked(values)
+        if snr_checked.ok is yes then
+            give back snr_checked.values
+        end
+        // Legacy list-only API fallback: use native text ordering when the
+        // exact comparison budget is exhausted so callers never spin.
+        if not is_list(values) then
+            give back values
+        end
+        give back sort(values)
     end
 
     to numeric_parts(f18_ci_value)
@@ -1566,11 +2571,23 @@ module CsvInspector
     end
 
     to padded_digits(f18_ci_digits, f18_ci_width)
-        set f18_ci_out to f18_ci_digits
-        while length(f18_ci_out) < f18_ci_width
-            set f18_ci_out to f18_ci_out + "0"
+        if not is_text(f18_ci_digits) then
+            give back ""
         end
-        give back f18_ci_out
+        if not is_number(f18_ci_width) or CsvInspector.is_finite_number(f18_ci_width) is no then
+            give back ""
+        end
+        if math.floor(f18_ci_width) is not f18_ci_width or f18_ci_width < 0 or f18_ci_width > MAX_NUMERIC_DIGITS then
+            give back ""
+        end
+        if length(f18_ci_digits) >= f18_ci_width then
+            give back f18_ci_digits
+        end
+        set f18_ci_pad to CsvInspector.repeat_zero_text(f18_ci_width - length(f18_ci_digits))
+        if f18_ci_pad is "" then
+            give back ""
+        end
+        give back f18_ci_digits + f18_ci_pad
     end
 
     to numeric_parts_compare(f18_ci_left, f18_ci_right)
@@ -1596,17 +2613,17 @@ module CsvInspector
             end
             give back -1
         end
-        set f18_ci_width to length(f18_ci_left.digits)
-        if length(f18_ci_right.digits) > f18_ci_width then
-            set f18_ci_width to length(f18_ci_right.digits)
-        end
-        set f18_ci_a to CsvInspector.padded_digits(f18_ci_left.digits, f18_ci_width)
-        set f18_ci_b to CsvInspector.padded_digits(f18_ci_right.digits, f18_ci_width)
+        // Normalized significant digits compare lexicographically against
+        // implicit trailing zeros: no padded allocation is needed. A shorter
+        // prefix sorts before a longer extension, matching numeric magnitude
+        // because normalized digits never end in zero.
+        set f18_ci_a to to_text(f18_ci_left.digits)
+        set f18_ci_b to to_text(f18_ci_right.digits)
         if f18_ci_a is f18_ci_b then
             give back 0
         end
-        set f18_ci_mag to 1
         set f18_ci_pair to sort([f18_ci_a, f18_ci_b])
+        set f18_ci_mag to 1
         if f18_ci_pair[0] is f18_ci_a then
             set f18_ci_mag to -1
         end
@@ -1713,7 +2730,8 @@ module CsvInspector
         end
         set f21_ci_index to CsvInspector.column_index(f21_ci_table, f21_ci_column)
         if f21_ci_index is nothing then
-            give back f21_ci_table
+            set f21_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(f21_ci_column))
+            give back CsvInspector.table_error_result(f21_ci_table, f21_ci_message)
         end
         set f21_ci_descending_flag to no
         if f21_ci_descending is yes then
@@ -1721,18 +2739,18 @@ module CsvInspector
         end
         set f21_ci_size to length(f21_ci_table.rows)
         if f21_ci_size > MAX_SORT_ROWS then
-            give back {headers: f21_ci_table.headers, rows: [], errors: [{row: 0, message: "sort exceeds row limit"}], ok: no, message: "sort exceeds row limit"}
+            give back CsvInspector.table_error_result(f21_ci_table, "sort exceeds row limit")
         end
         set f21_ci_items to []
         set f21_ci_input_bytes to 0
         for each f21_ci_row in f21_ci_table.rows
             set f21_ci_cell_text to to_text(CsvInspector.cell(f21_ci_row, f21_ci_index))
             if length(f21_ci_cell_text) > MAX_SORT_CELL_CHARS then
-                give back {headers: f21_ci_table.headers, rows: [], errors: [{row: 0, message: "sort work budget exceeded"}], ok: no, message: "sort work budget exceeded"}
+                give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
             set f21_ci_input_bytes to f21_ci_input_bytes + length(f21_ci_cell_text) + 1
             if f21_ci_input_bytes > MAX_SORT_BYTE_WORK then
-                give back {headers: f21_ci_table.headers, rows: [], errors: [{row: 0, message: "sort work budget exceeded"}], ok: no, message: "sort work budget exceeded"}
+                give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
             append("f21_ci_items", {row: f21_ci_row, key: CsvInspector.sort_key_for_value(f21_ci_cell_text)})
         end
@@ -1757,7 +2775,7 @@ module CsvInspector
                     set f21_ci_right_key to f21_ci_items[f21_ci_right].key
                     set f21_ci_work to f21_ci_work + length(f21_ci_left_key.text) + length(f21_ci_right_key.text) + 1
                     if f21_ci_work > MAX_SORT_WORK then
-                        give back {headers: f21_ci_table.headers, rows: [], errors: [{row: 0, message: "sort work budget exceeded"}], ok: no, message: "sort work budget exceeded"}
+                        give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
                     end
                     set f21_ci_order to CsvInspector.compare_sort_keys(f21_ci_left_key, f21_ci_right_key, f21_ci_descending_flag)
                     if f21_ci_order <= 0 then
@@ -1823,6 +2841,9 @@ module CsvInspector
         if f23_ci_headers > MAX_STATS_COLUMNS then
             give back f23_ci_out
         end
+        if CsvInspector.table_shape_valid(f23_ci_table) is no then
+            give back f23_ci_out
+        end
         set f23_ci_work to 0
         set f23_ci_i to 0
         while f23_ci_i < f23_ci_headers
@@ -1844,6 +2865,9 @@ module CsvInspector
             give back nothing
         end
         if length(f24_ci_table.rows) > MAX_STATS_ROWS or length(f24_ci_table.headers) > MAX_STATS_COLUMNS then
+            give back nothing
+        end
+        if CsvInspector.table_shape_valid(f24_ci_table) is no then
             give back nothing
         end
         set f24_ci_index to CsvInspector.column_index(f24_ci_table, f24_ci_name)
@@ -1894,6 +2918,9 @@ module CsvInspector
         if f25_ci_index is nothing or f25_ci_index < 0 or f25_ci_index >= length(f25_ci_table.headers) then
             give back nothing
         end
+        if CsvInspector.table_shape_valid(f25_ci_table) is no then
+            give back nothing
+        end
         set f25_ci_present to []
         set f25_ci_numbers to []
         set f25_ci_number_raws to []
@@ -1936,32 +2963,24 @@ module CsvInspector
             top_count: 0
         }
         if length(f25_ci_numbers) > 0 then
-            set f25_ci_min_raw to f25_ci_number_raws[0]
-            set f25_ci_max_raw to f25_ci_number_raws[0]
-            for each f25_ci_raw in f25_ci_number_raws
-                set f25_ci_cmp_min to CsvInspector.numeric_text_compare(f25_ci_raw, f25_ci_min_raw)
-                if f25_ci_cmp_min is not nothing then
-                    if f25_ci_cmp_min < 0 then
-                        set f25_ci_min_raw to f25_ci_raw
-                    end
-                end
-                set f25_ci_cmp_max to CsvInspector.numeric_text_compare(f25_ci_raw, f25_ci_max_raw)
-                if f25_ci_cmp_max is not nothing then
-                    if f25_ci_cmp_max > 0 then
-                        set f25_ci_max_raw to f25_ci_raw
-                    end
-                end
-            end
             set f25_ci_sorted to sort(f25_ci_numbers)
-            set f25_ci_sorted_raws to CsvInspector.sort_numeric_raws(f25_ci_number_raws)
+            set f25_ci_sorted_checked to CsvInspector.sort_numeric_raws_checked(f25_ci_number_raws)
+            if f25_ci_sorted_checked.ok is no then
+                // Fail closed instead of spending unbounded wide-digit work.
+                give back nothing
+            end
+            set f25_ci_sorted_raws to f25_ci_sorted_checked.values
+            set f25_ci_min_raw to f25_ci_sorted_raws[0]
+            set f25_ci_max_raw to f25_ci_sorted_raws[length(f25_ci_sorted_raws) - 1]
             set f25_ci_result.min to CsvInspector.exact_stat_value(f25_ci_min_raw, CsvInspector.number_or_nothing(f25_ci_min_raw))
             set f25_ci_result.max to CsvInspector.exact_stat_value(f25_ci_max_raw, CsvInspector.number_or_nothing(f25_ci_max_raw))
             set f25_ci_raw_count to length(f25_ci_sorted_raws)
-            set f25_ci_median_raw to f25_ci_sorted_raws[floor(f25_ci_raw_count / 2)]
+            set f25_ci_mid to floor(f25_ci_raw_count / 2)
+            set f25_ci_median_raw to f25_ci_sorted_raws[f25_ci_mid]
             if f25_ci_raw_count mod 2 is 1 then
                 set f25_ci_median_exact to f25_ci_median_raw
             else
-                set f25_ci_median_pair to CsvInspector.decimal_sum_text([f25_ci_sorted_raws[f25_ci_raw_count / 2 - 1], f25_ci_sorted_raws[f25_ci_raw_count / 2]])
+                set f25_ci_median_pair to CsvInspector.decimal_sum_text([f25_ci_sorted_raws[f25_ci_mid - 1], f25_ci_sorted_raws[f25_ci_mid]])
                 set f25_ci_median_exact to nothing
                 if f25_ci_median_pair.ok is yes then
                     set f25_ci_median_div to CsvInspector.decimal_divide_text(f25_ci_median_pair.parts, 2)
@@ -1973,7 +2992,8 @@ module CsvInspector
             if f25_ci_median_exact is not nothing then
                 set f25_ci_result.median to CsvInspector.exact_stat_value(f25_ci_median_exact, CsvInspector.number_or_nothing(f25_ci_median_exact))
             else
-                set f25_ci_result.median to CsvInspector.median_of_sorted(f25_ci_sorted)
+                // Fail closed instead of falling back to lossy float division.
+                set f25_ci_result.median to nothing
             end
             // Use exact decimal arithmetic across the full finite range so
             // close large values (for example 1e200 and 1e200 + 1) retain
@@ -2017,10 +3037,15 @@ module CsvInspector
                             if f25_ci_sq_sum.ok is yes then
                                 set f25_ci_exact_var to CsvInspector.decimal_divide_text(f25_ci_sq_sum.parts, length(f25_ci_number_raws))
                                 if f25_ci_exact_var.ok is yes then
-                                    set f25_ci_result.variance to CsvInspector.exact_stat_numeric(f25_ci_exact_var.text)
                                     set f25_ci_exact_var_num to CsvInspector.number_or_nothing(f25_ci_exact_var.text)
-                                    if f25_ci_exact_var_num is not nothing and f25_ci_exact_var_num >= 0 then
-                                        set f25_ci_result.stddev to sqrt(f25_ci_exact_var_num)
+                                    if f25_ci_exact_var_num is not nothing then
+                                        if f25_ci_exact_var_num >= 0 then
+                                            set f25_ci_exact_stddev to sqrt(f25_ci_exact_var_num)
+                                            if CsvInspector.is_finite_number(f25_ci_exact_stddev) is yes then
+                                                set f25_ci_result.variance to CsvInspector.exact_stat_numeric(f25_ci_exact_var.text)
+                                                set f25_ci_result.stddev to f25_ci_exact_stddev
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -2028,21 +3053,9 @@ module CsvInspector
                     end
                 end
             end
-            if f25_ci_result.sum is nothing or f25_ci_result.mean is nothing or f25_ci_result.variance is nothing or f25_ci_result.stddev is nothing then
-                set f25_ci_large to CsvInspector.large_number_stats(f25_ci_numbers, f25_ci_sorted)
-                if f25_ci_result.sum is nothing then
-                    set f25_ci_result.sum to f25_ci_large.sum
-                end
-                if f25_ci_result.mean is nothing then
-                    set f25_ci_result.mean to f25_ci_large.mean
-                end
-                if f25_ci_result.variance is nothing then
-                    set f25_ci_result.variance to f25_ci_large.variance
-                end
-                if f25_ci_result.stddev is nothing then
-                    set f25_ci_result.stddev to f25_ci_large.stddev
-                end
-            end
+            // Exact arithmetic is authoritative. If a wide-exponent value
+            // cannot be represented by the bounded exact helpers, emit
+            // missing statistics rather than a lossy float approximation.
         end
         if length(f25_ci_counter.counts) > 0 then
             set f25_ci_common to collections.most_common(f25_ci_counter)
@@ -2057,65 +3070,6 @@ module CsvInspector
             give back -f26_ci_value
         end
         give back f26_ci_value
-    end
-
-    to large_number_stats(f26_ci_numbers, f26_ci_sorted)
-        set f26_ci_size to length(f26_ci_numbers)
-        set f26_ci_scale to CsvInspector.magnitude_of(f26_ci_sorted[0])
-        set f26_ci_last to CsvInspector.magnitude_of(f26_ci_sorted[f26_ci_size - 1])
-        if f26_ci_last > f26_ci_scale then
-            set f26_ci_scale to f26_ci_last
-        end
-        set f26_ci_result to {sum: nothing, mean: nothing, variance: nothing, stddev: nothing}
-        if f26_ci_scale is 0 then
-            set f26_ci_result.sum to 0
-            set f26_ci_result.mean to 0
-            set f26_ci_result.variance to 0
-            set f26_ci_result.stddev to 0
-            give back f26_ci_result
-        end
-        set f26_ci_sum_scaled to 0
-        for each f26_ci_number in f26_ci_numbers
-            set f26_ci_sum_scaled to f26_ci_sum_scaled + f26_ci_number / f26_ci_scale
-        end
-        set f26_ci_mean to f26_ci_scale * (f26_ci_sum_scaled / f26_ci_size)
-        set f26_ci_result.mean to f26_ci_mean
-        if f26_ci_sum_scaled is 0 then
-            set f26_ci_result.sum to 0
-        else if CsvInspector.magnitude_of(f26_ci_sum_scaled) <= 1.7e308 / f26_ci_scale then
-            set f26_ci_result.sum to f26_ci_scale * f26_ci_sum_scaled
-        end
-        set f26_ci_mean_scaled to f26_ci_mean / f26_ci_scale
-        set f26_ci_variance_scaled to 0
-        for each f26_ci_number in f26_ci_numbers
-            set f26_ci_difference to f26_ci_number / f26_ci_scale - f26_ci_mean_scaled
-            set f26_ci_variance_scaled to f26_ci_variance_scaled + f26_ci_difference * f26_ci_difference
-        end
-        set f26_ci_variance_scaled to f26_ci_variance_scaled / f26_ci_size
-        set f26_ci_std_scaled to sqrt(f26_ci_variance_scaled)
-        if f26_ci_std_scaled is 0 then
-            set f26_ci_result.variance to 0
-            set f26_ci_result.stddev to 0
-        else if f26_ci_scale <= 1.7e308 / f26_ci_std_scaled then
-            set f26_ci_result.stddev to f26_ci_scale * f26_ci_std_scaled
-            if f26_ci_result.stddev <= 1e150 then
-                set f26_ci_result.variance to f26_ci_result.stddev * f26_ci_result.stddev
-            end
-        end
-        give back f26_ci_result
-    end
-
-    to median_of_sorted(f26_ci_sorted)
-        set f26_ci_size to length(f26_ci_sorted)
-        if f26_ci_size is 0 then
-            give back nothing
-        end
-        if f26_ci_size mod 2 is 1 then
-            give back f26_ci_sorted[floor(f26_ci_size / 2)]
-        end
-        set f26_ci_upper to f26_ci_size / 2
-        set f26_ci_lower to f26_ci_upper - 1
-        give back f26_ci_sorted[f26_ci_lower] / 2 + f26_ci_sorted[f26_ci_upper] / 2
     end
 
     to number_or_nothing(f27_ci_value)
@@ -2158,36 +3112,73 @@ module CsvInspector
         give back CsvInspector.render_with_width(f29_ci_table, DEFAULT_MAX_WIDTH)
     end
 
-    to render_within_budget(f30_ci_table)
+    to render_budget_error(f30_ci_table)
         if f30_ci_table is nothing or not is_record(f30_ci_table) then
-            give back no
+            give back "Error: render exceeds cell limit"
         end
         if not is_list(f30_ci_table.headers) or not is_list(f30_ci_table.rows) then
-            give back no
+            give back "Error: render exceeds cell limit"
         end
         set f30_ci_headers to length(f30_ci_table.headers)
         set f30_ci_rows to length(f30_ci_table.rows)
         if f30_ci_headers is 0 then
             if f30_ci_rows > MAX_RENDER_CELLS then
-                give back no
+                give back "Error: render exceeds cell limit"
             end
         else
             if f30_ci_rows + 1 > MAX_RENDER_CELLS then
-                give back no
+                give back "Error: render exceeds cell limit"
             end
             if f30_ci_headers > math.floor(MAX_RENDER_CELLS / (f30_ci_rows + 1)) then
-                give back no
+                give back "Error: render exceeds cell limit"
+            end
+        end
+        set f30_ci_bytes to 0
+        for each f30_ci_header in f30_ci_table.headers
+            if is_list(f30_ci_header) is no and is_record(f30_ci_header) is no then
+                set f30_ci_text to to_text(f30_ci_header)
+                if length(f30_ci_text) > MAX_RENDER_CELL_CHARS then
+                    give back "Error: render exceeds cell limit"
+                end
+                set f30_ci_bytes to f30_ci_bytes + length(bytes.from_text(f30_ci_text)) + 1
+                if f30_ci_bytes > MAX_RENDER_BYTES then
+                    give back "Error: render exceeds byte limit"
+                end
+            end
+        end
+        for each f30_ci_row in f30_ci_table.rows
+            if is_list(f30_ci_row) is yes then
+                for each f30_ci_cell in f30_ci_row
+                    if is_list(f30_ci_cell) is no and is_record(f30_ci_cell) is no then
+                        set f30_ci_text to to_text(f30_ci_cell)
+                        if length(f30_ci_text) > MAX_RENDER_CELL_CHARS then
+                            give back "Error: render exceeds cell limit"
+                        end
+                        set f30_ci_bytes to f30_ci_bytes + length(bytes.from_text(f30_ci_text)) + 1
+                        if f30_ci_bytes > MAX_RENDER_BYTES then
+                            give back "Error: render exceeds byte limit"
+                        end
+                    end
+                end
             end
         end
         if CsvInspector.json_budget({headers: f30_ci_table.headers, rows: f30_ci_table.rows}, 0) < 0 then
-            give back no
+            give back "Error: render exceeds cell limit"
         end
-        give back yes
+        give back ""
+    end
+
+    to render_within_budget(f30_ci_table)
+        if CsvInspector.render_budget_error(f30_ci_table) is "" then
+            give back yes
+        end
+        give back no
     end
 
     to render_with_width(f30_ci_table, f30_max_width)
-        if CsvInspector.render_within_budget(f30_ci_table) is no then
-            give back "Error: render exceeds cell limit"
+        set f30_ci_budget_error to CsvInspector.render_budget_error(f30_ci_table)
+        if f30_ci_budget_error is not "" then
+            give back f30_ci_budget_error
         end
         set f30_ci_number to CsvInspector.number_or_nothing(f30_max_width)
         if f30_ci_number is nothing then
@@ -2237,12 +3228,12 @@ module CsvInspector
         set f31_ci_widths to []
         set f31_ci_i to 0
         while f31_ci_i < length(f31_ci_table.headers)
-            set f31_ci_width to length(CsvInspector.display_cell(f31_ci_table.headers[f31_ci_i]))
+            set f31_ci_width to CsvInspector.display_width(CsvInspector.display_cell(f31_ci_table.headers[f31_ci_i]))
             if f31_ci_width > f31_ci_limit then
                 set f31_ci_width to f31_ci_limit
             end
             for each f31_row in f31_ci_table.rows
-                set f31_ci_cell_width to length(CsvInspector.display_cell(CsvInspector.cell(f31_row, f31_ci_i)))
+                set f31_ci_cell_width to CsvInspector.display_width(CsvInspector.display_cell(CsvInspector.cell(f31_row, f31_ci_i)))
                 if f31_ci_cell_width > f31_ci_width then
                     set f31_ci_width to f31_ci_cell_width
                 end
@@ -2404,21 +3395,160 @@ module CsvInspector
         give back no
     end
 
-    to pad_cell(f33_ci_value, f33_ci_width)
-        give back text.pad(CsvInspector.truncate_text(CsvInspector.display_cell(f33_ci_value), f33_ci_width), f33_ci_width, " ")
+    to code_in_sorted_ranges(csr_code, csr_ranges)
+        if not is_list(csr_ranges) then
+            give back no
+        end
+        set csr_low to 0
+        set csr_high to length(csr_ranges) - 1
+        while csr_low <= csr_high
+            set csr_mid to math.floor((csr_low + csr_high) / 2)
+            set csr_range to csr_ranges[csr_mid]
+            if is_list(csr_range) and length(csr_range) >= 2 then
+                if csr_code < csr_range[0] then
+                    set csr_high to csr_mid - 1
+                else if csr_code > csr_range[1] then
+                    set csr_low to csr_mid + 1
+                else
+                    give back yes
+                end
+            else
+                set csr_high to csr_mid - 1
+            end
+        end
+        give back no
+    end
+
+    to is_regional_indicator_code(ric_code)
+        if ric_code is nothing then
+            give back no
+        end
+        if ric_code >= 127462 and ric_code <= 127487 then
+            give back yes
+        end
+        give back no
+    end
+
+    to is_emoji_modifier_code(emc_code)
+        if emc_code is nothing then
+            give back no
+        end
+        if emc_code >= 127995 and emc_code <= 127999 then
+            give back yes
+        end
+        give back no
+    end
+
+    to char_display_width(cdw_char)
+        set cdw_code to CsvInspector.char_codepoint(cdw_char)
+        if cdw_code is nothing then
+            give back 1
+        end
+        if cdw_code < 32 or (cdw_code >= 127 and cdw_code < 160) then
+            give back 0
+        end
+        if CsvInspector.code_in_sorted_ranges(cdw_code, UNICODE_ZERO_WIDTH_RANGES) is yes then
+            give back 0
+        end
+        if CsvInspector.is_emoji_modifier_code(cdw_code) is yes then
+            give back 0
+        end
+        if CsvInspector.code_in_sorted_ranges(cdw_code, UNICODE_WIDE_RANGES) is yes then
+            give back 2
+        end
+        give back 1
+    end
+
+    to next_grapheme_cluster(ngc_value, ngc_start)
+        set ngc_len to length(ngc_value)
+        if ngc_start >= ngc_len then
+            give back {cluster: "", next: ngc_start, width: 0}
+        end
+        set ngc_char to text.slice(ngc_value, ngc_start, 1)
+        set ngc_code to CsvInspector.char_codepoint(ngc_char)
+        set ngc_width to CsvInspector.char_display_width(ngc_char)
+        set ngc_end to ngc_start + 1
+        if CsvInspector.is_regional_indicator_code(ngc_code) is yes and ngc_end < ngc_len then
+            set ngc_next_code to CsvInspector.char_codepoint(text.slice(ngc_value, ngc_end, 1))
+            if CsvInspector.is_regional_indicator_code(ngc_next_code) is yes then
+                set ngc_end to ngc_end + 1
+            end
+        end
+        while ngc_end < ngc_len
+            set ngc_next to text.slice(ngc_value, ngc_end, 1)
+            set ngc_next_code to CsvInspector.char_codepoint(ngc_next)
+            if ngc_next_code is 8205 then
+                set ngc_end to ngc_end + 1
+                if ngc_end < ngc_len then
+                    set ngc_end to ngc_end + 1
+                end
+            else if CsvInspector.char_display_width(ngc_next) is 0 or CsvInspector.is_emoji_modifier_code(ngc_next_code) is yes then
+                set ngc_end to ngc_end + 1
+            else
+                break
+            end
+        end
+        give back {cluster: text.slice(ngc_value, ngc_start, ngc_end - ngc_start), next: ngc_end, width: ngc_width}
+    end
+
+    to display_width(dsw_value)
+        if dsw_value is nothing then
+            give back 0
+        end
+        set dsw_text to to_text(dsw_value)
+        set dsw_total to 0
+        set dsw_index to 0
+        while dsw_index < length(dsw_text)
+            set dsw_cluster to CsvInspector.next_grapheme_cluster(dsw_text, dsw_index)
+            set dsw_total to dsw_total + dsw_cluster.width
+            set dsw_index to dsw_cluster.next
+        end
+        give back dsw_total
+    end
+
+    to fit_display_width(fdw_value, fdw_limit)
+        if fdw_limit <= 0 then
+            give back ""
+        end
+        set fdw_text to to_text(fdw_value)
+        set fdw_parts to []
+        set fdw_used to 0
+        set fdw_index to 0
+        while fdw_index < length(fdw_text)
+            set fdw_cluster to CsvInspector.next_grapheme_cluster(fdw_text, fdw_index)
+            if fdw_cluster.width > 0 and fdw_used + fdw_cluster.width > fdw_limit then
+                break
+            end
+            append("fdw_parts", fdw_cluster.cluster)
+            set fdw_used to fdw_used + fdw_cluster.width
+            set fdw_index to fdw_cluster.next
+        end
+        give back text.join(fdw_parts, "")
     end
 
     to truncate_text(f34_ci_value, f34_ci_width)
-        if f34_ci_width <= 0 then
+        set f34_ci_limit to math.floor(CsvInspector.to_number_or(f34_ci_width, 0))
+        if f34_ci_limit <= 0 then
             give back ""
         end
-        if length(f34_ci_value) <= f34_ci_width then
-            give back f34_ci_value
+        set f34_ci_text to to_text(f34_ci_value)
+        if CsvInspector.display_width(f34_ci_text) <= f34_ci_limit then
+            give back f34_ci_text
         end
-        if f34_ci_width <= 3 then
-            give back text.slice(f34_ci_value, 0, f34_ci_width)
+        if f34_ci_limit <= 3 then
+            give back CsvInspector.fit_display_width(f34_ci_text, f34_ci_limit)
         end
-        give back text.slice(f34_ci_value, 0, f34_ci_width - 3) + "..."
+        give back CsvInspector.fit_display_width(f34_ci_text, f34_ci_limit - 3) + "..."
+    end
+
+    to pad_cell(f33_ci_value, f33_ci_width)
+        set f33_ci_limit to math.floor(CsvInspector.to_number_or(f33_ci_width, 0))
+        set f33_ci_cell to CsvInspector.truncate_text(CsvInspector.display_cell(f33_ci_value), f33_ci_limit)
+        set f33_ci_used to CsvInspector.display_width(f33_ci_cell)
+        if f33_ci_used < f33_ci_limit then
+            set f33_ci_cell to f33_ci_cell + CsvInspector.repeat_text(" ", f33_ci_limit - f33_ci_used)
+        end
+        give back f33_ci_cell
     end
 
     to repeat_text(f35_ci_value, f35_ci_count)
@@ -2804,23 +3934,27 @@ module CsvInspector
         end
         if f42_ci_options.snapshot_save is not nothing then
             set f42_ci_backup to f42_ci_options.snapshot_save + ".bak"
-            if f42_ci_options.lock_path is not nothing then
-                if CsvInspector.paths_alias(f42_ci_options.snapshot_save, f42_ci_options.lock_path) then
+            set f42_ci_effective_lock to f42_ci_options.lock_path
+            if f42_ci_effective_lock is nothing and f42_ci_options.use_lock is yes then
+                set f42_ci_effective_lock to CsvInspector.default_lock_path(f42_ci_options.snapshot_save)
+            end
+            if f42_ci_effective_lock is not nothing then
+                if CsvInspector.paths_alias(f42_ci_options.snapshot_save, f42_ci_effective_lock) then
                     set f42_ci_result.error to "--lock must not be the same file as --save."
                     give back f42_ci_result
                 end
-                if CsvInspector.paths_alias(f42_ci_options.lock_path, f42_ci_backup) then
+                if CsvInspector.paths_alias(f42_ci_effective_lock, f42_ci_backup) then
                     set f42_ci_result.error to "--lock must not match the snapshot, backup, or input path."
                     give back f42_ci_result
                 end
                 if f42_ci_result.path is not nothing then
-                    if CsvInspector.paths_alias(f42_ci_options.lock_path, f42_ci_result.path) then
+                    if CsvInspector.paths_alias(f42_ci_effective_lock, f42_ci_result.path) then
                         set f42_ci_result.error to "--lock must not match the snapshot, backup, or input path."
                         give back f42_ci_result
                     end
                 end
                 if f42_ci_options.snapshot_load is not nothing then
-                    if CsvInspector.paths_alias(f42_ci_options.lock_path, f42_ci_options.snapshot_load) then
+                    if CsvInspector.paths_alias(f42_ci_effective_lock, f42_ci_options.snapshot_load) then
                         set f42_ci_result.error to "--lock must not match the snapshot, backup, or input path."
                         give back f42_ci_result
                     end
@@ -2850,8 +3984,15 @@ module CsvInspector
         if f42_ci_options.lock_timeout < 0 then
             set f42_ci_options.lock_timeout to 0
         end
+        if f42_ci_options.lock_timeout > MAX_LOCK_WAIT then
+            set f42_ci_options.lock_timeout to MAX_LOCK_WAIT
+        end
         if f42_ci_options.lock_poll <= 0 then
             set f42_ci_options.lock_poll to 0.05
+        else if f42_ci_options.lock_poll < MIN_LOCK_POLL then
+            set f42_ci_options.lock_poll to MIN_LOCK_POLL
+        else if f42_ci_options.lock_poll > MAX_LOCK_WAIT then
+            set f42_ci_options.lock_poll to MAX_LOCK_WAIT
         end
         set f42_ci_result.options to f42_ci_options
         give back f42_ci_result
@@ -3522,7 +4663,8 @@ module CsvInspector
         else
             set h2_index to CsvInspector.column_index(h2_table, h2_column)
             if h2_index is nothing then
-                give back h2_table
+                set h2_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(h2_column))
+                give back CsvInspector.table_error_result(h2_table, h2_message)
             end
         end
         set h2_keyed to []
@@ -3602,14 +4744,14 @@ module CsvInspector
             give back CsvInspector.invalid_table_result("invalid table for transform_table")
         end
         if h2_table.ok is no then
-            give back h2_table
+            give back CsvInspector.preserve_table_metadata(h2_table, {headers: h2_table.headers, rows: h2_table.rows})
         end
         set h2_result to h2_table
         if h2_options is nothing then
-            give back h2_result
+            give back CsvInspector.preserve_table_metadata(h2_table, {headers: h2_table.headers, rows: h2_table.rows})
         end
         if not is_record(h2_options) then
-            give back h2_result
+            give back CsvInspector.preserve_table_metadata(h2_table, {headers: h2_table.headers, rows: h2_table.rows})
         end
         if h2_options.filters is not nothing then
             set h2_result to CsvInspector.apply_filters(h2_result, h2_options.filters)
@@ -3639,6 +4781,9 @@ module CsvInspector
         end
         if h2_options.unique_column is not nothing then
             set h2_result to CsvInspector.unique_rows(h2_result, h2_options.unique_column)
+            if h2_result.ok is no then
+                give back h2_result
+            end
         end
         if h2_options.offset is not nothing then
             set h2_result to CsvInspector.offset_rows(h2_result, h2_options.offset)
@@ -3806,8 +4951,9 @@ module CsvInspector
     end
 
     to render_csv_with_options(h2_table, h2_options)
-        if CsvInspector.render_within_budget(h2_table) is no then
-            give back "Error: render exceeds cell limit"
+        set h2_budget_error to CsvInspector.render_budget_error(h2_table)
+        if h2_budget_error is not "" then
+            give back h2_budget_error
         end
         set h2_sanitize to yes
         if h2_options is not nothing then
@@ -3987,8 +5133,9 @@ module CsvInspector
     end
 
     to render_json(h2_table, h2_options)
-        if CsvInspector.render_within_budget(h2_table) is no then
-            give back "Error: render exceeds cell limit"
+        set h2_budget_error to CsvInspector.render_budget_error(h2_table)
+        if h2_budget_error is not "" then
+            give back h2_budget_error
         end
         set h2_clean to CsvInspector.sanitize_table_for_json(h2_table)
         set h2_payload to {headers: h2_clean.headers, rows: h2_clean.rows, count: length(h2_clean.rows)}
@@ -4223,6 +5370,9 @@ module CsvInspector
         if h2_options.lock_timeout is not nothing then
             set h2_timeout to h2_options.lock_timeout
             if is_number(h2_timeout) and CsvInspector.is_finite_number(h2_timeout) and h2_timeout >= 0 then
+                if h2_timeout > MAX_LOCK_WAIT then
+                    set h2_timeout to MAX_LOCK_WAIT
+                end
                 set h2_out.lock_timeout to h2_timeout
             else
                 set h2_out.lock_timeout to 0
@@ -4231,6 +5381,12 @@ module CsvInspector
         if h2_options.lock_poll is not nothing then
             set h2_poll to h2_options.lock_poll
             if is_number(h2_poll) and CsvInspector.is_finite_number(h2_poll) and h2_poll > 0 then
+                if h2_poll < MIN_LOCK_POLL then
+                    set h2_poll to MIN_LOCK_POLL
+                end
+                if h2_poll > MAX_LOCK_WAIT then
+                    set h2_poll to MAX_LOCK_WAIT
+                end
                 set h2_out.lock_poll to h2_poll
             else
                 set h2_out.lock_poll to 0.05
@@ -4296,7 +5452,8 @@ module CsvInspector
             end
         end
         set h2_table_payload to CsvInspector.snapshot_table(h2_table)
-        give back {ok: yes, payload: {version: SNAPSHOT_VERSION, app: APP_NAME, app_version: APP_VERSION, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), source: h2_source, source_hash: hash_sha256(json.stringify(h2_table_payload)), delimiter: h2_delimiter, has_header: h2_has_header, table: h2_table_payload, options: h2_saved_options}, message: ""}
+        set h2_table_json to json.stringify(h2_table_payload)
+        give back {ok: yes, payload: {version: SNAPSHOT_VERSION, app: APP_NAME, app_version: APP_VERSION, saved_at: time.format(time.now().seconds, "%Y-%m-%d %H:%M:%S"), source: h2_source, source_hash: CsvInspector.snapshot_table_hash(h2_table_json), delimiter: h2_delimiter, has_header: h2_has_header, table: h2_table_payload, options: h2_saved_options}, message: ""}
     end
 
     to snapshot_payload(h2_table, h2_meta)
@@ -4308,12 +5465,15 @@ module CsvInspector
     end
 
     to format_snapshot(h2_snapshot)
-        // Integrity only: the unkeyed SHA-256 checksum and source_hash detect
-        // accidental corruption and stale-table mismatches. They are not an
-        // authentication mechanism; anyone who can rewrite the file can
-        // recompute both digests. A keyed MAC requires core crypto support.
+        // With CSV_INSPECTOR_SNAPSHOT_KEY configured, the checksum and table
+        // hash are HMAC-SHA256 tags (key material never enters the snapshot).
+        // Without a key they remain explicitly untrusted corruption checks.
         set h2_body to json.stringify(h2_snapshot)
-        give back hash_sha256(h2_body) + " " + h2_body + "\n"
+        set h2_tag to CsvInspector.snapshot_checksum(h2_body)
+        if h2_tag is "" then
+            give back ""
+        end
+        give back h2_tag + " " + h2_body + "\n"
     end
 
     to unique_temp_path(h2_base, h2_tag)
@@ -4483,8 +5643,8 @@ module CsvInspector
         if CsvInspector.snapshot_valid(h2_payload) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": invalid snapshot metadata"}
         end
-        set h2_expected_source_hash to hash_sha256(json.stringify(h2_payload.table))
-        if CsvInspector.secure_text_equal(lowercase(h2_expected_source_hash), lowercase(h2_payload.source_hash)) is no then
+        set h2_expected_source_hash to CsvInspector.snapshot_table_hash(json.stringify(h2_payload.table))
+        if CsvInspector.checksum_digest_equal(h2_expected_source_hash, h2_payload.source_hash) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot table hash mismatch"}
         end
         set h2_content to CsvInspector.format_snapshot(h2_payload)
@@ -4498,7 +5658,7 @@ module CsvInspector
         if CsvInspector.snapshot_valid(h2_roundtrip.payload) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": invalid snapshot metadata"}
         end
-        if CsvInspector.secure_text_equal(lowercase(hash_sha256(json.stringify(h2_roundtrip.payload.table))), lowercase(h2_roundtrip.payload.source_hash)) is no then
+        if CsvInspector.checksum_digest_equal(CsvInspector.snapshot_table_hash(json.stringify(h2_roundtrip.payload.table)), h2_roundtrip.payload.source_hash) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot table hash mismatch"}
         end
         set h2_existing_target to CsvInspector.lstat_optional(h2_path)
@@ -4524,9 +5684,9 @@ module CsvInspector
                     set h2_old_valid to no
                     if h2_old_loaded.ok is yes then
                         if CsvInspector.snapshot_valid(h2_old_loaded.payload) is yes then
-                            set h2_old_actual_hash to hash_sha256(json.stringify(h2_old_loaded.payload.table))
+                            set h2_old_actual_hash to CsvInspector.snapshot_table_hash(json.stringify(h2_old_loaded.payload.table))
                             set h2_old_expected_hash to h2_old_loaded.payload.source_hash
-                            if CsvInspector.secure_text_equal(lowercase(h2_old_actual_hash), lowercase(h2_old_expected_hash)) is yes then
+                            if CsvInspector.checksum_digest_equal(h2_old_actual_hash, h2_old_expected_hash) is yes then
                                 set h2_old_valid to yes
                             end
                         end
@@ -4576,8 +5736,8 @@ module CsvInspector
         if CsvInspector.is_sha256_hex(h2_checksum) is no then
             give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
         end
-        set h2_actual_checksum to hash_sha256(h2_body)
-        if CsvInspector.secure_text_equal(lowercase(h2_actual_checksum), lowercase(h2_checksum)) is no then
+        set h2_actual_checksum to CsvInspector.snapshot_checksum(h2_body)
+        if CsvInspector.checksum_digest_equal(h2_actual_checksum, h2_checksum) is no then
             give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
         end
         if length(bytes.from_text(h2_body)) > MAX_SNAPSHOT_BYTES then
@@ -4796,14 +5956,17 @@ module CsvInspector
                 if CsvInspector.is_finite_number(sv_value) is no then
                     give back no
                 end
-                if sv_value < 0 then
+                if sv_value < 0 or sv_value > MAX_LOCK_WAIT then
                     give back no
                 end
             else if sv_key is "lock_poll" then
                 if CsvInspector.is_finite_number(sv_value) is no then
                     give back no
                 end
-                if sv_value <= 0 then
+                if sv_value <= 0 or sv_value > MAX_LOCK_WAIT then
+                    give back no
+                end
+                if sv_value < MIN_LOCK_POLL then
                     give back no
                 end
             else
@@ -4958,11 +6121,12 @@ module CsvInspector
             give back {ok: no, payload: nothing, table: nothing, message: "snapshot is not a valid csv_inspector state"}
         end
         set h2_expected_hash to h2_loaded.payload.source_hash
-        set h2_actual_hash to hash_sha256(json.stringify(h2_loaded.payload.table))
-        if CsvInspector.secure_text_equal(lowercase(h2_actual_hash), lowercase(h2_expected_hash)) is no then
+        set h2_actual_hash to CsvInspector.snapshot_table_hash(json.stringify(h2_loaded.payload.table))
+        if CsvInspector.checksum_digest_equal(h2_actual_hash, h2_expected_hash) is no then
             give back {ok: no, payload: nothing, table: nothing, message: "snapshot table hash mismatch"}
         end
-        give back {ok: yes, payload: h2_loaded.payload, table: {headers: h2_loaded.payload.table.headers, rows: h2_loaded.payload.table.rows}, message: ""}
+        set h2_policy to CsvInspector.snapshot_security_policy()
+        give back {ok: yes, payload: h2_loaded.payload, table: {headers: CsvInspector.copy_table_list(h2_loaded.payload.table.headers, 0), rows: CsvInspector.copy_table_rows(h2_loaded.payload.table.rows)}, message: "", authenticated: h2_policy.authenticated, integrity_only: h2_policy.integrity_only, trust: h2_policy.trust, security: h2_policy}
     end
 
     to load_snapshot(h2_path)
@@ -5072,7 +6236,8 @@ module CsvInspector
             if files.exists(h2_backup_path) is yes then
                 set h2_missing_backup to CsvInspector.read_snapshot_file(h2_backup_path)
                 if h2_missing_backup.ok is yes then
-                    give back {ok: yes, payload: h2_missing_backup.payload, table: h2_missing_backup.table, recovered: no, fresh: no, backup: "", backup_used: yes, message: ""}
+                    set h2_missing_policy to CsvInspector.snapshot_security_policy()
+                    give back {ok: yes, payload: h2_missing_backup.payload, table: h2_missing_backup.table, recovered: no, fresh: no, backup: "", backup_used: yes, message: "", authenticated: h2_missing_policy.authenticated, integrity_only: h2_missing_policy.integrity_only, trust: h2_missing_policy.trust, security: h2_missing_policy}
                 end
                 CsvInspector.quarantine_snapshot(h2_backup_path)
             end
@@ -5080,12 +6245,14 @@ module CsvInspector
         end
         set h2_loaded to CsvInspector.read_snapshot_file(h2_path)
         if h2_loaded.ok is yes then
-            give back {ok: yes, payload: h2_loaded.payload, table: h2_loaded.table, recovered: no, fresh: no, backup: "", backup_used: no, message: ""}
+            set h2_loaded_policy to CsvInspector.snapshot_security_policy()
+            give back {ok: yes, payload: h2_loaded.payload, table: h2_loaded.table, recovered: no, fresh: no, backup: "", backup_used: no, message: "", authenticated: h2_loaded_policy.authenticated, integrity_only: h2_loaded_policy.integrity_only, trust: h2_loaded_policy.trust, security: h2_loaded_policy}
         end
         set h2_backup to CsvInspector.quarantine_snapshot(h2_path)
         set h2_backup_loaded to CsvInspector.read_snapshot_file(h2_backup_path)
         if h2_backup_loaded.ok is yes then
-            give back {ok: yes, payload: h2_backup_loaded.payload, table: h2_backup_loaded.table, recovered: yes, fresh: no, backup: h2_backup, backup_used: yes, message: h2_loaded.message}
+            set h2_backup_policy to CsvInspector.snapshot_security_policy()
+            give back {ok: yes, payload: h2_backup_loaded.payload, table: h2_backup_loaded.table, recovered: yes, fresh: no, backup: h2_backup, backup_used: yes, message: h2_loaded.message, authenticated: h2_backup_policy.authenticated, integrity_only: h2_backup_policy.integrity_only, trust: h2_backup_policy.trust, security: h2_backup_policy}
         end
         set h2_backup_quarantine to CsvInspector.quarantine_snapshot(h2_backup_path)
         if h2_backup_quarantine is not "" then

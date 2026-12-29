@@ -1,0 +1,332 @@
+test "review: lock timeout and poll values are clamped at argument validation"
+    import CsvInspector
+    set huge_timeout to CsvInspector.parse_arguments(["x.csv", "--save", "s.json", "--lock-timeout", "1e300"])
+    expect huge_timeout.error is nothing to be yes
+    expect huge_timeout.options.lock_timeout to be 5
+    set huge_poll to CsvInspector.parse_arguments(["x.csv", "--save", "s.json", "--lock-timeout", "1", "--lock-poll", "1e300"])
+    expect huge_poll.error is nothing to be yes
+    expect huge_poll.options.lock_poll to be 5
+    set tiny_poll to CsvInspector.parse_arguments(["x.csv", "--save", "s.json", "--lock-timeout", "1", "--lock-poll", "1e-12"])
+    expect tiny_poll.error is nothing to be yes
+    expect tiny_poll.options.lock_poll to be 0.001
+    set negative to CsvInspector.parse_arguments(["x.csv", "--lock-timeout", "-5", "--lock-poll", "-1"])
+    expect negative.options.lock_timeout to be 0
+    expect negative.options.lock_poll to be 0.05
+    set clamped_wait to CsvInspector.acquire_lock_wait("tests/csv_inspector_review_clamped.lock", 999999999, "dead", "/proc", 1e300, 1e300)
+    expect clamped_wait.acquired to be yes
+    expect CsvInspector.release_lock("tests/csv_inspector_review_clamped.lock", 999999999).ok to be yes
+end
+
+test "review: parse and load failures preserve structured error metadata"
+    import CsvInspector
+    set missing to CsvInspector.load("tests/csv_inspector_review_missing.csv")
+    expect missing.ok to be no
+    expect length(missing.errors) > 0 to be yes
+    expect contains(missing.message, "cannot read") to be yes
+    expect length(missing.headers) to be 0
+    expect length(missing.rows) to be 0
+    set non_text to CsvInspector.parse(42)
+    expect non_text.ok to be no
+    expect length(non_text.errors) > 0 to be yes
+    expect contains(non_text.message, "not text") to be yes
+    set empty_ok to CsvInspector.parse("")
+    expect empty_ok.ok to be yes
+    expect empty_ok.errors to be []
+    set table_path to "tests/csv_inspector_review_load.csv"
+    if files.exists(table_path) then
+        files.delete(table_path)
+    end
+    files.write(table_path, "a,b\n1,2\n")
+    set loaded to CsvInspector.load(table_path)
+    expect loaded.ok to be yes
+    expect loaded.headers to be ["a", "b"]
+    expect loaded.rows[0] to be ["1", "2"]
+    files.write(table_path, "\"unclosed,2\n")
+    set strict_missing to CsvInspector.load("tests/csv_inspector_review_absent.csv")
+    expect strict_missing.ok to be no
+    set dir_load to CsvInspector.load("tests/fixtures")
+    expect dir_load.ok to be no
+    expect contains(dir_load.message, "cannot read") to be yes
+    files.delete(table_path)
+end
+
+test "review: unicode display width and grapheme-safe truncation align columns"
+    import CsvInspector
+    expect CsvInspector.display_width("汉") to be 2
+    expect CsvInspector.display_width("😀") to be 2
+    expect CsvInspector.display_width("e\u0301") to be 1
+    expect CsvInspector.display_width("👨‍👩‍👧‍👦") to be 2
+    expect CsvInspector.display_width("🇫🇷") to be 2
+    expect CsvInspector.display_width("ab汉e\u0301") to be 5
+    expect CsvInspector.truncate_text("汉汉汉", 5) to be "汉..."
+    expect CsvInspector.truncate_text("e\u0301e\u0301e\u0301e\u0301e\u0301", 4) to be "e\u0301..."
+    expect CsvInspector.display_width(CsvInspector.truncate_text("👨‍👩‍👧‍👦👨‍👩‍👧‍👦", 4)) <= 4 to be yes
+    set table to CsvInspector.parse("name,value\n汉,1\nab,2\n")
+    set rendered to CsvInspector.render_with_width(table, 12)
+    set lines to split(rendered, "\n")
+    expect CsvInspector.display_width(lines[0]) to be CsvInspector.display_width(lines[2])
+    expect CsvInspector.display_width(lines[1]) to be CsvInspector.display_width(lines[2])
+    set wide_only to CsvInspector.parse("h\n" + "汉汉汉汉汉\n")
+    set narrow to CsvInspector.render_with_width(wide_only, 5)
+    expect CsvInspector.display_width(split(narrow, "\n")[2]) <= 5 to be yes
+    expect contains(narrow, "...") to be yes
+end
+
+test "review: default lock path aliases are rejected at argument validation"
+    import CsvInspector
+    set prefix to "csv_inspector_review_alias"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set snapshot to "tests/" + prefix + ".json"
+    set input_shadow to snapshot + ".lock"
+    files.write(input_shadow, "a\n1\n")
+    set parsed to CsvInspector.parse_arguments([input_shadow, "--save", snapshot])
+    expect parsed.error is not nothing to be yes
+    expect contains(parsed.error, "--lock must not match") to be yes
+    set cli to CsvInspector.run_cli([input_shadow, "--save", snapshot, "--count"])
+    expect cli.ok to be no
+    expect files.exists(snapshot) to be no
+    set backup_shadow to snapshot + ".bak"
+    files.write(backup_shadow, "a\n1\n")
+    set backup_parsed to CsvInspector.parse_arguments([backup_shadow, "--save", snapshot])
+    expect backup_parsed.error is not nothing to be yes
+    expect contains(backup_parsed.error, "input") to be yes
+    expect files.read(input_shadow) to be "a\n1\n"
+    expect files.read(backup_shadow) to be "a\n1\n"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "review: render byte and per-cell budgets fail closed"
+    import CsvInspector
+    set big to CsvInspector.repeat_text("x", 70000)
+    set table to {headers: ["a"], rows: [[big]]}
+    expect CsvInspector.render_with_width(table, 10) to be "Error: render exceeds cell limit"
+    expect CsvInspector.render_csv(table) to be "Error: render exceeds cell limit"
+    expect CsvInspector.render_output(table, {output: "json"}) to be "Error: render exceeds cell limit"
+    set chunk to "y"
+    set j to 0
+    while j < 16
+        set chunk to chunk + chunk
+        set j to j + 1
+    end
+    set rows to []
+    set i to 0
+    while i < 300
+        append("rows", [chunk])
+        set i to i + 1
+    end
+    set wide_table to {headers: ["a"], rows: rows}
+    expect CsvInspector.render_with_width(wide_table, 10) to be "Error: render exceeds byte limit"
+end
+
+test "review: unknown columns fail closed in unique and transforms"
+    import CsvInspector
+    set table to CsvInspector.parse("a\n1\n1\n")
+    set unique_bad to CsvInspector.unique_rows(table, "nope")
+    expect unique_bad.ok to be no
+    expect length(unique_bad.rows) to be 0
+    expect contains(unique_bad.message, "unknown column") to be yes
+    set transformed to CsvInspector.transform_table(table, {unique_column: "nope"})
+    expect transformed.ok to be no
+    expect length(transformed.rows) to be 0
+    set unique_good to CsvInspector.unique_rows(table, "a")
+    expect length(unique_good.rows) to be 1
+end
+
+test "review: bounded reader rejects missing links non-regular paths oversized files and uncapped limits"
+    import CsvInspector
+    set missing to CsvInspector.read_text_bounded("tests/csv_inspector_review_fifo", 100)
+    expect missing.ok to be no
+    set symlink_read to CsvInspector.read_text_bounded("tests/fixtures/symlink-temp/state.json.tmp", 100000)
+    expect symlink_read.ok to be no
+    expect contains(symlink_read.message, "symbolic link") to be yes
+    set device_read to CsvInspector.read_text_bounded("/dev/null", 100)
+    expect device_read.ok to be no
+    expect contains(device_read.message, "not a regular file") to be yes
+    set max_read to 67108864
+    set huge_limit to CsvInspector.read_text_bounded("/dev/null", max_read + 1)
+    expect huge_limit.ok to be no
+    expect contains(huge_limit.message, "invalid size limit") to be yes
+    set limited_path to "tests/csv_inspector_review_limit.csv"
+    if files.exists(limited_path) then
+        files.delete(limited_path)
+    end
+    files.write(limited_path, "0123456789")
+    set oversized to CsvInspector.read_text_bounded(limited_path, 5)
+    expect oversized.ok to be no
+    expect contains(oversized.message, "exceeds size limit") to be yes
+    set allowed to CsvInspector.read_text_bounded(limited_path, max_read)
+    expect allowed.ok to be yes
+    expect allowed.text to be "0123456789"
+    files.delete(limited_path)
+end
+
+
+test "review: malformed headers and cells fail closed across transforms and stats"
+    import CsvInspector
+    set bad_tables to [
+        {headers: [1], rows: [["a"]]},
+        {headers: [yes], rows: [["a"]]},
+        {headers: [nothing], rows: [["a"]]},
+        {headers: [""], rows: [["a"]]},
+        {headers: ["a"], rows: [[["nested"]]]},
+        {headers: ["a"], rows: [[{x: 1}]]}
+    ]
+    for each bad in bad_tables
+        set results to [
+            CsvInspector.select_columns(bad, ["a"]),
+            CsvInspector.limit_rows(bad, 1),
+            CsvInspector.filter_rows(bad, "a", "equals", "1"),
+            CsvInspector.apply_filters(bad, [{column: "a", operator: "equals", value: "1"}]),
+            CsvInspector.sort_rows(bad, "a", no),
+            CsvInspector.unique_rows(bad, "a"),
+            CsvInspector.offset_rows(bad, 1),
+            CsvInspector.transform_table(bad, {limit: 1})
+        ]
+        for each result in results
+            expect result.ok to be no
+            expect length(result.rows) to be 0
+            expect length(result.errors) > 0 to be yes
+            expect contains(result.message, "invalid table") to be yes
+        end
+        expect CsvInspector.stats_for_column(bad, "a") is nothing to be yes
+        expect CsvInspector.column_values(bad, "a") to be []
+        expect CsvInspector.column_index(bad, "a") is nothing to be yes
+    end
+    set scalar_table to {headers: ["a"], rows: [["1"], [2], [yes], [nothing]]}
+    expect CsvInspector.table_shape_valid(scalar_table) to be yes
+    set summary to CsvInspector.stats_for_column(scalar_table, "a")
+    expect summary.present to be 4
+end
+
+test "review: decimal division validates finite integer divisor and part records"
+    import CsvInspector
+    set parts to {sign: 1, digits: "10", exp_num: 1, exp_text: "1"}
+    set exact to CsvInspector.decimal_divide_text(parts, 2)
+    expect exact.ok to be yes
+    expect exact.text to be "5"
+    expect CsvInspector.decimal_divide_text(parts, 0).ok to be no
+    expect CsvInspector.decimal_divide_text(parts, -2).ok to be no
+    expect CsvInspector.decimal_divide_text(parts, 1.5).ok to be no
+    set nan to nothing
+    try
+        set nan to 0.0 / 0.0
+    catch nan_error
+        set nan to nothing
+    end
+    if nan is not nothing then
+        expect CsvInspector.decimal_divide_text(parts, nan).ok to be no
+        set bad_nan_exp to {sign: 1, digits: "5", exp_num: nan, exp_text: "0"}
+        expect CsvInspector.decimal_divide_text(bad_nan_exp, 2).ok to be no
+    end
+    for each bad_parts in [
+        nothing,
+        {sign: 2, digits: "5", exp_num: 0, exp_text: "0"},
+        {sign: yes, digits: "5", exp_num: 0, exp_text: "0"},
+        {sign: 1, digits: "5x", exp_num: 0, exp_text: "0"},
+        {sign: 1, digits: "", exp_num: 0, exp_text: "0"},
+        {sign: 1, digits: "5", exp_num: 0.5, exp_text: "0"},
+        {sign: 0, digits: "", exp_num: 0, exp_text: "0"}
+    ]
+        set outcome to CsvInspector.decimal_divide_text(bad_parts, 2)
+        set zero_parts to no
+        if bad_parts is not nothing then
+            if bad_parts.sign is 0 then
+                set zero_parts to yes
+            end
+        end
+        if zero_parts is yes then
+            expect outcome.ok to be yes
+            expect outcome.text to be "0"
+        else
+            expect outcome.ok to be no
+            expect outcome.text is nothing to be yes
+        end
+    end
+end
+
+test "review: statistics ignore lossy fallback and keep variance and stddev paired"
+    import CsvInspector
+    set huge to {headers: ["v"], rows: [["1e200"], ["-1e200"]]}
+    set huge_summary to CsvInspector.stats_for_column(huge, "v")
+    expect huge_summary.variance is nothing to be yes
+    expect huge_summary.stddev is nothing to be yes
+    set close to {headers: ["v"], rows: [["1e305"], ["1e305"]]}
+    set close_summary to CsvInspector.stats_for_column(close, "v")
+    expect close_summary.sum to be 2e305
+    expect close_summary.mean to be 1e305
+    expect close_summary.variance to be 0
+    expect close_summary.stddev to be 0
+    set pair to {headers: ["v"], rows: [["9007199254740993"], ["9007199254740992"]]}
+    set pair_summary to CsvInspector.stats_for_column(pair, "v")
+    expect to_text(pair_summary.sum) to be "18014398509481985"
+    expect pair_summary.variance to be 0.25
+    expect pair_summary.stddev to be 0.5
+    expect (pair_summary.variance is nothing) is (pair_summary.stddev is nothing) to be yes
+end
+
+test "review: transforms deep-copy headers rows errors and empty-filter tables"
+    import CsvInspector
+    set source to {headers: ["a", "b"], rows: [["1", "2"], ["3", "4"]], errors: [{row: 2, message: "warn"}], ok: yes, message: "", delimiter: ";"}
+    set results to [
+        CsvInspector.select_columns(source, ["a"]),
+        CsvInspector.limit_rows(source, 1),
+        CsvInspector.filter_rows(source, "a", "equals", "1"),
+        CsvInspector.apply_filters(source, []),
+        CsvInspector.apply_filters(source, nothing),
+        CsvInspector.sort_rows(source, "a", yes),
+        CsvInspector.unique_rows(source, "a"),
+        CsvInspector.offset_rows(source, 0),
+        CsvInspector.transform_table(source, {}),
+        CsvInspector.transform_table(source, nothing)
+    ]
+    for each result in results
+        expect result.ok to be yes
+        set result.headers to ["MUTATED"]
+        set result.rows to [["MUTATED"]]
+        set result.errors to [{row: 0, message: "MUTATED"}]
+        expect source.headers to be ["a", "b"]
+        expect source.rows[0][0] to be "1"
+        expect source.errors[0].message to be "warn"
+    end
+    set error_result to CsvInspector.filter_rows(source, "missing", "equals", "1")
+    expect error_result.ok to be no
+    set error_result.headers to ["MUTATED"]
+    set error_result.errors to [{row: 0, message: "MUTATED"}]
+    expect source.headers to be ["a", "b"]
+    expect source.errors[0].message to be "warn"
+end
+
+test "review: snapshot policy is explicitly untrusted and forged checksums do not authenticate"
+    import CsvInspector
+    set policy to CsvInspector.snapshot_security_policy()
+    expect policy.authenticated to be no
+    expect policy.integrity_only to be yes
+    expect policy.untrusted to be yes
+    expect policy.algorithm to be "unkeyed-sha256"
+    expect contains(policy.message, "not") to be yes
+    set snapshot_path to "tests/csv_inspector_review_forged.json"
+    if files.exists(snapshot_path) then
+        files.delete(snapshot_path)
+    end
+    set forged_table to {headers: ["a"], rows: [["9"]]}
+    set forged_payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(forged_table)), table: forged_table}
+    files.write(snapshot_path, CsvInspector.format_snapshot(forged_payload))
+    set loaded to CsvInspector.load_snapshot(snapshot_path)
+    expect loaded.ok to be yes
+    expect loaded.authenticated to be no
+    expect loaded.integrity_only to be yes
+    expect loaded.trust to be "untrusted"
+    expect loaded.security.authenticated to be no
+    set loaded_table to loaded.table
+    set loaded_table.rows to [["mutated"]]
+    expect loaded.payload.table.rows[0][0] to be "9"
+    files.delete(snapshot_path)
+end

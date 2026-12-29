@@ -126,7 +126,10 @@ test "hardening: transforms compose unique offset limit and column selection"
     set final to CsvInspector.transform_table(table, options)
     expect final.headers to be ["b", "a"]
     expect final.rows to be [["3", "y"]]
-    expect CsvInspector.unique_rows(table, "missing").rows to be table.rows
+    set missing_unique to CsvInspector.unique_rows(table, "missing")
+    expect missing_unique.ok to be no
+    expect length(missing_unique.rows) to be 0
+    expect contains(missing_unique.message, "unknown column") to be yes
 end
 
 test "hardening: csv output quotes special values and round trips"
@@ -591,16 +594,24 @@ test "hardening: integers above two to the fifty-third compare exactly"
     expect to_text(summary.max) to be "9007199254740994"
 end
 
-test "hardening: malformed API options and filters are ignored safely"
+test "hardening: malformed API filters fail closed while malformed non-filter options stay safe"
     import CsvInspector
     set table to CsvInspector.parse("a\n1\n2\n")
-    expect length(CsvInspector.apply_filters(table, [{column: "a"}]).rows) to be 2
-    expect length(CsvInspector.apply_filters(table, [{column: 1, value: "1"}]).rows) to be 2
-    expect length(CsvInspector.apply_filters(table, [{column: "a", operator: "equals", value: {}}]).rows) to be 2
-    expect length(CsvInspector.apply_filters(table, [{column: "a", operator: "equals", value: ["1"]}]).rows) to be 2
-    expect length(CsvInspector.apply_filters(table, "bad").rows) to be 2
+    set bad_filters to [
+        [{column: "a"}],
+        [{column: 1, value: "1"}],
+        [{column: "a", operator: "equals", value: {}}],
+        [{column: "a", operator: "equals", value: ["1"]}],
+        "bad"
+    ]
+    for each bad_filter in bad_filters
+        set applied to CsvInspector.apply_filters(table, bad_filter)
+        expect applied.ok to be no
+        expect length(applied.rows) to be 0
+        expect contains(applied.message, "invalid filter") to be yes
+    end
     expect contains(CsvInspector.inspect_text("a\n1\n", "bad"), "1") to be yes
-    expect contains(CsvInspector.inspect_text("a\n1\n", {filters: "bad"}), "1") to be yes
+    expect contains(CsvInspector.inspect_text("a\n1\n", {filters: "bad"}), "Error") to be yes
     expect contains(CsvInspector.render_csv_with_options(table, "bad"), "1") to be yes
     expect contains(CsvInspector.render_output(table, "bad"), "1") to be yes
     set parsed to CsvInspector.parse_with_options("a\n1\n", "bad")
