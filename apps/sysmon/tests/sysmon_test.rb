@@ -1,5 +1,5 @@
-// Sysmon tests: fixed /proc fixtures for the parsers, deterministic checks for
-// the view and navigation logic, and live /proc integration on Linux.
+// Sysmon tests: fixed /proc fixtures for the parsers and collectors,
+// deterministic checks for the view and navigation logic.
 test "sysmon: split_words trims tabs and drops empty fields"
     import sysmon_core
     set words to sysmon_core.split_words("  cpu\t1   2\t\t3  ")
@@ -121,13 +121,13 @@ test "sysmon: parse_process_stat keeps a closing parenthesis in the name"
     expect process.state to be "R"
     expect process.rss_pages to be 20
 end
-test "sysmon: parse_process_stat survives a malformed line"
+test "sysmon: parse_process_stat rejects malformed lines instead of inventing a process"
     import sysmon_core
-    set process to sysmon_core.parse_process_stat("9", "not a stat line")
-    expect process.pid to be 9
-    expect process.name to be ""
-    expect process.state to be "?"
-    expect process.cpu_ticks to be 0
+    expect sysmon_core.parse_process_stat("9", "not a stat line") to be nothing
+    expect sysmon_core.parse_process_stat("9", "9 (short) S 0 1") to be nothing
+    expect sysmon_core.parse_process_stat("9", "10 (wrong-pid) S 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 0") to be nothing
+    expect sysmon_core.parse_process_stat("9", "9 (bad-state) ? 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 0") to be nothing
+    expect sysmon_core.parse_process_stat("9", "9 (bad-field) S 0 1 2 3 4 5 6 7 8 9 10 x 12 13 14 15 16 17 18 19 20 0") to be nothing
 end
 test "sysmon: parse_process_status reads uid, memory and threads"
     import sysmon_core
@@ -154,8 +154,8 @@ test "sysmon: find_process matches by pid and reports a miss"
 end
 test "sysmon: decorate_process computes CPU and memory percentages"
     import sysmon_core
-    set previous to [{pid: 5, cpu_ticks: 10}]
-    set current to {pid: 5, name: "worker", command: "worker --run", state: "S", ppid: 1, uid: 1000, threads: 2, rss_kb: 100, cpu_ticks: 60}
+    set previous to [{pid: 5, cpu_ticks: 10, starttime: 7}]
+    set current to {pid: 5, name: "worker", command: "worker --run", state: "S", ppid: 1, uid: 1000, threads: 2, rss_kb: 100, cpu_ticks: 60, starttime: 7}
     set shown to sysmon_core.decorate_process(current, previous, 100, 1000, 2)
     expect shown.cpu to be 100
     expect shown.mem_percent to be 10
@@ -172,8 +172,8 @@ test "sysmon: build_view joins CPU, memory and process deltas"
     import sysmon_core
     set before_cpu to sysmon_core.parse_cpu_line("cpu 10 0 10 70 10 0 0 0 0 0")
     set after_cpu to sysmon_core.parse_cpu_line("cpu 20 0 20 140 20 0 0 0 0 0")
-    set previous to {cpu: before_cpu, cpu_count: 2, memory: {total: 1000, used: 500, used_percent: 50}, processes: [{pid: 3, cpu_ticks: 10}], time_text: "12:00:00"}
-    set current to {cpu: after_cpu, cpu_count: 2, memory: {total: 1000, used: 600, used_percent: 60}, processes: [{pid: 3, name: "three", command: "three", state: "S", ppid: 1, uid: 0, threads: 1, rss_kb: 100, cpu_ticks: 30}], time_text: "12:00:01"}
+    set previous to {cpu: before_cpu, cpu_count: 2, memory: {total: 1000, used: 500, used_percent: 50}, processes: [{pid: 3, cpu_ticks: 10, starttime: 7}], time_text: "12:00:00"}
+    set current to {cpu: after_cpu, cpu_count: 2, memory: {total: 1000, used: 600, used_percent: 60}, processes: [{pid: 3, name: "three", command: "three", state: "S", ppid: 1, uid: 0, threads: 1, rss_kb: 100, cpu_ticks: 30, starttime: 7}], time_text: "12:00:01"}
     set view to sysmon_core.build_view(previous, current)
     expect view.cpu_usage to be 20
     expect view.cpu_count to be 2
@@ -381,48 +381,53 @@ test "sysmon: parse_args reads flags and an interval"
     set timed to sysmon_core.parse_args(["--interval=2.5"])
     expect timed.interval to be 2.5
 end
-test "sysmon: live snapshot reads CPU, memory and processes from /proc"
+test "sysmon: fixture snapshot reads CPU, memory and processes deterministically"
     import sysmon_core
-    set snapshot to sysmon_core.collect_snapshot()
-    expect snapshot.cpu.total > 0 to be yes
-    expect snapshot.cpu_count >= 1 to be yes
-    expect snapshot.memory.total > 0 to be yes
-    expect snapshot.memory.available >= 0 to be yes
-    expect length(snapshot.processes) > 0 to be yes
+    set snapshot to sysmon_core.collect_snapshot_from("tests/fixtures/proc")
+    expect snapshot.cpu.total to be 618
+    expect snapshot.cpu_count to be 2
+    expect snapshot.memory.total to be 1000
+    expect snapshot.memory.used to be 600
+    expect length(snapshot.processes) to be 1
     expect length(snapshot.time_text) to be 8
     set process to snapshot.processes[0]
-    expect type_of(process.pid) to be "number"
-    expect process.pid > 0 to be yes
-    expect length(process.command) > 0 to be yes
+    expect process.pid to be 1
+    expect process.name to be "init"
+    expect process.command to be "/sbin/init --quiet"
+    expect process.rss_kb to be 512
 end
-test "sysmon: live process list includes pid 1"
+test "sysmon: fixture process list includes pid 1 only"
     import sysmon_core
-    set processes to sysmon_core.list_processes()
-    expect length(processes) > 0 to be yes
+    set processes to sysmon_core.list_processes_from("tests/fixtures/proc")
+    expect length(processes) to be 1
     expect sysmon_core.find_process(processes, 1) is not nothing to be yes
+    expect sysmon_core.find_process(processes, 2) to be nothing
 end
-test "sysmon: live view keeps every percentage in range"
+test "sysmon: fixture view keeps every percentage in range"
     import sysmon_core
-    set view to sysmon_core.collect_view(0)
+    set history to sysmon_core.initial_history(5)
+    set view to sysmon_core.collect_view_from(history, 0, "tests/fixtures/proc")
     expect view.cpu_usage >= 0 to be yes
     expect view.cpu_usage <= 100 to be yes
-    expect view.cpu_count >= 1 to be yes
+    expect view.cpu_count to be 2
     expect view.total_processes to be length(view.processes)
-    expect view.total_processes > 0 to be yes
+    expect view.total_processes to be 1
     for each process in view.processes
         expect process.cpu >= 0 to be yes
         expect process.mem_percent >= 0 to be yes
         expect process.mem_percent <= 100 to be yes
     end
 end
-test "sysmon: live screen render includes real process data"
+test "sysmon: fixture screen render includes deterministic process data"
     import sysmon_core
-    set view to sysmon_core.collect_view(0)
+    set history to sysmon_core.initial_history(5)
+    set view to sysmon_core.collect_view_from(history, 0, "tests/fixtures/proc")
     set screen to sysmon_core.render_screen(view, sysmon_core.initial_state(10))
     expect text.contains(screen, "SYSMON") to be yes
     expect text.contains(screen, "CPU") to be yes
     expect text.contains(screen, "MEM") to be yes
     expect text.contains(screen, "COMMAND") to be yes
+    expect text.contains(screen, "/sbin/init --quiet") to be yes
     expect length(screen) > 100 to be yes
 end
 // ---- Slice 2: hardened parsing, persistence, concurrency and CLI --------
@@ -457,12 +462,9 @@ test "sysmon: parse_meminfo clamps negative values and a missing total"
     expect memory.used to be 0
     expect memory.used_percent to be 0
 end
-test "sysmon: parse_process_stat tolerates truncated and negative fields"
+test "sysmon: parse_process_stat rejects truncated lines and clamps negative fields"
     import sysmon_core
-    set truncated to sysmon_core.parse_process_stat("12", "12 (cut")
-    expect truncated.pid to be 12
-    expect truncated.name to be ""
-    expect truncated.state to be "?"
+    expect sysmon_core.parse_process_stat("12", "12 (cut") to be nothing
     set negative to sysmon_core.parse_process_stat("13", "13 (neg) S 0 1 2 3 4 5 6 7 8 9 10 -4 -5 14 15 16 -2 18 19 -3 0")
     expect negative.utime to be 10
     expect negative.stime to be 0
@@ -493,7 +495,7 @@ test "sysmon: collect_snapshot_from reads a fixture proc tree deterministically"
     expect snapshot.processes[0].rss_kb to be 512
     expect snapshot.processes[0].command to be "/sbin/init --quiet"
     expect length(snapshot.errors) > 0 to be yes
-    expect snapshot.degraded to be no
+    expect snapshot.degraded to be yes
 end
 test "sysmon: a missing proc root degrades instead of raising"
     import sysmon_core
@@ -534,7 +536,7 @@ test "sysmon: collect_view_from seeds samples and a resumable baseline"
 end
 test "sysmon: checkpoint round trip preserves history and baseline"
     import sysmon_core
-    set path to "tests/fixtures/tmp-sysmon-roundtrip.ckpt"
+    set path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-roundtrip.ckpt", "t")
     if files.exists(path) is yes then
         files.delete(path)
     end
@@ -562,22 +564,22 @@ test "sysmon: checkpoint round trip preserves history and baseline"
 end
 test "sysmon: checkpoint rejects missing, empty, tampered and old states"
     import sysmon_core
-    set missing to sysmon_core.read_checkpoint("tests/fixtures/tmp-sysmon-missing.ckpt")
+    set missing to sysmon_core.read_checkpoint(sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-missing", "t"))
     expect missing.ok to be no
-    set empty_path to "tests/fixtures/tmp-sysmon-empty.ckpt"
+    set empty_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-empty.ckpt", "t")
     files.write(empty_path, "")
     expect sysmon_core.read_checkpoint(empty_path).ok to be no
     files.delete(empty_path)
     set history to sysmon_core.initial_history(3)
     set options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
     set payload to sysmon_core.checkpoint_payload(history, options)
-    set tampered_path to "tests/fixtures/tmp-sysmon-tampered.ckpt"
+    set tampered_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-tampered.ckpt", "t")
     files.write(tampered_path, "deadbeef " + json.stringify(payload) + "\n")
     set tampered to sysmon_core.read_checkpoint(tampered_path)
     expect tampered.ok to be no
     expect text.contains(tampered.message, "checksum") to be yes
     files.delete(tampered_path)
-    set old_path to "tests/fixtures/tmp-sysmon-old.ckpt"
+    set old_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-old.ckpt", "t")
     set old to sysmon_core.checkpoint_payload(history, options)
     set old.version to 0
     files.write(old_path, sysmon_core.format_checkpoint(old))
@@ -588,7 +590,7 @@ test "sysmon: checkpoint rejects missing, empty, tampered and old states"
 end
 test "sysmon: corrupt checkpoints are quarantined and replaced fresh"
     import sysmon_core
-    set path to "tests/fixtures/tmp-sysmon-corrupt.ckpt"
+    set path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-corrupt.ckpt", "t")
     if files.exists(path) is yes then
         files.delete(path)
     end
@@ -609,7 +611,7 @@ test "sysmon: corrupt checkpoints are quarantined and replaced fresh"
 end
 test "sysmon: lock acquisition detects live owners and stale files"
     import sysmon_core
-    set path to "tests/fixtures/tmp-sysmon.lock"
+    set path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon.lock", "t")
     if files.exists(path) is yes then
         files.delete(path)
     end
@@ -622,9 +624,9 @@ test "sysmon: lock acquisition detects live owners and stale files"
     set conflict to sysmon_core.acquire_lock(path, 2, "two", "tests/fixtures/proc")
     expect conflict.ok to be no
     expect text.contains(conflict.message, "already running") to be yes
-    set wrong to sysmon_core.release_lock(path, 2)
+    set wrong to sysmon_core.release_lock(path, 1, "not-one")
     expect wrong.ok to be no
-    set released to sysmon_core.release_lock(path, 1)
+    set released to sysmon_core.release_lock(path, 1, "one")
     expect released.ok to be yes
     expect files.exists(path) to be no
     expect sysmon_core.acquire_lock("", 1, "one", "tests/fixtures/proc").ok to be no
@@ -633,7 +635,7 @@ test "sysmon: lock acquisition detects live owners and stale files"
     set recovered to sysmon_core.acquire_lock(path, 3, "three", "tests/fixtures/proc")
     expect recovered.ok to be yes
     expect recovered.stale to be yes
-    expect sysmon_core.release_lock(path, 3).ok to be yes
+    expect sysmon_core.release_lock(path, 3, "three").ok to be yes
 end
 test "sysmon: parse_args accepts long and short forms with values"
     import sysmon_core
@@ -745,7 +747,7 @@ test "sysmon: render_screen handles a long history without hanging"
 end
 test "sysmon: reused checkpoints render their trend without hanging"
     import sysmon_core
-    set rc_path to "tests/fixtures/tmp-sysmon-reused.ckpt"
+    set rc_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-reused.ckpt", "t")
     if files.exists(rc_path) is yes then
         files.delete(rc_path)
     end
@@ -798,10 +800,16 @@ test "sysmon: malformed checkpoint payloads are rejected deterministically"
     expect text.contains(sysmon_core.load_payload(nothing).message, "empty") to be yes
     expect text.contains(sysmon_core.load_payload("   ").message, "empty") to be yes
     expect text.contains(sysmon_core.load_payload("abc").message, "no checksum") to be yes
-    set lp_bad_json to sysmon_core.load_payload(hash_sha256("{bad") + " {bad")
+    set lp_legacy to sysmon_core.load_payload(hash_sha256("{bad") + " {bad")
+    expect lp_legacy.ok to be no
+    expect text.contains(lp_legacy.message, "legacy") to be yes
+    set lp_key to "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    set lp_bad_frame to sysmon_core.format_checkpoint_body_with_key("{bad", lp_key)
+    set lp_bad_json to sysmon_core.decode_checkpoint_line_with_key(lp_bad_frame, yes, lp_key)
     expect lp_bad_json.ok to be no
     expect text.contains(lp_bad_json.message, "not valid JSON") to be yes
-    set lp_list to sysmon_core.load_payload(hash_sha256("[1,2]") + " [1,2]")
+    set lp_list_frame to sysmon_core.format_checkpoint_body_with_key("[1,2]", lp_key)
+    set lp_list to sysmon_core.decode_checkpoint_line_with_key(lp_list_frame, yes, lp_key)
     expect lp_list.ok to be no
     expect text.contains(lp_list.message, "not an object") to be yes
 end
@@ -809,13 +817,13 @@ test "sysmon: checkpoint_valid rejects malformed baselines and fields"
     import sysmon_core
     set cv_specs to [{baseline: nothing, samples: [], capacity: 3, expected: yes}, {baseline: {processes: []}, samples: [], capacity: 3, expected: no}, {baseline: {cpu: sysmon_core.zero_cpu()}, samples: [], capacity: 3, expected: no}, {baseline: {cpu: sysmon_core.zero_cpu(), processes: []}, samples: [], capacity: 3, expected: yes}, {baseline: "not a record", samples: [], capacity: 3, expected: no}, {baseline: nothing, samples: "not a list", capacity: 3, expected: no}, {baseline: nothing, samples: [], capacity: "not a number", expected: no}]
     for each cv_spec in cv_specs
-        set cv_payload to {version: 1, app: "sysmon", app_version: "0.2.0", saved_at: "", epoch: 0, interval: 1, payload: {capacity: cv_spec.capacity, samples: cv_spec.samples, baseline: cv_spec.baseline, session: "", started_at: "", stats: {saves: 0, errors: 0, loads: 0, corruptions: 0}}, config: {sort_field: "cpu", sort_desc: yes, page_size: 15}}
+        set cv_payload to {version: 1, app: "sysmon", app_version: "0.2.0", saved_at: "", epoch: 0, generation: 1, nonce: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", interval: 1, payload: {capacity: cv_spec.capacity, samples: cv_spec.samples, baseline: cv_spec.baseline, session: "", started_at: "", stats: {saves: 0, errors: 0, loads: 0, corruptions: 0}}, config: {sort_field: "cpu", sort_desc: yes, page_size: 15}}
         expect sysmon_core.checkpoint_valid(cv_payload) to be cv_spec.expected
     end
 end
 test "sysmon: corrupt locks are read and reclaimed safely"
     import sysmon_core
-    set cl_path to "tests/fixtures/tmp-sysmon-corrupt.lock"
+    set cl_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-corrupt.lock", "t")
     files.write(cl_path, "not json\n")
     set cl_bad_json to sysmon_core.read_lock(cl_path)
     expect cl_bad_json.ok to be no
@@ -829,13 +837,13 @@ test "sysmon: corrupt locks are read and reclaimed safely"
     expect cl_acquired.ok to be yes
     expect cl_acquired.acquired to be yes
     expect cl_acquired.stale to be yes
-    expect sysmon_core.release_lock(cl_path, 7).ok to be yes
+    expect sysmon_core.release_lock(cl_path, 7, "seven").ok to be yes
 end
 test "sysmon: quarantine ignores empty and missing paths"
     import sysmon_core
     expect sysmon_core.quarantine_checkpoint(nothing) to be ""
     expect sysmon_core.quarantine_checkpoint("") to be ""
-    expect sysmon_core.quarantine_checkpoint("tests/fixtures/tmp-no-such-quarantine.ckpt") to be ""
+    expect sysmon_core.quarantine_checkpoint(sysmon_core.unique_temp_path("tests/fixtures/tmp-no-such-quarantine", "t")) to be ""
 end
 test "sysmon: numeric options accept negative values in both forms"
     import sysmon_core
@@ -860,7 +868,7 @@ test "sysmon: a resumed history reuses its baseline without a probe scan"
     set ps_history.baseline to sysmon_core.snapshot_payload(ps_snapshot)
     set ps_previous to sysmon_core.previous_snapshot_for(ps_history, "tests/fixtures/does-not-exist")
     expect ps_previous.proc_root to be "tests/fixtures/proc"
-    expect ps_previous.degraded to be no
+    expect ps_previous.degraded to be yes
     expect ps_previous.cpu.total to be 618
     expect sysmon_core.previous_snapshot_for(sysmon_core.initial_history(5), "tests/fixtures/proc").proc_root to be "tests/fixtures/proc"
     expect sysmon_core.previous_snapshot_for(sysmon_core.initial_history(5), "tests/fixtures/does-not-exist").degraded to be yes
@@ -948,7 +956,7 @@ test "sysmon: navigation and help reuse cached samples while r requests a refres
 end
 test "sysmon: --reset-history deletes only after the instance lock is acquired"
     import sysmon_core
-    set mr_path to "tests/fixtures/tmp-sysmon-reset.ckpt"
+    set mr_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-reset.ckpt", "t")
     files.write(mr_path, "keep me\n")
     set mr_options to {reset_history: yes, history: mr_path}
     set mr_conflict to {ok: no, acquired: no, stale: no, owner: {pid: 999}, message: "another sysmon is already running (pid 999)"}
@@ -971,20 +979,23 @@ test "sysmon: --reset-history deletes only after the instance lock is acquired"
     expect mr_no_flag.deleted to be no
     files.write(mr_path, "unlocked\n")
     set mr_unlocked to sysmon_core.maybe_reset_history(mr_options, nothing)
-    expect mr_unlocked.deleted to be yes
-    expect files.exists(mr_path) to be no
+    expect mr_unlocked.ok to be no
+    expect mr_unlocked.deleted to be no
+    expect files.exists(mr_path) to be yes
+    expect files.read(mr_path) to be "unlocked\n"
+    files.delete(mr_path)
 end
 test "sysmon: checkpoint_valid requires numeric CPU and process baseline fields"
     import sysmon_core
-    set bv_specs to [{baseline: {cpu: {}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: "1", cpu_ticks: 0}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1, cpu_ticks: "0"}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: ["nope"]}, expected: no}, {baseline: {cpu: {total: "1", idle: 2, iowait: 3}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1, cpu_ticks: 0}]}, expected: yes}]
+    set bv_specs to [{baseline: {cpu: {}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: "1", cpu_ticks: 0}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1, cpu_ticks: "0"}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: ["nope"]}, expected: no}, {baseline: {cpu: {total: "1", idle: 2, iowait: 3}, processes: []}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1, cpu_ticks: 0}]}, expected: no}, {baseline: {cpu: {total: 1, idle: 2, iowait: 3}, processes: [{pid: 1, cpu_ticks: 0, starttime: 1}]}, expected: yes}]
     for each bv_spec in bv_specs
-        set bv_payload to {version: 1, app: "sysmon", app_version: "0.2.0", saved_at: "", epoch: 0, interval: 1, payload: {capacity: 3, samples: [], baseline: bv_spec.baseline, session: "", started_at: "", stats: {saves: 0, errors: 0, loads: 0, corruptions: 0}}, config: {sort_field: "cpu", sort_desc: yes, page_size: 15}}
+        set bv_payload to {version: 1, app: "sysmon", app_version: "0.2.0", saved_at: "", epoch: 0, generation: 1, nonce: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", interval: 1, payload: {capacity: 3, samples: [], baseline: bv_spec.baseline, session: "", started_at: "", stats: {saves: 0, errors: 0, loads: 0, corruptions: 0}}, config: {sort_field: "cpu", sort_desc: yes, page_size: 15}}
         expect sysmon_core.checkpoint_valid(bv_payload) to be bv_spec.expected
     end
 end
 test "sysmon: malformed baselines are quarantined and minimal valid baselines resume"
     import sysmon_core
-    set mq_path to "tests/fixtures/tmp-sysmon-baseline.ckpt"
+    set mq_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-baseline.ckpt", "t")
     if files.exists(mq_path) is yes then
         files.delete(mq_path)
     end
@@ -1005,9 +1016,9 @@ test "sysmon: malformed baselines are quarantined and minimal valid baselines re
     expect files.exists(mq_recovered.backup) to be yes
     expect files.exists(mq_path) to be no
     files.delete(mq_recovered.backup)
-    set mv_path to "tests/fixtures/tmp-sysmon-minimal.ckpt"
+    set mv_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-minimal.ckpt", "t")
     set mv_history to sysmon_core.initial_history(3)
-    set mv_history.baseline to {cpu: {total: 10, idle: 5, iowait: 1}, processes: [{pid: 1, cpu_ticks: 2}]}
+    set mv_history.baseline to {cpu: {total: 10, idle: 5, iowait: 1}, processes: [{pid: 1, cpu_ticks: 2, starttime: 7}]}
     set mv_saved to sysmon_core.save_checkpoint(mv_path, mv_history, mq_options)
     expect mv_saved.ok to be yes
     set mv_loaded to sysmon_core.read_checkpoint(mv_path)
@@ -1097,7 +1108,7 @@ test "sysmon: fixture snapshots expose load and uptime without extra warnings"
     expect snapshot.load.last_pid to be 12345
     expect snapshot.uptime.seconds to be 90061.7
     expect snapshot.uptime.text to be "1d 1h 1m"
-    expect snapshot.degraded to be no
+    expect snapshot.degraded to be yes
     set missing to sysmon_core.collect_snapshot_from("tests/fixtures/does-not-exist")
     expect missing.load.one to be 0
     expect missing.uptime.seconds to be 0
@@ -1112,7 +1123,7 @@ test "sysmon: missing loadavg and uptime both degrade the snapshot"
     expect text.contains(joined, "uptime unavailable") to be yes
     expect snapshot.load.one to be 0
     expect snapshot.uptime.seconds to be 0
-    expect sysmon_core.collect_snapshot_from("tests/fixtures/proc").degraded to be no
+    expect sysmon_core.collect_snapshot_from("tests/fixtures/proc").degraded to be yes
 end
 test "sysmon: load, uptime and swap render without breaking minimal views"
     import sysmon_core
@@ -1153,7 +1164,7 @@ test "sysmon: sample and checkpoint validation rejects malformed history entries
     set bad_degraded to good
     set bad_degraded.degraded to "maybe"
     expect sysmon_core.sample_valid(bad_degraded) to be no
-    set path to "tests/fixtures/tmp-sysmon-bad-sample.ckpt"
+    set path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-bad-sample.ckpt", "t")
     if files.exists(path) is yes then
         files.delete(path)
     end
@@ -1171,7 +1182,7 @@ test "sysmon: sample and checkpoint validation rejects malformed history entries
     expect recovered.history.corruptions to be 1
     expect files.exists(recovered.backup) to be yes
     files.delete(recovered.backup)
-    set cap_path to "tests/fixtures/tmp-sysmon-bad-capacity.ckpt"
+    set cap_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-bad-capacity.ckpt", "t")
     set cap_payload to sysmon_core.checkpoint_payload(history, options)
     set cap_inner to cap_payload.payload
     set cap_inner.capacity to 100000
@@ -1196,7 +1207,7 @@ test "sysmon: sample and checkpoint validation rejects malformed history entries
 end
 test "sysmon: checkpoints reject trailing data but allow blank lines"
     import sysmon_core
-    set path to "tests/fixtures/tmp-sysmon-trailing.ckpt"
+    set path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-trailing.ckpt", "t")
     if files.exists(path) is yes then
         files.delete(path)
     end
@@ -1212,18 +1223,51 @@ test "sysmon: checkpoints reject trailing data but allow blank lines"
     expect text.contains(rejected.message, "trailing data") to be yes
     files.delete(path)
 end
-test "sysmon: failed atomic writes clean up their temporary file"
+test "sysmon: failed publication removes the real staged temporary file"
     import sysmon_core
-    set target to "tests/fixtures/proc"
-    set temporary to "tests/fixtures/proc.tmp"
-    if files.exists(temporary) is yes then
-        files.delete(temporary)
+    set aw_base to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-atomic-stage.ckpt", "t")
+    set aw_stage to sysmon_core.stage_exclusive_file(aw_base, "staged payload\n", "tmp")
+    expect aw_stage.ok to be yes
+    expect text.starts_with(aw_stage.path, aw_base + ".tmp.") to be yes
+    expect files.exists(aw_stage.path) to be yes
+    set aw_gen to sysmon_core.checkpoint_next_generation()
+    expect aw_gen >= 1 to be yes
+    set aw_target to "tests/fixtures/proc"
+    set aw_before to sysmon_core.checkpoint_state_read()
+    set aw_before_entry to sysmon_core.checkpoint_state_find(aw_before, aw_target)
+    set aw_publish to sysmon_core.publish_staged_file_with_generation(aw_stage.path, aw_target, aw_gen, no)
+    expect aw_publish.ok to be no
+    expect files.exists(aw_stage.path) to be no
+    set aw_after_entry to sysmon_core.checkpoint_state_find(sysmon_core.checkpoint_state_read(), aw_target)
+    if aw_before_entry is nothing then
+        expect aw_after_entry is nothing to be yes
+    else
+        expect aw_after_entry.generation to be aw_before_entry.generation
     end
-    set history to sysmon_core.initial_history(3)
-    set options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
-    set written to sysmon_core.write_checkpoint(target, sysmon_core.checkpoint_payload(history, options))
-    expect written.ok to be no
-    expect files.exists(temporary) to be no
+end
+test "sysmon: replay-state write failure does not publish a checkpoint or leak staging files"
+    import sysmon_core
+    set rs_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-statefail.ckpt", "t")
+    set rs_prefix to text.slice(rs_path, 15, length(rs_path) - 15)
+    for each rs_name in path.list("tests/fixtures")
+        if text.starts_with(rs_name, rs_prefix) then
+            files.delete("tests/fixtures/" + rs_name)
+        end
+    end
+    set rs_history to sysmon_core.initial_history(3)
+    set rs_options to {interval: 1, sort_field: "cpu", sort_desc: yes, page_size: 15}
+    set rs_payload to sysmon_core.checkpoint_payload(rs_history, rs_options)
+    set rs_text to sysmon_core.format_checkpoint(rs_payload)
+    expect rs_text is not "" to be yes
+    set rs_lock to sysmon_core.checkpoint_state_lock_acquire()
+    expect rs_lock.ok to be yes
+    set rs_written to sysmon_core.write_checkpoint(rs_path, rs_payload)
+    sysmon_core.checkpoint_state_lock_release(rs_lock.path)
+    expect rs_written.ok to be no
+    expect files.exists(rs_path) to be no
+    for each rs_name in path.list("tests/fixtures")
+        expect text.starts_with(rs_name, rs_prefix) to be no
+    end
 end
 test "sysmon: CLI format aliases, sort synonyms and lock conflicts"
     import sysmon_core
@@ -1266,7 +1310,7 @@ end
 // ---- Review fixes: capacity overrides, TUI save warnings, numeric PIDs and path identity ----
 test "sysmon: --capacity overrides a persisted checkpoint window"
     import sysmon_core
-    set oc_path to "tests/fixtures/tmp-sysmon-capacity.ckpt"
+    set oc_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-capacity.ckpt", "t")
     if files.exists(oc_path) is yes then
         files.delete(oc_path)
     end
@@ -1315,18 +1359,17 @@ test "sysmon: read_process_from accepts numeric and text pids"
     set rp_text to sysmon_core.read_process_from("tests/fixtures/proc", "1")
     expect rp_text.pid to be 1
     expect rp_text.name to be "init"
-    set rp_live to sysmon_core.read_process(1)
-    expect type_of(rp_live.pid) to be "number"
-    expect rp_live.pid to be 1
 end
 test "sysmon: lock and history paths collide after normalization"
     import sysmon_core
     set lc_dot to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "./state.ckpt"])
     expect text.contains(text.join(lc_dot.errors, "; "), "--lock must differ") to be yes
     set lc_parent to sysmon_core.parse_args(["--history", "sub/../state.ckpt", "--lock", "state.ckpt"])
-    expect text.contains(text.join(lc_parent.errors, "; "), "--lock must differ") to be yes
+    expect text.contains(text.join(lc_parent.errors, "; "), "parent traversal") to be yes
+    expect lc_parent.history is nothing to be yes
     set lc_reverse to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "sub/../state.ckpt"])
-    expect text.contains(text.join(lc_reverse.errors, "; "), "--lock must differ") to be yes
+    expect text.contains(text.join(lc_reverse.errors, "; "), "parent traversal") to be yes
+    expect lc_reverse.lock_path is nothing to be yes
     set lc_distinct to sysmon_core.parse_args(["--history", "state.ckpt", "--lock", "state.lock"])
     expect text.contains(text.join(lc_distinct.errors, "; "), "--lock must differ") to be no
     expect length(lc_distinct.errors) to be 0
@@ -1334,7 +1377,7 @@ end
 // ---- Slice 2 hardening: checkpoint backups, schema depth, filters and limits ----
 test "sysmon: checkpoints keep a backup and recover it after primary corruption"
     import sysmon_core
-    set bk_path to "tests/fixtures/tmp-sysmon-backup.ckpt"
+    set bk_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-backup.ckpt", "t")
     set bk_backup to bk_path + ".bak"
     if files.exists(bk_path) is yes then
         files.delete(bk_path)
@@ -1380,7 +1423,7 @@ test "sysmon: checkpoints keep a backup and recover it after primary corruption"
 end
 test "sysmon: a corrupt primary never replaces the good backup"
     import sysmon_core
-    set gb_path to "tests/fixtures/tmp-sysmon-good-backup.ckpt"
+    set gb_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-good-backup.ckpt", "t")
     set gb_backup to gb_path + ".bak"
     if files.exists(gb_path) is yes then
         files.delete(gb_path)
@@ -1411,7 +1454,7 @@ test "sysmon: a corrupt primary never replaces the good backup"
 end
 test "sysmon: a missing primary checkpoint falls back to its backup"
     import sysmon_core
-    set mb_path to "tests/fixtures/tmp-sysmon-missing-primary.ckpt"
+    set mb_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-missing-primary.ckpt", "t")
     set mb_backup to mb_path + ".bak"
     if files.exists(mb_path) is yes then
         files.delete(mb_path)
@@ -1442,8 +1485,8 @@ test "sysmon: a missing primary checkpoint falls back to its backup"
 end
 test "sysmon: corrupt primary and backup are both quarantined and start fresh"
     import sysmon_core
-    set cb_path to "tests/fixtures/tmp-sysmon-both.ckpt"
-    set cb_prefix to "tmp-sysmon-both.ckpt"
+    set cb_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-both.ckpt", "t")
+    set cb_prefix to text.slice(cb_path, 15, length(cb_path) - 15)
     for each cb_name in path.list("tests/fixtures")
         if text.starts_with(cb_name, cb_prefix) then
             files.delete("tests/fixtures/" + cb_name)
@@ -1470,7 +1513,7 @@ test "sysmon: backup_checkpoint refuses missing and empty paths"
     import sysmon_core
     expect sysmon_core.backup_checkpoint(nothing).ok to be no
     expect sysmon_core.backup_checkpoint("").ok to be no
-    expect sysmon_core.backup_checkpoint("tests/fixtures/tmp-no-such-backup.ckpt").ok to be no
+    expect sysmon_core.backup_checkpoint(sysmon_core.unique_temp_path("tests/fixtures/tmp-no-such-backup", "t")).ok to be no
 end
 test "sysmon: load_payload rejects an oversized checkpoint line"
     import sysmon_core
@@ -1602,7 +1645,7 @@ test "sysmon: parse_args reads, trims and clamps filter and limit options"
 end
 test "sysmon: --reset-history removes the checkpoint and its backup"
     import sysmon_core
-    set rb_path to "tests/fixtures/tmp-sysmon-reset-both.ckpt"
+    set rb_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-reset-both.ckpt", "t")
     set rb_backup to rb_path + ".bak"
     files.write(rb_path, "checkpoint\n")
     files.write(rb_backup, "backup\n")
@@ -1734,8 +1777,8 @@ test "sysmon: checkpoints reject out-of-order samples"
     expect sysmon_core.history_chronological([{epoch: 2}, {epoch: 1}]) to be no
     expect sysmon_core.history_chronological([{epoch: "1"}]) to be no
     expect sysmon_core.history_chronological("not a list") to be no
-    set order_path to "tests/fixtures/tmp-sysmon-order.ckpt"
-    set order_prefix to "tmp-sysmon-order.ckpt"
+    set order_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-order.ckpt", "t")
+    set order_prefix to text.slice(order_path, 15, length(order_path) - 15)
     for each order_name in path.list("tests/fixtures")
         if text.starts_with(order_name, order_prefix) then
             files.delete("tests/fixtures/" + order_name)
@@ -1760,8 +1803,8 @@ test "sysmon: checkpoints reject out-of-order samples"
 end
 test "sysmon: quarantine names stay unique within one second"
     import sysmon_core
-    set unique_path to "tests/fixtures/tmp-sysmon-unique.ckpt"
-    set unique_prefix to "tmp-sysmon-unique.ckpt"
+    set unique_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-unique.ckpt", "t")
+    set unique_prefix to text.slice(unique_path, 15, length(unique_path) - 15)
     for each unique_name in path.list("tests/fixtures")
         if text.starts_with(unique_name, unique_prefix) then
             files.delete("tests/fixtures/" + unique_name)
@@ -1785,8 +1828,8 @@ test "sysmon: quarantine names stay unique within one second"
 end
 test "sysmon: quarantine pruning keeps the newest files"
     import sysmon_core
-    set prune_path to "tests/fixtures/tmp-sysmon-prune.ckpt"
-    set prune_prefix to "tmp-sysmon-prune.ckpt"
+    set prune_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-prune.ckpt", "t")
+    set prune_prefix to text.slice(prune_path, 15, length(prune_path) - 15)
     for each prune_name in path.list("tests/fixtures")
         if text.starts_with(prune_name, prune_prefix) then
             files.delete("tests/fixtures/" + prune_name)
@@ -1815,8 +1858,8 @@ test "sysmon: quarantine pruning keeps the newest files"
 end
 test "sysmon: backup repair rewrites a corrupt primary atomically"
     import sysmon_core
-    set repair_path to "tests/fixtures/tmp-sysmon-repair.ckpt"
-    set repair_prefix to "tmp-sysmon-repair.ckpt"
+    set repair_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-repair.ckpt", "t")
+    set repair_prefix to text.slice(repair_path, 15, length(repair_path) - 15)
     for each repair_name in path.list("tests/fixtures")
         if text.starts_with(repair_name, repair_prefix) then
             files.delete("tests/fixtures/" + repair_name)
@@ -1841,15 +1884,11 @@ test "sysmon: backup repair rewrites a corrupt primary atomically"
     set repair_again to sysmon_core.restore_backup(repair_path)
     expect repair_again.ok to be yes
     expect repair_again.restored to be no
-    set repair_missing to sysmon_core.restore_backup("tests/fixtures/tmp-sysmon-repair-missing.ckpt")
+    set repair_missing_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-repair-missing", "t")
+    set repair_missing to sysmon_core.restore_backup(repair_missing_path)
     expect repair_missing.ok to be no
     for each repair_name in path.list("tests/fixtures")
         if text.starts_with(repair_name, repair_prefix) then
-            files.delete("tests/fixtures/" + repair_name)
-        end
-    end
-    for each repair_name in path.list("tests/fixtures")
-        if text.starts_with(repair_name, "tmp-sysmon-repair-missing.ckpt") then
             files.delete("tests/fixtures/" + repair_name)
         end
     end
@@ -1862,7 +1901,7 @@ test "sysmon: lock validation and heartbeats guard ownership"
     expect sysmon_core.lock_valid({pid: 1, session: "s", app: "other"}) to be no
     expect sysmon_core.lock_valid({pid: 1, session: "s", beats: "many"}) to be no
     expect sysmon_core.lock_valid("not a record") to be no
-    set heartbeat_path to "tests/fixtures/tmp-sysmon-heartbeat.lock"
+    set heartbeat_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-heartbeat.lock", "t")
     if files.exists(heartbeat_path) is yes then
         files.delete(heartbeat_path)
     end
@@ -1893,18 +1932,28 @@ test "sysmon: lock validation and heartbeats guard ownership"
 end
 test "sysmon: aged locks are reclaimable after a stale heartbeat"
     import sysmon_core
-    set aged_path to "tests/fixtures/tmp-sysmon-aged.lock"
+    set aged_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-aged.lock", "t")
     if files.exists(aged_path) is yes then
         files.delete(aged_path)
     end
+    set aged_proc_root to "tests/fixtures/proc"
+    set aged_starttime to sysmon_core.process_starttime_for(aged_proc_root, 1)
     set old_lock to sysmon_core.lock_payload(1, "old-session")
+    set old_lock.proc_root to aged_proc_root
+    set old_lock.starttime to aged_starttime
     set old_lock.heartbeat to time.now().seconds - 1000
+    set old_lock.heartbeat_uptime to sysmon_core.monotonic_uptime_seconds() - 1000
     files.write(aged_path, json.stringify(old_lock) + "\n")
     expect sysmon_core.lock_stale(aged_path, "tests/fixtures/proc") to be no
     expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be yes
     set fresh_lock to sysmon_core.lock_payload(1, "fresh-session")
+    set fresh_lock.proc_root to aged_proc_root
+    set fresh_lock.starttime to aged_starttime
     files.write(aged_path, json.stringify(fresh_lock) + "\n")
     expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be no
+    set legacy_fresh to sysmon_core.lock_payload(1, "legacy-session")
+    files.write(aged_path, json.stringify(legacy_fresh) + "\n")
+    expect sysmon_core.lock_stale_aged(aged_path, "tests/fixtures/proc", 60) to be yes
     set dead_lock to sysmon_core.lock_payload(999999, "dead-session")
     set dead_lock.heartbeat to time.now().seconds - 1000
     files.write(aged_path, json.stringify(dead_lock) + "\n")
@@ -1957,4 +2006,354 @@ test "sysmon: parse_args reads and trims --exclude forms"
     set ex_dump to json.parse(sysmon_core.dump_config(sysmon_core.parse_args(["--exclude=python"])))
     expect ex_dump.exclude to be "python"
     expect text.contains(sysmon_core.help_text(), "--exclude") to be yes
+end
+test "sysmon: malformed MemAvailable falls back to MemFree"
+    import sysmon_core
+    for each pma_doc in ["MemTotal: 1000 kB\nMemFree: 250 kB\nMemAvailable:\n", "MemTotal: 1000 kB\nMemFree: 250 kB\nMemAvailable: garbage\n", "MemTotal: 1000 kB\nMemFree: 250 kB\nMemAvailable: -5 kB\n", "MemTotal: 1000 kB\nMemFree: 250 kB\nMemAvailable: 12x kB\n"]
+        set pma_memory to sysmon_core.parse_meminfo(pma_doc)
+        expect pma_memory.available to be 250
+        expect pma_memory.used to be 750
+        expect pma_memory.used_percent to be 75
+    end
+    set pma_zero to sysmon_core.parse_meminfo("MemTotal: 1000 kB\nMemFree: 250 kB\nMemAvailable: 0 kB\n")
+    expect pma_zero.available to be 0
+    expect pma_zero.used to be 1000
+end
+test "sysmon: path_text_valid fails closed for non-text labels and malformed paths"
+    import sysmon_core
+    set ptv_ok to sysmon_core.path_text_valid("tests/fixtures/proc/stat", 123)
+    expect ptv_ok.ok to be yes
+    expect ptv_ok.path to be "tests/fixtures/proc/stat"
+    set ptv_padded to sysmon_core.path_text_valid(" tests/fixtures/proc/stat ", "fixture")
+    expect ptv_padded.ok to be no
+    expect text.contains(ptv_padded.message, "whitespace") to be yes
+    set ptv_tail to sysmon_core.path_text_valid("tests/fixtures/proc/stat ", "fixture")
+    expect ptv_tail.ok to be no
+    set ptv_label_record to sysmon_core.path_text_valid("", {bad: "label"})
+    expect ptv_label_record.ok to be no
+    expect ptv_label_record.path to be ""
+    expect ptv_label_record.message to be "no path path given"
+    set ptv_label_list to sysmon_core.path_text_valid(nothing, ["bad"])
+    expect ptv_label_list.ok to be no
+    expect ptv_label_list.message to be "no path path given"
+    set ptv_ctrl to sysmon_core.path_text_valid("tests/fixtures/" + bytes.text([7]) + "x", "fixture")
+    expect ptv_ctrl.ok to be no
+    expect text.contains(ptv_ctrl.message, "control") to be yes
+end
+test "sysmon: parse_cmdline_limited enforces the byte cap on multibyte output"
+    import sysmon_core
+    set pcb_part to ""
+    set pcb_i to 0
+    while pcb_i < 6000
+        set pcb_part to pcb_part + "漢"
+        set pcb_i to pcb_i + 1
+    end
+    set pcb_cmd to sysmon_core.parse_cmdline_limited(pcb_part, 16384)
+    expect pcb_cmd is not "" to be yes
+    expect length(bytes.from_text(pcb_cmd)) <= 16384 to be yes
+    expect length(pcb_cmd) <= 16384 to be yes
+    set pcb_args to sysmon_core.parse_cmdline_limited("a" + bytes.text([0]) + pcb_part, 16384)
+    expect length(bytes.from_text(pcb_args)) <= 16384 to be yes
+    expect text.starts_with(pcb_args, "a ") to be yes
+end
+test "sysmon: Unicode denial covers categories, noncharacters and invisible selectors"
+    import sysmon_core
+    expect sysmon_core.display_codepoint_safe(888) to be no
+    expect sysmon_core.display_codepoint_safe(64976) to be no
+    expect sysmon_core.display_codepoint_safe(131070) to be no
+    expect sysmon_core.display_codepoint_safe(1114111) to be no
+    expect sysmon_core.display_codepoint_safe(847) to be no
+    expect sysmon_core.display_codepoint_safe(4447) to be no
+    expect sysmon_core.display_codepoint_safe(12644) to be no
+    expect sysmon_core.display_codepoint_safe(65039) to be no
+    expect sysmon_core.display_codepoint_safe(917760) to be no
+    expect sysmon_core.display_codepoint_safe(113824) to be no
+    expect sysmon_core.display_codepoint_safe(119155) to be no
+    expect sysmon_core.display_codepoint_safe(769) to be yes
+    expect sysmon_core.sanitize_display("\uFDD0", 10) to be "?"
+    expect sysmon_core.sanitize_display("\uFE0F", 10) to be "?"
+    expect sysmon_core.sanitize_display("\u034F", 10) to be "?"
+    expect sysmon_core.sanitize_display("\u115F", 10) to be "?"
+    expect sysmon_core.sanitize_display("e\u0301", 10) to be "e\u0301"
+    set udw_vs16 to bytes.text([239, 184, 143])
+    set udw_vs256 to bytes.text([243, 160, 132, 128])
+    expect sysmon_core.char_display_width(udw_vs16) to be 0
+    expect sysmon_core.char_display_width(udw_vs256) to be 0
+    expect sysmon_core.text_display_width("a" + udw_vs16) to be 1
+    expect sysmon_core.text_display_width("a" + udw_vs256) to be 1
+end
+test "sysmon: snapshot budget commits only after successful reads"
+    import sysmon_core
+    set sb_path to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-txn-budget.txt", "t")
+    if files.exists(sb_path) is yes then
+        files.delete(sb_path)
+    end
+    files.write(sb_path, "alpha\nbeta\n")
+    set sb_fail_bytes to {remaining_bytes: 10, remaining_entries: 4, used_bytes: 0, used_entries: 0}
+    set sb_failed to sysmon_core.read_proc_text_limited(sb_path, 100, "fixture", sb_fail_bytes, 0)
+    expect sb_failed.ok to be no
+    expect sb_failed.budget.remaining_bytes to be 10
+    expect sb_failed.budget.remaining_entries to be 4
+    expect sb_failed.budget.used_bytes to be 0
+    expect sb_failed.budget.used_entries to be 0
+    // Failed attempts still expose what they consumed so collectors can
+    // charge repeated failures instead of letting them bypass the budget.
+    expect sb_failed.attempt_budget.remaining_bytes < 10 to be yes
+    expect sb_failed.attempt_budget.used_bytes > 0 to be yes
+    expect sb_failed.attempt_budget.remaining_entries < 4 to be yes
+    set sb_fail_entries to {remaining_bytes: 100, remaining_entries: 1, used_bytes: 0, used_entries: 0}
+    set sb_entry_failed to sysmon_core.read_proc_text_limited(sb_path, 100, "fixture", sb_fail_entries, 0)
+    expect sb_entry_failed.ok to be no
+    expect sb_entry_failed.budget.remaining_bytes to be 100
+    expect sb_entry_failed.budget.remaining_entries to be 1
+    set sb_good to {remaining_bytes: 100, remaining_entries: 4, used_bytes: 0, used_entries: 0}
+    set sb_ok to sysmon_core.read_proc_text_limited(sb_path, 100, "fixture", sb_good, 0)
+    expect sb_ok.ok to be yes
+    expect sb_ok.budget.remaining_bytes to be 89
+    expect sb_ok.budget.remaining_entries to be 2
+    expect sb_ok.budget.used_bytes to be 11
+    expect sb_ok.budget.used_entries to be 2
+    // Threading the committed budget only charges a second successful read.
+    set sb_second to sysmon_core.read_proc_text_limited(sb_path, 100, "fixture", sb_ok.budget, 0)
+    expect sb_second.ok to be yes
+    expect sb_second.budget.remaining_bytes to be 78
+    expect sb_second.budget.remaining_entries to be 0
+    expect sb_second.budget.used_bytes to be 22
+    expect sb_second.budget.used_entries to be 4
+    files.delete(sb_path)
+    set sb_process_budget to {remaining_bytes: 1000, remaining_entries: 10, used_bytes: 0, used_entries: 0}
+    set sb_process_result to sysmon_core.read_process_from_budget_result("tests/fixtures/proc", "2", sb_process_budget)
+    expect sb_process_result.ok to be no
+    expect sb_process_result.budget.remaining_bytes to be 1000
+    expect sb_process_result.budget.remaining_entries to be 10
+    expect sb_process_result.budget.used_bytes to be 0
+    expect sb_process_result.budget.used_entries to be 0
+    // A process read that starts consuming bytes and then fails reports an
+    // attempted charge even though its transactional budget is rolled back.
+    set sb_tiny_process_budget to {remaining_bytes: 32, remaining_entries: 10, used_bytes: 0, used_entries: 0}
+    set sb_tiny_process to sysmon_core.read_process_from_budget_result("tests/fixtures/proc", "1", sb_tiny_process_budget)
+    expect sb_tiny_process.ok to be no
+    expect sb_tiny_process.budget.remaining_bytes to be 32
+    expect sb_tiny_process.budget.used_bytes to be 0
+    expect sb_tiny_process.attempt_budget.remaining_bytes to be 0
+    expect sb_tiny_process.attempt_budget.used_bytes > 0 to be yes
+    expect sb_tiny_process.attempt_budget.used_entries > 0 to be yes
+    // list_processes_checked_budget commits failed-attempt charges so repeated
+    // failing process reads drain and eventually stop on the budget.
+    set sb_list_tiny to sysmon_core.list_processes_checked_budget("tests/fixtures/proc", sb_tiny_process_budget)
+    expect sb_list_tiny.ok to be yes
+    expect length(sb_list_tiny.processes) to be 0
+    expect sb_list_tiny.budget_hit to be yes
+    expect sb_list_tiny.degraded to be yes
+    expect sb_list_tiny.budget.remaining_bytes to be 0
+    expect sb_list_tiny.budget.used_bytes > 0 to be yes
+    expect sb_list_tiny.budget.used_entries > 0 to be yes
+    set sb_list_budget to {remaining_bytes: 10000, remaining_entries: 100, used_bytes: 0, used_entries: 0}
+    set sb_list to sysmon_core.list_processes_checked_budget("tests/fixtures/proc", sb_list_budget)
+    expect sb_list.ok to be yes
+    expect length(sb_list.processes) to be 1
+    expect sb_list.budget.remaining_bytes < 10000 to be yes
+    expect sb_list.budget.used_bytes > 0 to be yes
+    expect sb_list.budget.used_entries > 0 to be yes
+end
+test "sysmon: malformed process fields fail closed without inventing values"
+    import sysmon_core
+    set mpf_status to sysmon_core.parse_process_status("Name: weird\nUid: garbage\nVmRSS: nope kB\nThreads: x\n")
+    expect mpf_status.name to be "weird"
+    expect mpf_status.uid to be -1
+    expect mpf_status.rss_kb to be 0
+    expect mpf_status.threads to be 0
+    expect sysmon_core.baseline_valid({cpu: {total: 10, idle: 5, iowait: 1}, processes: [{pid: 1, cpu_ticks: 5, starttime: 0}]}) to be yes
+    expect sysmon_core.baseline_valid({cpu: {total: 10, idle: 5, iowait: 1}, processes: [{pid: 1, cpu_ticks: 5, starttime: 1.5}]}) to be no
+    expect sysmon_core.baseline_valid({cpu: {total: 10, idle: 5, iowait: 1}, processes: [{pid: 1, cpu_ticks: 5, starttime: -1}]}) to be no
+    expect sysmon_core.same_process_identity({pid: 1, starttime: 0}, {pid: 1, starttime: 0}) to be yes
+    expect sysmon_core.same_process_identity({pid: 1, starttime: 0}, {pid: 1, starttime: 1}) to be no
+    expect sysmon_core.same_process_identity({pid: 1, starttime: -1}, {pid: 1, starttime: -1}) to be no
+    expect sysmon_core.same_process_identity({pid: 1, starttime: 1.5}, {pid: 1, starttime: 1.5}) to be no
+    expect sysmon_core.same_process_identity({pid: 1, starttime: 5}, {pid: 1, starttime: 5}) to be yes
+end
+// ---- Review hardening: unlimited display contract, serialization and parser bounds ----
+test "sysmon hardening: display sanitization honors unlimited width beyond 8192 codepoints"
+    import sysmon_core
+    set rv_long to "a"
+    while length(rv_long) < 9000
+        set rv_long to rv_long + rv_long
+    end
+    set rv_long to text.slice(rv_long, 0, 9000)
+    expect length(rv_long) >= 9000 to be yes
+    set rv_clean to sysmon_core.sanitize_display(rv_long, 0)
+    expect length(rv_clean) to be length(rv_long)
+    expect sysmon_core.text_display_width(rv_long) to be length(rv_long)
+    set rv_capped to sysmon_core.sanitize_display(rv_long, 9000)
+    expect length(rv_capped) to be 9000
+    expect sysmon_core.text_display_width(rv_capped) to be 9000
+    set rv_escape to bytes.text([27])
+    expect sysmon_core.sanitize_display(rv_long + rv_escape, 0) to be rv_long + "?"
+    expect sysmon_core.sanitize_display("  keep  ", 0) to be "  keep  "
+    // Unlimited widths are still capped at a deterministic public-input cap,
+    // so hostile callers cannot force unbounded scans or allocations.
+    set rv_huge to rv_long + rv_long
+    expect length(rv_huge) > 10000 to be yes
+    expect length(sysmon_core.sanitize_display(rv_huge, 0)) to be 10000
+    expect length(sysmon_core.slice_display_width(rv_huge, 100000)) to be 10000
+    expect sysmon_core.sanitize_display("abc", 100000) to be "abc"
+    expect sysmon_core.slice_display_width("abc", 100000) to be "abc"
+    expect sysmon_core.slice_display_width("abc", 0) to be ""
+    expect sysmon_core.slice_display_width("abc", -5) to be ""
+    expect sysmon_core.slice_display_width("abc", 2.9) to be "ab"
+end
+test "sysmon hardening: sanitize_display rejects hostile large nested and cyclic records"
+    import sysmon_core
+    set rv_big to "x"
+    while length(rv_big) < 4000
+        set rv_big to rv_big + rv_big
+    end
+    set rv_record to {name: rv_big, count: 1}
+    expect sysmon_core.sanitize_display(rv_record, 0) to be ""
+    expect sysmon_core.sanitize_display(rv_record, 10) to be ""
+    expect sysmon_core.sanitize_display([rv_big], 0) to be ""
+    set rv_nested to "leaf"
+    set rv_depth to 0
+    while rv_depth < 50
+        set rv_nested to [rv_nested]
+        set rv_depth to rv_depth + 1
+    end
+    expect sysmon_core.sanitize_display(rv_nested, 0) to be ""
+    set rv_cycle to {label: "loop"}
+    set rv_cycle.self to rv_cycle
+    expect sysmon_core.sanitize_display(rv_cycle, 0) to be ""
+    expect sysmon_core.sanitize_display(rv_cycle, 20) to be ""
+end
+test "sysmon hardening: split_key_value survives colon bombs without building all segments"
+    import sysmon_core
+    set rv_colons to ":"
+    while length(rv_colons) < 20000
+        set rv_colons to rv_colons + rv_colons
+    end
+    set rv_bomb to "key:" + rv_colons + "tail"
+    set rv_pair to sysmon_core.split_key_value(rv_bomb)
+    expect rv_pair.key to be "key"
+    expect rv_pair.value to be rv_colons + "tail"
+    expect length(rv_pair.value) to be length(rv_colons) + 4
+    set rv_trimmed to sysmon_core.split_key_value("  key  :  value  :  more  ")
+    expect rv_trimmed.key to be "key"
+    expect rv_trimmed.value to be "value  :  more"
+    expect sysmon_core.split_key_value(":") to be {key: "", value: ""}
+end
+test "sysmon hardening: path raw byte validation shares the UTF-8 decoder and rejects malformed sequences"
+    import sysmon_core
+    expect sysmon_core.path_raw_bytes_valid(bytes.from_text("tests/fixtures/proc/stat"), "fixture").ok to be yes
+    expect sysmon_core.path_raw_bytes_valid(bytes.from_text("/tmp/é/ckpt"), "fixture").ok to be yes
+    expect sysmon_core.path_raw_bytes_valid("not bytes", "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([65, 256], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([192, 128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([193, 191], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([224, 128, 128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([237, 160, 128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([244, 144, 128, 128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([245, 128, 128, 128], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([226, 130], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([65, 0], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([65, 127], "fixture").ok to be no
+    expect sysmon_core.path_raw_bytes_valid([194, 133], "fixture").ok to be no
+    expect text.contains(sysmon_core.path_raw_bytes_valid([194, 133], "fixture").message, "control") to be yes
+    set rv_nul_path to "tests/fixtures/proc/" + bytes.text([0]) + "stat"
+    set rv_nul to sysmon_core.path_text_valid(rv_nul_path, "fixture")
+    expect rv_nul.ok to be no
+    expect text.contains(rv_nul.message, "control") to be yes
+    set rv_del_path to "tests/fixtures/proc/" + bytes.text([127]) + "stat"
+    set rv_del to sysmon_core.path_text_valid(rv_del_path, "fixture")
+    expect rv_del.ok to be no
+    expect text.contains(rv_del.message, "control") to be yes
+    set rv_c1_low to sysmon_core.path_text_valid("tests/fixtures/" + "\u0080" + "x", "fixture")
+    expect rv_c1_low.ok to be no
+    expect text.contains(rv_c1_low.message, "control") to be yes
+    set rv_c1_high to sysmon_core.path_text_valid("tests/fixtures/" + "\u009f" + "x", "fixture")
+    expect rv_c1_high.ok to be no
+    expect text.contains(rv_c1_high.message, "control") to be yes
+    set rv_space_tail to sysmon_core.path_text_valid("tests/fixtures/proc/stat   ", "fixture")
+    expect rv_space_tail.ok to be no
+    expect text.contains(rv_space_tail.message, "whitespace") to be yes
+    set rv_space_lead to sysmon_core.path_text_valid(" tests/fixtures/proc/stat", "fixture")
+    expect rv_space_lead.ok to be no
+    set rv_ws_ctrl to sysmon_core.path_text_valid("tests/fixtures/proc/stat" + bytes.text([32, 7]), "fixture")
+    expect rv_ws_ctrl.ok to be no
+    expect text.contains(rv_ws_ctrl.message, "control") to be yes
+end
+test "sysmon hardening: isolated fixture paths keep independent cleanup prefixes"
+    import sysmon_core
+    set rv_p1 to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-parallel", "t")
+    files.write(rv_p1, "one\n")
+    expect files.exists(rv_p1) to be yes
+    set rv_p2 to sysmon_core.unique_temp_path("tests/fixtures/tmp-sysmon-parallel", "t")
+    expect rv_p2 is not rv_p1 to be yes
+    files.write(rv_p2, "two\n")
+    set rv_prefix1 to text.slice(rv_p1, 15, length(rv_p1) - 15)
+    for each rv_name in path.list("tests/fixtures")
+        if text.starts_with(rv_name, rv_prefix1) then
+            files.delete("tests/fixtures/" + rv_name)
+        end
+    end
+    expect files.exists(rv_p1) to be no
+    expect files.exists(rv_p2) to be yes
+    expect files.read(rv_p2) to be "two\n"
+    files.delete(rv_p2)
+end
+
+// ---- Review fixes: grapheme width, bounded splitting, early stat cap ----
+test "sysmon: display width treats flag pairs and emoji modifiers as graphemes"
+    import sysmon_core
+    set gf_flag to "🇺🇸"
+    set gf_thumb to "👍🏽"
+    expect length(gf_flag) to be 2
+    expect length(gf_thumb) to be 2
+    expect sysmon_core.char_display_width("🇺") to be 2
+    expect sysmon_core.char_display_width("🏽") to be 0
+    expect sysmon_core.text_display_width(gf_flag) to be 2
+    expect sysmon_core.text_display_width(gf_thumb) to be 2
+    expect sysmon_core.text_display_width(gf_flag + gf_flag) to be 4
+    expect sysmon_core.sanitize_display(gf_flag, 2) to be gf_flag
+    expect sysmon_core.sanitize_display(gf_thumb, 2) to be gf_thumb
+    expect sysmon_core.slice_display_width(gf_flag, 1) to be ""
+    expect sysmon_core.slice_display_width(gf_flag, 2) to be gf_flag
+    expect sysmon_core.slice_display_width(gf_thumb, 2) to be gf_thumb
+    expect sysmon_core.slice_display_width(gf_flag + "xyz", 3) to be gf_flag + "x"
+end
+test "sysmon: oversized stat lines are rejected before index scanning"
+    import sysmon_core
+    set el_big to text.pad("x", 131073, "x")
+    set el_line to "1 (" + el_big + ") S 1 2 3"
+    expect sysmon_core.parse_process_stat(1, el_line) is nothing to be yes
+    set el_unterminated to "1 (" + el_big
+    expect sysmon_core.parse_process_stat(1, el_unterminated) is nothing to be yes
+end
+test "sysmon: token splitting and loadavg parsing stay bounded on hostile delimiters"
+    import sysmon_core
+    set bs_lines to "a\n"
+    set bs_spaces to "a "
+    set bs_i to 0
+    while bs_i < 13
+        set bs_lines to bs_lines + bs_lines
+        set bs_spaces to bs_spaces + bs_spaces
+        set bs_i to bs_i + 1
+    end
+    expect sysmon_core.split_lines(bs_lines) to be []
+    expect sysmon_core.split_words(bs_spaces) to be []
+    set bs_long_line to text.pad("x", 131073, "x")
+    expect sysmon_core.split_lines(bs_long_line) to be []
+    expect sysmon_core.parse_loadavg("1 2 3 " + text.pad("9", 40, "9") + "/4 5").running to be 0
+    expect sysmon_core.parse_loadavg("1 2 3 " + text.pad("9", 40, "9") + "/4 5").total_tasks to be 0
+    expect sysmon_core.parse_loadavg("1 2 3 2/4/5 6").running to be 0
+    expect sysmon_core.parse_loadavg("1 2 3 2/4 6").running to be 2
+    expect sysmon_core.parse_loadavg("1 2 3 2/4 6").total_tasks to be 4
+end
+test "sysmon: bounded directory listing caps returned entries and reports truncation"
+    import sysmon_core
+    set bd_listing to sysmon_core.list_directory_bounded_with("tests/fixtures/proc", 1, no)
+    expect bd_listing.ok to be yes
+    expect bd_listing.truncated to be yes
+    expect length(bd_listing.names) to be 1
+    expect bd_listing.count > 1 to be yes
+    expect sysmon_core.list_directory_bounded_with("tests/fixtures/proc", 0, no).ok to be no
 end

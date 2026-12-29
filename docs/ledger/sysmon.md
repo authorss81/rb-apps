@@ -1,8 +1,8 @@
 # sysmon findings ledger
 
 This file records sysmon-specific `[BLOCKED_BY_CORE]` items. The shared
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the cross-app index and is not
-edited by the sysmon slice.
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` carries the cross-app index and mirrors
+these sysmon blockers.
 
 | ID | Status | Target | Summary |
 |---|---|---|---|
@@ -10,9 +10,14 @@ edited by the sysmon slice.
 | SYS-002 | [BLOCKED_BY_CORE] | sysmon / stdlib terminal | No terminal-size, ioctl, or resize API exists, so sysmon uses a fixed page size. |
 | SYS-003 | [BLOCKED_BY_CORE] | sysmon / stdlib process | No portable process enumeration/control API exists, so sysmon reads Linux `/proc` directly. |
 | SYS-004 | [BLOCKED_BY_CORE] | sysmon / stdlib files | No `fsync`/`fdatasync` API exists. Checkpoints use a temp-file rename and recover from process crashes, but power-loss durability depends on OS writeback. |
-| SYS-005 | [BLOCKED_BY_CORE] | sysmon / core concurrency | No file locking, atomic exclusive-create, threads, async tasks, timers, select, or poll API exists. sysmon uses a cooperative PID lock that reclaims stale owners and records the remaining check/rename race. |
+| SYS-005 | [BLOCKED_BY_CORE] | sysmon / core concurrency | `files.create_exclusive` and `files.try_lock` exist and are used for lock claims plus a reclamation/release guard, but core still exposes no descriptor-bound atomic compare-and-unlink/rename, threads, async tasks, timers, select, or poll API. An uncooperative path swap can still race lock operations and sampling remains synchronous. |
 | SYS-006 | [BLOCKED_BY_CORE] | sysmon / CLI exit status | No process-exit/status API exists. The CLI validates flags and prints descriptive `Error: ...` messages, but automation must inspect stderr for failure. |
-| SYS-007 | [BLOCKED_BY_CORE] | sysmon / stdlib files | No `lstat`, `readlink`, `realpath`, inode, or hardlink-identity API exists, so sysmon cannot detect a symlink or hardlink that makes the lock and checkpoint the same file. Lexical aliases are rejected with normalized absolute paths, but canonical file identity remains unavailable. |
+| SYS-007 | [RESOLVED] | sysmon / stdlib files | `path.lstat`, `path.realpath`, and `path.same_file` exist and are used to reject symlink parents/final symlinks and irregular files, check resolved identity around opens, and canonicalize collision checks. No numeric mode/nlink/hardlink-creation or directory-fd `openat`/`O_NOFOLLOW`/descriptor-`fstat` API exists, so a same-directory path-swap window remains (SYS-005). |
+| SYS-008 | [BLOCKED_BY_CORE] | sysmon / stdlib files | `path.list(directory)` returns a fully materialized list; sysmon bounds processed PID entries and per-process IO but cannot bound the initial directory listing allocation on an untrusted proc root because core exposes no lazy directory iterator. |
+| SYS-009 | [BLOCKED_BY_CORE] | sysmon / stdlib files | `files.next_line` allocates a whole line before the post-line byte cap can reject it, and core exposes no bounded chunk/line reader or descriptor `fstat`/`O_NOFOLLOW` open. sysmon checks path kind/size/realpath before and after open and caps bytes/lines, but a same-path swap or giant single line can still allocate before rejection. |
+| SYS-010 | [BLOCKED_BY_CORE] | sysmon / stdlib files | No `openat`/`O_NOFOLLOW`/descriptor `fstat`/`renameat` API exists. Directory validation and listing pin the parent through `files.open_lines` + `/proc/self/fd/N` and verify same-file identity, and reads bind the opened descriptor before/after use, but path-based create/rename mutations retain a documented residual race until descriptor-relative syscalls are exposed. |
+| SYS-011 | [BLOCKED_BY_CORE] | sysmon / stdlib files | No multi-file transactional rename/fsync primitive exists. Checkpoint/backup publication now writes replay state under the replay-state lock before renaming the staged file and rolls the prior state back if the rename fails, so handled failures never leave an untracked published file; a process crash between the state commit and rename can still leave the replay generation one step ahead, which fails closed on read until recovery. |
+| SYS-012 | [BLOCKED_BY_CORE] | sysmon / stdlib files | `path.lstat` exposes only `kind`/`size`/`is_symlink` and no numeric `uid`/`mode`/`gid`, and core has no `chmod`/`fchown` API. sysmon validates owner and mode bits whenever a runtime exposes them (rejecting foreign owners, group/other permissions, and special bits) and fails closed on malformed metadata, but cannot inspect or tighten a pre-existing key file on the current runtime; key trust therefore relies on a private HOME and mode-0600 creation with restrictive umask. |
 
 Slice 2 hardening did not require new core features: load/uptime/swap parsing,
 checkpoint schema validation, trailing-data rejection, temp-file cleanup, CLI
@@ -43,7 +48,7 @@ UTF-8 BOM or trailing carriage return, so checkpoint reads normalize both before
 verifying the checksum. The new behavior (BOM/CRLF tolerance, conflicting
 format detection, integer-only `--uid`, lock/backup collision rejection,
 monotonic heartbeats, and unique lock temporary files) is covered by
-`tests/sysmon_hardening_test.rbl`.
+`tests/sysmon_resilience_test.rbl`.
 
 
 Resilience hardening added no new `[BLOCKED_BY_CORE]` items. PID-reuse-safe CPU
@@ -82,3 +87,114 @@ The new edge-case file is mirrored as `.rb` because `rb test` only
 auto-discovers `*_test.rb`; `ops-core/verify.sh` runs both the canonical `.rbl`
 and the mirror. A checked-in directory fixture occupies a checkpoint backup
 path so the backup-refresh failure branch is exercised deterministically.
+
+Review hardening added no new code paths requiring unavailable core APIs beyond the
+logged SYS-005/SYS-007/SYS-008/SYS-009 limits. The implementation now uses
+bounded descriptor reads with post-open size/path rechecks, symlink-parent
+rejection, exclusive lock guards plus `/proc/<pid>/stat` starttime identity,
+keyed HMAC-SHA-256 framed checkpoints (`SYSMON_HISTORY_KEY` or a validated
+64-hex `$HOME/.sysmon_checkpoint_key` created with mode 0600) with fixed-length
+byte comparison and strict finite/integer validation, malformed-UTF-8 and
+expanded format-control rejection, terminal-cell-aware Unicode sanitization,
+CSV formula neutralization, typed ENOENT classification, deterministic
+fixture-based collector tests, and self-contained bundled entrypoints (no bare
+module import that could be shadowed). Adversarial regressions live in
+`tests/sysmon_resilience_test.rbl` and its byte-identical `.rb` mirror, including
+wrong-key/forged/truncated/replayed checkpoints, corrupt/symlink/directory key
+paths, invalid read limits and budgets, strict digit/PID inputs, display-width
+sentinel behavior, pre-created candidate/symlink paths, lock contention and
+stale guards, fd pinning after deletion, exact bundle/mirror parity, and
+deterministic `run_once` text/JSON/CSV output. Two limitations remain inherent
+to the core: pre-existing key files cannot be checked for numeric mode or
+ownership because lstat exposes no mode/nlink metadata (SYS-007), and true
+multi-process race/spawn tests cannot be written without process/thread APIs,
+so race coverage uses same-process contention, pre-created artifacts, and
+deleted-path/fd checks (SYS-005).
+
+
+Slice 4 hardening regenerates both self-contained entry bundles from
+`src/modules/sysmon_core.rb`, verifies bundle parity and test-mirror parity,
+carries the adversarial hardening suite into the auto-discovered mirrored
+resilience suite, revalidates `/proc/<pid>/stat` starttime after status/cmdline
+reads, rejects malformed stat records, validates proc roots before listing,
+caps fd enumeration, validates path text/traversal in every path helper, bounds
+numeric parsing to `MAX_SAFE_INTEGER`, and marks snapshots degraded when
+process collection reports errors, truncation, budget or limit hits. The
+`path.list` full-materialization and `files.next_line` whole-line allocation
+limits remain SYS-008/SYS-009 core blockers, with root-size rejection and
+pre-copy character caps reducing exposure.
+
+
+Review hardening slice (app-fix-201) added SYS-010 for the residual
+descriptor-relative mutation/open gap: `openat`/`O_NOFOLLOW`/`O_NONBLOCK`/
+`renameat`/descriptor `fstat` are unavailable, so path validation and directory
+listings pin the parent directory via `files.open_lines` + `/proc/self/fd/N`
+with same-file identity rechecks, read paths revalidate the final regular-file
+identity immediately before opening, bind the pinned descriptor, and reject any
+observable swap; unsafe anchors fail closed. A FIFO swapped into the final
+component before core's blocking path open can still block inside core until
+non-blocking/no-follow open primitives exist; `path_race_capabilities()`
+reports this residual explicitly. Path text validation rejects C0/DEL/C1
+controls and malformed UTF-8 using raw-byte validation before trimming,
+non-ASCII key/path slicing uses codepoint-safe splitting, display
+sanitization/slicing cap input bytes/cells, emitted codepoints and combining
+mark floods, and accumulate with list + `text.join` instead of quadratic string
+concatenation. Failed bounded-read/process attempts now expose and commit
+attempted byte/entry consumption so repeated failing reads drain the snapshot
+budget instead of bypassing it. The backup-blocked edge test is serialized with
+a sleep instead of a busy spin, backed by a tracked non-empty blocker fixture,
+and uses per-run temp names for control-byte path checks so parallel test runs
+cannot collide. The legacy `.rbl`-only hardening file was folded into the
+mirrored resilience suite so default `rb test` discovery executes it and the
+bundle/mirror parity test no longer needs exemptions.
+
+App-fix-201 review fixes close the session/lock/replay regressions: the legacy
+`release_lock(path, pid)` wrapper now requires a caller-supplied owning session
+and never trusts the session read from the lock file, `new_session()` draws its
+ownership token from `secure_random_hex()` and fails closed if entropy is
+unavailable, lock identity requires `/proc/<pid>/stat` starttime so legacy and
+same-PID/reused-PID locks are reclaimable instead of blocking forever, replay
+state parsing bounds JSON depth before parsing both wrapper and body, copied
+checkpoints on untracked paths are rejected, the 4096-entry state table fails
+closed on overflow, stale timed orphan `.reclaim` guards recover while legacy
+marker-only guards still fail closed, and replay-state/key paths reject an
+unset, root, or relative `HOME`/`SYSMON_HISTORY_KEY_FILE` so secrets and state
+are never anchored to an untrusted CWD. Adversarial regressions for these
+cases live in `tests/sysmon_slice3_edge_test.rbl` and its byte-identical `.rb`
+mirror. The pre-existing key-file mode/ownership check remains impossible
+because `path.lstat` exposes no numeric mode/nlink metadata (SYS-007), and the
+final-component blocking-open swap remains recorded as SYS-010 pending core
+`openat`/`O_NOFOLLOW`/`O_NONBLOCK`/descriptor `fstat`.
+
+
+App-fix-201 review fixes close the remaining review findings without
+removing working behavior. Display width is now grapheme-aware across
+`text_display_width`, `sanitize_display`, and `slice_display_width`: regional
+indicator pairs count as one two-cell flag instead of two glyphs of four cells,
+and emoji skin-tone modifiers render zero-width on their base. Every unchecked
+`bytes.from_text` in the checkpoint, lock, replay-state, and path validators
+now routes through the fail-closed byte-length helpers and catch pattern.
+Token splitting scans bounded chunks under a token/character cap and fails
+closed on delimiter floods or oversized tokens, and `parse_loadavg` parses its
+`running/total` pair with the same bounded helper instead of splitting an
+uncapped token. Directory listing still inherits the `path.list`
+materialization limit recorded as SYS-008 because core exposes no lazy
+directory iterator, but it now caps requested entries, rejects oversized
+directory metadata, and keeps anchored identity/post-listing rechecks.
+`parse_process_stat` enforces the line byte limit before trimming or scanning
+with `index_of`/`last_index_of`. `same_process_identity` and `baseline_valid`
+accept the valid nonnegative kernel starttime value `0` while continuing to
+reject negative, fractional, missing, and malformed values.
+
+Replay-state publication is now ordered under the replay-state lock: the new
+generation is durably written before the staged checkpoint/backup rename, the
+prior replay state is restored if the rename fails, and every failure path
+removes the actual generated `.tmp.<pid>...`/`.restore...` staged path. The
+fake directory-target test was replaced by one that observes the real staged
+path and proves its cleanup after a failed rename, plus a guarded replay-lock
+failure test proving no checkpoint is published and no staging suffix remains.
+The FIFO-swap blocking residual remains documented as SYS-010, and the
+cross-file crash window under SYS-011 requires a core rename-transaction or
+crash-journal primitive.
+
+Latest app-fix-201 review hardening closes the remaining concrete findings. Key-file checks now validate `stat.uid`/`mode` when exposed and reject foreign/group/other/special metadata; the current runtime metadata gap is logged as SYS-012. `sysmon_trusted_home_text` rejects relative, traversal, trailing-slash, whitespace, control, and format-control HOME/key-file paths, and replay-state/key overrides reject relative or parent-traversal paths. `split_delimited_bounded` validates finite positive integer caps and carries partial multi-character separators across chunk boundaries. `proc_environ_value` scans NUL-delimited `/proc/self/environ` in bounded chunks with entry/byte caps before matching keys. `copy_record` deep-copies via JSON and fails closed instead of aliasing caller records, and `monotonic_sample` never mutates its input. Replay-state tests isolate state/key paths in per-test `/tmp` directories and clean them up. RFC 4231 HMAC-SHA-256 known-answer vectors are explicitly cited, hostile-environment/HOME/separator/key-metadata/large-directory regressions were added, and the FIFO final-component blocking-open residual remains explicitly reported as `fifo_swap_availability_risk` under SYS-010. Directory listing still cannot avoid `path.list` materialization until core provides a lazy iterator (SYS-008), but caps before/after listing and now has oversized-directory truncation/invalid-cap coverage.
