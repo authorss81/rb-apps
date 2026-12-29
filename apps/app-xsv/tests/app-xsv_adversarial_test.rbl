@@ -1,0 +1,659 @@
+test "malformed quotes inside unquoted fields are rejected with line numbers and CRLF is normalized"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_csv
+        set path to "tests/.axsv_adv_bad_quote_" + uid + ".csv"
+        files.write(path, "a\"b\r\nc,d\r\n")
+        set res to app_xsv.run_command(["count", path])
+        expect res.ok to be no
+        expect contains(res.message, "line 1") to be yes
+        expect contains(res.message, "quote") to be yes
+        set parsed to xsv_csv.parse_text("a\"b\r\nc,d\r\n", ",", yes)
+        expect parsed.ok to be no
+        expect contains(parsed.message, "line 1") to be yes
+        set good to xsv_csv.parse_text("a,b\r\n\"x,y\",\"line1\r\nline2\"\r\n", ",", yes)
+        expect good.ok to be yes
+        expect good.table.rows[0][0] to be "x,y"
+        expect good.table.rows[0][1] to be "line1\r\nline2"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "excluding every column fails instead of emitting blank rows"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_adv_empty_select_" + uid + ".csv"
+        files.write(path, "name,city\nAlice,NYC\nBob,LA\n")
+        set all to app_xsv.run_command(["select", "!name,!city", path])
+        expect all.ok to be no
+        expect contains(all.message, "no columns selected") to be yes
+        set numeric to app_xsv.run_command(["select", "!1,!2", path])
+        expect numeric.ok to be no
+        expect contains(numeric.message, "no columns selected") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "join key ranges and extra positionals are rejected"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set left to "tests/.axsv_adv_left_" + uid + ".csv"
+        set right to "tests/.axsv_adv_right_" + uid + ".csv"
+        files.write(left, "id,name\n1,A\n2,B\n")
+        files.write(right, "id,score\n1,10\n2,20\n")
+        set range to app_xsv.run_command(["join", "1-2", left, "id", right])
+        expect range.ok to be no
+        expect contains(range.message, "single column") to be yes
+        set extra to app_xsv.run_command(["join", "id", left, "id", right, "extra"])
+        expect extra.ok to be no
+        expect contains(extra.message, "too many join arguments") to be yes
+        set flagsextra to app_xsv.run_command(["join", left, right, "--left-key", "id", "--right-key", "id", "extra"])
+        expect flagsextra.ok to be no
+        expect contains(flagsextra.message, "too many join arguments") to be yes
+        set multi to app_xsv.run_command(["join", left, right, "--left-key", "id", "--right-key", "name,score"])
+        expect multi.ok to be no
+        expect contains(multi.message, "unknown column") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "output aliases are rejected for frequency index, join inputs and direct inputs"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_adv_alias_" + uid + ".csv"
+        set ipath to path + ".xsvidx"
+        if files.exists(ipath) is yes then
+            files.delete(ipath)
+        end
+        files.write(path, "name,city\nA,NYC\nB,LA\n")
+        set built to app_xsv.run_command(["index", path, "--index", ipath])
+        expect built.ok to be yes
+        set index_before to files.read(ipath)
+        set src_before to files.read(path)
+        set freq to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath, "-o", ipath])
+        expect freq.ok to be no
+        expect contains(freq.message, "aliases") to be yes
+        expect files.read(ipath) to be index_before
+        set selfout to app_xsv.run_command(["select", "name", path, "-o", path])
+        expect selfout.ok to be no
+        expect contains(selfout.message, "aliases") to be yes
+        expect files.read(path) to be src_before
+        set right to "tests/.axsv_adv_alias_right_" + uid + ".csv"
+        set left to "tests/.axsv_adv_alias_left_" + uid + ".csv"
+        files.write(left, "id,name\n1,A\n")
+        files.write(right, "id,v\n1,x\n")
+        set right_before to files.read(right)
+        set joinout to app_xsv.run_command(["join", "id", left, "id", right, "-o", right])
+        expect joinout.ok to be no
+        expect contains(joinout.message, "aliases") to be yes
+        expect files.read(right) to be right_before
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "frequency proves real index hits and rejects schema-valid mismatched counts"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_index
+        set path to "tests/.axsv_adv_index_" + uid + ".csv"
+        set ipath to path + ".xsvidx"
+        if files.exists(ipath) is yes then
+            files.delete(ipath)
+        end
+        files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\n")
+        set built to app_xsv.run_command(["index", path, "--index", ipath])
+        expect built.ok to be yes
+        set hit to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+        expect hit.ok to be yes
+        expect hit.index_hits to be 1
+        expect hit.output to be "field,value,count\ncity,NYC,2\ncity,LA,1"
+        set rec to json.parse(files.read(ipath))
+        set new_freqs to []
+        for each entry in rec.frequencies
+            if entry.index is 1 then
+                set new_vals to []
+                for each pair in entry.values
+                    if pair[0] is "NYC" then
+                        append("new_vals", ["NYC", 1])
+                    else
+                        append("new_vals", ["LA", 2])
+                    end
+                end
+                append("new_freqs", {index: entry.index, name: entry.name, distinct: entry.distinct, truncated: entry.truncated, values: new_vals})
+            else
+                append("new_freqs", entry)
+            end
+        end
+        set rec.frequencies to new_freqs
+        files.write(ipath, json.stringify(rec))
+        set loaded to xsv_index.load_index(ipath)
+        expect loaded.ok to be yes
+        set mismatch to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+        expect mismatch.ok to be yes
+        expect mismatch.index_hits to be 0
+        expect mismatch.output to be "field,value,count\ncity,NYC,2\ncity,LA,1"
+        files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\nD,SF\n")
+        set stale to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+        expect stale.ok to be yes
+        expect stale.index_hits to be 0
+        expect stale.output to be "field,value,count\ncity,NYC,2\ncity,LA,1\ncity,SF,1"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "deeply nested index JSON is rejected before parsing and falls back safely"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_index
+        set deep to ""
+        set i to 0
+        while i < 200
+            set deep to deep + "["
+            set i to i + 1
+        end
+        set deep to deep + "0"
+        set i to 0
+        while i < 200
+            set deep to deep + "]"
+            set i to i + 1
+        end
+        set ipath to "tests/.axsv_adv_deep_" + uid + ".xsvidx"
+        files.write(ipath, deep)
+        set loaded to xsv_index.load_index(ipath)
+        expect loaded.ok to be no
+        expect contains(loaded.message, "deeply") to be yes
+        set path to "tests/.axsv_adv_deep_" + uid + ".csv"
+        files.write(path, "a,b\n1,2\n")
+        set res to app_xsv.run_command(["frequency", path, "--column", "a", "--index", ipath])
+        expect res.ok to be yes
+        expect res.index_hits to be 0
+        expect res.output to be "field,value,count\na,1,1"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "amplification specs and ReDoS patterns fail closed quickly"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_adv_amplify_" + uid + ".csv"
+        files.write(path, "name,city\nA,NYC\nB,LA\n")
+        set spec to "name"
+        set i to 0
+        while i < 5000
+            set spec to spec + ",name"
+            set i to i + 1
+        end
+        set amp to app_xsv.run_command(["select", spec, path])
+        expect amp.ok to be no
+        expect contains(amp.message, "too many column tokens") to be yes
+        set redos to app_xsv.run_command(["search", "(a+)+$", path])
+        expect redos.ok to be no
+        expect contains(redos.message, "invalid search pattern") to be yes
+        set poly to app_xsv.run_command(["search", "a+b", path])
+        expect poly.ok to be no
+        expect contains(poly.message, "invalid search pattern") to be yes
+        set longpat to "a"
+        set i to 0
+        while i < 2000
+            set longpat to longpat + "a"
+            set i to i + 1
+        end
+        set long to app_xsv.run_command(["search", longpat, path])
+        expect long.ok to be no
+        expect contains(long.message, "too long") to be yes
+        set stacked to app_xsv.run_command(["search", "^a++$", path])
+        expect stacked.ok to be no
+        expect contains(stacked.message, "invalid search pattern") to be yes
+        set adj to app_xsv.run_command(["search", "^a+a+$", path])
+        expect adj.ok to be no
+        expect contains(adj.message, "adjacent quantified atoms") to be yes
+        set adjgroup to app_xsv.run_command(["search", "^a+(a+)$", path])
+        expect adjgroup.ok to be no
+        expect contains(adjgroup.message, "adjacent quantified atoms") to be yes
+        set adjgroups to app_xsv.run_command(["search", "^(a+)(a+)$", path])
+        expect adjgroups.ok to be no
+        expect contains(adjgroups.message, "adjacent quantified atoms") to be yes
+        set safe to app_xsv.run_command(["search", "^A+$", path, "--column", "name"])
+        expect safe.ok to be yes
+        expect safe.output to be "name,city\nA,NYC"
+        set separated to app_xsv.run_command(["search", "^a+bc+$", path])
+        expect separated.ok to be yes
+        expect separated.output to be "name,city"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "non-regular and symlink inputs are rejected before reading"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_csv
+        set devnull to xsv_csv.parse_file("/dev/null", ",", yes)
+        expect devnull.ok to be no
+        expect contains(devnull.message, "regular file") to be yes
+        set cmd to app_xsv.run_command(["count", "/dev/null"])
+        expect cmd.ok to be no
+        expect contains(cmd.message, "regular file") to be yes
+        set linkpath to "tests/fixtures/symlink_link.csv"
+        set sym to xsv_csv.parse_file(linkpath, ",", yes)
+        expect sym.ok to be no
+        expect contains(sym.message, "symbolic link") to be yes
+        set symcmd to app_xsv.run_command(["count", linkpath])
+        expect symcmd.ok to be no
+        expect contains(symcmd.message, "symbolic link") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "bare CR normalization preserves quoted CR data and resets quote state"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        import app_xsv
+        set parsed to xsv_csv.parse_text("a,b\r\"x\ry\",z\r\n\"p\rq\",r\r\n", ",", yes)
+        expect parsed.ok to be yes
+        expect parsed.table.headers to be ["a", "b"]
+        expect length(parsed.table.rows) to be 2
+        expect parsed.table.rows[0][0] to be "x\ry"
+        expect parsed.table.rows[0][1] to be "z"
+        expect parsed.table.rows[1][0] to be "p\rq"
+        expect parsed.table.rows[1][1] to be "r"
+        set single to xsv_csv.parse_text("\"h1\"\r\n\"x\ry\"\r\n", ",", yes)
+        expect single.ok to be yes
+        expect single.table.headers to be ["h1"]
+        expect single.table.rows[0][0] to be "x\ry"
+        set path to "tests/.axsv_adv_cr_" + uid + ".csv"
+        files.write(path, "a,b\r\"line1\rline2\",z\r\n")
+        set sel to app_xsv.run_command(["select", "a,b", path])
+        expect sel.ok to be yes
+        expect sel.output to be "a,b\n\"line1\rline2\",z"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "single-line row character limits apply to quoted and unquoted rows"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        set big to "a"
+        set i to 0
+        while i < 24
+            set big to big + big
+            set i to i + 1
+        end
+        set unquoted to xsv_csv.parse_text(big + "b", ",", yes)
+        expect unquoted.ok to be no
+        expect contains(unquoted.message, "row is too large") to be yes
+        set quoted to xsv_csv.parse_text("\"" + big + "b\"", ",", yes)
+        expect quoted.ok to be no
+        expect contains(quoted.message, "row is too large") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "duplicate columns and wide frequency selections respect output budgets"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_adv_dup_select_" + uid + ".csv"
+        set lines to ["name"]
+        set i to 0
+        while i < 500
+            append("lines", to_text(i))
+            set i to i + 1
+        end
+        files.write(path, text.join(lines, "\n") + "\n")
+        set cellspec to "name"
+        set i to 0
+        while i < 4095
+            set cellspec to cellspec + ",name"
+            set i to i + 1
+        end
+        set cellamp to app_xsv.run_command(["select", cellspec, path])
+        expect cellamp.ok to be no
+        expect contains(cellamp.message, "select result is too large (max") to be yes
+        expect contains(cellamp.message, "cells") to be yes
+        set field to "0123456789"
+        set i to 0
+        while i < 15
+            set field to field + field
+            set i to i + 1
+        end
+        set path2 to "tests/.axsv_adv_dup_chars_" + uid + ".csv"
+        files.write(path2, "name\n" + field + "\n")
+        set charspec to "name"
+        set i to 0
+        while i < 399
+            set charspec to charspec + ",name"
+            set i to i + 1
+        end
+        set charamp to app_xsv.run_command(["select", charspec, path2])
+        expect charamp.ok to be no
+        expect contains(charamp.message, "select result is too large (max") to be yes
+        expect contains(charamp.message, "chars") to be yes
+        set even to "0123456789"
+        set i to 0
+        while i < 9
+            set even to even + even
+            set i to i + 1
+        end
+        set freqpath to "tests/.axsv_adv_freq_amp_" + uid + ".csv"
+        set flines to ["v"]
+        set i to 0
+        while i < 10
+            append("flines", to_text(i) + ":" + even)
+            set i to i + 1
+        end
+        files.write(freqpath, text.join(flines, "\n") + "\n")
+        set freqspec to "v"
+        set i to 0
+        while i < 4095
+            set freqspec to freqspec + ",v"
+            set i to i + 1
+        end
+        set freqamp to app_xsv.run_command(["frequency", freqpath, "--column", freqspec, "--no-index"])
+        expect freqamp.ok to be no
+        expect contains(freqamp.message, "frequency result is too large (max") to be yes
+        expect contains(freqamp.message, "chars") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "join character accounting includes delimiters escaping and padding"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_csv
+        set lrows to [["k", "a,b"]]
+        set rrows to [["k", "x\"y"]]
+        set stats to app_xsv.join_group_stats_encoded(lrows, rrows, 2, 2, "inner", ",")
+        expect stats.rows to be 1
+        expect stats.cells to be 4
+        set expected to xsv_csv.encode_row(["k", "a,b", "k", "x\"y"], ",")
+        expect stats.chars to be length(bytes.from_text(expected)) + 1
+        set leftstats to app_xsv.join_group_stats_encoded(lrows, [], 2, 3, "left", ",")
+        expect leftstats.rows to be 1
+        expect leftstats.cells to be 5
+        set expected_left to xsv_csv.encode_row(["k", "a,b", "", "", ""], ",")
+        expect leftstats.chars to be length(bytes.from_text(expected_left)) + 1
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "alternation anchoring and unsupported regex constructs fail closed while safe adjacent atoms run"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_adv_regex_" + uid + ".csv"
+    try
+        import app_xsv
+        files.write(path, "name,other\nab,xx\nAA,yy\n")
+        set alt1 to app_xsv.run_command(["search", "^a+b|a+$", path])
+        expect alt1.ok to be no
+        expect contains(alt1.message, "invalid search pattern") to be yes
+        expect contains(alt1.message, "anchored") to be yes
+        set alt2 to app_xsv.run_command(["search", "a+$|^a+b", path])
+        expect alt2.ok to be no
+        expect contains(alt2.message, "anchored") to be yes
+        set look to app_xsv.run_command(["search", "^(?=a)a+$", path])
+        expect look.ok to be no
+        expect contains(look.message, "invalid search pattern") to be yes
+        set flaginline to app_xsv.run_command(["search", "(?i)^a+$", path])
+        expect flaginline.ok to be no
+        expect contains(flaginline.message, "invalid search pattern") to be yes
+        set named to app_xsv.run_command(["search", "^(?<n>a+)$", path])
+        expect named.ok to be no
+        expect contains(named.message, "invalid search pattern") to be yes
+        set pyname to app_xsv.run_command(["search", "^(?P<n>a+)$", path])
+        expect pyname.ok to be no
+        expect contains(pyname.message, "invalid search pattern") to be yes
+        set backref to app_xsv.run_command(["search", "^(a)\\1$", path])
+        expect backref.ok to be no
+        expect contains(backref.message, "backreference") to be yes
+        set namedref to app_xsv.run_command(["search", "^(a)\\k<n>$", path])
+        expect namedref.ok to be no
+        expect contains(namedref.message, "named backreference") to be yes
+        set bounds to app_xsv.run_command(["search", "^a{2,}$", path])
+        expect bounds.ok to be no
+        expect contains(bounds.message, "repetition bounds") to be yes
+        expect app_xsv.search_pattern_problem("^(a+)(b+)$") to be ""
+        expect app_xsv.search_pattern_problem("^(a+)(?:b+)$") to be ""
+        expect app_xsv.search_pattern_problem("^a+b*$") to be ""
+        set safe_group to app_xsv.run_command(["search", "^(a+)(b+)$", path, "--column", "name"])
+        expect safe_group.ok to be yes
+        expect safe_group.output to be "name,other\nab,xx"
+        set safe_star to app_xsv.run_command(["search", "^a+b*$", path, "--column", "name"])
+        expect safe_star.ok to be yes
+        expect safe_star.output to be "name,other\nab,xx"
+        set safe_noncap to app_xsv.run_command(["search", "^(a+)(?:b+)$", path, "--column", "name"])
+        expect safe_noncap.ok to be yes
+        expect safe_noncap.output to be "name,other\nab,xx"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "regex work budget accumulates globally across search cells"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_adv_budget_" + uid + ".csv"
+    try
+        import app_xsv
+        set value to "x"
+        set i to 0
+        while i < 10
+            set value to value + value
+            set i to i + 1
+        end
+        set rows to ["v"]
+        set i to 0
+        while i < 90
+            append("rows", value)
+            set i to i + 1
+        end
+        files.write(path, text.join(rows, "\n") + "\n")
+        set pat to "^a+"
+        set i to 0
+        while i < 100
+            set pat to pat + "b"
+            set i to i + 1
+        end
+        set pat to pat + "$"
+        expect app_xsv.search_pattern_problem(pat) to be ""
+        set res to app_xsv.run_command(["search", pat, path, "--column", "v"])
+        expect res.ok to be no
+        expect contains(res.message, "regex work budget exceeded") to be yes
+        set one to app_xsv.row_matches_with_budget(["x"], [0], "^x+$", no, no, 5)
+        expect contains(one.message, "regex work budget exceeded") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "hardened read and write paths reject symlinks changes and oversized inputs"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_adv_harden_read_" + uid + ".csv"
+    try
+        import app_xsv
+        import xsv_csv
+        import xsv_index
+        files.write(path, "a,b\n1,2\n")
+        set sym to xsv_csv.read_regular_file("tests/fixtures/symlink_link.csv", 1024, "input")
+        expect sym.ok to be no
+        expect sym.code to be "symlink"
+        expect contains(sym.message, "symbolic link") to be yes
+        set devnull to xsv_csv.read_regular_file("/dev/null", 1024, "input")
+        expect devnull.ok to be no
+        expect devnull.code to be "not_regular"
+        set parent_link to "tests/fixtures/symlink_dir/symlink_target.csv"
+        set parent_read to xsv_csv.parse_file(parent_link, ",", yes)
+        expect parent_read.ok to be no
+        expect contains(parent_read.message, "directory") to be yes
+        set small to xsv_csv.read_regular_file(path, 4, "input")
+        expect small.ok to be no
+        expect small.code to be "too_large"
+        set exact to xsv_csv.read_regular_file(path, 8, "input")
+        expect exact.ok to be yes
+        expect exact.text to be "a,b\n1,2\n"
+        set expected_hash to hash.sha256("a,b\n1,2\n")
+        expect xsv_index.current_source_changed(path, expected_hash) to be no
+        expect xsv_index.current_source_changed(path, "0000000000000000000000000000000000000000000000000000000000000000") to be yes
+        expect xsv_index.current_source_changed("tests/fixtures/symlink_link.csv", hash.sha256(files.read(path))) to be yes
+        set sym_index to xsv_index.load_index("tests/fixtures/symlink_link.csv")
+        expect sym_index.ok to be no
+        expect contains(sym_index.message, "symbolic link") to be yes
+        set target_before to files.read("tests/fixtures/symlink_target.csv")
+        set link_before to files.read("tests/fixtures/symlink_link.csv")
+        set write_link to app_xsv.run_command(["select", "a", path, "-o", "tests/fixtures/symlink_link.csv"])
+        expect write_link.ok to be no
+        expect contains(write_link.message, "symbolic link") to be yes
+        expect files.read("tests/fixtures/symlink_target.csv") to be target_before
+        expect files.read("tests/fixtures/symlink_link.csv") to be link_before
+        set dir_link_out to "tests/fixtures/symlink_dir/.axsv_adv_symdir_" + uid + ".csv"
+        set write_dir_link to app_xsv.run_command(["select", "a", path, "-o", dir_link_out])
+        expect write_dir_link.ok to be no
+        expect contains(write_dir_link.message, "symbolic link") to be yes
+        expect files.exists(dir_link_out) to be no
+        set dotdot to app_xsv.run_command(["select", "a", path, "-o", "tests/../tests/.axsv_adv_dotdot_" + uid + ".csv"])
+        expect dotdot.ok to be no
+        expect contains(dotdot.message, "..") to be yes
+        set dir_target to app_xsv.run_command(["select", "a", path, "-o", "tests/fixtures"])
+        expect dir_target.ok to be no
+        expect contains(dir_target.message, "regular file") to be yes
+        set index_link to app_xsv.run_command(["index", path, "--index", "tests/fixtures/symlink_link.csv"])
+        expect index_link.ok to be no
+        expect contains(index_link.message, "symbolic link") to be yes
+        expect files.read("tests/fixtures/symlink_target.csv") to be target_before
+        set out_path to "tests/.axsv_adv_atomic_" + uid + ".txt"
+        set written to xsv_index.write_atomic_file(out_path, "payload", "output path")
+        expect written.ok to be yes
+        expect files.read(out_path) to be "payload"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+        for each cleanup_name in path.list("tests/fixtures")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/fixtures/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "main reports zero and non-zero exit codes and entry uses sys.exit"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set missing to "tests/.axsv_adv_missing_" + uid + ".csv"
+        set okres to app_xsv.main(["version"])
+        expect okres.ok to be yes
+        expect okres.exit_code to be 0
+        expect okres.output to be "app-xsv 0.1.0"
+        set badres to app_xsv.main(["count", missing])
+        expect badres.ok to be no
+        expect badres.exit_code to be 1
+        expect contains(badres.message, "cannot read") to be yes
+        set unknownres to app_xsv.main(["not-a-command"])
+        expect unknownres.ok to be no
+        expect unknownres.exit_code to be 1
+        set entry_src to files.read("src/app-xsv.rbl")
+        expect contains(entry_src, "sys.exit") to be yes
+        expect contains(entry_src, "axsv_result.exit_code") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end

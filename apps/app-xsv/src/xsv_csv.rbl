@@ -1,15 +1,24 @@
 // xsv_csv: RFC-4180-style CSV parsing, validation and deterministic writing.
 //
 // The parser keeps every value as text so quoting and type inference are never
-// lost on a round trip. A fast path delegates valid comma files to the core
-// csv.parse builtin; anything with a custom delimiter, blank lines or a
-// validation failure goes through the explicit scanner so diagnostics can name
-// the physical line instead of surfacing a panic.
+// lost on a round trip. Input size, row count, total cell count, quote count,
+// field length and NUL bytes are bounded so hostile files fail closed before
+// they can consume unbounded time or memory. Line endings are normalized only
+// outside quoted fields: CRLF and bare CR inside a quoted field are data.
 module xsv_csv
 
     constant CSV_PARSE_CHUNK to 500000
     constant CSV_WRITE_CHUNK to 500000
     constant TYPE_SAMPLE to 64
+    constant CSV_MAX_INPUT_BYTES to 33554432
+    constant CSV_MAX_FIELDS_PER_ROW to 65536
+    constant CSV_MAX_VALUE_CHARS to 1048576
+    constant CSV_MAX_ROWS to 250000
+    constant CSV_MAX_TOTAL_CELLS to 1000000
+    constant CSV_MAX_LINE_BREAKS to 1000000
+    constant CSV_MAX_TOTAL_QUOTES to 262144
+    constant CSV_MAX_ROW_QUOTES to 131072
+    constant CSV_MAX_ROW_CHARS to 16777216
 
     // ---- small text helpers ---------------------------------------------
     to strip_bom(b0_text)
@@ -60,88 +69,333 @@ module xsv_csv
         give back b4_out
     end
 
-    // ---- quote-aware line scanner ---------------------------------------
-    to line_quote_state(b5_line, b5_delimiter)
-        set b5_in_quotes to no
-        set b5_at_start to yes
-        set b5_i to 0
-        while b5_i < length(b5_line)
-            set b5_ch to text.slice(b5_line, b5_i, 1)
-            if b5_in_quotes is yes then
-                if b5_ch is "\"" then
-                    if b5_i + 1 < length(b5_line) then
-                        if text.slice(b5_line, b5_i + 1, 1) is "\"" then
-                            set b5_i to b5_i + 1
-                        else
-                            set b5_in_quotes to no
+    // Normalize line endings only outside quoted fields. The text is processed
+    // physical line by physical line so a hostile file cannot force one giant
+    // global quote split. Quote state follows the delimiter-aware field rules
+    // (quotes in the middle of an unquoted field do not open a quoted field),
+    // so malformed input cannot desynchronise CRLF normalization from the
+    // parser; the parser then rejects the malformed quote itself with a line
+    // number.
+    to piece_starts_field(psf_piece, psf_delimiter)
+        if psf_piece is "" then
+            give back no
+        end
+        if ends_with(psf_piece, "\n") then
+            give back yes
+        end
+        if ends_with(psf_piece, psf_delimiter) then
+            give back yes
+        end
+        give back no
+    end
+
+    to normalize_line_endings(n0_text, n0_delimiter)
+        if text.contains(n0_text, "\r") is no then
+            give back n0_text
+        end
+        set n0_lines to text.split(n0_text, "\n")
+        set n0_out to []
+        set n0_in_quotes to no
+        set n0_at_start to yes
+        set n0_closed to no
+        set n0_dl to length(n0_delimiter)
+        set n0_line_i to 0
+        while n0_line_i < length(n0_lines)
+            set n0_line to n0_lines[n0_line_i]
+            set n0_parts to text.split(n0_line, "\"")
+            set n0_last to length(n0_parts) - 1
+            set n0_line_parts to []
+            set n0_pi to 0
+            while n0_pi <= n0_last
+                set n0_piece to n0_parts[n0_pi]
+                if n0_in_quotes is yes then
+                    append("n0_line_parts", n0_piece)
+                else
+                    set n0_norm to n0_piece
+                    if n0_pi is n0_last and ends_with(n0_norm, "\r") then
+                        set n0_norm to text.slice(n0_norm, 0, length(n0_norm) - 1)
+                    end
+                    if text.contains(n0_norm, "\r") then
+                        set n0_norm to text.replace(n0_norm, "\r", "\n")
+                    end
+                    append("n0_line_parts", n0_norm)
+                    if n0_closed is yes then
+                        if n0_norm is not "" then
+                            if starts_with(n0_norm, n0_delimiter) then
+                                set n0_closed to no
+                                set n0_at_start to piece_starts_field(n0_norm, n0_delimiter)
+                                set n0_rest to text.slice(n0_norm, n0_dl, length(n0_norm) - n0_dl)
+                                if n0_rest is not "" then
+                                    set n0_at_start to piece_starts_field(n0_rest, n0_delimiter)
+                                    if ends_with(n0_rest, n0_delimiter) then
+                                        set n0_at_start to yes
+                                    end
+                                    if ends_with(n0_rest, "\n") then
+                                        set n0_at_start to yes
+                                    end
+                                end
+                            else
+                                set n0_closed to no
+                                set n0_at_start to piece_starts_field(n0_norm, n0_delimiter)
+                            end
                         end
-                    else
-                        set b5_in_quotes to no
+                    else if n0_norm is not "" then
+                        set n0_at_start to piece_starts_field(n0_norm, n0_delimiter)
                     end
                 end
+                if n0_pi < n0_last then
+                    if n0_in_quotes is yes then
+                        set n0_empty_next to no
+                        if n0_pi + 1 < n0_last then
+                            if n0_parts[n0_pi + 1] is "" then
+                                set n0_empty_next to yes
+                            end
+                        end
+                        if n0_empty_next is yes then
+                            append("n0_line_parts", "")
+                            set n0_pi to n0_pi + 1
+                        else
+                            set n0_in_quotes to no
+                            set n0_closed to yes
+                            set n0_at_start to no
+                        end
+                    else if n0_closed is no and n0_at_start is yes then
+                        set n0_in_quotes to yes
+                        set n0_at_start to no
+                    else if n0_closed is yes then
+                        set n0_closed to no
+                        set n0_at_start to no
+                    else
+                        set n0_at_start to no
+                    end
+                end
+                set n0_pi to n0_pi + 1
+            end
+            append("n0_out", text.join(n0_line_parts, "\""))
+            if n0_in_quotes is yes then
+                set n0_at_start to no
             else
-                if b5_ch is b5_delimiter then
-                    set b5_at_start to yes
-                else if b5_ch is "\"" and b5_at_start is yes then
-                    set b5_in_quotes to yes
-                    set b5_at_start to no
-                else
-                    set b5_at_start to no
+                set n0_at_start to yes
+                set n0_closed to no
+            end
+            set n0_line_i to n0_line_i + 1
+        end
+        give back text.join(n0_out, "\n")
+    end
+
+    // ---- quote-aware line state -----------------------------------------
+    // Returns the quote state at the end of the line plus whether the next
+    // character would begin a field. Only end-of-piece delimiter checks are
+    // needed, so hostile delimiter floods never allocate a split list.
+    to line_quote_transition(t0_line, t0_delimiter, t0_in_quotes, t0_at_start)
+        set t0_parts to text.split(t0_line, "\"")
+        set t0_last to length(t0_parts) - 1
+        set t0_inq to t0_in_quotes
+        set t0_at to t0_at_start
+        set t0_closed to no
+        set t0_i to 0
+        while t0_i <= t0_last
+            set t0_piece to t0_parts[t0_i]
+            if t0_inq is no then
+                if t0_closed is yes then
+                    if t0_piece is not "" then
+                        if starts_with(t0_piece, t0_delimiter) then
+                            set t0_closed to no
+                            set t0_at to yes
+                            set t0_rest to text.slice(t0_piece, length(t0_delimiter), length(t0_piece) - length(t0_delimiter))
+                            if t0_rest is not "" then
+                                set t0_at to no
+                                if ends_with(t0_rest, t0_delimiter) then
+                                    set t0_at to yes
+                                end
+                            end
+                        else
+                            set t0_closed to no
+                            set t0_at to no
+                        end
+                    end
+                else if t0_piece is not "" then
+                    if ends_with(t0_piece, t0_delimiter) then
+                        set t0_at to yes
+                    else
+                        set t0_at to no
+                    end
                 end
             end
-            set b5_i to b5_i + 1
+            if t0_i < t0_last then
+                if t0_inq is yes then
+                    set t0_empty_next to no
+                    if t0_i + 1 < t0_last then
+                        if t0_parts[t0_i + 1] is "" then
+                            set t0_empty_next to yes
+                        end
+                    end
+                    if t0_empty_next is yes then
+                        set t0_i to t0_i + 1
+                    else
+                        set t0_inq to no
+                        set t0_closed to yes
+                    end
+                else if t0_closed is no and t0_at is yes then
+                    set t0_inq to yes
+                    set t0_at to no
+                else if t0_closed is no then
+                    set t0_at to no
+                end
+            end
+            set t0_i to t0_i + 1
         end
-        give back b5_in_quotes
+        give back {in_quotes: t0_inq, at_start: t0_at}
+    end
+
+    to line_quote_state(b5_line, b5_delimiter)
+        give back line_quote_transition(b5_line, b5_delimiter, no, yes).in_quotes
     end
 
     to parse_quoted_line(b6_line, b6_delimiter)
+        if length(b6_line) > CSV_MAX_ROW_CHARS then
+            give back {ok: no, fields: [], message: "row is too large"}
+        end
+        if text.count(b6_line, "\"") > CSV_MAX_ROW_QUOTES then
+            give back {ok: no, fields: [], message: "row has too many quote characters"}
+        end
+        set b6_parts to text.split(b6_line, "\"")
+        set b6_last to length(b6_parts) - 1
         set b6_out to []
-        set b6_current to ""
+        set b6_chunks to []
         set b6_in_quotes to no
         set b6_at_start to yes
         set b6_closed to no
         set b6_problem to ""
         set b6_i to 0
-        while b6_i < length(b6_line)
-            set b6_ch to text.slice(b6_line, b6_i, 1)
+        set b6_dl to length(b6_delimiter)
+        while b6_i <= b6_last and b6_problem is ""
+            set b6_piece to b6_parts[b6_i]
             if b6_in_quotes is yes then
-                if b6_ch is "\"" then
-                    if b6_i + 1 < length(b6_line) then
-                        if text.slice(b6_line, b6_i + 1, 1) is "\"" then
-                            set b6_current to b6_current + "\""
-                            set b6_i to b6_i + 1
+                append("b6_chunks", b6_piece)
+            else if b6_closed is yes then
+                if b6_piece is not "" then
+                    if starts_with(b6_piece, b6_delimiter) then
+                        set b6_field to text.join(b6_chunks, "")
+                        if length(b6_field) > CSV_MAX_VALUE_CHARS then
+                            set b6_problem to "field is too large"
                         else
-                            set b6_in_quotes to no
-                            set b6_closed to yes
+                            append("b6_out", b6_field)
+                            set b6_chunks to []
+                            set b6_closed to no
+                            set b6_at_start to yes
+                            set b6_rest to text.slice(b6_piece, b6_dl, length(b6_piece) - b6_dl)
+                            if b6_rest is not "" then
+                                if text.count(b6_rest, b6_delimiter) + 1 > CSV_MAX_FIELDS_PER_ROW then
+                                    set b6_problem to "too many fields"
+                                else
+                                    set b6_segs to text.split(b6_rest, b6_delimiter)
+                                    if length(b6_segs) > 1 then
+                                        if length(b6_segs[0]) > CSV_MAX_VALUE_CHARS then
+                                            set b6_problem to "field is too large"
+                                        else
+                                            append("b6_out", b6_segs[0])
+                                            set b6_segs_i to 1
+                                            while b6_segs_i < length(b6_segs) - 1 and b6_problem is ""
+                                                if length(b6_segs[b6_segs_i]) > CSV_MAX_VALUE_CHARS then
+                                                    set b6_problem to "field is too large"
+                                                else
+                                                    append("b6_out", b6_segs[b6_segs_i])
+                                                end
+                                                set b6_segs_i to b6_segs_i + 1
+                                            end
+                                            if b6_problem is "" then
+                                                set b6_tail to b6_segs[length(b6_segs) - 1]
+                                                if length(b6_tail) > CSV_MAX_VALUE_CHARS then
+                                                    set b6_problem to "field is too large"
+                                                else
+                                                    append("b6_chunks", b6_tail)
+                                                    if b6_tail is "" then
+                                                        set b6_at_start to yes
+                                                    else
+                                                        set b6_at_start to no
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        append("b6_chunks", b6_rest)
+                                        set b6_at_start to no
+                                    end
+                                end
+                            end
                         end
+                    else
+                        set b6_problem to "unexpected text after a closing quote"
+                    end
+                end
+            else if b6_piece is not "" then
+                if text.count(b6_piece, b6_delimiter) + 1 > CSV_MAX_FIELDS_PER_ROW then
+                    set b6_problem to "too many fields"
+                else
+                    set b6_segs to text.split(b6_piece, b6_delimiter)
+                    if length(b6_segs) > 1 then
+                        append("b6_chunks", b6_segs[0])
+                        set b6_field to text.join(b6_chunks, "")
+                        if length(b6_field) > CSV_MAX_VALUE_CHARS then
+                            set b6_problem to "field is too large"
+                        else
+                            append("b6_out", b6_field)
+                            set b6_chunks to []
+                            set b6_segs_i to 1
+                            while b6_segs_i < length(b6_segs) - 1 and b6_problem is ""
+                                if length(b6_segs[b6_segs_i]) > CSV_MAX_VALUE_CHARS then
+                                    set b6_problem to "field is too large"
+                                else
+                                    append("b6_out", b6_segs[b6_segs_i])
+                                end
+                                set b6_segs_i to b6_segs_i + 1
+                            end
+                            if b6_problem is "" then
+                                set b6_tail to b6_segs[length(b6_segs) - 1]
+                                if length(b6_tail) > CSV_MAX_VALUE_CHARS then
+                                    set b6_problem to "field is too large"
+                                else
+                                    append("b6_chunks", b6_tail)
+                                    if b6_tail is "" then
+                                        set b6_at_start to yes
+                                    else
+                                        set b6_at_start to no
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        append("b6_chunks", b6_piece)
+                        set b6_at_start to no
+                    end
+                end
+            end
+            if b6_problem is "" and length(b6_out) > CSV_MAX_FIELDS_PER_ROW then
+                set b6_problem to "too many fields"
+            end
+            if b6_problem is "" and b6_i < b6_last then
+                if b6_in_quotes is yes then
+                    set b6_empty_next to no
+                    if b6_i + 1 < b6_last then
+                        if b6_parts[b6_i + 1] is "" then
+                            set b6_empty_next to yes
+                        end
+                    end
+                    if b6_empty_next is yes then
+                        append("b6_chunks", "\"")
+                        set b6_i to b6_i + 1
                     else
                         set b6_in_quotes to no
                         set b6_closed to yes
                     end
-                else
-                    set b6_current to b6_current + b6_ch
-                end
-            else
-                if b6_closed is yes then
-                    if b6_ch is b6_delimiter then
-                        append("b6_out", b6_current)
-                        set b6_current to ""
-                        set b6_closed to no
-                        set b6_at_start to yes
-                    else
-                        set b6_problem to "unexpected text after a closing quote"
-                        set b6_i to length(b6_line)
-                    end
-                else if b6_ch is b6_delimiter then
-                    append("b6_out", b6_current)
-                    set b6_current to ""
-                    set b6_at_start to yes
-                else if b6_ch is "\"" and b6_at_start is yes then
+                else if b6_closed is no and b6_at_start is yes then
                     set b6_in_quotes to yes
                     set b6_at_start to no
+                else if b6_closed is yes then
+                    set b6_problem to "unexpected text after a closing quote"
                 else
-                    set b6_current to b6_current + b6_ch
-                    set b6_at_start to no
+                    set b6_problem to "unexpected quote in unquoted field"
                 end
             end
             set b6_i to b6_i + 1
@@ -149,9 +403,19 @@ module xsv_csv
         if b6_problem is "" and b6_in_quotes is yes then
             set b6_problem to "unterminated quoted field"
         end
-        append("b6_out", b6_current)
         if b6_problem is not "" then
             give back {ok: no, fields: [], message: b6_problem}
+        end
+        if length(b6_out) > CSV_MAX_FIELDS_PER_ROW then
+            give back {ok: no, fields: [], message: "too many fields"}
+        end
+        set b6_final to text.join(b6_chunks, "")
+        if length(b6_final) > CSV_MAX_VALUE_CHARS then
+            give back {ok: no, fields: [], message: "field is too large"}
+        end
+        append("b6_out", b6_final)
+        if length(b6_out) > CSV_MAX_FIELDS_PER_ROW then
+            give back {ok: no, fields: [], message: "too many fields"}
         end
         give back {ok: yes, fields: b6_out, message: ""}
     end
@@ -162,50 +426,82 @@ module xsv_csv
         set b7_total to length(b7_lines)
         set b7_rows to []
         set b7_width to -1
-        set b7_start to 0
-        while b7_start < b7_total
-            set b7_stop to b7_start + CSV_PARSE_CHUNK
-            if b7_stop > b7_total then
-                set b7_stop to b7_total
-            end
-            set b7_i to b7_start
-            while b7_i < b7_stop
-                set b7_line_no to b7_i + 1
-                set b7_line to strip_cr(b7_lines[b7_i])
-                if b7_line is "" then
-                    set b7_i to b7_i + 1
-                else
-                    set b7_combined to b7_line
-                    set b7_next to b7_i + 1
-                    while line_quote_state(b7_combined, b7_delimiter) is yes
-                        if b7_next >= b7_total then
-                            give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": unterminated quoted field"}
-                        end
-                        set b7_combined to b7_combined + "\n" + strip_cr(b7_lines[b7_next])
-                        set b7_next to b7_next + 1
-                    end
-                    if text.contains(b7_combined, "\"") then
-                        set b7_parsed to parse_quoted_line(b7_combined, b7_delimiter)
-                        if b7_parsed.ok is no then
-                            give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": " + b7_parsed.message}
-                        end
-                        set b7_fields to b7_parsed.fields
-                    else
-                        set b7_fields to text.split(b7_combined, b7_delimiter)
-                    end
-                    if b7_width < 0 then
-                        set b7_width to length(b7_fields)
-                    else if length(b7_fields) is not b7_width then
-                        give back {ok: no, rows: [], width: b7_width, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": expected " + to_text(b7_width) + " fields, found " + to_text(length(b7_fields))}
-                    end
-                    append("b7_rows", b7_fields)
-                    set b7_i to b7_next
-                end
-            end
-            if b7_i > b7_start then
-                set b7_start to b7_i
+        set b7_cells to 0
+        set b7_i to 0
+        while b7_i < b7_total
+            set b7_line_no to b7_i + 1
+            set b7_first to b7_lines[b7_i]
+            if b7_first is "" then
+                set b7_i to b7_i + 1
             else
-                set b7_start to b7_stop
+                if length(b7_first) > CSV_MAX_ROW_CHARS then
+                    give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": row is too large"}
+                end
+                if text.count(b7_first, "\"") > CSV_MAX_ROW_QUOTES then
+                    give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": row has too many quote characters"}
+                end
+                set b7_parts to [b7_first]
+                set b7_chars to length(b7_first)
+                set b7_state to line_quote_transition(b7_first, b7_delimiter, no, yes)
+                set b7_inq to b7_state.in_quotes
+                set b7_next to b7_i + 1
+                set b7_quotes to text.count(b7_first, "\"")
+                while b7_inq is yes
+                    if b7_next >= b7_total then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": unterminated quoted field"}
+                    end
+                    set b7_more to b7_lines[b7_next]
+                    set b7_quotes to b7_quotes + text.count(b7_more, "\"")
+                    if b7_quotes > CSV_MAX_ROW_QUOTES then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": row has too many quote characters"}
+                    end
+                    set b7_chars to b7_chars + 1 + length(b7_more)
+                    if b7_chars > CSV_MAX_ROW_CHARS then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": row is too large"}
+                    end
+                    append("b7_parts", b7_more)
+                    set b7_state to line_quote_transition(b7_more, b7_delimiter, yes, no)
+                    set b7_inq to b7_state.in_quotes
+                    set b7_next to b7_next + 1
+                end
+                set b7_combined to text.join(b7_parts, "\n")
+                set b7_fields to []
+                if text.contains(b7_combined, "\"") then
+                    set b7_parsed to parse_quoted_line(b7_combined, b7_delimiter)
+                    if b7_parsed.ok is no then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": " + b7_parsed.message}
+                    end
+                    set b7_fields to b7_parsed.fields
+                else
+                    if text.count(b7_combined, b7_delimiter) + 1 > CSV_MAX_FIELDS_PER_ROW then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": too many fields"}
+                    end
+                    set b7_fields to text.split(b7_combined, b7_delimiter)
+                end
+                if length(b7_fields) > CSV_MAX_FIELDS_PER_ROW then
+                    give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": too many fields"}
+                end
+                set b7_field_i to 0
+                while b7_field_i < length(b7_fields)
+                    if length(b7_fields[b7_field_i]) > CSV_MAX_VALUE_CHARS then
+                        give back {ok: no, rows: [], width: 0, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": field is too large"}
+                    end
+                    set b7_field_i to b7_field_i + 1
+                end
+                if b7_width < 0 then
+                    set b7_width to length(b7_fields)
+                else if length(b7_fields) is not b7_width then
+                    give back {ok: no, rows: [], width: b7_width, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": expected " + to_text(b7_width) + " fields, found " + to_text(length(b7_fields))}
+                end
+                if length(b7_rows) >= CSV_MAX_ROWS then
+                    give back {ok: no, rows: [], width: b7_width, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": CSV input has too many rows"}
+                end
+                set b7_cells to b7_cells + length(b7_fields)
+                if b7_cells > CSV_MAX_TOTAL_CELLS then
+                    give back {ok: no, rows: [], width: b7_width, line: b7_line_no, message: "line " + to_text(b7_line_no) + ": CSV input has too many cells"}
+                end
+                append("b7_rows", b7_fields)
+                set b7_i to b7_next
             end
         end
         if b7_width < 0 then
@@ -218,8 +514,17 @@ module xsv_csv
         if length(b8_rows) is 0 then
             give back {ok: yes, width: 0, message: ""}
         end
+        if length(b8_rows) > CSV_MAX_ROWS then
+            give back {ok: no, width: 0, message: "CSV input has too many rows"}
+        end
         set b8_width to length(b8_rows[0])
+        if b8_width > CSV_MAX_FIELDS_PER_ROW then
+            give back {ok: no, width: b8_width, message: "row has too many fields"}
+        end
         set b8_total to length(b8_rows)
+        if b8_total * b8_width > CSV_MAX_TOTAL_CELLS then
+            give back {ok: no, width: b8_width, message: "CSV input has too many cells"}
+        end
         set b8_start to 0
         while b8_start < b8_total
             set b8_stop to b8_start + CSV_PARSE_CHUNK
@@ -230,6 +535,13 @@ module xsv_csv
             while b8_i < b8_stop
                 if length(b8_rows[b8_i]) is not b8_width then
                     give back {ok: no, width: b8_width, message: "row " + to_text(b8_i + 1) + " has " + to_text(length(b8_rows[b8_i])) + " fields, expected " + to_text(b8_width)}
+                end
+                set b8_cell_i to 0
+                while b8_cell_i < length(b8_rows[b8_i])
+                    if length(to_text(b8_rows[b8_i][b8_cell_i])) > CSV_MAX_VALUE_CHARS then
+                        give back {ok: no, width: b8_width, message: "row " + to_text(b8_i + 1) + " has an oversized field"}
+                    end
+                    set b8_cell_i to b8_cell_i + 1
                 end
                 set b8_i to b8_i + 1
             end
@@ -245,13 +557,13 @@ module xsv_csv
         if text.contains(b9_text, "\"") then
             give back no
         end
+        if text.contains(b9_text, "\r") then
+            give back no
+        end
         if text.contains(b9_text, "\n\n") then
             give back no
         end
-        if text.contains(b9_text, "\r\n\r\n") then
-            give back no
-        end
-        if starts_with(b9_text, "\n") or starts_with(b9_text, "\r\n") then
+        if starts_with(b9_text, "\n") then
             give back no
         end
         give back yes
@@ -266,6 +578,9 @@ module xsv_csv
         set b10_lower to lowercase(b10_text)
         if b10_lower is "true" or b10_lower is "false" then
             give back "boolean"
+        end
+        if length(b10_text) > 128 then
+            give back "text"
         end
         if regex.is_match(b10_text, "^-?[0-9]+$") then
             give back "integer"
@@ -319,7 +634,7 @@ module xsv_csv
     // ---- table assembly --------------------------------------------------
     to assemble_table(b13_rows, b13_delimiter, b13_has_headers)
         if length(b13_rows) is 0 then
-            give back {ok: yes, table: {headers: [], rows: [], width: 0, delimiter: b13_delimiter, has_headers: b13_has_headers, types: [], source: ""}, message: ""}
+            give back {ok: yes, table: {headers: [], rows: [], width: 0, delimiter: b13_delimiter, has_headers: b13_has_headers, types: [], source: "", source_hash: ""}, message: ""}
         end
         set b13_width to length(b13_rows[0])
         if b13_has_headers is yes then
@@ -335,15 +650,46 @@ module xsv_csv
             set b13_data to b13_rows
         end
         set b13_types to infer_types(b13_data, b13_width)
-        give back {ok: yes, table: {headers: b13_headers, rows: b13_data, width: b13_width, delimiter: b13_delimiter, has_headers: b13_has_headers, types: b13_types, source: ""}, message: ""}
+        give back {ok: yes, table: {headers: b13_headers, rows: b13_data, width: b13_width, delimiter: b13_delimiter, has_headers: b13_has_headers, types: b13_types, source: "", source_hash: ""}, message: ""}
     end
 
     to parse_text(b14_text, b14_delimiter, b14_has_headers)
         set b14_body to strip_bom(to_text(b14_text))
+        if is_text(b14_delimiter) is no then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "delimiter must be exactly one character"}
+        end
+        if length(b14_delimiter) is not 1 then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "delimiter must be exactly one character"}
+        end
+        if b14_delimiter is "\"" or b14_delimiter is "\n" or b14_delimiter is "\r" then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "delimiter must not be a quote, line break or NUL"}
+        end
+        if b14_delimiter is bytes.text([0]) then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "delimiter must not be a quote, line break or NUL"}
+        end
         if b14_body is "" then
             return assemble_table([], b14_delimiter, b14_has_headers)
         end
+        if length(b14_body) > CSV_MAX_INPUT_BYTES then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "CSV input is too large"}
+        end
+        if length(bytes.from_text(b14_body)) > CSV_MAX_INPUT_BYTES then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "CSV input is too large"}
+        end
+        if text.contains(b14_body, bytes.text([0])) then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "NUL byte is not allowed in CSV input"}
+        end
+        if text.count(b14_body, "\n") + text.count(b14_body, "\r") > CSV_MAX_LINE_BREAKS then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "CSV input has too many lines"}
+        end
+        if text.count(b14_body, "\"") > CSV_MAX_TOTAL_QUOTES then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "CSV input has too many quotes"}
+        end
+        set b14_body to normalize_line_endings(b14_body, b14_delimiter)
         if can_use_builtin(b14_body, b14_delimiter) is yes then
+            if text.count(b14_body, ",") + 1 > CSV_MAX_TOTAL_CELLS then
+                give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "CSV input has too many cells"}
+            end
             set b14_builtin to nothing
             try
                 set b14_builtin to csv.parse(b14_body)
@@ -351,29 +697,511 @@ module xsv_csv
                 set b14_builtin to nothing
             end
             if b14_builtin is not nothing then
-                set b14_check to validate_builtin_rows(b14_builtin)
-                if b14_check.ok is yes then
-                    set b14_assembled to assemble_table(b14_builtin, b14_delimiter, b14_has_headers)
-                    give back b14_assembled
+                if is_list(b14_builtin) is yes then
+                    set b14_check to validate_builtin_rows(b14_builtin)
+                    if b14_check.ok is yes then
+                        set b14_assembled to assemble_table(b14_builtin, b14_delimiter, b14_has_headers)
+                        give back b14_assembled
+                    end
                 end
             end
         end
         set b14_scanned to parse_delimited(b14_body, b14_delimiter)
         if b14_scanned.ok is no then
-            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: ""}, line: b14_scanned.line, message: b14_scanned.message}
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b14_delimiter, has_headers: b14_has_headers, types: [], source: "", source_hash: ""}, line: b14_scanned.line, message: b14_scanned.message}
         end
         give back assemble_table(b14_scanned.rows, b14_delimiter, b14_has_headers)
     end
 
-    to parse_file(b15_path, b15_delimiter, b15_has_headers)
-        set b15_text to ""
-        try
-            set b15_text to files.read(b15_path)
-        catch b15_error
-            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b15_delimiter, has_headers: b15_has_headers, types: [], source: b15_path}, line: 0, message: "cannot read " + to_text(b15_path) + ": " + to_text(b15_error)}
+    // ---- hardened filesystem helpers -------------------------------------
+    to close_handle_quiet(ch_handle)
+        if ch_handle is nothing then
+            give back nothing
         end
+        try
+            files.close(ch_handle)
+        catch ch_error
+        end
+        give back nothing
+    end
+
+    to proc_fd_names()
+        import path
+        set pfn_out to []
+        try
+            if files.exists("/proc/self/fd") is no then
+                give back pfn_out
+            end
+            set pfn_entries to path.list("/proc/self/fd")
+            if is_list(pfn_entries) is no then
+                give back pfn_out
+            end
+            for each pfn_entry in pfn_entries
+                set pfn_name to to_text(pfn_entry)
+                try
+                    set pfn_target to to_text(path.readlink("/proc/self/fd/" + pfn_name))
+                    if pfn_target is not "" then
+                        append("pfn_out", pfn_name)
+                    end
+                catch pfn_error
+                end
+            end
+        catch pfn_list_error
+        end
+        give back pfn_out
+    end
+
+    to text_list_has(tlh_list, tlh_value)
+        for each tlh_item in tlh_list
+            if tlh_item is tlh_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to new_fd_name(nf_before, nf_after)
+        set nf_new to []
+        for each nf_name in nf_after
+            if text_list_has(nf_before, nf_name) is no then
+                append("nf_new", nf_name)
+            end
+        end
+        if length(nf_new) is not 1 then
+            give back ""
+        end
+        give back nf_new[0]
+    end
+
+    to stat_is_regular(sr_stat)
+        if is_record(sr_stat) is no then
+            give back no
+        end
+        if sr_stat.is_symlink is yes or sr_stat.kind is "symlink" then
+            give back no
+        end
+        if sr_stat.kind is not "file" then
+            give back no
+        end
+        give back yes
+    end
+
+    to stat_is_directory(sd_stat)
+        if is_record(sd_stat) is no then
+            give back no
+        end
+        if sd_stat.is_symlink is yes or sd_stat.kind is "symlink" then
+            give back no
+        end
+        if sd_stat.kind is not "directory" then
+            give back no
+        end
+        give back yes
+    end
+
+    to lstat_safe_meta(lsm_path)
+        import path
+        try
+            give back path.lstat(lsm_path)
+        catch lsm_error
+            give back nothing
+        end
+    end
+
+    to anchor_directory(ad_dir)
+        import path
+        if is_text(ad_dir) is no or ad_dir is "" then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory path is invalid"}
+        end
+        if text.index_of(ad_dir, bytes.text([0])) is not nothing then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory path contains a NUL byte"}
+        end
+        set ad_abs to ""
+        try
+            set ad_abs to to_text(path.resolve(ad_dir))
+        catch ad_resolve_error
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory cannot be resolved"}
+        end
+        if ad_abs is "" then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory cannot be resolved"}
+        end
+        set ad_pre to lstat_safe_meta(ad_abs)
+        if stat_is_directory(ad_pre) is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory is not a safe regular directory"}
+        end
+        set ad_real to ""
+        try
+            set ad_real to to_text(path.realpath(ad_abs))
+        catch ad_real_error
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory cannot be resolved"}
+        end
+        if ad_real is "" then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory cannot be resolved"}
+        end
+        if stat_is_directory(lstat_safe_meta(ad_real)) is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory is not a safe regular directory"}
+        end
+        try
+            if path.same_file(ad_abs, ad_real) is no then
+                give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory identity changed while resolving"}
+            end
+        catch ad_same_error
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory identity could not be verified"}
+        end
+        set ad_before to proc_fd_names()
+        if length(ad_before) is 0 then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "descriptor support is unavailable (/proc/self/fd)"}
+        end
+        // Revalidate immediately before the path-based open. Core lacks
+        // O_NOFOLLOW/O_DIRECTORY open flags, so the opened descriptor is
+        // verified against the resolved directory inode right afterwards.
+        if stat_is_directory(lstat_safe_meta(ad_abs)) is no or stat_is_directory(lstat_safe_meta(ad_real)) is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory changed before opening"}
+        end
+        try
+            if path.same_file(ad_abs, ad_real) is no or to_text(path.realpath(ad_abs)) is not ad_real then
+                give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory changed before opening"}
+            end
+        catch ad_pre_same_error
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory changed before opening"}
+        end
+        set ad_handle to nothing
+        try
+            set ad_handle to files.open_lines(ad_real)
+        catch ad_open_error
+            set ad_handle to nothing
+        end
+        if ad_handle is nothing then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory could not be opened"}
+        end
+        set ad_after to proc_fd_names()
+        set ad_fd to new_fd_name(ad_before, ad_after)
+        if ad_fd is "" then
+            close_handle_quiet(ad_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory descriptor could not be pinned"}
+        end
+        set ad_fd_path to "/proc/self/fd/" + ad_fd
+        set ad_ok to yes
+        try
+            if to_text(path.realpath(ad_fd_path)) is not ad_real then
+                set ad_ok to no
+            end
+            if ad_ok is yes and path.same_file(ad_fd_path, ad_real) is no then
+                set ad_ok to no
+            end
+        catch ad_fd_error
+            set ad_ok to no
+        end
+        if ad_ok is yes then
+            if stat_is_directory(lstat_safe_meta(ad_abs)) is no or stat_is_directory(lstat_safe_meta(ad_real)) is no then
+                set ad_ok to no
+            end
+        end
+        if ad_ok is yes then
+            try
+                if to_text(path.realpath(ad_abs)) is not ad_real or path.same_file(ad_abs, ad_real) is no then
+                    set ad_ok to no
+                end
+            catch ad_post_error
+                set ad_ok to no
+            end
+        end
+        if ad_ok is no then
+            close_handle_quiet(ad_handle)
+            give back {ok: no, handle: nothing, fd_path: "", real: "", message: "directory changed while opening"}
+        end
+        give back {ok: yes, handle: ad_handle, fd_path: ad_fd_path, real: ad_real, message: ""}
+    end
+
+    to read_error(re_code, re_message)
+        give back {ok: no, text: "", code: re_code, message: re_message}
+    end
+
+    to error_code_for(ecf_message)
+        if text.contains(ecf_message, "symbolic link") then
+            give back "symlink"
+        end
+        if text.contains(ecf_message, "too large") then
+            give back "too_large"
+        end
+        if text.contains(ecf_message, "changed") then
+            give back "changed"
+        end
+        if text.contains(ecf_message, "regular file") then
+            give back "not_regular"
+        end
+        if text.contains(ecf_message, "invalid") or text.contains(ecf_message, "cannot resolve") then
+            give back "invalid_path"
+        end
+        if text.contains(ecf_message, "does not exist") or text.contains(ecf_message, "No such file") then
+            give back "missing"
+        end
+        give back "io"
+    end
+
+    // Read a regular file through a descriptor pinned in /proc/self/fd and a
+    // pinned parent directory. The pre-open path checks are repeated through
+    // the pinned directory path, and the opened descriptor identity/size are
+    // revalidated before and after reading. This closes same-path symlink and
+    // parent-directory swaps; core still lacks no-follow open and chunked
+    // reads, so a hostile same-inode growth window remains documented.
+    to read_regular_file(rd_path, rd_max_bytes, rd_label)
+        import path
+        if is_text(rd_path) is no or rd_path is "" then
+            give back read_error("invalid_path", "invalid path")
+        end
+        if text.index_of(rd_path, bytes.text([0])) is not nothing then
+            give back read_error("invalid_path", "path contains a NUL byte")
+        end
+        set rd_abs to ""
+        try
+            set rd_abs to to_text(path.resolve(rd_path))
+        catch rd_resolve_error
+            give back read_error("invalid_path", "cannot resolve path")
+        end
+        if rd_abs is "" then
+            give back read_error("invalid_path", "cannot resolve path")
+        end
+        set rd_parent_obj to path.parent(rd_abs)
+        set rd_leaf_obj to path.filename(rd_abs)
+        if rd_parent_obj is nothing or rd_leaf_obj is nothing then
+            give back read_error("invalid_path", "invalid path")
+        end
+        set rd_parent to to_text(rd_parent_obj)
+        set rd_leaf to to_text(rd_leaf_obj)
+        if rd_parent is "" or rd_leaf is "" or rd_leaf is "." or rd_leaf is ".." then
+            give back read_error("invalid_path", "invalid path")
+        end
+        set rd_pre to nothing
+        try
+            set rd_pre to path.lstat(rd_path)
+        catch rd_pre_error
+            give back read_error("missing", to_text(rd_pre_error))
+        end
+        if is_record(rd_pre) is no then
+            give back read_error("not_regular", "cannot inspect file metadata")
+        end
+        if rd_pre.is_symlink is yes or rd_pre.kind is "symlink" then
+            give back read_error("symlink", "symbolic link inputs are not allowed")
+        end
+        if rd_pre.kind is not "file" then
+            give back read_error("not_regular", "input is not a regular file")
+        end
+        if is_number(rd_pre.size) is no or rd_pre.size < 0 then
+            give back read_error("not_regular", "cannot determine input size")
+        end
+        if rd_pre.size > rd_max_bytes then
+            give back read_error("too_large", "input file is too large")
+        end
+        set rd_pre_size to rd_pre.size
+        set rd_real to ""
+        try
+            set rd_real to to_text(path.realpath(rd_path))
+        catch rd_real_error
+            give back read_error("invalid_path", "cannot resolve input path")
+        end
+        if rd_real is "" then
+            give back read_error("invalid_path", "cannot resolve input path")
+        end
+        set rd_real_pre to lstat_safe_meta(rd_real)
+        if stat_is_regular(rd_real_pre) is no then
+            give back read_error("not_regular", "input is not a regular file")
+        end
+        if is_number(rd_real_pre.size) is no or rd_real_pre.size is not rd_pre_size then
+            give back read_error("changed", "input file changed while reading")
+        end
+        try
+            if path.same_file(rd_path, rd_real) is no then
+                give back read_error("changed", "input file changed while reading")
+            end
+        catch rd_same_error
+            give back read_error("changed", "input file changed while reading")
+        end
+        set rd_anchor to anchor_directory(rd_parent)
+        if rd_anchor.ok is no then
+            give back read_error("io", rd_anchor.message)
+        end
+        set rd_parent_handle to rd_anchor.handle
+        set rd_anchored to rd_anchor.fd_path + "/" + rd_leaf
+        set rd_problem to ""
+        set rd_a_pre to lstat_safe_meta(rd_anchored)
+        if stat_is_regular(rd_a_pre) is no then
+            if is_record(rd_a_pre) is yes and (rd_a_pre.is_symlink is yes or rd_a_pre.kind is "symlink") then
+                set rd_problem to "symbolic link inputs are not allowed"
+            else
+                set rd_problem to "input is not a regular file"
+            end
+        else if is_number(rd_a_pre.size) is no or rd_a_pre.size is not rd_pre_size then
+            set rd_problem to "input file changed while reading"
+        end
+        if rd_problem is "" then
+            try
+                if path.same_file(rd_anchored, rd_real) is no then
+                    set rd_problem to "input file changed while reading"
+                end
+            catch rd_a_same_error
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        if rd_problem is "" then
+            try
+                if to_text(path.realpath(rd_path)) is not rd_real then
+                    set rd_problem to "input file changed while reading"
+                end
+            catch rd_path_real_error
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        set rd_file_handle to nothing
+        set rd_before_fds to []
+        if rd_problem is "" then
+            set rd_before_fds to proc_fd_names()
+            if length(rd_before_fds) is 0 then
+                set rd_problem to "descriptor support is unavailable (/proc/self/fd)"
+            end
+        end
+        if rd_problem is "" then
+            try
+                set rd_file_handle to files.open_lines(rd_anchored)
+            catch rd_open_error
+                set rd_file_handle to nothing
+                set rd_problem to "cannot open file: " + to_text(rd_open_error)
+            end
+            if rd_file_handle is nothing and rd_problem is "" then
+                set rd_problem to "cannot open file"
+            end
+        end
+        set rd_file_fd_path to ""
+        if rd_problem is "" then
+            set rd_after_fds to proc_fd_names()
+            set rd_file_fd_name to new_fd_name(rd_before_fds, rd_after_fds)
+            if rd_file_fd_name is "" then
+                set rd_problem to "file descriptor could not be pinned"
+            else
+                set rd_file_fd_path to "/proc/self/fd/" + rd_file_fd_name
+                try
+                    if to_text(path.realpath(rd_file_fd_path)) is not rd_real then
+                        set rd_problem to "input file changed while opening"
+                    end
+                    if rd_problem is "" and path.same_file(rd_file_fd_path, rd_real) is no then
+                        set rd_problem to "input file changed while opening"
+                    end
+                catch rd_fd_check_error
+                    set rd_problem to "file descriptor could not be verified"
+                end
+            end
+        end
+        if rd_problem is "" then
+            set rd_post_open to lstat_safe_meta(rd_real)
+            if stat_is_regular(rd_post_open) is no then
+                set rd_problem to "input file changed while opening"
+            else if is_number(rd_post_open.size) is no or rd_post_open.size is not rd_pre_size then
+                set rd_problem to "input file changed while opening"
+            end
+        end
+        if rd_problem is "" then
+            set rd_anchored_post to lstat_safe_meta(rd_anchored)
+            if stat_is_regular(rd_anchored_post) is no then
+                set rd_problem to "input file changed while opening"
+            else if is_number(rd_anchored_post.size) is no or rd_anchored_post.size is not rd_pre_size then
+                set rd_problem to "input file changed while opening"
+            end
+        end
+        if rd_problem is "" then
+            set rd_path_post to lstat_safe_meta(rd_path)
+            if stat_is_regular(rd_path_post) is no then
+                set rd_problem to "input file changed while opening"
+            end
+        end
+        if rd_problem is "" then
+            try
+                if to_text(path.realpath(rd_path)) is not rd_real or path.same_file(rd_path, rd_real) is no then
+                    set rd_problem to "input file changed while opening"
+                end
+            catch rd_path_post_error
+                set rd_problem to "input file changed while opening"
+            end
+        end
+        set rd_text to ""
+        if rd_problem is "" then
+            try
+                set rd_text to files.read(rd_file_fd_path)
+            catch rd_read_error
+                set rd_problem to to_text(rd_read_error)
+            end
+        end
+        if rd_problem is "" then
+            set rd_actual_bytes to length(bytes.from_text(rd_text))
+            if rd_actual_bytes > rd_max_bytes then
+                set rd_problem to "input file is too large"
+            else if rd_actual_bytes is not rd_pre_size then
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        if rd_problem is "" then
+            set rd_final_real to lstat_safe_meta(rd_real)
+            if stat_is_regular(rd_final_real) is no then
+                set rd_problem to "input file changed while reading"
+            else if is_number(rd_final_real.size) is no or rd_final_real.size is not rd_pre_size then
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        if rd_problem is "" then
+            try
+                if path.same_file(rd_file_fd_path, rd_real) is no then
+                    set rd_problem to "input file changed while reading"
+                end
+            catch rd_final_same_error
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        if rd_problem is "" then
+            try
+                if to_text(path.realpath(rd_path)) is not rd_real then
+                    set rd_problem to "input file changed while reading"
+                end
+            catch rd_final_real_error
+                set rd_problem to "input file changed while reading"
+            end
+        end
+        close_handle_quiet(rd_file_handle)
+        close_handle_quiet(rd_parent_handle)
+        if rd_problem is not "" then
+            give back read_error(error_code_for(rd_problem), rd_problem)
+        end
+        give back {ok: yes, text: rd_text, code: "", message: ""}
+    end
+
+    to parse_file(b15_path, b15_delimiter, b15_has_headers)
+        if is_text(b15_path) is no or b15_path is "" then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b15_delimiter, has_headers: b15_has_headers, types: [], source: "", source_hash: ""}, line: 0, message: "cannot read input file: invalid path"}
+        end
+        if text.index_of(b15_path, bytes.text([0])) is not nothing then
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b15_delimiter, has_headers: b15_has_headers, types: [], source: b15_path, source_hash: ""}, line: 0, message: "cannot read " + to_text(b15_path) + ": path contains a NUL byte"}
+        end
+        set b15_read to read_regular_file(b15_path, CSV_MAX_INPUT_BYTES, "input file")
+        if b15_read.ok is no then
+            set b15_reason to b15_read.message
+            if b15_read.code is "symlink" then
+                set b15_reason to "symbolic link inputs are not allowed"
+            else if b15_read.code is "not_regular" then
+                set b15_reason to "input is not a regular file"
+            else if b15_read.code is "too_large" then
+                set b15_reason to "input file is too large"
+            else if b15_read.code is "changed" then
+                set b15_reason to "input file changed while reading"
+            end
+            give back {ok: no, table: {headers: [], rows: [], width: 0, delimiter: b15_delimiter, has_headers: b15_has_headers, types: [], source: b15_path, source_hash: ""}, line: 0, message: "cannot read " + to_text(b15_path) + ": " + b15_reason}
+        end
+        set b15_text to b15_read.text
         set b15_parsed to parse_text(b15_text, b15_delimiter, b15_has_headers)
-        set b15_parsed to {ok: b15_parsed.ok, table: {headers: b15_parsed.table.headers, rows: b15_parsed.table.rows, width: b15_parsed.table.width, delimiter: b15_parsed.table.delimiter, has_headers: b15_parsed.table.has_headers, types: b15_parsed.table.types, source: b15_path}, line: b15_parsed.line, message: b15_parsed.message}
+        set b15_hash to ""
+        try
+            set b15_hash to hash.sha256(b15_text)
+        catch b15_hash_error
+            set b15_hash to ""
+        end
+        set b15_parsed to {ok: b15_parsed.ok, table: {headers: b15_parsed.table.headers, rows: b15_parsed.table.rows, width: b15_parsed.table.width, delimiter: b15_parsed.table.delimiter, has_headers: b15_parsed.table.has_headers, types: b15_parsed.table.types, source: b15_path, source_hash: b15_hash}, line: b15_parsed.line, message: b15_parsed.message}
         give back b15_parsed
     end
 
@@ -414,7 +1242,47 @@ module xsv_csv
         give back b17_out
     end
 
+    to encoded_field_length(efl_value, efl_delimiter)
+        set efl_text to to_text(efl_value)
+        set efl_bytes to length(bytes.from_text(efl_text))
+        set efl_needs to no
+        if text.contains(efl_text, efl_delimiter) then
+            set efl_needs to yes
+        end
+        if text.contains(efl_text, "\"") or text.contains(efl_text, "\n") or text.contains(efl_text, "\r") then
+            set efl_needs to yes
+        end
+        if efl_needs is yes then
+            give back efl_bytes + text.count(efl_text, "\"") + 2
+        end
+        give back efl_bytes
+    end
+
+    to encoded_row_length(erl_row, erl_delimiter)
+        if length(erl_row) is 1 then
+            if to_text(erl_row[0]) is "" then
+                give back 2
+            end
+        end
+        set erl_total to 0
+        set erl_delim_bytes to length(bytes.from_text(erl_delimiter))
+        set erl_i to 0
+        while erl_i < length(erl_row)
+            if erl_i > 0 then
+                set erl_total to erl_total + erl_delim_bytes
+            end
+            set erl_total to erl_total + encoded_field_length(erl_row[erl_i], erl_delimiter)
+            set erl_i to erl_i + 1
+        end
+        give back erl_total
+    end
+
     to encode_row(b18_row, b18_delimiter)
+        if length(b18_row) is 1 then
+            if to_text(b18_row[0]) is "" then
+                give back "\"\""
+            end
+        end
         set b18_cells to []
         for each b18_value in b18_row
             append("b18_cells", encode_field(b18_value, b18_delimiter))

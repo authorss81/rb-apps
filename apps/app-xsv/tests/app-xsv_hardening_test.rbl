@@ -1,0 +1,521 @@
+test "select handles huge column numbers and numeric-looking header names"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_h_select_" + uid + ".csv"
+        files.write(path, "2024-01,name\nx,Alice\ny,Bob\n")
+        set named to app_xsv.run_command(["select", "2024-01", path])
+        expect named.ok to be yes
+        expect named.output to be "2024-01\nx\ny"
+        set huge to "9"
+        set i to 0
+        while i < 400
+            set huge to huge + "9"
+            set i to i + 1
+        end
+        set bad to app_xsv.run_command(["select", huge, path])
+        expect bad.ok to be no
+        expect contains(bad.message, "out of range") to be yes
+        set range to app_xsv.run_command(["select", "1-" + huge, path])
+        expect range.ok to be no
+        expect contains(range.message, "out of range") to be yes
+        set empty to app_xsv.run_command(["select", "", path])
+        expect empty.ok to be no
+        expect contains(empty.message, "no columns selected") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "slice rejects fractional and overflowing bounds without crashing"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_h_slice_" + uid + ".csv"
+        files.write(path, "a,b\n1,2\n3,4\n")
+        set frac to app_xsv.run_command(["slice", path, "--start", "1.9"])
+        expect frac.ok to be no
+        expect contains(frac.message, "invalid number") to be yes
+        set exp to app_xsv.run_command(["slice", path, "--length", "1e2"])
+        expect exp.ok to be no
+        expect contains(exp.message, "invalid number") to be yes
+        set neglen to app_xsv.run_command(["slice", path, "--length", "-2"])
+        expect neglen.ok to be no
+        expect contains(neglen.message, "negative") to be yes
+        set huge to "9"
+        set i to 0
+        while i < 400
+            set huge to huge + "9"
+            set i to i + 1
+        end
+        set over to app_xsv.run_command(["slice", path, "--start", huge])
+        expect over.ok to be no
+        expect contains(over.message, "out of range") to be yes
+        set rowmiss to app_xsv.run_command(["slice", path, "--row", "9"])
+        expect rowmiss.ok to be yes
+        expect rowmiss.output to be "a,b"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "search exact mode treats brackets literally and rejects bad columns"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_h_search_" + uid + ".csv"
+        files.write(path, "name,tag\nAlice,[x]\nBob,y\n")
+        set literal to app_xsv.run_command(["search", "[x]", path, "--exact"])
+        expect literal.ok to be yes
+        expect literal.output to be "name,tag\nAlice,[x]"
+        set regexbad to app_xsv.run_command(["search", "[", path])
+        expect regexbad.ok to be no
+        expect contains(regexbad.message, "invalid search pattern") to be yes
+        set missing to app_xsv.run_command(["search", "x", path, "--column", "nope"])
+        expect missing.ok to be no
+        expect contains(missing.message, "unknown column") to be yes
+        set invempty to app_xsv.run_command(["search", "", path, "--exact", "-v"])
+        expect invempty.ok to be yes
+        expect invempty.output to be "name,tag\nAlice,[x]\nBob,y"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "join empty right table preserves left rows and reports malformed side"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set left to "tests/.axsv_h_join_left_" + uid + ".csv"
+        set emptyright to "tests/.axsv_h_join_empty_" + uid + ".csv"
+        files.write(left, "id,name\n1,A\n")
+        files.write(emptyright, "id,score\n")
+        set inner to app_xsv.run_command(["join", "id", left, "id", emptyright])
+        expect inner.ok to be yes
+        expect inner.output to be "id,name,id,score"
+        set lj to app_xsv.run_command(["join", "id", left, "id", emptyright, "--left"])
+        expect lj.ok to be yes
+        expect lj.output to be "id,name,id,score\n1,A,,"
+        set rj to app_xsv.run_command(["join", "id", emptyright, "id", left, "--right"])
+        expect rj.ok to be yes
+        expect length(text.split(rj.output, "\n")) to be 2
+        set badright to "tests/.axsv_h_join_bad_" + uid + ".csv"
+        files.write(badright, "id,score\n1,2\n1,2,3\n")
+        set malformed to app_xsv.run_command(["join", "id", left, "id", badright])
+        expect malformed.ok to be no
+        expect contains(malformed.message, "line 3") to be yes
+        set full to app_xsv.run_command(["join", "id", left, "id", emptyright, "--full"])
+        expect full.ok to be no
+        expect contains(full.message, "join type") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "frequency ignores corrupted index and rejects negative limit"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        import xsv_index
+        set path to "tests/.axsv_h_freq_" + uid + ".csv"
+        set ipath to path + ".xsvidx"
+        if files.exists(ipath) is yes then
+            files.delete(ipath)
+        end
+        files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\n")
+        set built to app_xsv.run_command(["index", path, "--index", ipath])
+        expect built.ok to be yes
+        set source_hash to hash.sha256(files.read(path))
+        set corrupt to "{\"version\":1,\"app\":\"app-xsv\",\"source\":\"" + path + "\",\"source_hash\":\"" + source_hash + "\",\"delimiter\":\",\",\"has_headers\":true,\"headers\":[\"name\",\"city\"],\"width\":2,\"rows\":3,\"types\":[\"text\",\"text\"],\"frequencies\":[{\"index\":0,\"name\":\"name\",\"distinct\":3,\"truncated\":false,\"values\":[[\"A\",1],[\"B\",1],[\"C\",1]]},{\"index\":1,\"name\":\"city\",\"distinct\":2,\"truncated\":false,\"values\":\"not-a-list\"}]}"
+        files.write(ipath, corrupt)
+        set loaded to xsv_index.load_index(ipath)
+        expect loaded.ok to be no
+        expect contains(loaded.message, "index") to be yes
+        set freq to app_xsv.run_command(["frequency", path, "--column", "city", "--index", ipath])
+        expect freq.ok to be yes
+        expect freq.output to be "field,value,count\ncity,NYC,2\ncity,LA,1"
+        set neg to app_xsv.run_command(["frequency", path, "--column", "city", "--limit", "-1"])
+        expect neg.ok to be no
+        expect contains(neg.message, "negative") to be yes
+        set nohead to "tests/.axsv_h_freq_nohead_" + uid + ".csv"
+        files.write(nohead, "x,1\nx,1\ny,2\n")
+        set nh to app_xsv.run_command(["frequency", nohead, "--no-headers", "--column", "1"])
+        expect nh.ok to be yes
+        expect nh.output to be "column_1,x,2\ncolumn_1,y,1"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "index refuses to overwrite input and does not write on malformed csv"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_h_index_" + uid + ".csv"
+        files.write(path, "a,b\n1,2\n")
+        set self to app_xsv.run_command(["index", path, "--index", path])
+        expect self.ok to be no
+        expect contains(self.message, "overwrite") to be yes
+        expect files.read(path) to be "a,b\n1,2\n"
+        set bad to "tests/.axsv_h_index_bad_" + uid + ".csv"
+        set badidx to bad + ".xsvidx"
+        if files.exists(badidx) is yes then
+            files.delete(badidx)
+        end
+        files.write(bad, "a,b\n1,2,3\n")
+        set failed to app_xsv.run_command(["index", bad])
+        expect failed.ok to be no
+        expect contains(failed.message, "line 2") to be yes
+        expect files.exists(badidx) to be no
+        set negcap to app_xsv.run_command(["index", path, "--cap", "-1"])
+        expect negcap.ok to be no
+        expect contains(negcap.message, "cap must not be negative") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "headers and count validate arity, empty input and malformed rows"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set path to "tests/.axsv_h_meta_" + uid + ".csv"
+        files.write(path, "name,age\nAlice,30\nBob,25\n")
+        set htoomany to app_xsv.run_command(["headers", path, path])
+        expect htoomany.ok to be no
+        expect contains(htoomany.message, "too many") to be yes
+        set ctoomany to app_xsv.run_command(["count", path, path])
+        expect ctoomany.ok to be no
+        expect contains(ctoomany.message, "too many") to be yes
+        set nhcount to app_xsv.run_command(["count", path, "--no-headers"])
+        expect nhcount.output to be "3"
+        set empty to "tests/.axsv_h_empty_" + uid + ".csv"
+        files.write(empty, "")
+        set emptycount to app_xsv.run_command(["count", empty])
+        expect emptycount.ok to be yes
+        expect emptycount.output to be "0"
+        set bad to "tests/.axsv_h_headers_bad_" + uid + ".csv"
+        files.write(bad, "a,b\n1,\"x\"y\n")
+        set badheaders to app_xsv.run_command(["headers", bad])
+        expect badheaders.ok to be no
+        expect contains(badheaders.message, "line 2") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "run_command handles help version unknown and missing commands"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import app_xsv
+        set help to app_xsv.run_command(["help"])
+        expect help.ok to be yes
+        expect contains(help.output, "Usage:") to be yes
+        set ver to app_xsv.run_command(["version"])
+        expect ver.ok to be yes
+        expect ver.output to be "app-xsv 0.1.0"
+        set unknown to app_xsv.run_command(["nope"])
+        expect unknown.ok to be no
+        expect contains(unknown.message, "unknown command") to be yes
+        set none to app_xsv.run_command([])
+        expect none.ok to be no
+        expect contains(none.message, "Usage:") to be yes
+        set badopt to app_xsv.run_command(["count", "tests/.axsv_gold_in_" + uid + ".csv", "--bogus"])
+        expect badopt.ok to be no
+        expect contains(badopt.message, "unknown option") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "csv parser reports physical line numbers after multiline fields"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        set parsed to xsv_csv.parse_text("a,b\n\"x\ny\",1\n1,2,3\n", ",", yes)
+        expect parsed.ok to be no
+        expect contains(parsed.message, "line 4") to be yes
+        expect contains(parsed.message, "expected 2 fields") to be yes
+        set blank to xsv_csv.parse_text("\n\n", ",", yes)
+        expect blank.ok to be yes
+        expect blank.table.width to be 0
+        expect length(blank.table.rows) to be 0
+        set missing to xsv_csv.parse_file("tests/.axsv_h_missing_file_" + uid + ".csv", ",", yes)
+        expect missing.ok to be no
+        expect contains(missing.message, "cannot read") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "csv writer quotes delimiters quotes and line breaks deterministically"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        set line to xsv_csv.encode_row(["a,b", "say \"hi\"", "line1\nline2", ""], ",")
+        expect line to be "\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\","
+        set round to xsv_csv.parse_text("a,b,c,d\n" + line + "\n", ",", yes)
+        expect round.ok to be yes
+        expect round.table.rows[0][0] to be "a,b"
+        expect round.table.rows[0][2] to be "line1\nline2"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "index loader rejects invalid json and wrong metadata"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_index
+        set badjson to "tests/.axsv_h_badjson_" + uid + ".xsvidx"
+        files.write(badjson, "{not json")
+        set parsed to xsv_index.load_index(badjson)
+        expect parsed.ok to be no
+        expect contains(parsed.message, "not valid JSON") to be yes
+        set wrongapp to "tests/.axsv_h_wrongapp_" + uid + ".xsvidx"
+        files.write(wrongapp, json.stringify({version: 1, app: "other"}))
+        set loaded to xsv_index.load_index(wrongapp)
+        expect loaded.ok to be no
+        expect contains(loaded.message, "another application") to be yes
+        set missing to xsv_index.load_index("tests/.axsv_h_no_such_index_" + uid + ".xsvidx")
+        expect missing.ok to be no
+        expect contains(missing.message, "cannot read index") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "single-column empty rows round-trip through writer and commands"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        import app_xsv
+        expect xsv_csv.encode_row([""], ",") to be "\"\""
+        set encoded to xsv_csv.encode_rows([[""], ["x"], [""]], ",")
+        expect encoded to be "\"\"\nx\n\"\""
+        set parsed to xsv_csv.parse_text(encoded, ",", no)
+        expect parsed.ok to be yes
+        expect parsed.table.width to be 1
+        expect length(parsed.table.rows) to be 3
+        expect parsed.table.rows[0][0] to be ""
+        expect parsed.table.rows[1][0] to be "x"
+        expect parsed.table.rows[2][0] to be ""
+        set path to "tests/.axsv_h_onecol_" + uid + ".csv"
+        files.write(path, "v\n\"\"\nx\n\"\"\n")
+        set sel to app_xsv.run_command(["select", "v", path])
+        expect sel.ok to be yes
+        expect sel.output to be "v\n\"\"\nx\n\"\""
+        set output to "tests/.axsv_h_onecol_out_" + uid + ".csv"
+        if files.exists(output) is yes then
+            files.delete(output)
+        end
+        set written to app_xsv.run_command(["select", "v", path, "-o", output])
+        expect written.ok to be yes
+        expect files.read(output) to be "v\n\"\"\nx\n\"\"\n"
+        set readback to xsv_csv.parse_file(output, ",", yes)
+        expect readback.ok to be yes
+        expect length(readback.table.rows) to be 3
+        expect readback.table.rows[0][0] to be ""
+        expect readback.table.rows[1][0] to be "x"
+        expect readback.table.rows[2][0] to be ""
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "delimiter validation runs before empty-input handling and rejects NUL"
+    set uid to text.replace(uuid.generate(), "-", "")
+    try
+        import xsv_csv
+        import app_xsv
+        set empty to "tests/.axsv_h_delim_empty_" + uid + ".csv"
+        files.write(empty, "")
+        set multi to xsv_csv.parse_text("", "ab", yes)
+        expect multi.ok to be no
+        expect contains(multi.message, "delimiter must be exactly one character") to be yes
+        set nul to bytes.text([0])
+        set nulparse to xsv_csv.parse_text("", nul, yes)
+        expect nulparse.ok to be no
+        expect contains(nulparse.message, "delimiter must not be a quote, line break or NUL") to be yes
+        set cmd_multi to app_xsv.run_command(["count", empty, "-d", "ab"])
+        expect cmd_multi.ok to be no
+        expect contains(cmd_multi.message, "delimiter must be exactly one character") to be yes
+        set cmd_nul to app_xsv.run_command(["count", empty, "-d", nul])
+        expect cmd_nul.ok to be no
+        expect contains(cmd_nul.message, "delimiter must not be a quote, line break or NUL") to be yes
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "index output file is written and aliases are rejected"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_h_idxout_" + uid + ".csv"
+    set ipath to path + ".xsvidx"
+    set outpath to "tests/.axsv_h_idxout_report_" + uid + ".txt"
+    try
+        import app_xsv
+        files.write(path, "name,city\nA,NYC\nB,LA\n")
+        set built to app_xsv.run_command(["index", path, "--index", ipath, "-o", outpath])
+        expect built.ok to be yes
+        expect built.output to be ""
+        expect files.exists(ipath) to be yes
+        expect files.exists(outpath) to be yes
+        expect files.read(outpath) to be "indexed 2 row(s), 2 column(s) -> " + ipath + "\n"
+        set input_before to files.read(path)
+        set index_before to files.read(ipath)
+        set alias_in to app_xsv.run_command(["index", path, "--index", ipath, "-o", path])
+        expect alias_in.ok to be no
+        expect contains(alias_in.message, "aliases") to be yes
+        expect files.read(path) to be input_before
+        set alias_idx to app_xsv.run_command(["index", path, "--index", ipath, "-o", ipath])
+        expect alias_idx.ok to be no
+        expect contains(alias_idx.message, "aliases") to be yes
+        expect files.read(ipath) to be index_before
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "duplicate frequency selections reuse cached work and preserve index hits"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_h_freqcache_" + uid + ".csv"
+    set ipath to path + ".xsvidx"
+    try
+        import app_xsv
+        files.write(path, "name,city\nA,NYC\nB,LA\nC,NYC\n")
+        set built to app_xsv.run_command(["index", path, "--index", ipath])
+        expect built.ok to be yes
+        set freq to app_xsv.run_command(["frequency", path, "--column", "city,city,city", "--index", ipath])
+        expect freq.ok to be yes
+        expect freq.index_hits to be 3
+        expect freq.output to be "field,value,count\ncity,NYC,2\ncity,LA,1\ncity,NYC,2\ncity,LA,1\ncity,NYC,2\ncity,LA,1"
+        set mixed to app_xsv.run_command(["frequency", path, "--column", "name,city,name", "--no-index"])
+        expect mixed.ok to be yes
+        expect mixed.index_hits to be 0
+        expect mixed.output to be "field,value,count\nname,A,1\nname,B,1\nname,C,1\ncity,NYC,2\ncity,LA,1\nname,A,1\nname,B,1\nname,C,1"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end
+
+test "column resolution stays linear with many headers and repeated include or exclude tokens"
+    set uid to text.replace(uuid.generate(), "-", "")
+    set path to "tests/.axsv_h_manycols_" + uid + ".csv"
+    try
+        import app_xsv
+        set headers to []
+        set i to 0
+        while i < 1000
+            append("headers", "h" + to_text(i))
+            set i to i + 1
+        end
+        files.write(path, text.join(headers, ",") + "\n")
+        set inctokens to []
+        set i to 0
+        while i < 4096
+            append("inctokens", "h999")
+            set i to i + 1
+        end
+        set inc to app_xsv.run_command(["select", text.join(inctokens, ","), path])
+        expect inc.ok to be yes
+        expect length(text.split(inc.output, ",")) to be 4096
+        set incparts to text.split(inc.output, ",")
+        expect incparts[0] to be "h999"
+        expect incparts[4095] to be "h999"
+        set exctokens to []
+        set i to 0
+        while i < 4096
+            append("exctokens", "!h999")
+            set i to i + 1
+        end
+        set exc to app_xsv.run_command(["select", text.join(exctokens, ","), path])
+        expect exc.ok to be yes
+        expect length(text.split(exc.output, ",")) to be 999
+        set expparts to text.split(exc.output, ",")
+        expect expparts[0] to be "h0"
+        expect expparts[998] to be "h998"
+    finally
+        import path
+        for each cleanup_name in path.list("tests")
+            if contains(to_text(cleanup_name), uid) then
+                files.delete("tests/" + to_text(cleanup_name))
+            end
+        end
+    end
+end

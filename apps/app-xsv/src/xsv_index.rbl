@@ -5,11 +5,226 @@
 // column types and per-column frequency tables. High-cardinality columns keep
 // their bounded top frequencies and are marked truncated instead of inflating
 // the sidecar; unlimited or ascending queries fall back to a direct scan.
+// Reads and writes validate paths and schema strictly; writes stage through an
+// exclusive temporary sibling followed by an atomic rename. Queries verify the
+// sidecar schema and frequency contents against the parsed source before use.
 module xsv_index
 
     constant INDEX_VERSION to 1
     constant INDEX_APP to "app-xsv"
     constant INDEX_TRUNCATED_TOP to 4096
+    constant INDEX_MAX_BYTES to 16777216
+    constant INDEX_MAX_HEADERS to 4096
+    constant INDEX_MAX_VALUES to 200000
+    constant INDEX_MAX_ROWS to 1000000
+    constant INDEX_MAX_SOURCE_BYTES to 33554432
+    constant INDEX_MAX_STRING_CHARS to 65536
+    constant INDEX_MAX_ENTRY_CHARS to 1048576
+    constant INDEX_SOURCE_MAX_CHARS to 4096
+    constant INDEX_MAX_JSON_DEPTH to 64
+
+    to list_has(lh_list, lh_value)
+        for each lh_item in lh_list
+            if lh_item is lh_value then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to index_is_int(ii_value)
+        if is_number(ii_value) is no then
+            give back no
+        end
+        if ii_value < 0 then
+            give back no
+        end
+        if math.floor(ii_value) is not ii_value then
+            give back no
+        end
+        give back yes
+    end
+
+    to index_is_sha256(is_value)
+        if is_text(is_value) is no then
+            give back no
+        end
+        if length(is_value) is not 64 then
+            give back no
+        end
+        if regex.is_match(is_value, "^[0-9a-f]+$") is no then
+            give back no
+        end
+        give back yes
+    end
+
+    to lstat_optional(lo_path)
+        import path
+        if is_text(lo_path) is no then
+            give back nothing
+        end
+        try
+            give back path.lstat(lo_path)
+        catch lo_error
+            give back nothing
+        end
+    end
+
+    to stat_is_regular_file(sr_stat)
+        if is_record(sr_stat) is no then
+            give back no
+        end
+        if sr_stat.is_symlink is yes then
+            give back no
+        end
+        if sr_stat.kind is not "file" then
+            give back no
+        end
+        give back yes
+    end
+
+    to remove_quiet(rq_path)
+        if is_text(rq_path) is no then
+            give back nothing
+        end
+        if rq_path is "" then
+            give back nothing
+        end
+        if lstat_optional(rq_path) is nothing then
+            give back nothing
+        end
+        try
+            files.delete(rq_path)
+        catch rq_error
+            give back nothing
+        end
+        give back nothing
+    end
+
+    to check_write_path(cw_path, cw_label)
+        import path
+        if is_text(cw_path) is no then
+            give back {ok: no, message: cw_label + " must not be empty"}
+        end
+        if trim(cw_path) is "" then
+            give back {ok: no, message: cw_label + " must not be empty"}
+        end
+        if text.index_of(cw_path, bytes.text([0])) is not nothing then
+            give back {ok: no, message: cw_label + " contains a NUL byte"}
+        end
+        set cw_slash to text.split(text.replace(cw_path, "\\", "/"), "/")
+        for each cw_seg in cw_slash
+            if cw_seg is ".." then
+                give back {ok: no, message: cw_label + " must not contain '..'"}
+            end
+        end
+        set cw_abs to ""
+        try
+            set cw_abs to to_text(path.resolve(cw_path))
+        catch cw_resolve_error
+            give back {ok: no, message: cw_label + " cannot be resolved"}
+        end
+        if is_text(cw_abs) is no or cw_abs is "" then
+            give back {ok: no, message: cw_label + " cannot be resolved"}
+        end
+        set cw_cur to cw_abs
+        while cw_cur is not "" and cw_cur is not "/" and cw_cur is not "."
+            set cw_st to lstat_optional(cw_cur)
+            if cw_st is not nothing then
+                if is_record(cw_st) is no then
+                    give back {ok: no, message: cw_label + " cannot be inspected safely"}
+                end
+                if cw_st.is_symlink is yes then
+                    give back {ok: no, message: cw_label + " must not be a symlink (symbolic link)"}
+                end
+                if cw_cur is cw_abs then
+                    if cw_st.kind is not "file" then
+                        give back {ok: no, message: cw_label + " is not a regular file"}
+                    end
+                else
+                    if cw_st.kind is not "directory" then
+                        give back {ok: no, message: cw_label + " parent is not a directory"}
+                    end
+                end
+            end
+            set cw_parent to path.parent(cw_cur)
+            if cw_parent is nothing then
+                break
+            end
+            set cw_parent_text to to_text(cw_parent)
+            if cw_parent_text is cw_cur then
+                break
+            end
+            set cw_cur to cw_parent_text
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to check_index_path(cp_path, cp_allow_missing)
+        give back check_write_path(cp_path, "index path")
+    end
+
+    to paths_alias(pa_left, pa_right)
+        import path
+        if is_text(pa_left) is no or is_text(pa_right) is no then
+            give back no
+        end
+        set pa_left_norm to ""
+        set pa_right_norm to ""
+        try
+            set pa_left_norm to to_text(path.resolve(pa_left))
+        catch pa_left_resolve_error
+            set pa_left_norm to pa_left
+        end
+        try
+            set pa_right_norm to to_text(path.resolve(pa_right))
+        catch pa_right_resolve_error
+            set pa_right_norm to pa_right
+        end
+        if pa_left_norm is not "" and pa_left_norm is pa_right_norm then
+            give back yes
+        end
+        set pa_left_exists to lstat_optional(pa_left)
+        set pa_right_exists to lstat_optional(pa_right)
+        if pa_left_exists is not nothing and pa_right_exists is not nothing then
+            try
+                if path.same_file(pa_left, pa_right) is yes then
+                    give back yes
+                end
+            catch pa_same_error
+            end
+        end
+        set pa_left_real to ""
+        set pa_right_real to ""
+        try
+            set pa_left_real to to_text(path.realpath(pa_left))
+        catch pa_left_error
+            set pa_left_real to ""
+        end
+        try
+            set pa_right_real to to_text(path.realpath(pa_right))
+        catch pa_right_error
+            set pa_right_real to ""
+        end
+        if pa_left_real is not "" and pa_right_real is not "" and pa_left_real is pa_right_real then
+            give back yes
+        end
+        // Target may not exist yet: resolve its existing parent and compare.
+        set pa_parent to path.parent(pa_right)
+        set pa_leaf to path.filename(pa_right)
+        if pa_parent is not nothing and is_text(pa_leaf) is yes and pa_left_real is not "" then
+            set pa_parent_real to ""
+            try
+                set pa_parent_real to to_text(path.realpath(to_text(pa_parent)))
+            catch pa_parent_error
+                set pa_parent_real to ""
+            end
+            if pa_parent_real is not "" and pa_parent_real + "/" + pa_leaf is pa_left_real then
+                give back yes
+            end
+        end
+        give back no
+    end
 
     to zero_pad(i0_value, i0_width)
         set i0_out to to_text(i0_value)
@@ -62,6 +277,21 @@ module xsv_index
         give back sort_pairs(i4_pairs, i4_name, i4_ascending, i4_limit)
     end
 
+    to pairs_fit_budget(pfb_records)
+        set pfb_chars to 0
+        for each pfb_record in pfb_records
+            set pfb_value to to_text(pfb_record.value)
+            if length(pfb_value) > INDEX_MAX_STRING_CHARS then
+                give back no
+            end
+            set pfb_chars to pfb_chars + length(pfb_value) + 32
+            if pfb_chars > INDEX_MAX_ENTRY_CHARS then
+                give back no
+            end
+        end
+        give back yes
+    end
+
     to build_frequency_entry(i5_table, i5_index, i5_cap)
         import xsv_csv
         set i5_name to ""
@@ -73,15 +303,29 @@ module xsv_index
         set i5_values to xsv_csv.column_values(i5_table.rows, i5_index)
         set i5_counter to collections.counter(i5_values)
         set i5_distinct to length(i5_counter.counts)
-        set i5_truncated to no
         set i5_pairs to i5_counter.counts
-        if i5_distinct > i5_cap then
+        set i5_truncated to no
+        if i5_distinct > i5_cap or i5_distinct > INDEX_MAX_VALUES then
             set i5_truncated to yes
+        end
+        if i5_truncated is yes then
             set i5_top to sort_pairs(i5_pairs, i5_name, no, INDEX_TRUNCATED_TOP)
             set i5_pairs to []
             for each i5_record in i5_top
                 append("i5_pairs", [i5_record.value, i5_record.count])
             end
+        end
+        // Keep the sidecar bounded even when fields or tables are enormous.
+        set i5_record_list to []
+        for each i5_pair in i5_pairs
+            append("i5_record_list", {value: i5_pair[0]})
+        end
+        if pairs_fit_budget(i5_record_list) is no then
+            set i5_truncated to yes
+            set i5_pairs to []
+        end
+        if i5_truncated is yes and length(i5_pairs) is 0 and i5_distinct > 0 then
+            give back {index: i5_index, name: i5_name, distinct: i5_distinct, truncated: yes, values: []}
         end
         give back {index: i5_index, name: i5_name, distinct: i5_distinct, truncated: i5_truncated, values: i5_pairs}
     end
@@ -90,20 +334,18 @@ module xsv_index
         set i6_frequencies to []
         set i6_col to 0
         while i6_col < i6_table.width
-            append("i6_frequencies", build_frequency_entry(i6_table, i6_col, i6_cap))
+            set i6_entry to build_frequency_entry(i6_table, i6_col, i6_cap)
+            if i6_entry.distinct > INDEX_MAX_VALUES and i6_entry.truncated is no then
+                set i6_entry.truncated to yes
+            end
+            append("i6_frequencies", i6_entry)
             set i6_col to i6_col + 1
-        end
-        set i6_hash to ""
-        try
-            set i6_hash to hash.sha256(files.read(i6_source))
-        catch i6_hash_error
-            set i6_hash to ""
         end
         give back {
             version: INDEX_VERSION,
             app: INDEX_APP,
             source: i6_source,
-            source_hash: i6_hash,
+            source_hash: i6_table.source_hash,
             delimiter: i6_table.delimiter,
             has_headers: i6_table.has_headers,
             headers: i6_table.headers,
@@ -114,18 +356,262 @@ module xsv_index
         }
     end
 
-    to write_index(i7_path, i7_index)
+    to stat_is_directory(sd_stat)
+        if is_record(sd_stat) is no then
+            give back no
+        end
+        if sd_stat.is_symlink is yes or sd_stat.kind is "symlink" then
+            give back no
+        end
+        if sd_stat.kind is not "directory" then
+            give back no
+        end
+        give back yes
+    end
+
+    to anchor_still_valid(asv_anchor, asv_parent)
+        import path
+        if stat_is_directory(lstat_optional(asv_parent)) is no then
+            give back no
+        end
+        if stat_is_directory(lstat_optional(asv_anchor.real)) is no then
+            give back no
+        end
+        set asv_current_real to ""
         try
-            files.write(i7_path, json.stringify(i7_index))
-        catch i7_error
-            give back {ok: no, path: i7_path, message: "cannot write index " + to_text(i7_path) + ": " + to_text(i7_error)}
+            set asv_current_real to to_text(path.realpath(asv_parent))
+        catch asv_real_error
+            give back no
+        end
+        if asv_current_real is not asv_anchor.real then
+            give back no
+        end
+        try
+            if path.same_file(asv_parent, asv_anchor.fd_path) is no then
+                give back no
+            end
+            if path.same_file(asv_anchor.real, asv_anchor.fd_path) is no then
+                give back no
+            end
+        catch asv_same_error
+            give back no
+        end
+        give back yes
+    end
+
+    // Create a sibling temp file, verify it, and atomically rename it into
+    // place using a pinned parent-directory descriptor path
+    // (/proc/self/fd/<dirfd>/<leaf>). A swap of the parent pathname after
+    // anchoring cannot redirect the temp creation, readback or rename.
+    to write_atomic_file(wf_path, wf_payload, wf_label)
+        import path
+        import xsv_csv
+        set wf_check to check_write_path(wf_path, wf_label)
+        if wf_check.ok is no then
+            give back {ok: no, message: wf_check.message}
+        end
+        set wf_abs to ""
+        try
+            set wf_abs to to_text(path.resolve(wf_path))
+        catch wf_resolve_error
+            give back {ok: no, message: wf_label + " cannot be resolved"}
+        end
+        if wf_abs is "" then
+            give back {ok: no, message: wf_label + " cannot be resolved"}
+        end
+        set wf_parent_obj to path.parent(wf_abs)
+        set wf_leaf_obj to path.filename(wf_abs)
+        if wf_parent_obj is nothing or wf_leaf_obj is nothing then
+            give back {ok: no, message: wf_label + " cannot be resolved"}
+        end
+        set wf_parent to to_text(wf_parent_obj)
+        set wf_leaf to to_text(wf_leaf_obj)
+        if wf_parent is "" or wf_leaf is "" or wf_leaf is "." or wf_leaf is ".." then
+            give back {ok: no, message: wf_label + " cannot be resolved"}
+        end
+        set wf_anchor to xsv_csv.anchor_directory(wf_parent)
+        if wf_anchor.ok is no then
+            give back {ok: no, message: wf_label + " cannot be anchored: " + wf_anchor.message}
+        end
+        set wf_handle to wf_anchor.handle
+        set wf_base to wf_anchor.fd_path
+        set wf_target to wf_base + "/" + wf_leaf
+        set wf_payload_bytes to length(bytes.from_text(wf_payload))
+        set wf_problem to ""
+        set wf_target_stat to lstat_optional(wf_target)
+        if wf_target_stat is not nothing then
+            if is_record(wf_target_stat) is no then
+                set wf_problem to wf_label + " cannot be inspected safely"
+            else if wf_target_stat.is_symlink is yes or wf_target_stat.kind is "symlink" then
+                set wf_problem to wf_label + " must not be a symlink (symbolic link)"
+            else if stat_is_regular_file(wf_target_stat) is no then
+                set wf_problem to wf_label + " is not a regular file"
+            end
+        end
+        set wf_temp to ""
+        set wf_attempt to 0
+        while wf_problem is "" and wf_temp is "" and wf_attempt < 32
+            set wf_token to ""
+            try
+                set wf_token to text.replace(uuid.generate(), "-", "")
+            catch wf_token_error
+                set wf_token to to_text(time.now().seconds) + to_text(time.now().nanoseconds)
+            end
+            set wf_candidate to wf_base + "/" + wf_leaf + ".tmp." + wf_token + "." + to_text(wf_attempt)
+            if lstat_optional(wf_candidate) is nothing then
+                set wf_created to no
+                try
+                    set wf_created to files.create_exclusive(wf_candidate, wf_payload)
+                catch wf_create_error
+                    set wf_created to no
+                end
+                if wf_created is yes then
+                    set wf_temp to wf_candidate
+                end
+            end
+            set wf_attempt to wf_attempt + 1
+        end
+        if wf_problem is "" and wf_temp is "" then
+            set wf_problem to wf_label + " temporary file could not be created"
+        end
+        if wf_problem is "" then
+            set wf_temp_stat to lstat_optional(wf_temp)
+            if stat_is_regular_file(wf_temp_stat) is no then
+                set wf_problem to wf_label + " temporary file failed verification"
+            else if is_number(wf_temp_stat.size) is no or wf_temp_stat.size is not wf_payload_bytes then
+                set wf_problem to wf_label + " temporary file failed verification"
+            end
+        end
+        if wf_problem is "" then
+            set wf_readback to ""
+            try
+                set wf_readback to files.read(wf_temp)
+            catch wf_read_error
+                set wf_problem to wf_label + " " + to_text(wf_read_error)
+            end
+            if wf_problem is "" and wf_readback is not wf_payload then
+                set wf_problem to wf_label + " temporary file content mismatch"
+            end
+        end
+        if wf_problem is "" then
+            if anchor_still_valid(wf_anchor, wf_parent) is no then
+                set wf_problem to wf_label + " parent changed while writing"
+            end
+        end
+        if wf_problem is "" then
+            set wf_target_recheck to lstat_optional(wf_target)
+            if wf_target_recheck is not nothing then
+                if is_record(wf_target_recheck) is no then
+                    set wf_problem to wf_label + " cannot be inspected safely"
+                else if wf_target_recheck.is_symlink is yes or wf_target_recheck.kind is "symlink" then
+                    set wf_problem to wf_label + " must not be a symlink (symbolic link)"
+                else if stat_is_regular_file(wf_target_recheck) is no then
+                    set wf_problem to wf_label + " is not a regular file"
+                end
+            end
+        end
+        if wf_problem is "" then
+            set wf_temp_recheck to lstat_optional(wf_temp)
+            if stat_is_regular_file(wf_temp_recheck) is no then
+                set wf_problem to wf_label + " temporary file failed verification"
+            else if is_number(wf_temp_recheck.size) is no or wf_temp_recheck.size is not wf_payload_bytes then
+                set wf_problem to wf_label + " temporary file failed verification"
+            end
+        end
+        if wf_problem is "" then
+            try
+                files.rename(wf_temp, wf_target)
+                set wf_temp to ""
+            catch wf_rename_error
+                set wf_problem to wf_label + " " + to_text(wf_rename_error)
+            end
+        end
+        if wf_problem is "" then
+            set wf_final_stat to lstat_optional(wf_target)
+            if stat_is_regular_file(wf_final_stat) is no then
+                set wf_problem to wf_label + " failed verification"
+            else if is_number(wf_final_stat.size) is no or wf_final_stat.size is not wf_payload_bytes then
+                set wf_problem to wf_label + " failed verification"
+            end
+        end
+        if wf_temp is not "" then
+            remove_quiet(wf_temp)
+        end
+        xsv_csv.close_handle_quiet(wf_handle)
+        if wf_problem is not "" then
+            give back {ok: no, message: wf_problem}
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    to write_index(i7_path, i7_index)
+        set i7_check to check_index_path(i7_path, yes)
+        if i7_check.ok is no then
+            give back {ok: no, path: i7_path, message: i7_check.message}
+        end
+        set i7_payload to json.stringify(i7_index)
+        set i7_payload_bytes to length(bytes.from_text(i7_payload))
+        if i7_payload_bytes > INDEX_MAX_BYTES then
+            give back {ok: no, path: i7_path, message: "index is too large to write"}
+        end
+        set i7_written to write_atomic_file(i7_path, i7_payload, "index path")
+        if i7_written.ok is no then
+            give back {ok: no, path: i7_path, message: i7_written.message}
         end
         give back {ok: yes, path: i7_path, message: ""}
     end
 
+    to current_source_changed(ics_source, ics_expected_hash)
+        import xsv_csv
+        if index_is_sha256(ics_expected_hash) is no then
+            give back yes
+        end
+        set ics_read to xsv_csv.read_regular_file(ics_source, INDEX_MAX_SOURCE_BYTES, "source path")
+        if ics_read.ok is no then
+            give back yes
+        end
+        set ics_text to ics_read.text
+        set ics_hash to ""
+        try
+            set ics_hash to hash.sha256(ics_text)
+        catch ics_hash_error
+            give back yes
+        end
+        if ics_hash is not ics_expected_hash then
+            give back yes
+        end
+        give back no
+    end
+
     to build_index(i8_table, i8_source, i8_path, i8_cap)
+        import path
         if i8_path is "" then
             set i8_path to path_for(i8_source)
+        end
+        if paths_alias(i8_source, i8_path) is yes then
+            give back {ok: no, index: {}, path: i8_path, message: "index path aliases the input file and must not overwrite it"}
+        end
+        set i8_check to check_index_path(i8_path, yes)
+        if i8_check.ok is no then
+            give back {ok: no, index: {}, path: i8_path, message: i8_check.message}
+        end
+        if index_is_sha256(i8_table.source_hash) is no then
+            give back {ok: no, index: {}, path: i8_path, message: "cannot fingerprint input file; refusing to write index"}
+        end
+        if current_source_changed(i8_source, i8_table.source_hash) is yes then
+            give back {ok: no, index: {}, path: i8_path, message: "input file changed while indexing; refusing to write index"}
+        end
+        if i8_table.width > INDEX_MAX_HEADERS then
+            give back {ok: no, index: {}, path: i8_path, message: "input has too many columns to index"}
+        end
+        if length(i8_table.rows) > INDEX_MAX_ROWS then
+            give back {ok: no, index: {}, path: i8_path, message: "input has too many rows to index"}
+        end
+        if i8_cap < 1 then
+            set i8_cap to 1
+        end
+        if i8_cap > INDEX_MAX_VALUES then
+            set i8_cap to INDEX_MAX_VALUES
         end
         set i8_record to build_index_record(i8_table, i8_source, i8_cap)
         set i8_written to write_index(i8_path, i8_record)
@@ -135,12 +621,296 @@ module xsv_index
         give back {ok: yes, index: i8_record, path: i8_path, message: ""}
     end
 
-    to load_index(i9_path)
-        set i9_text to ""
+    to validate_index_schema(vs_record)
+        if is_record(vs_record) is no then
+            give back {ok: no, message: "index is not an object"}
+        end
+        if index_is_int(vs_record.version) is no then
+            give back {ok: no, message: "index has unsupported version metadata"}
+        end
+        if vs_record.version is not INDEX_VERSION then
+            give back {ok: no, message: "index has unsupported version metadata"}
+        end
+        if is_text(vs_record.app) is no then
+            give back {ok: no, message: "index belongs to another application"}
+        end
+        if vs_record.app is not INDEX_APP then
+            give back {ok: no, message: "index belongs to another application"}
+        end
+        set vs_allowed to ["version", "app", "source", "source_hash", "delimiter", "has_headers", "headers", "width", "rows", "types", "frequencies"]
+        set vs_record_keys to keys(vs_record)
+        if length(vs_record_keys) is not length(vs_allowed) then
+            give back {ok: no, message: "index has an unexpected schema field"}
+        end
+        for each vs_key in vs_record_keys
+            if list_has(vs_allowed, to_text(vs_key)) is no then
+                give back {ok: no, message: "index has an unexpected schema field"}
+            end
+        end
+        if is_text(vs_record.source) is no then
+            give back {ok: no, message: "index has no valid source path"}
+        end
+        if trim(vs_record.source) is "" then
+            give back {ok: no, message: "index has no valid source path"}
+        end
+        if length(vs_record.source) > INDEX_SOURCE_MAX_CHARS then
+            give back {ok: no, message: "index has no valid source path"}
+        end
+        if text.index_of(vs_record.source, bytes.text([0])) is not nothing then
+            give back {ok: no, message: "index source path contains a NUL byte"}
+        end
+        if index_is_sha256(vs_record.source_hash) is no then
+            give back {ok: no, message: "index has no valid source fingerprint"}
+        end
+        if is_text(vs_record.delimiter) is no then
+            give back {ok: no, message: "index has an invalid delimiter"}
+        end
+        if length(vs_record.delimiter) is not 1 then
+            give back {ok: no, message: "index has an invalid delimiter"}
+        end
+        if vs_record.delimiter is "\"" or vs_record.delimiter is "\n" or vs_record.delimiter is "\r" then
+            give back {ok: no, message: "index has an invalid delimiter"}
+        end
+        if vs_record.delimiter is bytes.text([0]) then
+            give back {ok: no, message: "index has an invalid delimiter"}
+        end
+        if vs_record.has_headers is not yes and vs_record.has_headers is not no then
+            give back {ok: no, message: "index has an invalid header mode"}
+        end
+        if index_is_int(vs_record.width) is no then
+            give back {ok: no, message: "index has an invalid width"}
+        end
+        if vs_record.width > INDEX_MAX_HEADERS then
+            give back {ok: no, message: "index has an invalid width"}
+        end
+        if index_is_int(vs_record.rows) is no then
+            give back {ok: no, message: "index has an invalid row count"}
+        end
+        if vs_record.rows > INDEX_MAX_ROWS then
+            give back {ok: no, message: "index has an invalid row count"}
+        end
+        if vs_record.width is 0 and vs_record.rows > 0 then
+            give back {ok: no, message: "index has an invalid width"}
+        end
+        if is_list(vs_record.headers) is no then
+            give back {ok: no, message: "index has no valid header schema"}
+        end
+        if length(vs_record.headers) is not vs_record.width then
+            give back {ok: no, message: "index has no valid header schema"}
+        end
+        for each vs_header in vs_record.headers
+            if is_text(vs_header) is no then
+                give back {ok: no, message: "index has an invalid header"}
+            end
+            if length(vs_header) > INDEX_MAX_STRING_CHARS then
+                give back {ok: no, message: "index has an invalid header"}
+            end
+            if text.index_of(vs_header, bytes.text([0])) is not nothing then
+                give back {ok: no, message: "index has an invalid header"}
+            end
+        end
+        if is_list(vs_record.types) is no then
+            give back {ok: no, message: "index has an invalid type schema"}
+        end
+        if length(vs_record.types) is not vs_record.width then
+            give back {ok: no, message: "index has an invalid type schema"}
+        end
+        set vs_type_names to ["empty", "boolean", "integer", "number", "text"]
+        for each vs_type in vs_record.types
+            if is_text(vs_type) is no then
+                give back {ok: no, message: "index has an invalid column type"}
+            end
+            if list_has(vs_type_names, vs_type) is no then
+                give back {ok: no, message: "index has an invalid column type"}
+            end
+        end
+        if is_list(vs_record.frequencies) is no then
+            give back {ok: no, message: "index has an invalid frequency schema"}
+        end
+        if length(vs_record.frequencies) is not vs_record.width then
+            give back {ok: no, message: "index has an invalid frequency schema"}
+        end
+        set vs_entry_allowed to ["index", "name", "distinct", "truncated", "values"]
+        set vs_pos to 0
+        while vs_pos < length(vs_record.frequencies)
+            set vs_entry to vs_record.frequencies[vs_pos]
+            if is_record(vs_entry) is no then
+                give back {ok: no, message: "index has an invalid frequency entry"}
+            end
+            set vs_entry_keys to keys(vs_entry)
+            if length(vs_entry_keys) is not length(vs_entry_allowed) then
+                give back {ok: no, message: "index frequency entry has an unexpected field"}
+            end
+            for each vs_entry_key in vs_entry_keys
+                if list_has(vs_entry_allowed, to_text(vs_entry_key)) is no then
+                    give back {ok: no, message: "index frequency entry has an unexpected field"}
+                end
+            end
+            if index_is_int(vs_entry.index) is no then
+                give back {ok: no, message: "index frequency entry has an invalid column"}
+            end
+            if vs_entry.index is not vs_pos then
+                give back {ok: no, message: "index frequency entry has an invalid column"}
+            end
+            if is_text(vs_entry.name) is no then
+                give back {ok: no, message: "index frequency entry has an invalid name"}
+            end
+            if vs_entry.name is not vs_record.headers[vs_pos] then
+                give back {ok: no, message: "index frequency entry has an invalid name"}
+            end
+            if index_is_int(vs_entry.distinct) is no then
+                give back {ok: no, message: "index frequency entry has an invalid distinct count"}
+            end
+            if vs_entry.distinct > vs_record.rows then
+                give back {ok: no, message: "index frequency entry has an invalid distinct count"}
+            end
+            if vs_entry.truncated is not yes and vs_entry.truncated is not no then
+                give back {ok: no, message: "index frequency entry has an invalid truncation flag"}
+            end
+            if is_list(vs_entry.values) is no then
+                give back {ok: no, message: "index frequency entry has no values"}
+            end
+            if length(vs_entry.values) > INDEX_MAX_VALUES then
+                give back {ok: no, message: "index frequency entry has too many values"}
+            end
+            if vs_entry.truncated is yes and length(vs_entry.values) > INDEX_TRUNCATED_TOP then
+                give back {ok: no, message: "index truncated frequency entry has too many values"}
+            end
+            if vs_entry.truncated is no and vs_entry.distinct > INDEX_MAX_VALUES then
+                give back {ok: no, message: "index frequency entry has an invalid distinct count"}
+            end
+            if vs_entry.truncated is no and length(vs_entry.values) is not vs_entry.distinct then
+                give back {ok: no, message: "index frequency entry count does not match its values"}
+            end
+            if vs_entry.truncated is yes and length(vs_entry.values) > vs_entry.distinct then
+                give back {ok: no, message: "index frequency entry has more values than distinct"}
+            end
+            set vs_seen to collections.defaultdict(no)
+            set vs_sum to 0
+            set vs_chars to 0
+            for each vs_pair in vs_entry.values
+                if is_list(vs_pair) is no then
+                    give back {ok: no, message: "index frequency entry has an invalid row"}
+                end
+                if length(vs_pair) is not 2 then
+                    give back {ok: no, message: "index frequency entry has an invalid row"}
+                end
+                if is_text(vs_pair[0]) is no then
+                    give back {ok: no, message: "index frequency entry has an invalid value"}
+                end
+                if length(vs_pair[0]) > INDEX_MAX_STRING_CHARS then
+                    give back {ok: no, message: "index frequency entry has an invalid value"}
+                end
+                if text.index_of(vs_pair[0], bytes.text([0])) is not nothing then
+                    give back {ok: no, message: "index frequency entry value contains a NUL byte"}
+                end
+                set vs_chars to vs_chars + length(vs_pair[0]) + 32
+                if vs_chars > INDEX_MAX_ENTRY_CHARS then
+                    give back {ok: no, message: "index frequency entry exceeds the size budget"}
+                end
+                if collections.get(vs_seen, vs_pair[0]).value is yes then
+                    give back {ok: no, message: "index frequency entry has a duplicate value"}
+                end
+                set vs_seen to collections.put(vs_seen, vs_pair[0], yes)
+                if index_is_int(vs_pair[1]) is no then
+                    give back {ok: no, message: "index frequency entry has an invalid count"}
+                end
+                if vs_pair[1] < 1 then
+                    give back {ok: no, message: "index frequency entry has an invalid count"}
+                end
+                if vs_pair[1] > vs_record.rows then
+                    give back {ok: no, message: "index frequency entry has an invalid count"}
+                end
+                set vs_sum to vs_sum + vs_pair[1]
+            end
+            if vs_entry.truncated is no and vs_sum is not vs_record.rows then
+                give back {ok: no, message: "index frequency counts do not match row count"}
+            end
+            if vs_entry.truncated is yes and vs_sum > vs_record.rows then
+                give back {ok: no, message: "index truncated frequency counts exceed row count"}
+            end
+            set vs_pos to vs_pos + 1
+        end
+        give back {ok: yes, message: ""}
+    end
+
+    // Reject deeply nested JSON before handing it to the native parser.
+    // Strings and escapes are removed natively so brackets inside data do not
+    // count. On the remaining bracket stream, collapse innermost empty pairs
+    // with a native regex replacement; a balanced value of depth d becomes
+    // empty after d passes, so any brackets left after 64 native passes prove
+    // the nesting bound was exceeded. This keeps flat high-bracket inputs
+    // linear instead of spending an interpreter loop per byte.
+    to json_depth_exceeded(jd_text)
+        if is_text(jd_text) is no then
+            give back yes
+        end
+        if text.count(jd_text, "[") + text.count(jd_text, "{") <= INDEX_MAX_JSON_DEPTH then
+            give back no
+        end
+        set jd_stripped to ""
         try
-            set i9_text to files.read(i9_path)
-        catch i9_error
-            give back {ok: no, index: nothing, message: "cannot read index " + to_text(i9_path) + ": " + to_text(i9_error)}
+            set jd_stripped to regex.replace(jd_text, "\"(?:\\\\.|[^\"\\\\])*\"", "\"\"")
+        catch jd_strip_error
+            give back yes
+        end
+        set jd_br to ""
+        try
+            set jd_br to regex.replace(jd_stripped, "[^\\[\\]{}]+", "")
+        catch jd_bracket_error
+            give back yes
+        end
+        set jd_pass to 0
+        while jd_pass < INDEX_MAX_JSON_DEPTH and length(jd_br) > 0
+            set jd_next to ""
+            try
+                set jd_next to regex.replace(jd_br, "\\[\\]|\\{\\}", "")
+            catch jd_collapse_error
+                give back yes
+            end
+            if jd_next is jd_br then
+                break
+            end
+            set jd_br to jd_next
+            set jd_pass to jd_pass + 1
+        end
+        if length(jd_br) > 0 then
+            give back yes
+        end
+        give back no
+    end
+
+    to load_index(i9_path)
+        import xsv_csv
+        set i9_check to check_index_path(i9_path, no)
+        if i9_check.ok is no then
+            give back {ok: no, index: nothing, message: i9_check.message}
+        end
+        set i9_read to xsv_csv.read_regular_file(i9_path, INDEX_MAX_BYTES, "index path")
+        if i9_read.ok is no then
+            if i9_read.code is "missing" then
+                give back {ok: no, index: nothing, message: "cannot read index " + to_text(i9_path) + ": index file does not exist"}
+            end
+            if i9_read.code is "symlink" or i9_read.code is "not_regular" then
+                give back {ok: no, index: nothing, message: "index path is not a regular file"}
+            end
+            if i9_read.code is "too_large" then
+                give back {ok: no, index: nothing, message: "index is too large"}
+            end
+            if i9_read.code is "changed" then
+                give back {ok: no, index: nothing, message: "index path changed while reading"}
+            end
+            if i9_read.code is "invalid_path" then
+                give back {ok: no, index: nothing, message: "index path cannot be resolved"}
+            end
+            give back {ok: no, index: nothing, message: "cannot read index " + to_text(i9_path) + ": " + i9_read.message}
+        end
+        set i9_text to i9_read.text
+        if text.index_of(i9_text, bytes.text([0])) is not nothing then
+            give back {ok: no, index: nothing, message: "index contains a NUL byte"}
+        end
+        if json_depth_exceeded(i9_text) is yes then
+            give back {ok: no, index: nothing, message: "index JSON is nested too deeply (max " + to_text(INDEX_MAX_JSON_DEPTH) + " levels)"}
         end
         set i9_record to nothing
         try
@@ -148,38 +918,62 @@ module xsv_index
         catch i9_parse_error
             give back {ok: no, index: nothing, message: "index is not valid JSON: " + to_text(i9_parse_error)}
         end
-        if is_record(i9_record) is no then
-            give back {ok: no, index: nothing, message: "index is not an object"}
+        set i9_validated to {ok: no, message: "index is malformed"}
+        try
+            set i9_validated to validate_index_schema(i9_record)
+        catch i9_validation_error
+            give back {ok: no, index: nothing, message: "index is malformed"}
         end
-        if i9_record.version is not INDEX_VERSION then
-            give back {ok: no, index: nothing, message: "unsupported index version"}
-        end
-        if i9_record.app is not INDEX_APP then
-            give back {ok: no, index: nothing, message: "index belongs to another application"}
-        end
-        if is_list(i9_record.headers) is no or is_list(i9_record.frequencies) is no then
-            give back {ok: no, index: nothing, message: "index has no schema"}
+        if i9_validated.ok is no then
+            give back {ok: no, index: nothing, message: i9_validated.message}
         end
         give back {ok: yes, index: i9_record, message: ""}
     end
 
+    to index_matches_table(imt_index, imt_table, imt_source, imt_delimiter, imt_has_headers)
+        if is_record(imt_index) is no then
+            give back no
+        end
+        if is_record(imt_table) is no then
+            give back no
+        end
+        if imt_index.source is not imt_source then
+            give back no
+        end
+        if imt_index.delimiter is not imt_delimiter then
+            give back no
+        end
+        if imt_index.has_headers is not imt_has_headers then
+            give back no
+        end
+        if index_is_sha256(imt_table.source_hash) is no then
+            give back no
+        end
+        if imt_index.source_hash is not imt_table.source_hash then
+            give back no
+        end
+        if imt_index.width is not imt_table.width then
+            give back no
+        end
+        if imt_index.rows is not length(imt_table.rows) then
+            give back no
+        end
+        if imt_index.headers is not imt_table.headers then
+            give back no
+        end
+        if imt_index.types is not imt_table.types then
+            give back no
+        end
+        give back yes
+    end
+
     to index_matches(i10_index, i10_source, i10_delimiter, i10_has_headers)
-        if i10_index.source is not i10_source then
+        import xsv_csv
+        set i10_parsed to xsv_csv.parse_file(i10_source, i10_delimiter, i10_has_headers)
+        if i10_parsed.ok is no then
             give back no
         end
-        if i10_index.delimiter is not i10_delimiter then
-            give back no
-        end
-        if i10_index.has_headers is not i10_has_headers then
-            give back no
-        end
-        set i10_hash to ""
-        try
-            set i10_hash to hash.sha256(files.read(i10_source))
-        catch i10_hash_error
-            give back no
-        end
-        give back i10_hash is i10_index.source_hash
+        give back index_matches_table(i10_index, i10_parsed.table, i10_source, i10_delimiter, i10_has_headers)
     end
 
     to find_entry(i11_index, i11_column_index)
@@ -202,6 +996,69 @@ module xsv_index
 
     to entry_records(i13_entry, i13_ascending, i13_limit)
         give back sort_pairs(i13_entry.values, i13_entry.name, i13_ascending, i13_limit)
+    end
+
+    to entry_matches_table(emt_index, emt_table, emt_col)
+        import xsv_csv
+        if is_record(emt_index) is no then
+            give back no
+        end
+        if is_record(emt_table) is no then
+            give back no
+        end
+        if emt_col < 0 or emt_col >= length(emt_table.headers) then
+            give back no
+        end
+        set emt_entry to nothing
+        for each emt_cand in emt_index.frequencies
+            if emt_cand.index is emt_col then
+                set emt_entry to emt_cand
+                break
+            end
+        end
+        if emt_entry is nothing then
+            give back no
+        end
+        if emt_entry.name is not emt_table.headers[emt_col] then
+            give back no
+        end
+        set emt_values to xsv_csv.column_values(emt_table.rows, emt_col)
+        set emt_counter to collections.counter(emt_values)
+        set emt_counts to emt_counter.counts
+        set emt_distinct to length(emt_counts)
+        if emt_entry.distinct is not emt_distinct then
+            give back no
+        end
+        if emt_entry.truncated is no then
+            if length(emt_entry.values) is not emt_distinct then
+                give back no
+            end
+            set emt_map to collections.defaultdict(0)
+            for each emt_pair in emt_counts
+                set emt_map to collections.put(emt_map, to_text(emt_pair[0]), emt_pair[1])
+            end
+            for each emt_pair in emt_entry.values
+                if collections.get(emt_map, emt_pair[0]).value is not emt_pair[1] then
+                    give back no
+                end
+            end
+            give back yes
+        end
+        set emt_actual to frequency_direct(emt_table, emt_col, emt_entry.name, no, INDEX_TRUNCATED_TOP)
+        if length(emt_actual) is not length(emt_entry.values) then
+            give back no
+        end
+        set emt_i to 0
+        while emt_i < length(emt_actual)
+            if emt_actual[emt_i].value is not emt_entry.values[emt_i][0] then
+                give back no
+            end
+            if emt_actual[emt_i].count is not emt_entry.values[emt_i][1] then
+                give back no
+            end
+            set emt_i to emt_i + 1
+        end
+        give back yes
     end
 
     export all
