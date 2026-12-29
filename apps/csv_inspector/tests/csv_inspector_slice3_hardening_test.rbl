@@ -371,3 +371,109 @@ test "slice3h: path aliases via dot segments and symlinks are rejected"
         end
     end
 end
+
+test "slice3h: public transforms reject nothing partial and non-list rows deterministically"
+    import CsvInspector
+    set bad_tables to [nothing, {}, {headers: ["a"]}, {rows: [["1"]]}, {headers: ["a"], rows: "bad"}, {headers: ["a"], rows: ["not-a-row"]}]
+    for each bad in bad_tables
+        set results to [
+            CsvInspector.select_columns(bad, ["a"]),
+            CsvInspector.limit_rows(bad, 1),
+            CsvInspector.filter_rows(bad, "a", "equals", "1"),
+            CsvInspector.apply_filters(bad, [{column: "a", operator: "equals", value: "1"}]),
+            CsvInspector.sort_rows(bad, "a", no),
+            CsvInspector.unique_rows(bad, "a"),
+            CsvInspector.offset_rows(bad, 1),
+            CsvInspector.transform_table(bad, {limit: 1})
+        ]
+        for each result in results
+            expect result.ok to be no
+            expect length(result.rows) to be 0
+            expect length(result.errors) > 0 to be yes
+            expect contains(result.message, "invalid table") to be yes
+        end
+    end
+    expect CsvInspector.column_index(nothing, "a") is nothing to be yes
+    expect CsvInspector.column_values({headers: "bad", rows: []}, "a") to be []
+    expect CsvInspector.cell("not-a-row", 0) to be ""
+end
+
+test "slice3h: resource budgets charge cell bytes and digit lengths"
+    import CsvInspector
+    set huge to CsvInspector.repeat_text("a", 70000)
+    set table to {headers: ["a"], rows: [[huge], ["1"]]}
+    set filtered to CsvInspector.filter_rows(table, "a", "contains", "a")
+    expect filtered.ok to be no
+    expect contains(filtered.message, "filter work budget exceeded") to be yes
+    expect length(filtered.rows) to be 0
+    set applied to CsvInspector.apply_filters(table, [{column: "a", operator: "contains", value: "a"}])
+    expect applied.ok to be no
+    expect contains(applied.message, "filter work budget exceeded") to be yes
+    set sorted to CsvInspector.sort_rows(table, "a", no)
+    expect sorted.ok to be no
+    expect contains(sorted.message, "sort work budget exceeded") to be yes
+    expect CsvInspector.stats_for_column(table, "a") is nothing to be yes
+    expect CsvInspector.row_matches(huge, "contains", "a") to be no
+    set digits to CsvInspector.repeat_text("9", 10000)
+    set numeric_table to {headers: ["v"], rows: [[digits]]}
+    set summary to CsvInspector.stats_for_column(numeric_table, "v")
+    expect summary.numeric to be 0
+    expect summary.present to be 1
+    set parts to {sign: 1, digits: digits, exp_num: 10000, exp_text: "10000"}
+    expect CsvInspector.decimal_parts_mul(parts, parts).ok to be no
+    expect CsvInspector.unsigned_mul_text(digits, digits) to be "0"
+end
+
+test "slice3h: snapshot parser avoids newline split amplification and rejects trailing data"
+    import CsvInspector
+    set table to {headers: ["a"], rows: [["1"]]}
+    set payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table}
+    set formatted to CsvInspector.format_snapshot(payload)
+    set bomb to formatted + CsvInspector.repeat_text("\n", 100000)
+    set loaded to CsvInspector.parse_snapshot_text(bomb)
+    expect loaded.ok to be yes
+    set parsed_line to CsvInspector.parse_snapshot_line(trim(formatted))
+    expect parsed_line.ok to be yes
+    set bad to formatted + "\n" + "trailing"
+    set rejected to CsvInspector.parse_snapshot_text(bad)
+    expect rejected.ok to be no
+    expect contains(rejected.message, "trailing data") to be yes
+    set only_newlines to CsvInspector.repeat_text("\n", 100000)
+    set empty_loaded to CsvInspector.parse_snapshot_text(only_newlines)
+    expect empty_loaded.ok to be no
+    expect contains(empty_loaded.message, "empty") to be yes
+end
+
+test "slice3h: snapshots are unkeyed corruption detection not authentication"
+    import CsvInspector
+    set prefix to "csv_inspector_slice3h_unauth"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path to "tests/" + prefix + ".json"
+    set tampered to {headers: ["a"], rows: [["9"]]}
+    set forged to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(tampered)), table: tampered}
+    files.write(path, CsvInspector.format_snapshot(forged))
+    set loaded to CsvInspector.load_snapshot(path)
+    expect loaded.ok to be yes
+    expect loaded.table.rows[0] to be ["9"]
+    set corrupt to text.slice(CsvInspector.format_snapshot(forged), 0, 64) + " " + json.stringify(forged) + "!\n"
+    files.write(path, corrupt)
+    expect CsvInspector.load_snapshot(path).ok to be no
+    files.delete(path)
+end
+
+test "slice3h: csv quote helper sanitizes spreadsheet formulas by default"
+    import CsvInspector
+    set dangerous to ["=1+1", "+1+1", "-1+1", "@SUM(A1)", "\t=1+1", "\r=1+1", "\uFEFF=1+1", "\u200B=1+1"]
+    for each cell in dangerous
+        set quoted to CsvInspector.csv_quote_cell(cell)
+        expect contains(quoted, "'") to be yes
+    end
+    expect CsvInspector.csv_quote_cell("a,b") to be "\"a,b\""
+    expect CsvInspector.csv_quote_cell("safe") to be "safe"
+    expect CsvInspector.csv_quote_cell_raw("=1+1") to be "=1+1"
+    expect contains(CsvInspector.render_csv_with_options({headers: ["a"], rows: [["=1+1"]]}, {sanitize_csv: no}), "\n=1+1") to be yes
+end

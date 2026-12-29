@@ -109,7 +109,8 @@ test "regression: csv export neutralizes spreadsheet formulas by default"
     expect contains(raw, "'@x") to be yes
     expect contains(raw, "'\t=1") to be yes
     expect contains(raw, "'\r=1") to be yes
-    expect contains(raw, "'\uFEFF=1") to be yes
+    expect contains(raw, "'=1") to be yes
+    expect contains(raw, "\uFEFF") to be no
     expect contains(raw, "\nsafe") to be yes
     set unsafe to CsvInspector.render_csv_with_options(table, {sanitize_csv: no})
     expect contains(unsafe, "'=1+1") to be no

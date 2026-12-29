@@ -195,10 +195,11 @@ accepts signs, decimals, leading zeros, and scientific notation. Values such as
 filtering, sorting, distinct counts, and min/max use an exact decimal
 representation, so integers above `2^53` do not collapse. Mixed columns sort
 numerics numerically and before text values, and text values lexicographically,
-which is transitive and deterministic. Very large finite magnitudes (above
-roughly `1e150`) use a scaled computation so `sum`, mean, median, and dispersion
-do not overflow; if even the scaled sum is not representable, that field is
-reported as missing rather than crashing.
+which is transitive and deterministic. Sum, mean, median, and population
+variance/stddev use exact decimal arithmetic across the full finite range, so
+close large values such as `1e200` and `1e200 + 1` retain their difference.
+When a value cannot be represented or exact arithmetic is unavailable, the
+affected statistic is reported as missing rather than crashing.
 
 ## Tests
 

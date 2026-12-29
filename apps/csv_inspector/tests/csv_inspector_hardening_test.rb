@@ -437,9 +437,7 @@ test "hardening: sanitizer drops all declared unsafe unicode controls"
         set table to {headers: ["h"], rows: [[dirty]]}
         expect contains(CsvInspector.render(table), unsafe_char) to be no
         expect contains(CsvInspector.render_output(table, {output: "json"}), unsafe_char) to be no
-        if unsafe_char is not "\uFEFF" then
-            expect contains(CsvInspector.render_csv(table), unsafe_char) to be no
-        end
+        expect contains(CsvInspector.render_csv(table), unsafe_char) to be no
     end
     expect CsvInspector.sanitize_control_text("é") to be "é"
     expect CsvInspector.secure_text_equal("é", "a") to be no
@@ -455,7 +453,8 @@ test "hardening: csv formula neutralization covers unicode prefix bypasses"
     expect contains(rendered, "'\u00A0+1") to be yes
     expect contains(rendered, "'\u3000@x") to be yes
     expect contains(rendered, "'-1") to be yes
-    expect contains(rendered, "'\uFEFF=1") to be yes
+    expect contains(rendered, "'=1") to be yes
+    expect contains(rendered, "\uFEFF") to be no
     expect contains(rendered, "'\t=1") to be yes
     expect contains(rendered, "\nsafe") to be yes
     expect contains(rendered, "\n=") to be no
@@ -1156,4 +1155,152 @@ test "hardening: filter work overflow fails closed"
     if files.exists(path) then
         files.delete(path)
     end
+end
+
+test "hardening: json sanitization recurses through nested cell structures"
+    import CsvInspector
+    set bidi to "\u202E"
+    set bom to "\uFEFF"
+    set cell to {label: "a" + bidi + "b", items: ["c" + bom + "d", {inner: "e" + bidi}], flag: yes, empty: nothing}
+    set table to {headers: ["h" + bidi], rows: [[cell]]}
+    set rendered to CsvInspector.render_output(table, {output: "json"})
+    expect contains(rendered, bidi) to be no
+    expect contains(rendered, bom) to be no
+    set parsed to json.parse(rendered)
+    expect parsed.headers[0] to be "h"
+    expect parsed.rows[0][0].label to be "ab"
+    expect parsed.rows[0][0].items[0] to be "cd"
+    expect parsed.rows[0][0].items[1].inner to be "e"
+    expect parsed.rows[0][0].flag to be yes
+    expect parsed.rows[0][0].empty is nothing to be yes
+    set deep to "leaf"
+    set i to 0
+    while i < 70
+        set deep to [deep]
+        set i to i + 1
+    end
+    set deep_table to {headers: ["h"], rows: [[deep]]}
+    expect CsvInspector.render_output(deep_table, {output: "json"}) to be "Error: render exceeds cell limit"
+end
+
+test "hardening: snapshot save rejects invalid metadata and options before touching files"
+    import CsvInspector
+    set path to "tests/csv_inspector_hardening_bad_meta.json"
+    for each name in path.list("tests")
+        if starts_with(name, "csv_inspector_hardening_bad_meta") then
+            files.delete(path.join("tests", name))
+        end
+    end
+    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
+    set before to files.read(path)
+    set before_backup to files.read(path + ".bak")
+    set bad_metas to [
+        {delimiter: "long"},
+        {has_header: "yes"},
+        {saved_options: {filters: "bad"}},
+        {saved_options: {filters: [{column: "a", operator: "equals", value: {}}]}},
+        {saved_options: {delimiter: "long"}},
+        {saved_options: {output: "xml"}},
+        {saved_options: {columns: [1]}}
+    ]
+    for each bad_meta in bad_metas
+        set saved to CsvInspector.save_snapshot(path, CsvInspector.parse("a\n3\n"), bad_meta)
+        expect saved.ok to be no
+        expect contains(saved.message, "cannot write snapshot") to be yes
+        expect files.read(path) to be before
+        expect files.read(path + ".bak") to be before_backup
+    end
+    for each name in path.list("tests")
+        if starts_with(name, "csv_inspector_hardening_bad_meta") then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "hardening: snapshot validation rejects non-positive lock_poll and invalid delimiters"
+    import CsvInspector
+    set path to "tests/csv_inspector_hardening_bad_payload.json"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    set table to {headers: ["a"], rows: [["1"]]}
+    set base to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table}
+    set bad_payloads to [
+        {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table, options: {lock_poll: 0}},
+        {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table, options: {lock_poll: -1}},
+        {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table, delimiter: "long"}
+    ]
+    for each bad_payload in bad_payloads
+        files.write(path, CsvInspector.format_snapshot(bad_payload))
+        set loaded to CsvInspector.load_snapshot(path)
+        expect loaded.ok to be no
+        expect contains(loaded.message, "valid") to be yes
+    end
+    files.write(path, CsvInspector.format_snapshot(base))
+    expect CsvInspector.load_snapshot(path).ok to be yes
+    files.delete(path)
+end
+
+test "hardening: transform helpers preserve parse errors and metadata"
+    import CsvInspector
+    set table to CsvInspector.parse_with_options("a,b\n\"unclosed,2\n", {strict: yes})
+    expect table.ok to be no
+    expect contains(table.message, "malformed") to be yes
+    expect length(table.errors) > 0 to be yes
+    set transformed to CsvInspector.transform_table(table, {limit: 1})
+    expect transformed.ok to be no
+    expect contains(transformed.message, "malformed") to be yes
+    expect length(transformed.errors) > 0 to be yes
+    set limited to CsvInspector.limit_rows(table, 1)
+    expect limited.ok to be no
+    expect contains(limited.message, "malformed") to be yes
+    expect length(limited.errors) > 0 to be yes
+    set filtered to CsvInspector.filter_rows(table, "a", "equals", "x")
+    expect filtered.ok to be no
+    expect length(filtered.errors) > 0 to be yes
+    set sorted to CsvInspector.sort_rows(table, "a", no)
+    expect sorted.ok to be no
+    expect length(sorted.errors) > 0 to be yes
+    set selected to CsvInspector.select_columns(table, ["a"])
+    expect selected.ok to be no
+    expect length(selected.errors) > 0 to be yes
+    set unique to CsvInspector.unique_rows(table, "a")
+    expect unique.ok to be no
+    expect length(unique.errors) > 0 to be yes
+    set offsetted to CsvInspector.offset_rows(table, 1)
+    expect offsetted.ok to be no
+    expect length(offsetted.errors) > 0 to be yes
+    set applied to CsvInspector.apply_filters(table, [{column: "a", operator: "equals", value: "x"}])
+    expect applied.ok to be no
+    expect length(applied.errors) > 0 to be yes
+    expect table.delimiter to be ","
+end
+
+test "hardening: exact statistics preserve close values above 1e150"
+    import CsvInspector
+    set large to "1"
+    set i to 0
+    while i < 200
+        set large to large + "0"
+        set i to i + 1
+    end
+    set large_plus_one to text.slice(large, 0, 200) + "1"
+    set table to CsvInspector.parse("v\n" + large + "\n" + large_plus_one + "\n")
+    set summary to CsvInspector.stats_for_column(table, "v")
+    expect summary.numeric to be 2
+    expect summary.distinct to be 2
+    expect to_text(summary.min) to be large
+    expect to_text(summary.max) to be large_plus_one
+    set expected_sum to "2"
+    set i to 0
+    while i < 199
+        set expected_sum to expected_sum + "0"
+        set i to i + 1
+    end
+    set expected_sum to expected_sum + "1"
+    expect to_text(summary.sum) to be expected_sum
+    expect to_text(summary.mean) to be large + ".5"
+    expect summary.variance to be 0.25
+    expect summary.stddev to be 0.5
 end
