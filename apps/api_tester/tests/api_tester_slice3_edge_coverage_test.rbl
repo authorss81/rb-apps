@@ -28,8 +28,10 @@ test "edge coverage: assertion fallbacks, length operators, and missing paths"
     expect ApiAssertions.boolean_text_equals("NULL", nothing) to be yes
     expect ApiAssertions.boolean_text_equals("FALSE", no) to be yes
     expect ApiAssertions.boolean_text_equals("maybe", yes) to be no
-    expect ApiAssertions.values_equal(yes, "yes") to be yes
-    expect ApiAssertions.values_equal(no, "false") to be yes
+    expect ApiAssertions.values_equal(yes, "yes") to be no
+    expect ApiAssertions.values_equal(no, "false") to be no
+    expect ApiAssertions.coerced_values_equal(yes, "yes") to be yes
+    expect ApiAssertions.coerced_values_equal(no, "false") to be yes
     expect ApiAssertions.values_equal(1, "2") to be no
     expect ApiAssertions.value_in(1, 5) to be no
     expect ApiAssertions.value_in("x", ["x"]) to be yes
@@ -121,7 +123,9 @@ test "edge coverage: request validation rejects hostile and malformed values"
     expect ApiRequests.normalize_body(5) to be "5"
     expect ApiRequests.clamp_request_retry_delay(60) to be 60
     expect ApiRequests.clamp_request_retry_delay(-0.1) to be 0
-    expect ApiRequests.optional_count(1.9, "retries", 1).value to be 1
+    set fractional to ApiRequests.optional_count(1.9, "retries", 1)
+    expect fractional.ok to be no
+    expect contains(fractional.error, "must be a whole number") to be yes
     expect ApiRequests.optional_count("1.5", "retries", 1).ok to be no
     expect ApiRequests.optional_count("999999999999999999999999", "retries", 1).value to be 10
     expect ApiRequests.optional_decimal("-1", "retry delay", 1).ok to be no
@@ -150,7 +154,9 @@ test "edge coverage: request validation rejects hostile and malformed values"
     expect ApiRequests.parse_request({url: "http://example.test/x", name: 5}, 1).request.name to be "GET http://example.test/x"
     expect ApiRequests.request_matches_selector(5, "", "") to be no
     expect ApiRequests.request_matches_selector({name: "a", url: "b", tags: []}, "", "x") to be no
-    expect ApiRequests.defaults_count(1.5, "retries").value to be 1
+    set fractional_default to ApiRequests.defaults_count(1.5, "retries")
+    expect fractional_default.ok to be no
+    expect contains(fractional_default.error, "must be a whole number") to be yes
     expect ApiRequests.defaults_count(-1, "retries").ok to be no
     expect ApiRequests.defaults_count([], "retries").ok to be no
     expect ApiRequests.defaults_decimal(-1, "retry delay").ok to be no
@@ -416,7 +422,7 @@ test "edge coverage: redaction handles relative, IPv6, and uppercase URLs"
     expect ApiState.redact_url(5) to be 5
     expect ApiState.redact_url("/relative?x=1#f") to be "/relative?x=REDACTED"
     expect ApiState.redact_url("HTTP://user:pass@[::1]:8080/a?b=1#frag") to be "HTTP://[::1]:8080/a?b=REDACTED"
-    expect ApiState.redact_url("http://example.test/a?flag&x=&y=1") to be "http://example.test/a?flag=REDACTED&x=REDACTED&y=REDACTED"
+    expect ApiState.redact_url("http://example.test/a?flag&x=&y=1") to be "http://example.test/a?REDACTED&x=REDACTED&y=REDACTED"
     expect ApiState.redact_query("") to be ""
     expect ApiState.redact_query_value("=x") to be "=REDACTED"
     expect ApiState.redact_text(5) to be 5

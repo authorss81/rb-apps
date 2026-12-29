@@ -148,7 +148,8 @@ test "assertions: run_assertion checks equality and text operators"
     import ApiAssertions
     set response to {ok: yes, body: "{\"ok\": true, \"name\": \"alpha\", \"items\": [1, 2], \"empty\": \"\"}", error: nothing}
     expect ApiAssertions.run_assertion(response, {path: "json.ok", operator: "equals", value: yes}).passed to be yes
-    expect ApiAssertions.run_assertion(response, {path: "json.ok", operator: "equals", value: "true"}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.ok", operator: "equals", value: "true"}).passed to be no
+    expect ApiAssertions.run_assertion(response, {path: "json.ok", operator: "coerced equals", value: "true"}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.name", operator: "not equals", value: "beta"}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.name", operator: "contains", value: "lph"}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.name", operator: "starts with", value: "al"}).passed to be yes
@@ -162,7 +163,8 @@ end
 test "assertions: run_assertion checks numbers lengths types and paths"
     import ApiAssertions
     set response to {ok: yes, body: "{\"n\": 10, \"items\": [1, 2, 3], \"name\": \"alpha\", \"ok\": true, \"nil\": null}", error: nothing}
-    expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "equals", value: "10"}).passed to be yes
+    expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "equals", value: "10"}).passed to be no
+    expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "coerced equals", value: "10"}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "greater than", value: 9}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "less than", value: 11}).passed to be yes
     expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "greater or equal", value: 10}).passed to be yes

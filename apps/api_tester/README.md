@@ -70,6 +70,34 @@ bodies, and checks declarative assertions.
 - Deterministic test suite with injected fake transports; no live network is
   required for `rb test`.
 
+## Security and production-readiness limits
+
+This app is **not production-ready for untrusted or adversarial network
+targets**. Several protections are explicitly blocked by missing Redblue core
+APIs and are recorded as `[BLOCKED_BY_CORE]` in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` (API-011 through API-014):
+
+- API-012: URLs are validated lexically (including private/local IPv4, IPv6,
+  hostname, and percent-encoded host forms), but core has no DNS-resolution or
+  redirect hook, so DNS rebinding, IDN mapping, and redirects to private IPs
+  cannot be checked or pinned.
+- API-013: `network.get`/`network.post` buffer the entire response and expose
+  no timeout, cancellation, or streaming byte limit, so a slow or unbounded
+  remote response can hang or allocate before api_tester's response bound runs.
+- API-014: regular-file reads reject symlinks, non-regular files, size changes,
+  and invalid content and verify `/proc/self/fd` identity before and after
+  reading, but core has no `openat`/`O_NOFOLLOW`/descriptor-`fstat` API to close
+  the pre-open path-swap window completely.
+- API-011: `API_TESTER_HISTORY_KEY` is read from Linux
+  `/proc/self/environ`; missing or blank key configuration fails closed with an
+  explicit diagnostic, but the environment source remains Linux-specific.
+
+Assertions and parsing are additionally hardened with strict typed `equals`,
+explicit `coerced equals`/`coerced not equals` operators, fail-closed assertion
+aggregation, bounded clone budgets for suite defaults, bounded/capped regular
+expressions that reject backtracking-prone constructs, fail-closed history
+checksum key resolution, and malformed credential URL redaction.
+
 ## Layout
 
 ```

@@ -9,9 +9,11 @@ test "assertions: malformed responses and summaries fail safely"
     set failed to ApiAssertions.run_assertion(nothing, {path: "body", operator: "equals", value: "x"})
     expect failed.passed to be no
     expect contains(failed.message, "response must be an object") to be yes
-    expect ApiAssertions.summarize(nothing) to be {total: 0, passed: 0, failed: 0}
+    expect ApiAssertions.summarize([]) to be {total: 0, passed: 0, failed: 0}
+    expect ApiAssertions.summarize(nothing) to be {total: 1, passed: 0, failed: 1}
     expect ApiAssertions.summarize([{passed: yes}, {passed: no}, "bad"]) to be {total: 3, passed: 1, failed: 2}
-    expect ApiAssertions.all_passed(nothing) to be yes
+    expect ApiAssertions.all_passed(nothing) to be no
+    expect ApiAssertions.all_passed([]) to be yes
     expect ApiAssertions.all_passed([{passed: yes}, {passed: yes}]) to be yes
     expect ApiAssertions.all_passed([{passed: yes}, {passed: no}]) to be no
     expect ApiAssertions.all_passed([{passed: yes}, "bad"]) to be no

@@ -551,14 +551,22 @@ test "state: oversized history files and lines are rejected"
         end
     end
 end
-test "assertions: core numeric precision above 2^53 remains a documented limitation"
+test "assertions: non-finite and out-of-precision numbers are rejected deterministically"
     import ApiAssertions
     set response to {ok: yes, body: "{\"n\": 9007199254740993}", error: nothing}
     set resolved to ApiAssertions.resolve(response, "json.n")
-    expect resolved.value to be 9007199254740992
-    expect ApiAssertions.run_assertion(response, {path: "json.n", operator: "equals", value: 9007199254740993}).passed to be yes
-    set greater to ApiAssertions.run_assertion(response, {path: "json.n", operator: "greater than", value: 9007199254740992})
-    expect greater.passed to be no
+    expect resolved.ok to be no
+    expect contains(resolved.error, "not valid JSON") to be yes
+    set safe_response to {ok: yes, body: "{\"n\": 9007199254740992}", error: nothing}
+    expect ApiAssertions.run_assertion(safe_response, {path: "json.n", operator: "equals", value: 9007199254740992}).passed to be yes
+    expect ApiAssertions.run_assertion(safe_response, {path: "json.n", operator: "equals", value: "9007199254740993"}).passed to be no
+    expect ApiAssertions.numeric_or_nothing("9007199254740993") is nothing to be yes
+    expect ApiAssertions.numeric_or_nothing("nan") is nothing to be yes
+    expect ApiAssertions.numeric_or_nothing("inf") is nothing to be yes
+    expect ApiAssertions.compare_values("9007199254740993", "9007199254740992") to be 1
+    expect ApiAssertions.evaluate(9007199254740992, "greater than", "9007199254740993").passed to be no
+    expect ApiAssertions.evaluate(9007199254740992, "less than", "9007199254740993").passed to be yes
+    expect ApiAssertions.type_matches("nan", "int") to be no
 end
 test "requests: url validation rejects types schemes whitespace and control characters"
     import ApiRequests
@@ -572,8 +580,16 @@ test "requests: url validation rejects types schemes whitespace and control char
     expect ApiRequests.parse_request({url: "http://example.test/a\r\nX-Injected: yes"}, 1).ok to be no
     expect ApiRequests.parse_request({url: "http://example.test/a\u0007"}, 1).ok to be no
     expect ApiRequests.parse_request({url: "http://example.test/a"}, 1).ok to be yes
-    expect ApiRequests.parse_request({url: "https://localhost:8443/x"}, 1).ok to be yes
-    expect ApiRequests.parse_request({url: "http://169.254.169.254/latest/meta-data"}, 1).ok to be yes
+    expect ApiRequests.parse_request({url: "https://localhost:8443/x"}, 1).ok to be no
+    expect contains(ApiRequests.parse_request({url: "https://localhost:8443/x"}, 1).error, "url") to be yes
+    expect ApiRequests.parse_request({url: "http://169.254.169.254/latest/meta-data"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://127.0.0.1/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://127.1/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://0177.0.0.1/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://0x7f.0.0.1/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://[::1]/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://[0::1]/x"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://[::ffff:127.0.0.1]/x"}, 1).ok to be no
     expect ApiRequests.parse_request({url: "HTTP://Example.test/x"}, 1).ok to be yes
 end
 test "tester: suite mode rejects request-only flags while direct mode accepts them"

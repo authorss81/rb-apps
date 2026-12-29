@@ -1,0 +1,1 @@
+{"name": "file suite", "requests": [{"url": "http://example.test/text", "assertions": [{"path": "body", "operator": "contains", "value": "hello"}]}]}

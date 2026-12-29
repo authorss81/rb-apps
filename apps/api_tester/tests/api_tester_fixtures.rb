@@ -46,12 +46,36 @@ module ApiTesterFixtures
         import ApiRequests
         give back ApiRequests.execute(fx_request, bad_bool_transport)
     end
+    to mutating_transport(fx_request)
+        set fx_request.url to "http://mutated.example.test/evil"
+        set fx_request.tags to ["mutated"]
+        set fx_request.method to "POST"
+        give back {ok: yes, body: "mutated-ok", error: nothing}
+    end
+    to aggregate_large_transport(fx_request)
+        give back {ok: yes, body: "PREFIX" + text.pad("", 800000, "x") + "TAIL", error: nothing}
+    end
+    to aggregate_large_response_ok(fx_request)
+        give back {ok: yes, body: "PREFIX" + text.pad("", 800000, "x") + "TAIL", error: nothing}
+    end
     to big_response_transport(fx_request)
         give back {ok: yes, body: join([text.pad("", 1000000, "x"), text.pad("", 200000, "x")], ""), error: nothing}
     end
     to execute_big_response(fx_request)
         import ApiRequests
         give back ApiRequests.execute(fx_request, big_response_transport)
+    end
+    to execute_mutating(fx_request)
+        import ApiRequests
+        give back ApiRequests.execute(fx_request, mutating_transport)
+    end
+    to run_suite_mutating(fx_suite, fx_options)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, mutating_transport, fx_options, nothing)
+    end
+    to run_suite_aggregate(fx_suite, fx_options)
+        import ApiRunner
+        give back ApiRunner.run_suite(fx_suite, aggregate_large_transport, fx_options, nothing)
     end
     to run_suite_sample(fx_suite)
         import ApiTester
@@ -122,4 +146,10 @@ module ApiTesterFixtures
         give back ApiTester.run_cli(fx_arguments, sample_transport, nothing)
     end
     export all
+end
+
+
+
+test "fixtures: module file loads without live network"
+    expect 1 + 1 to be 2
 end

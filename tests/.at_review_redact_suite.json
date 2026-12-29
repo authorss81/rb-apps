@@ -1,0 +1,1 @@
+{"name": "secret", "requests": [{"name": "secret", "method": "GET", "url": "http://alice:topsecret@example.test/text?token=topsecret#frag", "body": null, "assertions": []}]}

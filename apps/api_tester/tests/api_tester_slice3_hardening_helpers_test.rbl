@@ -25,8 +25,11 @@ test "assertions helpers: operators, paths, comparison, and failure branches"
     expect ApiAssertions.value_in("alpha", "alpha beta") to be yes
     expect ApiAssertions.boolean_text_equals("YES", yes) to be yes
     expect ApiAssertions.boolean_text_equals("0", 2) to be no
-    expect ApiAssertions.values_equal("true", yes) to be yes
-    expect ApiAssertions.values_equal("1", 1) to be yes
+    expect ApiAssertions.values_equal("true", yes) to be no
+    expect ApiAssertions.values_equal("1", 1) to be no
+    expect ApiAssertions.values_equal("1", "1") to be yes
+    expect ApiAssertions.coerced_values_equal("true", yes) to be yes
+    expect ApiAssertions.coerced_values_equal("1", 1) to be yes
     expect ApiAssertions.type_matches(2.0, "integer") to be yes
     expect ApiAssertions.type_matches(2.5, "integer") to be no
     expect ApiAssertions.type_matches([], "array") to be yes
@@ -43,7 +46,9 @@ test "assertions helpers: operators, paths, comparison, and failure branches"
     expect summary.passed to be 2
     expect summary.failed to be 1
     expect ApiAssertions.all_passed([]) to be yes
+    expect ApiAssertions.all_passed(nothing) to be no
     expect ApiAssertions.all_passed([{passed: no}]) to be no
+    expect ApiAssertions.all_passed([{passed: yes}, {passed: "yes"}]) to be no
 end
 
 test "format edge: sanitizers, pretty printing, and report renderers"
@@ -138,7 +143,7 @@ test "requests helpers: validation, clamping, defaults, suite loading, and trans
     expect ApiRequests.validate_url("ftp://example.test/x", 1).ok to be no
     expect ApiRequests.validate_url("http://", 1).ok to be no
     expect ApiRequests.validate_url("http://example.test:0/x", 1).ok to be no
-    expect ApiRequests.validate_url("http://[::1]/x", 1).ok to be yes
+    expect ApiRequests.validate_url("http://[::1]/x", 1).ok to be no
     set get_body to ApiRequests.parse_request({url: "http://example.test/x", method: "GET", body: "   "}, 1)
     expect get_body.ok to be yes
     expect get_body.request.body is nothing to be yes
@@ -227,7 +232,7 @@ test "state helpers: maps, paths, files, redaction, history, import, and compari
     expect missing_report.ok to be no
     expect missing_report.fresh to be yes
     expect ApiState.quarantine("tests/.at_s3h_missing_report") to be ""
-    expect ApiState.redact_query_value("flag") to be "flag=REDACTED"
+    expect ApiState.redact_query_value("flag") to be "REDACTED"
     expect ApiState.redact_query("a=1&&b=2") to be "a=REDACTED&b=REDACTED"
     expect ApiState.redact_url("https://user:pass@example.test:8443/a/b?token=abc&keep=1#frag") to be "https://example.test:8443/a/b?token=REDACTED&keep=REDACTED"
     expect contains(ApiState.redact_text("see https://user:pass@example.test/x?k=v and http://h.test/y?z=1."), "https://example.test/x?k=REDACTED") to be yes

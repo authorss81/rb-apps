@@ -1,0 +1,1 @@
+{"name": "integration", "requests": [{"name": "text", "url": "http://example.test/text", "assertions": [{"path": "body", "operator": "contains", "value": "world"}]}, {"name": "post", "method": "POST", "url": "http://example.test/post", "body": "payload", "assertions": [{"path": "body", "operator": "equals", "value": "echo:payload"}]}]}

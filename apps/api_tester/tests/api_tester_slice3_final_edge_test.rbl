@@ -1,0 +1,599 @@
+test "final edge: request validation, JSON bounds, cloning, and filesystem guards"
+    import ApiRequests
+    expect ApiRequests.is_finite_number(1.5) to be yes
+    expect ApiRequests.is_finite_number("1.5") to be no
+    expect ApiRequests.is_finite_number(nothing) to be no
+    expect ApiRequests.url_digit_value("f", 16) to be 15
+    expect ApiRequests.url_digit_value("9", 10) to be 9
+    expect ApiRequests.url_digit_value("a", 10) to be -1
+    expect ApiRequests.url_digit_value("g", 16) to be -1
+    expect ApiRequests.url_digit_value(nothing, 10) to be -1
+    expect ApiRequests.url_parse_uint("", 10, 100).ok to be no
+    expect ApiRequests.url_parse_uint(nothing, 10, 100).ok to be no
+    expect ApiRequests.url_parse_uint("255", 10, 255).value to be 255
+    expect ApiRequests.url_parse_uint("256", 10, 255).ok to be no
+    expect ApiRequests.url_parse_uint("zz", 16, 255).ok to be no
+    expect ApiRequests.url_ipv4_parse("127.0.0.1").octets to be [127, 0, 0, 1]
+    expect ApiRequests.url_ipv4_parse(nothing).ok to be no
+    expect ApiRequests.url_ipv4_parse("").ok to be no
+    expect ApiRequests.url_ipv4_parse("1.2.3.4.5").ok to be no
+    expect ApiRequests.url_ipv4_parse("256.0.0.1").ok to be no
+    expect ApiRequests.url_ipv4_parse("08.0.0.1").ok to be no
+    expect ApiRequests.url_ipv4_parse("0x7f.0.0.1").octets to be [127, 0, 0, 1]
+    expect ApiRequests.url_ipv4_parse("0177.0.0.1").octets to be [127, 0, 0, 1]
+    expect ApiRequests.url_ipv4_parse("1.2").octets to be [1, 0, 0, 2]
+    expect ApiRequests.url_ipv4_octets_private(nothing) to be yes
+    expect ApiRequests.url_ipv4_octets_private([1, 2]) to be yes
+    expect ApiRequests.url_ipv4_octets_private([10, 1, 2, 3]) to be yes
+    expect ApiRequests.url_ipv4_octets_private([172, 16, 0, 1]) to be yes
+    expect ApiRequests.url_ipv4_octets_private([172, 32, 0, 1]) to be no
+    expect ApiRequests.url_ipv4_octets_private([100, 64, 0, 1]) to be yes
+    expect ApiRequests.url_ipv4_octets_private([100, 128, 0, 1]) to be no
+    expect ApiRequests.url_ipv4_octets_private([8, 8, 8, 8]) to be no
+    expect ApiRequests.url_ipv4_private("10.0.0.1") to be yes
+    expect ApiRequests.url_ipv4_private("8.8.8.8") to be no
+    expect ApiRequests.url_ipv4_private("not-an-ip") to be yes
+    expect ApiRequests.url_ipv6_side(nothing, yes).ok to be no
+    expect ApiRequests.url_ipv6_side("", yes).groups to be []
+    expect ApiRequests.url_ipv6_side("xyz", yes).ok to be no
+    expect ApiRequests.url_ipv6_side("12345", yes).ok to be no
+    expect ApiRequests.url_ipv6_side("192.0.2.1", no).ok to be no
+    expect ApiRequests.url_ipv6_side("192.0.2.1", yes).groups to be [49152, 513]
+    expect ApiRequests.url_ipv6_side("1:2", yes).groups to be [1, 2]
+    expect ApiRequests.url_ipv6_side("1::2", yes).ok to be no
+    expect ApiRequests.url_ipv6_parse(nothing).ok to be no
+    expect ApiRequests.url_ipv6_parse("").ok to be no
+    expect ApiRequests.url_ipv6_parse("fe80::1%eth0").ok to be no
+    expect ApiRequests.url_ipv6_parse("1::2::3").ok to be no
+    expect ApiRequests.url_ipv6_parse("2001:db8::1").groups to be [8193, 3512, 0, 0, 0, 0, 0, 1]
+    expect ApiRequests.url_ipv6_parse("::1").groups to be [0, 0, 0, 0, 0, 0, 0, 1]
+    expect ApiRequests.url_ipv6_parse("::ffff:192.0.2.1").groups to be [0, 0, 0, 0, 0, 65535, 49152, 513]
+    expect ApiRequests.url_ipv6_parse("1:2:3:4:5:6:7").ok to be no
+    expect ApiRequests.url_ipv6_groups_private(nothing) to be yes
+    expect ApiRequests.url_ipv6_groups_private([0, 0]) to be yes
+    expect ApiRequests.url_ipv6_groups_private([0, 0, 0, 0, 0, 0, 0, 0]) to be yes
+    expect ApiRequests.url_ipv6_groups_private([0, 0, 0, 0, 0, 0, 0, 1]) to be yes
+    expect ApiRequests.url_ipv6_groups_private([0, 0, 0, 0, 0, 65535, 49320, 1]) to be yes
+    expect ApiRequests.url_ipv6_groups_private([0, 0, 0, 0, 0, 65535, 2056, 2056]) to be no
+    expect ApiRequests.url_ipv6_groups_private([8193, 3512, 0, 0, 0, 0, 0, 1]) to be no
+    expect ApiRequests.url_ipv6_groups_private([8194, 32512, 1, 0, 0, 0, 0, 0]) to be yes
+    expect ApiRequests.url_ipv6_groups_private([8194, 2056, 2056, 0, 0, 0, 0, 0]) to be no
+    expect ApiRequests.url_host_is_private("localhost..") to be yes
+    expect ApiRequests.url_host_is_private("example.test.") to be no
+    expect ApiRequests.url_host_is_private("metadata.google.internal") to be yes
+    expect ApiRequests.url_host_is_private("sub.localhost") to be yes
+    expect ApiRequests.url_host_is_private("foo.home.arpa") to be yes
+    expect ApiRequests.url_host_is_private("::1") to be yes
+    expect ApiRequests.url_host_is_private("2001:db8::1") to be no
+    expect ApiRequests.url_host_is_private("127.0.0.1") to be yes
+    expect ApiRequests.url_host_is_private("8.8.8.8") to be no
+    expect ApiRequests.json_expand_exponent(nothing) is nothing to be yes
+    expect ApiRequests.json_expand_exponent("1.5") to be "1.5"
+    expect ApiRequests.json_expand_exponent("1e2") to be "100"
+    expect ApiRequests.json_expand_exponent("-1.5e-2") to be "-0.015"
+    expect ApiRequests.json_expand_exponent("1e+2") to be "100"
+    expect ApiRequests.json_expand_exponent("1e") is nothing to be yes
+    expect ApiRequests.json_expand_exponent("1e401") is nothing to be yes
+    expect ApiRequests.json_expand_exponent("1e2x") is nothing to be yes
+    expect ApiRequests.json_number_safe(nothing) to be no
+    expect ApiRequests.json_number_safe("") to be no
+    expect ApiRequests.json_number_safe("01") to be no
+    expect ApiRequests.json_number_safe("9007199254740993") to be no
+    expect ApiRequests.json_number_safe("1e309") to be no
+    expect ApiRequests.json_number_safe("1.5e2") to be yes
+    expect ApiRequests.json_text_safe_small(nothing, 10, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("{\"a\": [1, 2]}", 10, 10).ok to be yes
+    expect ApiRequests.json_text_safe_small("[1", 10, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("\"abc", 10, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("\"a\\", 10, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("[[[[]]]]", 2, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("[1, 2, 3]", 10, 2).ok to be no
+    expect ApiRequests.json_text_safe_small("tru", 10, 10).ok to be no
+    expect ApiRequests.json_text_safe_small("9007199254740993", 10, 10).ok to be no
+    expect ApiRequests.json_text_safe(nothing, 10, 10).ok to be no
+    set large_json to "{\"a\": \"" + text.pad("", 3000, "x") + "\", \"b\": [1, true, null]}"
+    expect ApiRequests.json_text_safe(large_json, 64, 1000).ok to be yes
+    expect ApiRequests.json_text_safe("{\"a\": \"" + text.pad("", 3000, "x"), 64, 1000).ok to be no
+    expect ApiRequests.json_text_safe("[" + text.pad("", 3000, " "), 64, 1000).ok to be no
+    expect ApiRequests.clone_value_limited(5, 0).value to be 5
+    set cloned to ApiRequests.clone_value_limited({a: [1, {b: "x"}]}, 0)
+    expect cloned.ok to be yes
+    expect cloned.value.a[1].b to be "x"
+    set clone_deep to 0
+    set clone_i to 0
+    while clone_i < 66
+        set clone_deep to [clone_deep]
+        set clone_i to clone_i + 1
+    end
+    expect ApiRequests.clone_value_limited(clone_deep, 0).ok to be no
+    expect ApiRequests.clone_request_value_checked(clone_deep).ok to be no
+    expect ApiRequests.clone_request_value_checked({a: [1, 2]}).value.a to be [1, 2]
+    expect ApiRequests.normalize_request_path(nothing) to be ""
+    expect ApiRequests.normalize_request_path("../../a//b/./c/..") to be "../../a/b"
+    expect ApiRequests.normalize_request_path("/a/../../b") to be "/b"
+    expect ApiRequests.normalize_request_path("a\\b\\..\\c") to be "a/c"
+    expect ApiRequests.normalize_request_path("") to be "."
+    expect ApiRequests.normalize_request_path("/") to be "/"
+    expect ApiRequests.path_component_stat(nothing) is nothing to be yes
+    expect ApiRequests.path_component_stat("tests/.at_final_missing_component") is nothing to be yes
+    set fixture_stat to ApiRequests.path_component_stat("tests/api_tester_fixtures.rb")
+    expect fixture_stat.kind to be "file"
+    expect ApiRequests.path_parents_safe(nothing, "suite").ok to be no
+    expect ApiRequests.path_parents_safe("   ", "suite").ok to be no
+    expect ApiRequests.path_parents_safe("..", "suite").ok to be no
+    expect ApiRequests.path_parents_safe("/", "suite").ok to be no
+    expect ApiRequests.path_parents_safe("tests", "suite").ok to be yes
+    expect ApiRequests.path_parents_safe("tests/api_tester_fixtures.rb", "suite").ok to be yes
+    expect ApiRequests.path_parents_safe("tests/api_tester_fixtures.rb/child", "suite").ok to be no
+    expect ApiRequests.path_parents_safe("/dev/stdin", "suite").ok to be no
+    set rf_none to ApiRequests.rf_lstat_checked("", "suite")
+    expect rf_none.ok to be no
+    expect rf_none.missing to be yes
+    set rf_miss to ApiRequests.rf_lstat_checked("tests/.at_final_missing_lstat", "suite")
+    expect rf_miss.ok to be yes
+    expect rf_miss.exists to be no
+    expect rf_miss.missing to be yes
+    set rf_file to ApiRequests.rf_lstat_checked("tests/api_tester_fixtures.rb", "suite")
+    expect rf_file.ok to be yes
+    expect rf_file.exists to be yes
+    expect ApiRequests.rf_fd_identity(nothing) to be ""
+    expect ApiRequests.rf_fd_identity("/proc/self/fd/abc") to be ""
+    expect ApiRequests.rf_fd_identity("/proc/self/fd/999999999") to be ""
+    expect ApiRequests.rf_matching_fds("tests/.at_final_missing_fd") to be []
+    expect ApiRequests.rf_close_quiet(nothing) is nothing to be yes
+    expect ApiRequests.rf_close_quiet(999999) is nothing to be yes
+    set pin_path to "tests/.at_final_pinned.txt"
+    files.write(pin_path, "hello pinned")
+    expect ApiRequests.read_pinned_text_limited(nothing, 100, "suite").ok to be no
+    set pin_missing to ApiRequests.read_pinned_text_limited("tests/.at_final_missing_pin", 100, "suite")
+    expect pin_missing.ok to be no
+    expect pin_missing.missing to be yes
+    expect ApiRequests.read_pinned_text_limited("tests", 100, "suite").ok to be no
+    expect contains(ApiRequests.read_pinned_text_limited("tests", 100, "suite").error, "non-regular") to be yes
+    expect ApiRequests.read_pinned_text_limited("/dev/stdin", 100, "suite").ok to be no
+    expect contains(ApiRequests.read_pinned_text_limited("/dev/stdin", 100, "suite").error, "symbolic link") to be yes
+    expect ApiRequests.read_pinned_text_limited("../outside.txt", 100, "suite").ok to be no
+    set pin_big to ApiRequests.read_pinned_text_limited(pin_path, 4, "suite")
+    expect pin_big.ok to be no
+    expect contains(pin_big.error, "too large") to be yes
+    set pin_ok to ApiRequests.read_pinned_text_limited(pin_path, 100, "suite")
+    expect pin_ok.ok to be yes
+    expect pin_ok.text to be "hello pinned"
+    files.delete(pin_path)
+    set passthrough to ApiRequests.merge_suite_defaults_checked("raw", {})
+    expect passthrough.ok to be yes
+    expect passthrough.request to be "raw"
+    set passthrough_two to ApiRequests.merge_suite_defaults_checked({url: "http://example.test"}, "bad")
+    expect passthrough_two.ok to be yes
+    expect passthrough_two.request.url to be "http://example.test"
+    set merged to ApiRequests.merge_suite_defaults_checked({url: "http://example.test", tags: ["own"]}, {retries: 1, retry_delay: 0.5, tags: ["def"], assertions: [{path: "body"}]})
+    expect merged.ok to be yes
+    expect merged.request.retries to be 1
+    expect merged.request.retry_delay to be 0.5
+    expect merged.request.tags to be ["def", "own"]
+    expect merged.request.assertions[0].path to be "body"
+    set bad_merge to ApiRequests.merge_suite_defaults_checked({nested: clone_deep}, {})
+    expect bad_merge.ok to be no
+    expect contains(bad_merge.error, "could not be cloned") to be yes
+    set bad_defaults_merge to ApiRequests.merge_suite_defaults_checked({url: "http://example.test"}, {nested: clone_deep})
+    expect bad_defaults_merge.ok to be no
+    expect contains(bad_defaults_merge.error, "defaults could not be cloned") to be yes
+end
+
+test "final edge: assertion, formatting, and runner helpers"
+    import ApiAssertions
+    import ApiFormat
+    import ApiRunner
+    expect ApiAssertions.is_finite_value(2) to be yes
+    expect ApiAssertions.is_finite_value("2") to be no
+    expect ApiAssertions.is_finite_value(nothing) to be no
+    expect ApiAssertions.numeric_decimal("+12.5") is not nothing to be yes
+    expect ApiAssertions.numeric_decimal(2.5) is not nothing to be yes
+    expect ApiAssertions.numeric_decimal(nothing) is nothing to be yes
+    expect ApiAssertions.numeric_decimal("") is nothing to be yes
+    expect ApiAssertions.numeric_decimal("1e2") is nothing to be yes
+    expect ApiAssertions.numeric_decimal("  bad  ") is nothing to be yes
+    expect ApiAssertions.numeric_decimal(text.pad("", 5000, "1")) is nothing to be yes
+    expect ApiAssertions.resolve_with_cache(nothing, "body", nothing).ok to be no
+    expect ApiAssertions.resolve_with_cache({body: "raw"}, "", nothing).value to be "raw"
+    expect ApiAssertions.resolve_with_cache({body: "raw"}, "body.length", nothing).value to be 3
+    expect ApiAssertions.resolve_with_cache({body: "not json"}, "json.a", nothing).ok to be no
+    set long_path to text.pad("", 1025, "a")
+    set long_path_result to ApiAssertions.resolve_with_cache({body: "{}"}, long_path, nothing)
+    expect long_path_result.ok to be no
+    expect contains(long_path_result.error, "too long") to be yes
+    set cache_bad to {ok: no, value: nothing, error: "cached failure"}
+    set cached_result to ApiAssertions.resolve_with_cache({body: "{\"a\": 1}"}, "json.a", cache_bad)
+    expect cached_result.ok to be no
+    expect cached_result.error to be "response body is not valid JSON: cached failure"
+    set cache_ok to {ok: yes, value: {a: {b: 2}}, error: nothing}
+    expect ApiAssertions.resolve_with_cache({body: "ignored"}, "json.a.b", cache_ok).value to be 2
+    set ra_string to ApiAssertions.run_assertion_cached({body: "abc"}, "abc", nothing)
+    expect ra_string.passed to be yes
+    set ra_json to ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.a", operator: "equals", value: 1}, nothing)
+    expect ra_json.passed to be yes
+    expect ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.a", operator: "exists"}, nothing).passed to be yes
+    expect ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.missing", operator: "missing"}, nothing).passed to be yes
+    set ra_missing_fail to ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.a", operator: "missing"}, nothing)
+    expect ra_missing_fail.passed to be no
+    expect ra_missing_fail.message to be "path exists"
+    set ra_exists_fail to ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.missing", operator: "exists"}, nothing)
+    expect ra_exists_fail.passed to be no
+    expect contains(ra_exists_fail.message, "field not found") to be yes
+    set ra_bad_op to ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "json.a", operator: "no such operator"}, nothing)
+    expect ra_bad_op.passed to be no
+    expect contains(ra_bad_op.message, "unknown operator") to be yes
+    expect ApiAssertions.run_assertion_cached({body: "{\"a\": 1}"}, {path: "body", operator: "equals", expected: "{\"a\": 1}"}, nothing).passed to be yes
+    expect ApiAssertions.aa_record_get({a: nothing}, "a", 5) to be 5
+    expect ApiAssertions.aa_record_get({a: 1}, "a", 5) to be 1
+    expect ApiAssertions.aa_record_get({a: 1}, "b", 5) to be 5
+    expect ApiAssertions.aa_record_get(nothing, "a", 5) to be 5
+    expect ApiAssertions.truncate_bytes(nothing, 10, "...") to be ""
+    expect ApiAssertions.truncate_bytes("abcdef", "bad", "...") to be ""
+    expect ApiAssertions.truncate_bytes("abcdef", -1, "...") to be ""
+    expect ApiAssertions.truncate_bytes("abcdef", 4, nothing) to be "abcd"
+    expect ApiAssertions.truncate_bytes("abcdef", 4, ".....") to be "abcd"
+    expect ApiAssertions.truncate_bytes("abcdef", 5, "...") to be "ab..."
+    expect ApiAssertions.truncate_bytes("abcdef", 4, "...") to be "a..."
+    expect ApiAssertions.truncate_bytes("ééé", 4, "") to be "éé"
+    expect ApiAssertions.truncate_bytes("ééé", 5, "...") to be "é..."
+    expect ApiAssertions.bound_assertion_value("short", 10) to be "short"
+    expect ApiAssertions.bound_assertion_value("abcdefghij", 7) to be "abcdefg"
+    set bounded_long to ApiAssertions.bound_assertion_value(text.pad("", 100, "a"), 20)
+    expect length(bytes.from_text(bounded_long)) <= 20 to be yes
+    expect contains(bounded_long, "...[truncated]") to be yes
+    expect ApiAssertions.bound_assertion_value(5, 10) to be 5
+    expect ApiAssertions.bound_assertion_value({a: 1}, 100).a to be 1
+    set bounded_list to ApiAssertions.bound_assertion_value([1, 2, 3], 4)
+    expect is_text(bounded_list) to be yes
+    expect length(bytes.from_text(bounded_list)) <= 4 to be yes
+    expect ApiAssertions.bound_assertion_value({a: 1}, "bad") to be ""
+    set big_text to text.pad("", 9000, "x")
+    set bar to ApiAssertions.bound_assertion_result({path: "body", operator: "equals", expected: big_text, actual: big_text, passed: no, message: big_text, extra: "drop"})
+    expect bar.path to be "body"
+    expect bar.operator to be "equals"
+    expect bar.passed to be no
+    expect length(bytes.from_text(bar.message)) <= 4096 to be yes
+    expect contains(bar.message, "...[truncated]") to be yes
+    expect length(bytes.from_text(bar.expected)) <= 8192 to be yes
+    expect ApiAssertions.bound_assertion_result("raw") to be "raw"
+    set bar_defaults to ApiAssertions.bound_assertion_result({})
+    expect bar_defaults.path to be "body"
+    expect bar_defaults.operator to be "equals"
+    expect bar_defaults.passed to be no
+    expect bar_defaults.message to be ""
+    expect ApiFormat.is_finite_number(1.25) to be yes
+    expect ApiFormat.is_finite_number(nothing) to be no
+    expect ApiFormat.is_finite_number("1") to be no
+    expect ApiFormat.af_list_or_empty([1, 2]) to be [1, 2]
+    expect ApiFormat.af_list_or_empty("bad") to be []
+    expect ApiFormat.af_list_or_empty(nothing) to be []
+    expect ApiRunner.ar_finite(0) to be yes
+    expect ApiRunner.ar_finite("0") to be no
+    expect ApiRunner.ar_finite(nothing) to be no
+end
+
+test "final edge: state parsing, path guards, files, and report validation"
+    import ApiState
+    import ApiRequests
+    import ApiFormat
+    expect ApiState.is_finite_number(3) to be yes
+    expect ApiState.is_finite_number("3") to be no
+    expect ApiState.state_json_parse_safe("{\"a\": 1}", 10, 10).value.a to be 1
+    expect ApiState.state_json_parse_safe("[1", 10, 10).ok to be no
+    expect ApiState.state_json_parse_safe(nothing, 10, 10).ok to be no
+    expect ApiState.state_has_key({a: nothing}, "a") to be yes
+    expect ApiState.state_has_key(nothing, "a") to be no
+    expect ApiState.state_field({a: nothing}, "a", 5) is nothing to be yes
+    expect ApiState.state_field({a: 1}, "a", 5) to be 1
+    expect ApiState.state_field({a: 1}, "b", 5) to be 5
+    expect ApiState.state_field(nothing, "a", 5) to be 5
+    expect ApiState.path_real_or_empty(nothing) to be ""
+    expect ApiState.path_real_or_empty("   ") to be ""
+    expect ApiState.path_real_or_empty("tests/.at_final_missing_path") to be ""
+    expect ends_with(ApiState.path_real_or_empty("tests/api_tester_fixtures.rb"), "tests/api_tester_fixtures.rb") to be yes
+    expect ApiState.path_lstat_or_nothing(nothing) is nothing to be yes
+    expect ApiState.path_lstat_or_nothing("tests/.at_final_missing_path") is nothing to be yes
+    expect ApiState.path_lstat_or_nothing("tests/api_tester_fixtures.rb").kind to be "file"
+    set plc_bad to ApiState.path_lstat_checked("", "report")
+    expect plc_bad.ok to be no
+    expect plc_bad.exists to be no
+    expect plc_bad.missing to be yes
+    expect contains(plc_bad.error, "no report path") to be yes
+    set plc_miss to ApiState.path_lstat_checked("tests/.at_final_missing_path", "report")
+    expect plc_miss.ok to be yes
+    expect plc_miss.exists to be no
+    expect plc_miss.missing to be yes
+    set plc_hit to ApiState.path_lstat_checked("tests/api_tester_fixtures.rb", "report")
+    expect plc_hit.ok to be yes
+    expect plc_hit.exists to be yes
+    expect plc_hit.missing to be no
+    expect ApiState.path_parent_canonical(nothing) to be ""
+    expect ApiState.path_parent_canonical("") to be ""
+    expect ends_with(ApiState.path_parent_canonical("tests/api_tester_fixtures.rb"), "/tests/api_tester_fixtures.rb") to be yes
+    expect ApiState.path_parent_canonical("/fixture.txt") to be "/fixture.txt"
+    set src_path to "tests/.at_final_src.txt"
+    set dst_path to "tests/.at_final_dst.txt"
+    set dst2_path to "tests/.at_final_dst2.txt"
+    for each item in [src_path, dst_path, dst2_path]
+        ApiState.as_remove_quiet(item)
+    end
+    files.write(src_path, "restorable")
+    expect ApiState.restore_file_exclusive(nothing, src_path) to be no
+    expect ApiState.restore_file_exclusive(dst_path, "tests/.at_final_missing_src") to be no
+    files.write(dst2_path, "existing")
+    expect ApiState.restore_file_exclusive(dst2_path, src_path) to be no
+    expect files.exists(src_path) to be yes
+    ApiState.as_remove_quiet(dst2_path)
+    expect ApiState.restore_file_exclusive(dst_path, src_path) to be yes
+    expect files.read(dst_path) to be "restorable"
+    expect files.exists(src_path) to be no
+    ApiState.as_remove_quiet(dst_path)
+    set side_base to "tests/.at_final_side"
+    expect ApiState.write_exclusive_sidecar("", "x").ok to be no
+    expect ApiState.write_exclusive_sidecar("..", "x").ok to be no
+    set side_one to ApiState.write_exclusive_sidecar(side_base, "content")
+    expect side_one.ok to be yes
+    expect files.read(side_one.path) to be "content"
+    set side_two to ApiState.write_exclusive_sidecar(side_base, "content")
+    expect side_two.ok to be yes
+    expect side_one.path is not side_two.path to be yes
+    ApiState.as_remove_quiet(side_one.path)
+    ApiState.as_remove_quiet(side_two.path)
+    expect ApiState.file_is_safe_regular(nothing).exists to be no
+    expect ApiState.file_is_safe_regular("tests/.at_final_missing_file").exists to be no
+    set fsr_ok to ApiState.file_is_safe_regular("tests/api_tester_fixtures.rb")
+    expect fsr_ok.ok to be yes
+    expect fsr_ok.exists to be yes
+    expect fsr_ok.stat.kind to be "file"
+    set fsr_dir to ApiState.file_is_safe_regular("tests")
+    expect fsr_dir.ok to be no
+    expect contains(fsr_dir.error, "non-regular") to be yes
+    set fsr_sym to ApiState.file_is_safe_regular("/dev/stdin")
+    expect fsr_sym.ok to be no
+    expect contains(fsr_sym.error, "symbolic link") to be yes
+    expect ApiState.validate_report_depth("x", 0).ok to be yes
+    set rvd_deep to 0
+    set rvd_i to 0
+    while rvd_i < 66
+        set rvd_deep to [rvd_deep]
+        set rvd_i to rvd_i + 1
+    end
+    set rvd_deep_result to ApiState.validate_report_depth(rvd_deep, 0)
+    expect rvd_deep_result.ok to be no
+    expect contains(rvd_deep_result.error, "too deep") to be yes
+    expect ApiState.validate_report_text_field({name: 5}, "name", "report name", no).ok to be no
+    expect ApiState.validate_report_text_field({name: nothing}, "name", "report name", yes).ok to be yes
+    expect ApiState.validate_report_text_field({}, "name", "report name", no).ok to be yes
+    expect ApiState.validate_report_bool_field({ok: "yes"}, "ok", "report ok", no).ok to be no
+    expect ApiState.validate_report_bool_field({ok: nothing}, "ok", "report ok", yes).ok to be yes
+    expect ApiState.validate_report_bool_field({ok: yes}, "ok", "report ok", no).ok to be yes
+    expect ApiState.validate_report_count_field({passed: "1"}, "passed", "passed count").ok to be no
+    expect ApiState.validate_report_count_field({passed: -1}, "passed", "passed count").ok to be no
+    expect ApiState.validate_report_count_field({passed: 2}, "passed", "passed count").ok to be yes
+    expect ApiState.validate_report_count_field({}, "passed", "passed count").ok to be yes
+    expect ApiState.validate_report_fields(nothing, "report").ok to be no
+    expect ApiState.validate_report_fields({name: 5}, "report").ok to be no
+    expect ApiState.validate_report_fields({ok: "yes"}, "report").ok to be no
+    expect ApiState.validate_report_fields({passed: yes, failed: 1, retries: nothing, retry_delay: nothing}, "report").ok to be yes
+    expect ApiState.validate_report_fields({passed: "1"}, "report").ok to be no
+    expect ApiState.validate_status_entries(nothing, "statuses").ok to be no
+    expect ApiState.validate_status_entries([1], "statuses").ok to be no
+    expect ApiState.validate_status_entries([{name: "ok"}], "statuses").ok to be yes
+    expect ApiState.validate_status_entries([{name: 5}], "statuses").ok to be no
+    expect ApiState.validate_report_assertion(nothing, "assertion").ok to be no
+    expect ApiState.validate_report_assertion({path: "body", passed: yes}, "assertion").ok to be yes
+    expect ApiState.validate_report_assertion({path: "body", passed: "yes"}, "assertion").ok to be no
+    expect ApiState.validate_report_entry(nothing, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: "bad"}, "entry").ok to be no
+    expect ApiState.validate_report_entry({response: "bad"}, "entry").ok to be no
+    expect ApiState.validate_report_entry({response: {retry_errors: "bad"}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({response: {retry_errors: [1]}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({assertions: "bad"}, "entry").ok to be no
+    expect ApiState.validate_report_entry({assertions: [1]}, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: {assertions: "bad"}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: {assertions: [1]}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: {tags: "bad"}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: {tags: [1]}}, "entry").ok to be no
+    expect ApiState.validate_report_entry({retry_errors: "bad"}, "entry").ok to be no
+    expect ApiState.validate_report_entry({retry_errors: [1]}, "entry").ok to be no
+    expect ApiState.validate_report_entry({request: {method: "GET", url: "http://example.test", tags: ["a"], assertions: [{path: "body", operator: "equals", passed: yes}]}, response: {ok: yes, retry_errors: ["err"]}, assertions: [{path: "body", passed: yes}]}, "entry").ok to be yes
+end
+
+test "final edge: redaction, history checksums, and lock helpers"
+    import ApiState
+    expect ApiState.redact_codepoint_utf8(nothing) to be ""
+    expect ApiState.redact_codepoint_utf8(65.5) to be ""
+    expect ApiState.redact_codepoint_utf8(-1) to be ""
+    expect ApiState.redact_codepoint_utf8(55296) to be ""
+    expect ApiState.redact_codepoint_utf8(1114112) to be ""
+    expect ApiState.redact_codepoint_utf8(65) to be "A"
+    expect ApiState.redact_codepoint_utf8(233) to be "é"
+    expect ApiState.redact_codepoint_utf8(128512) to be "😀"
+    expect ApiState.redact_hex_value(nothing) to be -1
+    expect ApiState.redact_hex_value("123") to be -1
+    expect ApiState.redact_hex_value("12g4") to be -1
+    expect ApiState.redact_hex_value("0041") to be 65
+    expect ApiState.redact_hex_value("00Ff") to be 255
+    expect ApiState.redact_decode_key_escapes(nothing) to be ""
+    expect ApiState.redact_decode_key_escapes("a\\nb\\t\\u0041\\/c") to be "a\nb\tA/c"
+    expect ApiState.redact_decode_key_escapes("\\uZZZZ") to be "uZZZZ"
+    expect contains(ApiState.redact_decode_key_escapes("\\uD800x"), "x") to be yes
+    expect ApiState.redact_text_json_container_values(5) to be 5
+    expect ApiState.redact_text_json_container_values("plain") to be "plain"
+    set rjson to ApiState.redact_text_json_container_values("{\"password\": {\"a\": 1}, \"name\": \"bob\"}")
+    expect contains(rjson, "\"password\": \"REDACTED\"") to be yes
+    expect contains(rjson, "\"name\": \"bob\"") to be yes
+    set rjson2 to ApiState.redact_text_json_container_values("{'token': 'secret', 'x': 1}")
+    expect contains(rjson2, "'token': 'REDACTED'") to be yes
+    set rvb_ok to ApiState.redact_value_bounded({url: "http://u:p@example.test/x?token=abc", password: "secret", nested: {api_key: "k"}, token: nothing, list: [1, "http://h/x?y=1"]}, 10, 100)
+    expect rvb_ok.ok to be yes
+    expect rvb_ok.value.password to be "REDACTED"
+    expect rvb_ok.value.nested.api_key to be "REDACTED"
+    expect rvb_ok.value.token is nothing to be yes
+    expect contains(rvb_ok.value.url, "token=REDACTED") to be yes
+    expect contains(rvb_ok.value.list[1], "y=REDACTED") to be yes
+    expect ApiState.redact_value_bounded({a: {b: 1}}, 0, 100).ok to be no
+    expect ApiState.redact_value_bounded([1, 2, 3], 10, 2).ok to be no
+    expect ApiState.redact_record_limited(nothing).ok to be no
+    set rrl to ApiState.redact_record_limited({name: "x", secret: "top"})
+    expect rrl.ok to be yes
+    expect rrl.value.secret to be "REDACTED"
+    expect rrl.value.name to be "x"
+    set rrl_deep to 0
+    set rrl_i to 0
+    while rrl_i < 66
+        set rrl_deep to [rrl_deep]
+        set rrl_i to rrl_i + 1
+    end
+    set rrl_deep_result to ApiState.redact_record_limited({nested: rrl_deep})
+    expect rrl_deep_result.ok to be no
+    expect contains(rrl_deep_result.error, "depth limit exceeded") to be yes
+    expect ApiState.redact_request_text_field(5) to be 5
+    expect ApiState.redact_request_text_field("http://h/x?token=1") to be "http://h/x?token=REDACTED"
+    expect ApiState.redact_request_tags("bad") to be "bad"
+    expect ApiState.redact_request_tags(["http://h/x?k=1", 5]) to be ["http://h/x?k=REDACTED", 5]
+    expect ApiState.redact_request_shallow(5) to be 5
+    set rrs to ApiState.redact_request_shallow({url: "http://h/x?t=1", request: {url: "http://h/y?u=2", tags: ["http://h/z?t=3"]}})
+    expect rrs.url to be "http://h/x?t=REDACTED"
+    expect rrs.request.url to be "http://h/y?u=REDACTED"
+    expect rrs.request.tags[0] to be "http://h/z?t=REDACTED"
+    set chain_deep to {url: "http://h/0"}
+    set chain_i to 1
+    while chain_i <= 18
+        set chain_deep to {url: "http://h/" + to_text(chain_i), request: chain_deep}
+        set chain_i to chain_i + 1
+    end
+    set rrs_deep to ApiState.redact_request_shallow(chain_deep)
+    expect rrs_deep.redaction_error is not nothing to be yes
+    expect ApiState.history_hmac_xor_byte(170, 85) to be 255
+    expect ApiState.history_hmac_xor_byte(0, 0) to be 0
+    expect ApiState.history_hmac_xor_byte(nothing, 256) to be 0
+    expect ApiState.history_hmac_xor_byte(-1, 0) to be 255
+    expect ApiState.history_hmac_sha256("", "msg") to be ""
+    expect ApiState.history_hmac_sha256(nothing, "msg") to be ""
+    expect ApiState.history_hmac_sha256("key", nothing) to be ""
+    expect ApiState.history_hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    set hmac_long_key to text.pad("", 80, "k")
+    expect ApiState.history_hmac_sha256(hmac_long_key, "hello") to be "75109ead2e7e23faa5308a596385516af5b81c4f3fa0972015f45fe23662ed7f"
+    expect ApiState.history_checksum_with_key("abc", "") to be hash_sha256("abc")
+    expect ApiState.history_checksum_with_key("abc", "key") to be "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"
+    expect ApiState.history_checksum_with_key(nothing, "key") to be ""
+    expect ApiState.history_checksum_with_key("abc", nothing) to be ""
+    expect ApiState.history_checksum_matches_with_key("abc", ApiState.history_checksum_with_key("abc", "key"), "key") to be yes
+    expect ApiState.history_checksum_matches_with_key("abc", "wrong", "key") to be no
+    expect ApiState.history_checksum_matches_with_key(nothing, "x", "key") to be no
+    expect ApiState.history_checksum_matches_with_key("abc", nothing, "key") to be no
+    expect ApiState.history_checksum_token_valid(nothing) to be no
+    expect ApiState.history_checksum_token_valid("abc") to be no
+    expect ApiState.history_checksum_token_valid(text.pad("", 64, "g")) to be no
+    expect ApiState.history_checksum_token_valid(text.pad("", 64, "a")) to be yes
+    expect ApiState.history_checksum_token_valid(hash_sha256("abc")) to be yes
+    expect ApiState.history_checksum_token_valid(text.pad("", 64, "A")) to be yes
+    set ehl_entry to {version: 1, name: "edge", ok: yes}
+    set ehl_line to ApiState.encode_history_line_with_key(ehl_entry, "key")
+    expect ehl_line is not "" to be yes
+    set ehl_space to text.index_of(ehl_line, " ")
+    set ehl_body to text.slice(ehl_line, ehl_space + 1, length(ehl_line) - ehl_space - 1)
+    expect text.slice(ehl_line, 0, ehl_space) to be ApiState.history_hmac_sha256("key", ehl_body)
+    expect ApiState.encode_history_line_with_key({name: text.pad("", 70000, "a")}, "") to be ""
+    expect ApiState.encode_history_line_with_key(ehl_entry, 5) to be ""
+    set hpb_none to ApiState.history_plan_bounded(nothing, 5)
+    expect hpb_none.ok to be yes
+    expect hpb_none.entries to be []
+    expect hpb_none.bytes to be 0
+    expect hpb_none.dropped to be 0
+    set hpb_big to ApiState.history_plan_bounded([{name: text.pad("", 70000, "a")}], 1)
+    expect hpb_big.ok to be no
+    expect contains(hpb_big.error, "too large") to be yes
+    set hpb_lim to ApiState.history_plan_bounded([ehl_entry, ehl_entry, ehl_entry], 2)
+    expect length(hpb_lim.entries) to be 2
+    expect hpb_lim.dropped to be 1
+    set hpb_bad_lim to ApiState.history_plan_bounded([ehl_entry], "NaN")
+    expect hpb_bad_lim.ok to be yes
+    expect length(hpb_bad_lim.entries) to be 1
+    set hpb_neg_lim to ApiState.history_plan_bounded([ehl_entry], -5)
+    expect hpb_neg_lim.ok to be yes
+    expect length(hpb_neg_lim.entries) to be 1
+    expect is_text(ApiState.process_boot_id()) to be yes
+    set psi_bad to ApiState.process_start_info(nothing)
+    expect psi_bad.ok to be no
+    expect psi_bad.alive to be no
+    expect ApiState.process_start_info(0).ok to be no
+    expect ApiState.process_start_info(-1).ok to be no
+    expect ApiState.process_start_info("bad").ok to be no
+    set psi_miss to ApiState.process_start_info(999999999)
+    expect psi_miss.ok to be yes
+    expect psi_miss.alive to be no
+    expect psi_miss.error is nothing to be yes
+    set nlt_one to ApiState.new_lock_token(123, "999")
+    expect length(nlt_one) to be 64
+    expect ApiState.history_checksum_token_valid(nlt_one) to be yes
+    expect ApiState.lock_pid_parse(nothing).ok to be no
+    expect ApiState.lock_pid_parse({}).ok to be no
+    expect ApiState.lock_pid_parse({pid: "5"}).ok to be no
+    expect ApiState.lock_pid_parse({pid: -1}).ok to be no
+    expect ApiState.lock_pid_parse({pid: 1.5}).ok to be no
+    expect ApiState.lock_pid_parse({pid: 123}).value to be 123
+    expect ApiState.lock_text_field(nothing, "token") to be ""
+    expect ApiState.lock_text_field({}, "token") to be ""
+    expect ApiState.lock_text_field({token: 5}, "token") to be ""
+    expect ApiState.lock_text_field({token: "abc"}, "token") to be "abc"
+    set lock_path to "tests/.at_final_lock.json"
+    ApiState.as_remove_quiet(lock_path)
+    set lock_owner to {pid: 123, token: "tok-abc", process_start: "999"}
+    files.write(lock_path, json.stringify(lock_owner))
+    set vcl_miss to ApiState.verify_created_lock("tests/.at_final_missing_lock")
+    expect vcl_miss.ok to be no
+    expect contains(vcl_miss.error, "missing") to be yes
+    set vcl_ok to ApiState.verify_created_lock(lock_path)
+    expect vcl_ok.ok to be yes
+    expect vcl_ok.owner.pid to be 123
+    expect ApiState.verify_created_lock("").ok to be no
+    expect ApiState.verify_created_lock("tests").ok to be no
+    expect ApiState.verify_created_lock_matches(lock_path, lock_owner).ok to be yes
+    expect ApiState.verify_created_lock_matches(lock_path, {pid: 124, token: "tok-abc", process_start: "999"}).ok to be no
+    expect ApiState.verify_created_lock_matches(lock_path, {pid: 123, token: "other", process_start: "999"}).ok to be no
+    expect ApiState.verify_created_lock_matches(lock_path, {pid: 123, token: "tok-abc", process_start: "1000"}).ok to be no
+    expect ApiState.verify_created_lock_matches("tests/.at_final_missing_lock", lock_owner).ok to be no
+    ApiState.as_remove_quiet(lock_path)
+    set rlq_dest to "tests/.at_final_rlq_dest"
+    set rlq_src to "tests/.at_final_rlq_src"
+    set rlq_dest2 to "tests/.at_final_rlq_dest2"
+    for each item in [rlq_dest, rlq_src, rlq_dest2]
+        ApiState.as_remove_quiet(item)
+    end
+    expect ApiState.restore_lock_quarantine(nothing, rlq_src) to be no
+    expect ApiState.restore_lock_quarantine(rlq_dest, rlq_src) to be no
+    expect files.exists(rlq_src) to be no
+    files.write(rlq_src, "lockdata")
+    expect ApiState.restore_lock_quarantine(rlq_dest, rlq_src) to be yes
+    expect files.read(rlq_dest) to be "lockdata"
+    expect files.exists(rlq_src) to be no
+    ApiState.as_remove_quiet(rlq_dest)
+    files.write(rlq_src, "lockdata2")
+    files.write(rlq_dest2, "existing")
+    expect ApiState.restore_lock_quarantine(rlq_dest2, rlq_src) to be no
+    expect files.exists(rlq_src) to be no
+    expect files.read(rlq_dest2) to be "existing"
+    ApiState.as_remove_quiet(rlq_src)
+    ApiState.as_remove_quiet(rlq_dest2)
+    set tk_path to "tests/.at_final_takeover.lock"
+    ApiState.as_remove_quiet(tk_path)
+    files.write(tk_path, "old-old")
+    set tk_changed to ApiState.takeover_lock(tk_path, "different", "new")
+    expect tk_changed.ok to be no
+    expect tk_changed.acquired to be no
+    expect contains(tk_changed.error, "changed before takeover") to be yes
+    ApiState.as_remove_quiet(tk_path)
+    set tk_old to json.stringify({pid: 999, token: "old", process_start: "1"})
+    set tk_new to json.stringify({pid: 123, token: "newtoken", process_start: "999"})
+    files.write(tk_path, tk_old)
+    set tk_ok to ApiState.takeover_lock(tk_path, tk_old, tk_new)
+    expect tk_ok.ok to be yes
+    expect tk_ok.acquired to be yes
+    expect tk_ok.stale to be yes
+    expect tk_ok.owner.pid to be 123
+    expect files.read(tk_path) to be tk_new
+    ApiState.as_remove_quiet(tk_path)
+end

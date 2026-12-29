@@ -1,0 +1,115 @@
+test "history: exact bytes and canonical framing reject embedded CR tampering"
+    import ApiState
+    set entry to {version: 1, epoch: 11, name: "tamper", ok: yes, requests: []}
+    set line to ApiState.encode_history_line(entry)
+    expect line is not "" to be yes
+    set brace to text.index_of(line, "{")
+    set tampered to text.slice(line, 0, brace) + "\r" + text.slice(line, brace, length(line) - brace)
+    set parsed to ApiState.parse_history_text(tampered + "\n")
+    expect parsed.valid to be 0
+    expect parsed.invalid to be 1
+    set parsed_crlf to ApiState.parse_history_text(tampered + "\r\n")
+    expect parsed_crlf.valid to be 0
+    expect parsed_crlf.invalid to be 1
+    set cr_in_prefix to text.slice(line, 0, 3) + "\r" + text.slice(line, 3, length(line) - 3)
+    set parsed_prefix to ApiState.parse_history_text(cr_in_prefix + "\n")
+    expect parsed_prefix.valid to be 0
+    expect parsed_prefix.invalid to be 1
+    set canonical_crlf to ApiState.parse_history_text(line + "\r\n")
+    expect canonical_crlf.valid to be 1
+    expect canonical_crlf.invalid to be 0
+    set double_cr to line + "\r\r\n"
+    set parsed_double to ApiState.parse_history_text(double_cr)
+    expect parsed_double.valid to be 0
+    expect parsed_double.invalid to be 1
+    set body to ApiState.encode_history_line(entry)
+    set body_json to text.slice(body, text.index_of(body, " ") + 1, length(body) - text.index_of(body, " ") - 1)
+    set spaced_body to " " + body_json
+    set spaced_line to ApiState.history_checksum(spaced_body) + " " + spaced_body
+    set parsed_spaced to ApiState.parse_history_text(spaced_line + "\n")
+    expect parsed_spaced.valid to be 0
+    expect parsed_spaced.invalid to be 1
+    set imported to ApiState.parse_import_text(tampered + "\n")
+    expect length(imported.entries) to be 0
+    expect imported.invalid to be 1
+    expect ApiState.parse_import_line(tampered) is nothing to be yes
+    set path to "tests/.at_s4_history_cr.jsonl"
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    files.write(path, tampered + "\n")
+    set verified to ApiState.verify_history(path)
+    expect verified.ok to be no
+    expect verified.invalid to be 1
+    set loaded to ApiState.load_history(path)
+    expect loaded.valid to be 0
+    expect loaded.invalid to be 1
+    files.write(path, line + "\r\n")
+    set loaded_crlf to ApiState.load_history(path)
+    expect loaded_crlf.ok to be yes
+    expect loaded_crlf.valid to be 1
+    expect loaded_crlf.invalid to be 0
+    for each item in [path, path + ".bak", path + ".tmp", path + ".lock", path + ".lock.bak", path + ".lock.tmp"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+end
+
+test "assertions: shared output budget aborts adversarial 512-assertion large body"
+    import ApiAssertions
+    set big_body to "{\"data\":\"" + text.pad("", 1000000, "x") + "\",\"ok\":true}"
+    set specs to []
+    set i to 0
+    while i < 512
+        append("specs", {path: "json", operator: "contains", value: "data"})
+        set i to i + 1
+    end
+    set results to ApiAssertions.run_assertions({body: big_body}, specs)
+    expect length(results) > 0 to be yes
+    expect length(results) < 512 to be yes
+    set last_index to length(results) - 1
+    expect contains(results[last_index].message, "output budget exceeded") to be yes
+    set total_bytes to 0
+    for each s4r in results
+        set total_bytes to total_bytes + length(bytes.from_text(s4r.path))
+        set total_bytes to total_bytes + length(bytes.from_text(s4r.operator))
+        set total_bytes to total_bytes + length(bytes.from_text(s4r.message))
+        for each s4f in [s4r.actual, s4r.expected]
+            if is_text(s4f) then
+                set total_bytes to total_bytes + length(bytes.from_text(s4f))
+            end
+        end
+    end
+    expect total_bytes <= 262144 to be yes
+    set body_specs to [{path: "body", operator: "contains", value: "zzz"}]
+    set s4i to 1
+    while s4i < 512
+        append("body_specs", {path: "body", operator: "contains", value: "yyy"})
+        set s4i to s4i + 1
+    end
+    set body_results to ApiAssertions.run_assertions({body: text.pad("", 1000000, "y")}, body_specs)
+    expect length(body_results) < 512 to be yes
+    set last_body_index to length(body_results) - 1
+    expect contains(body_results[last_body_index].message, "output budget exceeded") to be yes
+    set bounded_record to ApiAssertions.bound_assertion_value({data: text.pad("", 100000, "x")}, 128)
+    expect is_text(bounded_record) to be yes
+    expect length(bytes.from_text(bounded_record)) <= 128 to be yes
+    expect contains(bounded_record, "...[truncated]") to be yes
+    set bounded_list to ApiAssertions.bound_assertion_value([text.pad("", 100000, "x"), 1, 2], 64)
+    expect is_text(bounded_list) to be yes
+    expect length(bytes.from_text(bounded_list)) <= 64 to be yes
+    set display_big to ApiAssertions.display_value_limited({data: text.pad("", 50000, "x")}, 100)
+    expect length(bytes.from_text(display_big)) <= 100 to be yes
+    set many to []
+    set i to 0
+    while i < 513
+        append("many", {path: "json.ok", operator: "equals", value: yes})
+        set i to i + 1
+    end
+    set many_results to ApiAssertions.run_assertions({body: "{\"ok\":true}"}, many)
+    expect length(many_results) to be 513
+    expect contains(many_results[512].message, "assertion limit exceeded") to be yes
+end

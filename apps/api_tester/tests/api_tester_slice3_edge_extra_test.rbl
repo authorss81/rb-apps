@@ -120,7 +120,7 @@ test "requests: parse rejects unsafe urls and invalid ids"
     expect ApiRequests.parse_request({url: "http://user:pass@example.test/x"}, 1).ok to be yes
     expect ApiRequests.parse_request({url: "http://example.test:99999/x"}, 1).ok to be no
     expect ApiRequests.parse_request({url: "http://[::1/x"}, 1).ok to be no
-    expect ApiRequests.parse_request({url: "https://[::1]:8443/x"}, 1).ok to be yes
+    expect ApiRequests.parse_request({url: "https://[::1]:8443/x"}, 1).ok to be no
     set bad_id to ApiRequests.parse_request({url: "http://example.test/x", id: 7}, 1)
     expect bad_id.ok to be no
     expect contains(bad_id.error, "id must be text") to be yes

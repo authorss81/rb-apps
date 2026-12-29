@@ -12,13 +12,32 @@ module ApiFormat
         end
         give back sbb_text
     end
+    to is_finite_number(ifn_value)
+        if is_number(ifn_value) is no then
+            give back no
+        end
+        if ifn_value is not ifn_value then
+            give back no
+        end
+        if ifn_value - ifn_value is not 0 then
+            give back no
+        end
+        give back yes
+    end
     to indent_text(it_level)
-        if is_number(it_level) is no then
+        if is_finite_number(it_level) is no then
             give back ""
+        end
+        set it_floor to math.floor(it_level)
+        if it_floor < 0 then
+            set it_floor to 0
+        end
+        if it_floor > 256 then
+            set it_floor to 256
         end
         set it_parts to []
         set it_i to 0
-        while it_i < it_level
+        while it_i < it_floor
             append("it_parts", "  ")
             set it_i to it_i + 1
         end
@@ -36,8 +55,11 @@ module ApiFormat
         end
         set pt_parts to []
         set pt_depth to 0
-        if is_number(pt_level) then
+        if is_finite_number(pt_level) then
             set pt_depth to math.floor(pt_level)
+            if pt_depth < 0 then
+                set pt_depth to 0
+            end
         end
         if pt_depth > MAX_PRETTY_DEPTH then
             give back pt_text
@@ -110,26 +132,84 @@ module ApiFormat
         give back join(pt_parts, "")
     end
     to char_codepoint(cc_value)
-        set cc_bytes to bytes.from_text(to_text(cc_value))
+        if is_text(cc_value) is no then
+            give back -1
+        end
+        set cc_bytes to bytes.from_text(cc_value)
         set cc_count to length(cc_bytes)
         if cc_count <= 0 then
             give back 0
         end
         if cc_count is 1 then
-            give back cc_bytes[0]
+            set cc_b0 to cc_bytes[0]
+            if cc_b0 < 128 then
+                give back cc_b0
+            end
+            give back -1
         end
         if cc_count is 2 then
-            give back cc_bytes[0] % 32 * 64 + cc_bytes[1] % 64
+            set cc_b0 to cc_bytes[0]
+            set cc_b1 to cc_bytes[1]
+            if cc_b0 < 194 or cc_b0 > 223 then
+                give back -1
+            end
+            if cc_b1 < 128 or cc_b1 > 191 then
+                give back -1
+            end
+            give back cc_b0 % 32 * 64 + cc_b1 % 64
         end
         if cc_count is 3 then
-            give back cc_bytes[0] % 16 * 4096 + cc_bytes[1] % 64 * 64 + cc_bytes[2] % 64
+            set cc_b0 to cc_bytes[0]
+            set cc_b1 to cc_bytes[1]
+            set cc_b2 to cc_bytes[2]
+            if cc_b0 < 224 or cc_b0 > 239 then
+                give back -1
+            end
+            if cc_b1 < 128 or cc_b1 > 191 then
+                give back -1
+            end
+            if cc_b2 < 128 or cc_b2 > 191 then
+                give back -1
+            end
+            if cc_b0 is 224 and cc_b1 < 160 then
+                give back -1
+            end
+            if cc_b0 is 237 and cc_b1 > 159 then
+                give back -1
+            end
+            give back cc_b0 % 16 * 4096 + cc_b1 % 64 * 64 + cc_b2 % 64
         end
         if cc_count is 4 then
-            give back cc_bytes[0] % 8 * 262144 + cc_bytes[1] % 64 * 4096 + cc_bytes[2] % 64 * 64 + cc_bytes[3] % 64
+            set cc_b0 to cc_bytes[0]
+            set cc_b1 to cc_bytes[1]
+            set cc_b2 to cc_bytes[2]
+            set cc_b3 to cc_bytes[3]
+            if cc_b0 < 240 or cc_b0 > 244 then
+                give back -1
+            end
+            if cc_b1 < 128 or cc_b1 > 191 then
+                give back -1
+            end
+            if cc_b2 < 128 or cc_b2 > 191 then
+                give back -1
+            end
+            if cc_b3 < 128 or cc_b3 > 191 then
+                give back -1
+            end
+            if cc_b0 is 240 and cc_b1 < 144 then
+                give back -1
+            end
+            if cc_b0 is 244 and cc_b1 > 143 then
+                give back -1
+            end
+            give back cc_b0 % 8 * 262144 + cc_b1 % 64 * 4096 + cc_b2 % 64 * 64 + cc_b3 % 64
         end
-        give back 0
+        give back -1
     end
     to unsafe_output_codepoint(uo_value)
+        if is_finite_number(uo_value) is no then
+            give back yes
+        end
         set uo_code to math.floor(uo_value)
         if uo_code is 9 or uo_code is 10 or uo_code is 13 then
             give back no
@@ -161,6 +241,25 @@ module ApiFormat
         if uo_code >= 65529 and uo_code <= 65531 then
             give back yes
         end
+        // XML 1.0 forbids surrogates, U+FFFE/U+FFFF, and non-characters.
+        if uo_code >= 55296 and uo_code <= 57343 then
+            give back yes
+        end
+        if uo_code > 1114111 then
+            give back yes
+        end
+        if uo_code is 65534 or uo_code is 65535 then
+            give back yes
+        end
+        if uo_code >= 64976 and uo_code <= 65007 then
+            give back yes
+        end
+        if uo_code >= 65534 and uo_code <= 1114111 then
+            set uo_plane_low to uo_code % 65536
+            if uo_plane_low is 65534 or uo_plane_low is 65535 then
+                give back yes
+            end
+        end
         give back no
     end
     to sanitize_text(sa_value)
@@ -182,6 +281,7 @@ module ApiFormat
         give back join(sa_parts, "")
     end
     to format_body(fb_body)
+        import ApiRequests
         set fb_text to to_text(fb_body)
         if trim(fb_text) is "" then
             give back fb_text
@@ -189,13 +289,12 @@ module ApiFormat
         if length(bytes.from_text(fb_text)) > MAX_PRETTY_BYTES then
             give back fb_text
         end
-        try
-            set fb_parsed to json.parse(strip_body_bom(fb_text))
+        set fb_parsed_result to ApiRequests.json_parse_safe(strip_body_bom(fb_text), 64, 200000)
+        if fb_parsed_result.ok is yes then
+            set fb_parsed to fb_parsed_result.value
             if is_record(fb_parsed) or is_list(fb_parsed) then
                 give back pretty_json(fb_parsed, 0)
             end
-        catch fb_error
-            give back fb_text
         end
         give back fb_text
     end
@@ -504,8 +603,16 @@ module ApiFormat
             set fh_lines to push(fh_lines, "Window: newest " + fh_window + " of " + fh_total + " entries")
         end
         if is_list(fh_flaky) then
-            if length(fh_flaky) > 0 then
-                set fh_lines to push(fh_lines, "Flaky: " + sanitize_text(join(fh_flaky, ", ")))
+            set fh_flaky_text to []
+            for each fh_item in fh_flaky
+                if is_text(fh_item) then
+                    if trim(fh_item) is not "" then
+                        append("fh_flaky_text", sanitize_text(fh_item))
+                    end
+                end
+            end
+            if length(fh_flaky_text) > 0 then
+                set fh_lines to push(fh_lines, "Flaky: " + join(fh_flaky_text, ", "))
             end
         end
         give back join(fh_lines, "\n")

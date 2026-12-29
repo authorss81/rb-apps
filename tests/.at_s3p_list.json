@@ -1,0 +1,1 @@
+{"name": "listing", "requests": [{"name": "alpha", "url": "http://user:secret@example.test/x?token=abc#frag"}, {"name": "beta", "url": "https://example.test/y"}]}

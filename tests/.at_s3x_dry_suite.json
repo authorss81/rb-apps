@@ -1,0 +1,1 @@
+{"name": "dry", "requests": [{"name": "alpha", "url": "http://example.test/text", "assertions": [{"path": "body", "operator": "contains", "value": "hello"}]}]}

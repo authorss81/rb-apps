@@ -10,6 +10,19 @@ constant DEFAULT_MAX_REQUESTS to 0
 constant MAX_REQUESTS_LIMIT to 100000
 constant DEFAULT_MAX_FAILURES to 0
 constant MAX_FAILURES_LIMIT to 100000
+constant MAX_RETAINED_RESPONSE_BYTES to 4194304
+to ar_finite(af_value)
+    if is_number(af_value) is no then
+        give back no
+    end
+    if af_value is not af_value then
+        give back no
+    end
+    if af_value - af_value is not 0 then
+        give back no
+    end
+    give back yes
+end
 to ar_text(atx_value)
     if atx_value is nothing then
         give back ""
@@ -33,7 +46,10 @@ to ar_record_get(arg_record, arg_name, arg_fallback)
 end
 to ar_number_or(ano_value, ano_fallback)
     if is_number(ano_value) then
-        give back ano_value
+        if ar_finite(ano_value) is yes then
+            give back ano_value
+        end
+        give back ano_fallback
     end
     if is_text(ano_value) is no then
         give back ano_fallback
@@ -51,21 +67,24 @@ to ar_number_or(ano_value, ano_fallback)
     if ano_parsed is nothing then
         give back ano_fallback
     end
+    if ar_finite(ano_parsed) is no then
+        give back ano_fallback
+    end
     give back ano_parsed
 end
 to ar_clamp(acl_value, acl_low, acl_high)
-    if is_number(acl_value) is no then
-        if is_number(acl_low) then
+    if ar_finite(acl_value) is no then
+        if ar_finite(acl_low) is yes then
             give back acl_low
         end
         give back 0
     end
-    if is_number(acl_low) then
+    if ar_finite(acl_low) is yes then
         if acl_value < acl_low then
             give back acl_low
         end
     end
-    if is_number(acl_high) then
+    if ar_finite(acl_high) is yes then
         if acl_value > acl_high then
             give back acl_high
         end
@@ -74,7 +93,14 @@ to ar_clamp(acl_value, acl_low, acl_high)
 end
 to ar_int(ai_value, ai_fallback)
     set ai_number to ar_number_or(ai_value, ai_fallback)
-    give back math.floor(ai_number)
+    if ar_finite(ai_number) is no then
+        give back 0
+    end
+    set ai_floor to math.floor(ai_number)
+    if ar_finite(ai_floor) is no then
+        give back 0
+    end
+    give back ai_floor
 end
 to ar_bool(ab_value, ab_fallback)
     if ab_value is yes or ab_value is no then
@@ -157,17 +183,63 @@ to schedule_batches(sb_requests, sb_concurrency)
 end
 to request_retries(rr_request, rr_options)
     set rr_override to ar_record_get(rr_request, "retries", nothing)
-    if is_number(rr_override) then
+    if ar_finite(rr_override) is yes then
         give back ar_clamp(math.floor(rr_override), 0, MAX_RETRIES)
     end
-    give back rr_options.retries
+    set rr_option to ar_record_get(rr_options, "retries", DEFAULT_RETRIES)
+    if ar_finite(rr_option) is no then
+        give back 0
+    end
+    give back ar_clamp(math.floor(rr_option), 0, MAX_RETRIES)
 end
 to request_retry_delay(rrd_request, rrd_options)
     set rrd_override to ar_record_get(rrd_request, "retry_delay", nothing)
-    if is_number(rrd_override) then
+    if ar_finite(rrd_override) is yes then
         give back ar_clamp(rrd_override, 0, MAX_RETRY_DELAY)
     end
-    give back rrd_options.retry_delay
+    set rrd_option to ar_record_get(rrd_options, "retry_delay", DEFAULT_RETRY_DELAY)
+    if ar_finite(rrd_option) is no then
+        give back 0
+    end
+    give back ar_clamp(rrd_option, 0, MAX_RETRY_DELAY)
+end
+to bound_retained_response(brr_response, brr_remaining)
+    if is_record(brr_response) is no then
+        give back brr_response
+    end
+    set brr_body to ar_text(ar_record_get(brr_response, "body", ""))
+    set brr_cap to 0
+    if ar_finite(brr_remaining) is yes then
+        set brr_cap to math.floor(brr_remaining)
+    end
+    if brr_cap < 0 then
+        set brr_cap to 0
+    end
+    if length(bytes.from_text(brr_body)) <= brr_cap then
+        give back {ok: ar_record_get(brr_response, "ok", no), request: ar_record_get(brr_response, "request", nothing), body: brr_body, error: ar_record_get(brr_response, "error", nothing), attempts: ar_record_get(brr_response, "attempts", 0), retried: ar_record_get(brr_response, "retried", no), retry_errors: ar_record_get(brr_response, "retry_errors", []), truncated: ar_record_get(brr_response, "truncated", no)}
+    end
+    set brr_suffix to "\n[api_tester: report body budget exceeded]"
+    set brr_suffix_bytes to length(bytes.from_text(brr_suffix))
+    set brr_kept to ""
+    set brr_tail to ""
+    if brr_cap > brr_suffix_bytes then
+        set brr_tail to brr_suffix
+        set brr_allowed to brr_cap - brr_suffix_bytes
+        set brr_char_count to length(brr_body)
+        while brr_char_count > 0
+            set brr_candidate to text.slice(brr_body, 0, brr_char_count)
+            if length(bytes.from_text(brr_candidate)) <= brr_allowed then
+                set brr_kept to brr_candidate
+                break
+            end
+            set brr_char_count to math.floor(brr_char_count / 2)
+        end
+    end
+    if length(bytes.from_text(brr_kept + brr_tail)) > brr_cap then
+        set brr_kept to ""
+        set brr_tail to ""
+    end
+    give back {ok: ar_record_get(brr_response, "ok", no), request: ar_record_get(brr_response, "request", nothing), body: brr_kept + brr_tail, error: ar_record_get(brr_response, "error", nothing), attempts: ar_record_get(brr_response, "attempts", 0), retried: ar_record_get(brr_response, "retried", no), retry_errors: ar_record_get(brr_response, "retry_errors", []), truncated: yes}
 end
 to execute_with_retries(ewr_request, ewr_transport, ewr_options, ewr_sleeper)
     import ApiRequests
@@ -190,14 +262,19 @@ to execute_with_retries(ewr_request, ewr_transport, ewr_options, ewr_sleeper)
             end
         end
     end
-    set ewr_response.attempts to ewr_attempts
+    if ewr_response is nothing then
+        set ewr_clone to ApiRequests.clone_request_value_checked(ewr_request)
+        if ewr_clone.ok is yes then
+            set ewr_response to {ok: no, request: ewr_clone.value, body: "", error: "request was not executed"}
+        else
+            set ewr_response to {ok: no, request: nothing, body: "", error: "cannot clone request: " + to_text(ewr_clone.error)}
+        end
+    end
     set ewr_retried to no
     if ewr_attempts > 1 then
         set ewr_retried to yes
     end
-    set ewr_response.retried to ewr_retried
-    set ewr_response.retry_errors to ewr_errors
-    give back ewr_response
+    give back {ok: ewr_response.ok, request: ewr_response.request, body: ewr_response.body, error: ewr_response.error, attempts: ewr_attempts, retried: ewr_retried, retry_errors: ewr_errors}
 end
 to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     import ApiRequests
@@ -210,25 +287,32 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     if is_list(rsx_all) is no then
         give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite requests must be a list"}
     end
-    set rsx_selected to rsx_all
-    set rsx_filtered_out to 0
-    set rsx_limited_out to 0
-    if ar_record_get(rsx_suite, "prefiltered", no) is yes then
-        set rsx_filtered_out to ar_record_get(rsx_suite, "filtered_out", 0)
-        set rsx_limited_out to ar_record_get(rsx_suite, "limited_out", 0)
-    else
-        set rsx_selected to filter_requests(rsx_all, rsx_options.filter, rsx_options.tag)
-        set rsx_filtered_out to length(rsx_all) - length(rsx_selected)
-        if rsx_options.max_requests > 0 and length(rsx_selected) > rsx_options.max_requests then
-            set rsx_limited to []
-            set rsx_limit_index to 0
-            while rsx_limit_index < rsx_options.max_requests
-                append("rsx_limited", rsx_selected[rsx_limit_index])
-                set rsx_limit_index to rsx_limit_index + 1
-            end
-            set rsx_limited_out to length(rsx_selected) - rsx_options.max_requests
-            set rsx_selected to rsx_limited
+    if length(rsx_all) > MAX_REQUESTS_LIMIT then
+        give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: [], total_requests: 0, selected_requests: 0, passed_requests: 0, failed_requests: 0, skipped_requests: 0, not_run: 0, filtered_out: 0, total_assertions: 0, passed_assertions: 0, failed_assertions: 0, retries_used: 0, batches: 0, batch_sizes: [], concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: yes, fail_empty: rsx_options.fail_empty, ok: no, dry_run: rsx_options.dry_run, error: "suite exceeds maximum request limit"}
+    end
+    set rsx_selected to filter_requests(rsx_all, rsx_options.filter, rsx_options.tag)
+    set rsx_filtered_out to length(rsx_all) - length(rsx_selected)
+    set rsx_prefilter_out to 0
+    if ar_bool(ar_record_get(rsx_suite, "prefiltered", no), no) is yes then
+        set rsx_prefilter_filtered to ar_int(ar_record_get(rsx_suite, "filtered_out", 0), 0)
+        set rsx_prefilter_limited to ar_int(ar_record_get(rsx_suite, "limited_out", 0), 0)
+        if rsx_prefilter_filtered > 0 then
+            set rsx_prefilter_out to rsx_prefilter_out + rsx_prefilter_filtered
         end
+        if rsx_prefilter_limited > 0 then
+            set rsx_prefilter_out to rsx_prefilter_out + rsx_prefilter_limited
+        end
+    end
+    set rsx_limited_out to 0
+    if rsx_options.max_requests > 0 and length(rsx_selected) > rsx_options.max_requests then
+        set rsx_limited to []
+        set rsx_limit_index to 0
+        while rsx_limit_index < rsx_options.max_requests
+            append("rsx_limited", rsx_selected[rsx_limit_index])
+            set rsx_limit_index to rsx_limit_index + 1
+        end
+        set rsx_limited_out to length(rsx_selected) - rsx_options.max_requests
+        set rsx_selected to rsx_limited
     end
     set rsx_batches to schedule_batches(rsx_selected, rsx_options.concurrency)
     set rsx_batch_sizes to []
@@ -243,20 +327,39 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     set rsx_failed_requests to 0
     set rsx_skipped_requests to 0
     set rsx_retries_used to 0
+    set rsx_retained_body_bytes to 0
     set rsx_fail_fast_hit to no
+    set rsx_error to nothing
     set rsx_batch_index to 0
     while rsx_batch_index < length(rsx_batches) and rsx_fail_fast_hit is no
         set rsx_batch to rsx_batches[rsx_batch_index]
         set rsx_request_index to 0
         while rsx_request_index < length(rsx_batch) and rsx_fail_fast_hit is no
             set rsx_request to rsx_batch[rsx_request_index]
+            set rsx_clone to ApiRequests.clone_request_value_checked(rsx_request)
+            if rsx_clone.ok is no then
+                set rsx_error to "cannot clone request: " + to_text(rsx_clone.error)
+                set rsx_failed_requests to rsx_failed_requests + 1
+                set rsx_fail_fast_hit to yes
+                break
+            end
+            set rsx_safe_request to rsx_clone.value
             set rsx_response to nothing
             set rsx_assertion_results to []
             if rsx_options.dry_run is yes then
-                set rsx_response to {ok: yes, request: rsx_request, body: "", error: nothing, attempts: 0, retried: no, retry_errors: []}
+                set rsx_response to {ok: yes, request: rsx_safe_request, body: "", error: nothing, attempts: 0, retried: no, retry_errors: []}
             else
-                set rsx_response to execute_with_retries(rsx_request, rsx_transport, rsx_options, rsx_sleeper)
-                set rsx_assertion_results to ApiAssertions.run_assertions(rsx_response, ar_record_get(rsx_request, "assertions", []))
+                set rsx_full_response to execute_with_retries(rsx_safe_request, rsx_transport, rsx_options, rsx_sleeper)
+                set rsx_assertion_results to ApiAssertions.run_assertions(rsx_full_response, ar_record_get(rsx_safe_request, "assertions", []))
+                set rsx_remaining_body to MAX_RETAINED_RESPONSE_BYTES - rsx_retained_body_bytes
+                if rsx_remaining_body < 0 then
+                    set rsx_remaining_body to 0
+                end
+                set rsx_response to bound_retained_response(rsx_full_response, rsx_remaining_body)
+                set rsx_retained_body_bytes to rsx_retained_body_bytes + length(bytes.from_text(ar_text(rsx_response.body)))
+                if rsx_retained_body_bytes > MAX_RETAINED_RESPONSE_BYTES then
+                    set rsx_retained_body_bytes to MAX_RETAINED_RESPONSE_BYTES
+                end
             end
             set rsx_entry_passed to 0
             set rsx_entry_failed to 0
@@ -293,11 +396,18 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
             if rsx_attempts_used > 1 then
                 set rsx_retries_used to rsx_retries_used + rsx_attempts_used - 1
             end
-            set rsx_entry_name to ar_record_get(rsx_request, "name", "")
+            set rsx_entry_name to ar_record_get(rsx_safe_request, "name", "")
             if ar_text(rsx_entry_name) is "" then
-                set rsx_entry_name to ar_text(ar_record_get(rsx_request, "method", "GET")) + " " + ar_text(ar_record_get(rsx_request, "url", ""))
+                set rsx_entry_name to ar_text(ar_record_get(rsx_safe_request, "method", "GET")) + " " + ar_text(ar_record_get(rsx_safe_request, "url", ""))
             end
-            append("rsx_entries", {name: rsx_entry_name, request: rsx_request, response: rsx_response, assertions: rsx_assertion_results, passed: rsx_entry_passed, failed: rsx_entry_failed, ok: rsx_entry_ok, attempts: rsx_attempts_used, retried: ar_record_get(rsx_response, "retried", no), batch: rsx_batch_index + 1, skipped: rsx_options.dry_run})
+            set rsx_report_clone to ApiRequests.clone_request_value_checked(rsx_safe_request)
+            if rsx_report_clone.ok is no then
+                set rsx_error to "cannot clone request: " + to_text(rsx_report_clone.error)
+                set rsx_failed_requests to rsx_failed_requests + 1
+                set rsx_fail_fast_hit to yes
+                break
+            end
+            append("rsx_entries", {name: rsx_entry_name, request: rsx_report_clone.value, response: rsx_response, assertions: rsx_assertion_results, passed: rsx_entry_passed, failed: rsx_entry_failed, ok: rsx_entry_ok, attempts: rsx_attempts_used, retried: ar_record_get(rsx_response, "retried", no), batch: rsx_batch_index + 1, skipped: rsx_options.dry_run})
             set rsx_request_index to rsx_request_index + 1
         end
         set rsx_batch_index to rsx_batch_index + 1
@@ -314,6 +424,9 @@ to run_suite(rsx_suite, rsx_transport, rsx_raw_options, rsx_sleeper)
     if rsx_options.fail_empty is yes and rsx_empty is yes then
         set rsx_ok to no
     end
-    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), selected_requests: length(rsx_selected), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), batch_sizes: rsx_batch_sizes, concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: rsx_empty, fail_empty: rsx_options.fail_empty, ok: rsx_ok, dry_run: rsx_options.dry_run, error: nothing}
+    if rsx_error is not nothing then
+        set rsx_ok to no
+    end
+    give back {name: ar_record_get(rsx_suite, "name", "api_tester"), requests: rsx_entries, total_requests: length(rsx_entries), selected_requests: length(rsx_selected), passed_requests: rsx_passed_requests, failed_requests: rsx_failed_requests, skipped_requests: rsx_skipped_requests, not_run: rsx_not_run, filtered_out: rsx_filtered_out + rsx_limited_out + rsx_prefilter_out, total_assertions: rsx_total_assertions, passed_assertions: rsx_passed_assertions, failed_assertions: rsx_failed_assertions, retries_used: rsx_retries_used, batches: length(rsx_batches), batch_sizes: rsx_batch_sizes, concurrency: rsx_options.concurrency, max_failures: rsx_options.max_failures, empty: rsx_empty, fail_empty: rsx_options.fail_empty, ok: rsx_ok, dry_run: rsx_options.dry_run, error: rsx_error}
 end
 export all

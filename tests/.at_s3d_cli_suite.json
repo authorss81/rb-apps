@@ -1,0 +1,1 @@
+{"name": "cli threshold", "requests": [{"name": "bad one", "url": "http://example.test/error"}, {"name": "good one", "url": "http://example.test/text"}, {"name": "bad two", "url": "http://example.test/error"}, {"name": "good two", "url": "http://example.test/text"}]}

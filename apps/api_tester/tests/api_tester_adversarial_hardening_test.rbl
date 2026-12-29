@@ -1,0 +1,466 @@
+test "adversarial: deep and oversized JSON is rejected before parsing"
+    import ApiRequests
+    import ApiState
+    set open_parts to []
+    set close_parts to []
+    set idx to 0
+    while idx < 200
+        append("open_parts", "[")
+        append("close_parts", "]")
+        set idx to idx + 1
+    end
+    set deep to join(open_parts, "") + "0" + join(close_parts, "")
+    set deep_result to ApiRequests.json_parse_safe(deep, 64, 1000000)
+    expect deep_result.ok to be no
+    expect contains(deep_result.error, "nesting") to be yes
+    set nodes_result to ApiRequests.json_parse_safe("[1, 2, 3]", 64, 2)
+    expect nodes_result.ok to be no
+    expect contains(nodes_result.error, "too many values") to be yes
+    set inexact to ApiRequests.json_parse_safe("{\"n\": 9007199254740993}", 64, 1000)
+    expect inexact.ok to be no
+    expect contains(inexact.error, "represented") to be yes
+    expect ApiRequests.json_parse_safe("{\"n\": 1e309}", 64, 1000).ok to be no
+    expect ApiRequests.json_parse_safe("{\"n\": 01}", 64, 1000).ok to be no
+    expect ApiRequests.json_parse_safe("{\"n\": \"unterminated}", 64, 1000).ok to be no
+    expect ApiRequests.json_parse_safe("{\"n\": 9007199254740992}", 64, 1000).ok to be yes
+    set deep_path to "tests/.at_adv_deep_report.json"
+    files.write(deep_path, deep)
+    set loaded_report to ApiState.load_report(deep_path)
+    expect loaded_report.ok to be no
+    expect contains(loaded_report.error, "nesting") to be yes
+    files.delete(deep_path)
+    set parsed_lock to ApiState.parse_lock_text(deep)
+    expect parsed_lock.ok to be no
+    set inexact_lock to ApiState.parse_lock_text("{\"pid\": 9007199254740993}")
+    expect inexact_lock.ok to be no
+    set history_line to ApiState.history_checksum(deep) + " " + deep
+    set parsed_history to ApiState.parse_history_text(history_line + "\n")
+    expect parsed_history.valid to be 0
+    expect parsed_history.invalid to be 1
+    set parsed_import to ApiState.parse_import_text(deep)
+    expect length(parsed_import.entries) to be 0
+    expect parsed_import.invalid to be 1
+    set imported_jsonl to ApiState.parse_import_text(ApiState.history_checksum("{\"name\":\"e\"}") + " {\"name\":\"e\"}\n" + history_line + "\n")
+    expect length(imported_jsonl.entries) to be 1
+    expect imported_jsonl.invalid to be 1
+end
+
+test "adversarial: UTF-8 decoders and regex inputs are bounded and fail closed"
+    import ApiRequests
+    import ApiFormat
+    import ApiAssertions
+    expect ApiRequests.utf8_codepoint("") to be 0
+    expect ApiFormat.char_codepoint("") to be 0
+    expect ApiRequests.utf8_codepoint("A") to be 65
+    expect ApiRequests.utf8_codepoint("é") to be 233
+    expect ApiRequests.utf8_codepoint("€") to be 8364
+    expect ApiRequests.utf8_codepoint("😀") to be 128512
+    expect ApiFormat.char_codepoint("😀") to be 128512
+    expect ApiRequests.utf8_codepoint("AB") to be -1
+    expect ApiRequests.utf8_codepoint("abcde") to be -1
+    expect ApiRequests.utf8_codepoint(nothing) to be -1
+    expect ApiFormat.char_codepoint(5) to be -1
+    set control_text to "a" + bytes.text([1]) + "b"
+    expect ApiFormat.sanitize_text(control_text) to be "a?b"
+    expect ApiFormat.sanitize_text(bytes.text([226, 128, 168])) to be "?"
+    expect ApiFormat.sanitize_text(bytes.text([226, 128, 139])) to be "?"
+    expect ApiFormat.sanitize_text(bytes.text([239, 187, 191])) to be "?"
+    set invalid_file to "tests/.at_adv_invalid_utf8.txt"
+    bytes.write(invalid_file, [192, 175, 224, 128, 175, 237, 160, 128, 255])
+    set invalid_load to ApiRequests.read_regular_file_limited(invalid_file, 8388608, "suite file")
+    expect invalid_load.ok to be no
+    expect contains(invalid_load.error, "cannot read") to be yes
+    set invalid_suite to ApiRequests.load_suite(invalid_file)
+    expect invalid_suite.ok to be no
+    files.delete(invalid_file)
+    set bidi_url to "http://example.test/" + bytes.text([226, 128, 174])
+    expect ApiRequests.url_has_forbidden_characters(bidi_url) to be yes
+    expect ApiRequests.parse_request({url: bidi_url}, 1).ok to be no
+    set long_pattern to text.pad("", 4097, "a")
+    set regex_pattern_result to ApiAssertions.evaluate("aaaa", "matches", long_pattern)
+    expect regex_pattern_result.ok to be no
+    expect contains(regex_pattern_result.error, "too long") to be yes
+    set long_input to text.pad("", 1000000, "a") + text.pad("", 1000000, "a") + text.pad("", 97153, "a")
+    set regex_input_result to ApiAssertions.evaluate(long_input, "matches", "a+")
+    expect regex_input_result.ok to be no
+    expect contains(regex_input_result.error, "input is too long") to be yes
+    set invalid_result to ApiAssertions.evaluate("abc", "matches", "[")
+    expect invalid_result.ok to be no
+end
+
+test "adversarial: files reject symlinks non-regular files and oversized content"
+    import ApiRequests
+    import ApiState
+    for each link_path in ["/dev/stdin", "tests/.at_adversarial_link"]
+        set link_stat to nothing
+        try
+            set link_stat to path.lstat(link_path)
+        catch link_error
+            set link_stat to nothing
+        end
+        if is_record(link_stat) then
+            if link_stat.is_symlink is yes then
+                set link_load to ApiRequests.read_regular_file_limited(link_path, 8388608, "suite file")
+                expect link_load.ok to be no
+                expect contains(link_load.error, "symbolic link") to be yes
+                set link_write to ApiState.atomic_write(link_path, "{}", "report")
+                expect link_write.ok to be no
+                expect contains(link_write.error, "symbolic link") to be yes
+                expect ApiState.quarantine(link_path) to be ""
+                expect files.exists(link_path) to be yes
+            end
+        end
+    end
+    expect contains(ApiRequests.read_regular_file_limited("/dev/stdin", 8388608, "suite file").error, "symbolic link") to be yes
+    set dir_load to ApiRequests.read_regular_file_limited("tests", 8388608, "suite file")
+    expect dir_load.ok to be no
+    expect contains(dir_load.error, "non-regular") to be yes
+    if files.exists("/dev/null") then
+        set device_load to ApiRequests.load_suite("/dev/null")
+        expect device_load.ok to be no
+    end
+    set big_path to "tests/.at_adv_big_suite.json"
+    set big_text to join([text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 1000000, " "), text.pad("", 388609, " ")], "")
+    files.write(big_path, big_text)
+    set big_load to ApiRequests.load_suite(big_path)
+    expect big_load.ok to be no
+    expect contains(big_load.error, "too large") to be yes
+    files.delete(big_path)
+    set roundtrip_path to "tests/.at_adv_roundtrip.json"
+    for each item in [roundtrip_path, roundtrip_path + ".bak"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set first_write to ApiState.atomic_write(roundtrip_path, "{\"ok\": true}\n", "report")
+    expect first_write.ok to be yes
+    set second_write to ApiState.atomic_write(roundtrip_path, "{\"ok\": false}\n", "report")
+    expect second_write.ok to be yes
+    expect files.exists(roundtrip_path + ".bak") to be yes
+    expect files.read(roundtrip_path + ".bak") to be "{\"ok\": true}\n"
+    expect files.read(roundtrip_path) to be "{\"ok\": false}\n"
+    for each item in [roundtrip_path, roundtrip_path + ".bak"]
+        if files.exists(item) then
+            files.delete(item)
+        end
+    end
+    set corrupt_path to "tests/.at_adv_corrupt.json"
+    if files.exists(corrupt_path) then
+        files.delete(corrupt_path)
+    end
+    files.write(corrupt_path, "not json")
+    set quarantined to ApiState.quarantine(corrupt_path)
+    expect quarantined is not "" to be yes
+    expect files.exists(corrupt_path) to be no
+    expect files.exists(quarantined) to be yes
+    files.delete(quarantined)
+end
+
+test "adversarial: aggregate report retention is bounded while assertions see full bodies"
+    import ApiRunner
+    import ApiTesterFixtures
+    set small_budget to ApiRunner.bound_retained_response({ok: yes, body: "abcdef"}, 3)
+    expect small_budget.truncated to be yes
+    expect length(bytes.from_text(small_budget.body)) <= 3 to be yes
+    set suffix_budget to ApiRunner.bound_retained_response({ok: yes, body: text.pad("", 500, "x")}, 100)
+    expect suffix_budget.truncated to be yes
+    expect length(bytes.from_text(suffix_budget.body)) <= 100 to be yes
+    expect contains(suffix_budget.body, "budget exceeded") to be yes
+    set two_byte_budget to ApiRunner.bound_retained_response({ok: yes, body: "ééééé"}, 4)
+    expect two_byte_budget.truncated to be yes
+    expect length(bytes.from_text(two_byte_budget.body)) <= 4 to be yes
+    set requests to []
+    set idx to 0
+    while idx < 6
+        append("requests", {name: "big" + to_text(idx), method: "GET", url: "http://example.test/big", body: nothing, tags: [], retries: 0, retry_delay: 0, assertions: [{path: "body", operator: "contains", value: "TAIL"}]})
+        set idx to idx + 1
+    end
+    set suite to {name: "aggregate", requests: requests}
+    set report to ApiTesterFixtures.run_suite_aggregate(suite, {concurrency: 2})
+    expect report.ok to be yes
+    expect report.total_requests to be 6
+    expect report.passed_requests to be 6
+    expect report.total_assertions to be 6
+    expect report.passed_assertions to be 6
+    set total_bytes to 0
+    set truncated_count to 0
+    for each entry in report.requests
+        set total_bytes to total_bytes + length(bytes.from_text(entry.response.body))
+        if entry.response.truncated is yes then
+            set truncated_count to truncated_count + 1
+        end
+    end
+    expect total_bytes <= 4194304 to be yes
+    expect truncated_count > 0 to be yes
+    expect length(requests) to be 6
+    expect requests[0].url to be "http://example.test/big"
+end
+
+test "adversarial: non-finite options are rejected or clamped without hanging"
+    import ApiRequests
+    import ApiRunner
+    import ApiTester
+    import ApiTesterFixtures
+    set opts to ApiRunner.normalize_options({retries: "nan", retry_delay: "Infinity", concurrency: "NaN", max_requests: "1e309", max_failures: "999999999999999999999999999"})
+    expect opts.retries to be 0
+    expect opts.retry_delay to be 0
+    expect opts.concurrency to be 1
+    expect opts.max_requests to be 0
+    expect opts.max_failures to be 100000
+    expect opts.retry_delay - opts.retry_delay to be 0
+    expect opts.max_requests - opts.max_requests to be 0
+    expect ApiTester.parse_count("NaN", "count", 0, 10).ok to be no
+    expect ApiTester.parse_count("Infinity", "count", 0, 10).ok to be no
+    expect ApiTester.parse_count("999999999999999999999999999999", "count", 0, 10).ok to be no
+    expect ApiTester.parse_decimal("Infinity", "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal("-Infinity", "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal("nan", "delay", 0, 60).ok to be no
+    expect ApiTester.parse_decimal("1e309", "delay", 0, 60).ok to be no
+    expect ApiRequests.parse_request({url: "http://example.test/text", retries: "nan", retry_delay: "Infinity"}, 1).ok to be no
+    set batches to ApiRunner.schedule_batches(["a", "b", "c"], "NaN")
+    expect length(batches) to be 3
+    set delayed to ApiTesterFixtures.execute_retries_sample({method: "GET", url: "http://example.test/text", body: nothing, tags: [], retries: 0, retry_delay: 0}, {retries: "nan", retry_delay: "Infinity"})
+    expect delayed.ok to be yes
+    expect delayed.attempts to be 1
+    expect ApiTester.sleep_for("Infinity") to be nothing
+    set report to ApiTesterFixtures.run_suite_options({name: "nan", requests: [{name: "ok", method: "GET", url: "http://example.test/text", body: nothing, tags: [], assertions: []}]}, {concurrency: "NaN", retries: "Infinity", retry_delay: "1e309", max_requests: "nan"}, nothing)
+    expect report.ok to be yes
+    expect report.total_requests to be 1
+end
+
+test "adversarial: numeric comparisons and ordering reject imprecise values"
+    import ApiAssertions
+    expect ApiAssertions.numeric_or_nothing("9007199254740993") is nothing to be yes
+    expect ApiAssertions.numeric_or_nothing("9007199254740992") is not nothing to be yes
+    expect ApiAssertions.compare_values("9007199254740993", "9007199254740992") to be 1
+    expect ApiAssertions.evaluate(9007199254740992, "greater than", "9007199254740993").passed to be no
+    expect ApiAssertions.evaluate(9007199254740992, "less than", "9007199254740993").passed to be yes
+    expect ApiAssertions.evaluate("NaN", "greater than", 1).passed to be no
+    expect ApiAssertions.evaluate("Infinity", "less than", 1).passed to be no
+    expect ApiAssertions.evaluate(1, "equals", "1.0").passed to be no
+    expect ApiAssertions.evaluate(1, "coerced equals", "1.0").passed to be yes
+    expect ApiAssertions.evaluate(0.1, "less than", 0.2).passed to be yes
+end
+
+test "adversarial: redaction covers expanded secret keys text shapes and nested containers"
+    import ApiState
+    import ApiRequests
+    set report_json to "{\"name\":\"safe\",\"requests\":[{\"request\":{\"headers\":{\"Authorization\":\"Bearer topsecret\",\"x-auth\":\"xtopsecret\",\"x-auth-token\":\"xatopsecret\",\"private_key\":\"pktopsecret\",\"session\":\"sestopsecret\",\"session_id\":\"sidtopsecret\",\"csrf_token\":\"csrftopsecret\",\"xsrf\":\"xsrftopsecret\",\"jwt\":\"jwttopsecret\",\"refresh_token\":\"reftopsecret\",\"set-cookie\":\"cookietopsecret\"},\"nested\":{\"ok\":1,\"passwd\":\"pwtopsecret\"}}}]}"
+    set report to ApiRequests.json_parse_safe(report_json, 64, 100000).value
+    set safe to ApiState.redact_report(report)
+    set encoded to json.stringify(safe)
+    for each secret in ["topsecret", "xtopsecret", "xatopsecret", "pktopsecret", "sestopsecret", "sidtopsecret", "csrftopsecret", "xsrftopsecret", "jwttopsecret", "reftopsecret", "cookietopsecret", "pwtopsecret"]
+        expect contains(encoded, secret) to be no
+    end
+    expect contains(encoded, "REDACTED") to be yes
+    set json_text to "{\"private_key\":\"sk-live\",\"session\":{\"id\":\"sess-live\"},\"nested\":{\"csrf\":\"csrf-live\",\"jwt\":\"jwt-live\",\"ok\":1}}"
+    set redacted_json to ApiState.redact_text(json_text)
+    for each secret in ["sk-live", "sess-live", "csrf-live", "jwt-live"]
+        expect contains(redacted_json, secret) to be no
+    end
+    expect contains(redacted_json, "REDACTED") to be yes
+    set text_shapes to "Authorization: Basic dXNlcjpwYXNz\nx-auth: xauth-live\nprivate_key=key-live; csrf=csrf-live&session_id=session-live\n\"refresh_token\": \"refresh-live\"\n'jwt': 'jwt-live'\nx-auth-token: xtok-live\nhttps://u:pw@example.test/x?token=url-live"
+    set redacted_text to ApiState.redact_text(text_shapes)
+    for each secret in ["dXNlcjpwYXNz", "xauth-live", "key-live", "csrf-live", "session-live", "refresh-live", "jwt-live", "xtok-live", "url-live", "pw@"]
+        expect contains(redacted_text, secret) to be no
+    end
+    expect contains(redacted_text, "REDACTED") to be yes
+    expect ApiState.redact_sensitive_key("nested") to be no
+    expect ApiState.redact_sensitive_key("X-Auth-Token") to be yes
+    expect ApiState.redact_sensitive_key("Password") to be yes
+    expect ApiState.redact_sensitive_key("private-key") to be yes
+    expect ApiState.redact_sensitive_key("csrfToken") to be yes
+    expect ApiState.redact_sensitive_key("access_token") to be yes
+    set safe_request to ApiState.redact_request_like({url: "http://h/x?t=secret", name: "http://h/x?t=secret", tags: ["http://h/x?t=secret", 1], nested: {url: "http://h/x?t=secret"}})
+    expect contains(safe_request.url, "secret") to be no
+    expect contains(safe_request.name, "secret") to be no
+    expect contains(safe_request.tags[0], "secret") to be no
+    expect safe_request.nested.url to be "http://h/x?t=secret"
+end
+
+test "adversarial: request and response aliasing cannot mutate suite data"
+    import ApiRequests
+    import ApiRunner
+    import ApiTesterFixtures
+    set original to {id: "r1", name: "orig", method: "GET", url: "http://example.test/text", body: nothing, tags: ["keep"], retries: 0, retry_delay: 0, assertions: [{path: "body", operator: "contains", value: "mutated"}]}
+    set response to ApiTesterFixtures.execute_mutating(original)
+    expect response.ok to be yes
+    expect response.body to be "mutated-ok"
+    expect original.url to be "http://example.test/text"
+    expect original.method to be "GET"
+    expect original.tags to be ["keep"]
+    expect response.request.url to be "http://example.test/text"
+    set response_req to response.request
+    set response_req.url to "http://response-mutated.test/"
+    set response_req.tags to ["response-only"]
+    expect original.url to be "http://example.test/text"
+    expect length(original.tags) to be 1
+    expect original.assertions[0].path to be "body"
+    set suite to {name: "alias", requests: [original]}
+    set report to ApiTesterFixtures.run_suite_mutating(suite, {})
+    expect report.ok to be yes
+    expect original.url to be "http://example.test/text"
+    expect original.tags to be ["keep"]
+    expect report.requests[0].request.url to be "http://example.test/text"
+    expect report.requests[0].request.method to be "GET"
+    expect report.requests[0].response.request.url to be "http://example.test/text"
+    set report_req to report.requests[0].request
+    set report_req.url to "http://report-mutated.test/"
+    set report_req.tags to ["report-only"]
+    expect original.url to be "http://example.test/text"
+    expect length(original.tags) to be 1
+end
+
+test "adversarial: strict equality and fail-closed assertion aggregation"
+    import ApiAssertions
+    expect ApiAssertions.evaluate("1", "equals", 1).passed to be no
+    expect ApiAssertions.evaluate("true", "equals", yes).passed to be no
+    expect ApiAssertions.evaluate("null", "equals", nothing).passed to be no
+    expect ApiAssertions.evaluate("1", "coerced equals", 1).passed to be yes
+    expect ApiAssertions.evaluate("true", "coerced equals", yes).passed to be yes
+    expect ApiAssertions.evaluate("null", "coerced equals", nothing).passed to be yes
+    expect ApiAssertions.evaluate("1", "coerced not equals", 2).passed to be yes
+    expect ApiAssertions.evaluate("1", "not equals", 1).passed to be yes
+    expect ApiAssertions.all_passed({passed: yes}) to be no
+    expect ApiAssertions.all_passed([{passed: yes}, {}]) to be no
+    expect ApiAssertions.all_passed(nothing) to be no
+    expect ApiAssertions.summarize(nothing).total to be 1
+    expect ApiAssertions.summarize(nothing).failed to be 1
+    expect ApiAssertions.summarize([]).failed to be 0
+end
+
+test "adversarial: dangerous regular expression constructs are rejected"
+    import ApiAssertions
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "(a+)+$").error, "nested quantifier") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "(a*)*").error, "nested quantifier") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "(a+){2,}").error, "nested quantifier") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "a++").error, "repeated quantifier") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "(?=a)").error, "lookaround") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "(a)\\1").error, "backreference") to be yes
+    expect ApiAssertions.evaluate("aa", "matches", "a{1,2}").passed to be yes
+    expect ApiAssertions.evaluate("aab", "not matches", "(a+)+$").ok to be no
+    expect ApiAssertions.regex_pattern_complexity_error("^a[a-z]+a$") to be ""
+end
+
+test "adversarial: suite parsing shares defaults and enforces aggregate clone budgets"
+    import ApiRequests
+    set request_rows to []
+    set row_i to 0
+    while row_i < 200
+        append("request_rows", {url: "http://example.test/shared"})
+        set row_i to row_i + 1
+    end
+    set shared_suite to {defaults: {assertions: [{path: "body", operator: "equals", value: "ok"}]}, requests: request_rows}
+    set shared_parsed to ApiRequests.parse_suite(shared_suite)
+    expect shared_parsed.ok to be yes
+    expect length(shared_parsed.suite.requests) to be 200
+    expect length(shared_parsed.suite.requests[0].assertions) to be 1
+    expect length(shared_parsed.suite.requests[199].assertions) to be 1
+    expect shared_parsed.suite.requests[0].assertions[0].value to be "ok"
+    set small_budget to {nodes: 0, bytes: 0}
+    set budgeted_defaults to ApiRequests.parse_suite_defaults_budgeted({assertions: [{path: "body"}]}, small_budget)
+    expect budgeted_defaults.ok to be yes
+    expect budgeted_defaults.budget.nodes > 0 to be yes
+    set over_nodes to ApiRequests.clone_suite_value_budgeted([1, 2, 3], {nodes: 499999, bytes: 0})
+    expect over_nodes.ok to be no
+    expect contains(over_nodes.error, "clone node count") to be yes
+    set over_request to ApiRequests.parse_request_core({url: "http://example.test/x", assertions: [{path: "body"}]}, 1, [], {nodes: 499999, bytes: 0})
+    expect over_request.ok to be no
+    expect contains(over_request.error, "could not be cloned") to be yes
+    expect ApiRequests.merge_suite_defaults_shallow("raw", {}) to be "raw"
+    set shallow_merged to ApiRequests.merge_suite_defaults_shallow({url: "http://example.test/x", tags: ["own"]}, {retries: 2, tags: ["def"]})
+    expect shallow_merged.retries to be 2
+    expect shallow_merged.tags to be ["def", "own"]
+end
+
+test "adversarial: history key resolution reports missing unreadable and blank key sources"
+    import ApiState
+    set no_key to ApiState.history_key_status_from_raw("OTHER=1\u0000")
+    expect no_key.ok to be yes
+    expect no_key.present to be no
+    expect no_key.key to be ""
+    set with_key to ApiState.history_key_status_from_raw("API_TESTER_HISTORY_KEY=secret-key\u0000OTHER=1")
+    expect with_key.ok to be yes
+    expect with_key.present to be yes
+    expect with_key.key to be "secret-key"
+    set blank_key to ApiState.history_key_status_from_raw("API_TESTER_HISTORY_KEY=   \u0000")
+    expect blank_key.ok to be no
+    expect contains(blank_key.error, "empty or whitespace") to be yes
+    expect ApiState.history_key_status_from_raw(nothing).ok to be no
+    set missing_status to ApiState.history_key_status_from_path("tests/.at_adv_missing_env_file")
+    expect missing_status.ok to be no
+    expect contains(missing_status.error, "cannot read environment source") to be yes
+    expect ApiState.history_key_status_from_path(nothing).ok to be no
+    set env_path to "tests/.at_adv_env_file"
+    files.write(env_path, "OTHER=1\u0000API_TESTER_HISTORY_KEY=file-key\u0000")
+    set file_status to ApiState.history_key_status_from_path(env_path)
+    expect file_status.ok to be yes
+    expect file_status.key to be "file-key"
+    files.write(env_path, "OTHER=1\u0000")
+    set file_missing to ApiState.history_key_status_from_path(env_path)
+    expect file_missing.ok to be yes
+    expect file_missing.present to be no
+    files.delete(env_path)
+end
+
+test "adversarial: malformed credential URLs fail closed during redaction"
+    import ApiState
+    set hash_secret to ApiState.redact_url("http://user:secret#@host")
+    expect contains(hash_secret, "secret") to be no
+    expect contains(hash_secret, "@host") to be no
+    expect contains(hash_secret, "REDACTED") to be yes
+    set query_secret to ApiState.redact_url("http://user:secret?x@host")
+    expect contains(query_secret, "secret") to be no
+    expect contains(query_secret, "@host") to be no
+    set bare_secret to ApiState.redact_url("http://user:secret")
+    expect contains(bare_secret, "secret") to be no
+    expect contains(bare_secret, "REDACTED") to be yes
+end
+
+test "adversarial: strict equality rejects leading-zero boolean and null lookalikes"
+    import ApiAssertions
+    expect ApiAssertions.evaluate("01", "equals", 1).passed to be no
+    expect ApiAssertions.evaluate("0", "equals", 0).passed to be no
+    expect ApiAssertions.evaluate("false", "equals", no).passed to be no
+    expect ApiAssertions.evaluate("null", "equals", nothing).passed to be no
+    expect ApiAssertions.evaluate("01", "coerced equals", 1).passed to be yes
+    expect ApiAssertions.evaluate("false", "coerced equals", no).passed to be yes
+    expect ApiAssertions.evaluate("null", "coerced equals", nothing).passed to be yes
+    expect ApiAssertions.evaluate("true", "not equals", yes).passed to be yes
+    expect ApiAssertions.evaluate(yes, "equals", yes).passed to be yes
+    expect ApiAssertions.summarize([{passed: yes}, "bad", nothing, {passed: "yes"}]).failed to be 3
+    expect ApiAssertions.all_passed({passed: yes}) to be no
+    expect ApiAssertions.all_passed([{passed: yes}, {passed: yes}]) to be yes
+end
+
+test "adversarial: regex complexity rejects ambiguous alternation and huge bounds"
+    import ApiAssertions
+    expect contains(ApiAssertions.evaluate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "matches", "(a|aa)+$").error, "alternation inside quantified group") to be yes
+    expect contains(ApiAssertions.evaluate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "matches", "(?:a|aa)+$").error, "alternation inside quantified group") to be yes
+    expect contains(ApiAssertions.evaluate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "matches", "((a|aa))+$").error, "alternation inside quantified group") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "()*").error, "quantified empty group") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "a{5000,5000}").error, "quantifier bound is too large") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "a{1,5000}").error, "quantifier bound is too large") to be yes
+    expect contains(ApiAssertions.evaluate("aaaa", "matches", "a{5,1}").error, "invalid quantifier") to be yes
+    expect ApiAssertions.evaluate("ab", "matches", "a|b").passed to be yes
+    expect ApiAssertions.evaluate("ab", "matches", "(?:a|b)").passed to be yes
+    expect ApiAssertions.evaluate("aaaa", "matches", "a{2,4}").passed to be yes
+    expect ApiAssertions.evaluate("abc", "matches", "(?P<word>abc)").passed to be yes
+    expect ApiAssertions.evaluate("ABC", "matches", "(?i)abc").passed to be yes
+end
+
+test "adversarial: percent-encoded and malformed hosts fail closed"
+    import ApiRequests
+    import ApiState
+    expect ApiRequests.parse_request({url: "http://127%2e0%2e0%2e1/"}, 1).ok to be no
+    expect ApiRequests.parse_request({url: "http://localhost%2e/"}, 1).ok to be no
+    set at_hash to ApiState.redact_url("http://user:secret@#@host")
+    expect contains(at_hash, "secret") to be no
+    expect contains(at_hash, "@host") to be no
+    set colon_tail to ApiState.redact_url("http://user:secret/next?token=abc")
+    expect contains(colon_tail, "secret") to be no
+    expect contains(colon_tail, "REDACTED") to be yes
+    set trailing_at to ApiState.redact_url("http://user:secret@")
+    expect contains(trailing_at, "secret") to be no
+    expect contains(trailing_at, "REDACTED") to be yes
+end

@@ -2,7 +2,7 @@
 
 This file records api_tester-specific `[BLOCKED_BY_CORE]` items. The shared
 `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` is the cross-app index and now mirrors
-the API-003 through API-011 entries below.
+the API-003 through API-014 entries below.
 
 | ID | Status | Target | Summary |
 |---|---|---|---|
@@ -17,6 +17,9 @@ the API-003 through API-011 entries below.
 | API-009 | [BLOCKED_BY_CORE] | api_tester / stdlib files | No `stat`, file-size, pre-read limit, or streaming-read API is exposed. State loads read the whole baseline/report/history before api_tester enforces its 8 MiB file cap, 64 KiB history-line cap, and 10,000-line history cap, so the caps prevent oversized parsing but not the initial allocation. |
 | API-011 | [BLOCKED_BY_CORE] | api_tester / core environment | No process-environment API is exposed. `API_TESTER_HISTORY_KEY` is read by parsing `/proc/self/environ`, which is Linux-specific; on other hosts or restricted containers the history checksum silently falls back to the unkeyed SHA-256 form. |
 | API-010 | [BLOCKED_BY_CORE] | api_tester / stdlib process | No portable process-id or process-liveness API is exposed. `current_pid()` reads Linux `/proc/self/stat` and returns `0` when `/proc` is unavailable; the lock tests skip the live-owner assertion when PID identity is unavailable instead of assuming the runner is not PID 1. |
+| API-012 | [BLOCKED_BY_CORE] | api_tester / stdlib network | No DNS-resolution or redirect-control API is exposed. `validate_url` rejects literal private/local IPv4, IPv6, and hostname forms lexically, including bracketed and numeric forms, but it cannot resolve hostnames to A/AAAA records, pin the resolved address, detect DNS rebinding or IDN mapping, or revalidate HTTP redirect targets before `network.get`/`network.post` follows them. |
+| API-013 | [BLOCKED_BY_CORE] | api_tester / stdlib network | `network.get` and `network.post` buffer the complete response and expose no timeout, cancellation, or streaming byte-limit option. `default_transport` bounds the returned body after the call, but a slow or unbounded remote response can still hang or allocate before that bound applies. |
+| API-014 | [BLOCKED_BY_CORE] | api_tester / stdlib files | No atomic `openat`/`O_NOFOLLOW`/directory-fd or descriptor-`fstat` API is exposed. `read_pinned_text_limited` rejects symlink components, non-regular files, oversized files, size/path changes, and invalid UTF-8/NUL content, and pins the opened descriptor identity through Linux `/proc/self/fd` before and after reading, but without no-follow open flags and directory-fd traversal a local writer can still swap a same-size regular file in the pre-open window on a host without `/proc` or under active attack. |
 
 Slice 2 hardening did not require new core features: atomic report/baseline
 writes with `.bak` rotation, checksummed JSON-lines history, corrupt-report
@@ -148,3 +151,34 @@ list, JSON, and numeric APIs and add no new `[BLOCKED_BY_CORE]` entries. The
 durability, concurrency, locking, canonical-file-identity, numeric-precision,
 pre-read-size, process-liveness, and exit-status limits recorded as API-003
 through API-011 still apply.
+
+The Slice 3 review-hardening pass made assertion `equals` strict by value type
+(with explicit `coerced equals`/`coerced not equals` operators for legacy loose
+matching), made `all_passed` and non-list `summarize` inputs fail closed, rejected
+nested/repeated regex quantifiers, alternation inside quantified groups,
+quantified empty groups, oversized quantifier bounds, backreferences,
+lookaround, and malformed quantifiers before `regex.is_match`, rejected
+percent-encoded URL hosts, pinned regular-file reads through an
+identity-checked descriptor path, rejected symlinks/non-regular/oversized files,
+added aggregate clone node/byte budgets with shared pre-cloned suite default
+assertions, fixed malformed credential URL redaction, and made history checksum
+resolution fail closed with explicit diagnostics when the environment source is
+unreadable or the configured key is blank. True DNS/AAAA resolution and redirect
+revalidation remain blocked by API-012; unbounded response buffering and missing
+network timeouts remain blocked by API-013 (api_tester is explicitly
+not production-ready for untrusted network targets until core adds timeouts and
+streaming limits); Linux-only `/proc/self/environ` key resolution remains
+blocked by API-011; descriptor-level no-follow reads remain blocked by API-014.
+
+The Slice 4 review-hardening pass tightened history framing and assertion output
+accounting. History lines now strip only a single trailing CR as a canonical
+CRLF terminator, reject any remaining raw CR before checksum verification, and
+require canonical `<64-hex-hmac><space><JSON-object>` framing so embedded CR
+bytes are never normalized away before HMAC verification (history load, verify,
+snapshot, append, and import all share this path). Assertion bounding now uses a
+single per-request serialized-output budget, reserves room for one explicit
+budget-exceeded result, bounds failure display strings and structured JSON
+previews without repeatedly stringifying or full-body slicing, and caps
+path/operator/message/actual/expected on every result. These changes use only
+existing Redblue text, bytes, JSON, hashing, time, and file APIs and add no new
+`[BLOCKED_BY_CORE]` entries; API-003 through API-014 still apply.

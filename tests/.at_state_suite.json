@@ -1,0 +1,1 @@
+{"name": "cli", "requests": [{"name": "good", "url": "http://example.test/text", "assertions": [{"path": "body", "operator": "contains", "value": "hello"}]}]}
