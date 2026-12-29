@@ -42,7 +42,8 @@ test "slice3: snapshot validation rejects malformed shapes and widths"
         expect loaded.ok to be no
         expect contains(loaded.message, "valid") to be yes
     end
-    set good_payload to {version: 1, app: "csv_inspector", table: {headers: ["a"], rows: [["1"]]}}
+    set good_table to {headers: ["a"], rows: [["1"]]}
+    set good_payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(good_table)), table: good_table}
     files.write(path, CsvInspector.format_snapshot(good_payload))
     expect CsvInspector.load_snapshot(path).ok to be yes
     files.delete(path)

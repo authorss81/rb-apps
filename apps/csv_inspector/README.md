@@ -1,9 +1,10 @@
 # csv_inspector
 
 Inspect CSV files from the command line: select columns, filter rows, sort,
-limit output, deduplicate, and print per-column statistics. The Slice 2
-hardening adds delimiter detection, lenient/strict parsing, JSON and CSV output,
-crash-safe snapshots, a cooperative single-writer lock, and edge-case tests.
+limit output, deduplicate, and print per-column statistics. The hardening work
+adds delimiter detection, lenient/strict parsing, JSON and CSV output, bounded
+reads, crash-safe snapshots, a cooperative single-writer lock, terminal-safe
+output sanitization, exact large-number comparison, and adversarial tests.
 
 ## Usage
 
@@ -13,7 +14,12 @@ rb run src/main.rb --load snapshot.json [options]
 ```
 
 Options accept both `--flag value` and `--flag=value` forms, and a snapshot can
-be loaded without a CSV path. Use `--` before a filename that starts with `-`.
+be loaded without a CSV path. `--opt=value` expansion is context-aware, so
+filenames, option values, and filter operators containing `=` are preserved. Use
+`--` before a filename that starts with `-` (including names containing `=`).
+Numeric options are validated instead of silently coerced: `--limit`,
+`--offset`, and `--max-width` require finite integers, and invalid values report
+an error. `--max-width` is clamped to `4..4096`; values below 4 become 4.
 
 ## Options
 
@@ -28,11 +34,11 @@ be loaded without a CSV path. Use `--` before a filename that starts with `-`.
 | `--offset n` | Skip the first `n` rows after filtering and sorting. |
 | `--unique col` | Keep the first row for each value in `col` (whole-row when omitted). |
 | `--stats` | Append a statistics summary. |
-| `--max-width n` | Cap each rendered column width (minimum 4). |
-| `--delimiter c` | `auto` (default), `comma`, `tab`, `semicolon`, `pipe`, or a single character. |
+| `--max-width n` | Cap each rendered column width (minimum 4, maximum 4096). |
+| `--delimiter c` | `auto` (default), `comma`, `tab`, `semicolon`, `pipe`, or one printable ASCII character other than `"` and controls. |
 | `--no-header` | Treat the first record as data and generate `column_1`, `column_2`, ... headers. |
 | `--output text\|json\|csv` | Select the output format. `--json` and `--csv` are aliases. |
-| `--sanitize-csv` | Prefix spreadsheet formula cells (`=`, `+`, `-`, `@`, tab, carriage return) with an apostrophe on CSV export. |
+| `--sanitize-csv` | Prefix spreadsheet formula cells with an apostrophe on CSV export, including cells whose first non-ignorable character is `=`, `+`, `-`, or `@` after Unicode whitespace/zero-width prefixes. |
 | `--count` | Print only the number of rows. |
 | `--errors` | Print parse errors instead of the table. |
 | `--strict` | Fail when a data row has the wrong number of fields. |
@@ -69,53 +75,77 @@ rb run src/main.rb --load people.snapshot --filter age ">" 30 --stats
 ## Parsing and recovery
 
 The parser strips a UTF-8 byte order mark, accepts LF, CRLF, and lone-CR line
-endings, handles quoted delimiters, escaped quotes (`""`), and embedded newlines,
-and skips blank records. Headers are trimmed; blank and duplicate headers are
-normalized to unique names such as `column_1` and `name_2`. Ragged rows are
-padded to the widest record. `--strict` turns a ragged row into a descriptive
-failure; lenient mode collects the same diagnostics and continues. `--errors`
-prints those diagnostics. Display text replaces C0 controls (including ESC and
-BEL), DEL, C1 controls, bidirectional overrides, and other separator characters
-with a space or drops them so terminal escape sequences cannot reach the
-terminal; CSV output quotes fields and optionally neutralizes spreadsheet
-formulas with `--sanitize-csv`.
+endings, handles quoted delimiters, escaped quotes (`""`), and embedded newlines
+for every delimiter, and skips blank records by default (`skip_blank: no` keeps
+them). Headers are trimmed; blank and duplicate headers are normalized to unique
+names such as `column_1` and `name_2`. Ragged rows are padded to the widest
+record. The scanner reports unclosed quotes, unexpected quotes inside unquoted
+fields, and data after a closing quote; `--strict` rejects ragged rows and parse
+errors with a descriptive failure, while lenient mode collects diagnostics and
+continues (`report_ragged: no` suppresses ragged-row diagnostics). `--errors`
+prints those diagnostics with terminal controls escaped. The sanitizer validates
+UTF-8 byte sequences, drops invalid sequences and observed controls including C0
+(ESC/BEL), DEL, C1, `U+061C`, bidi/section/zero-width controls, `U+FEFF`,
+`U+FFF9`-`U+FFFB`, and layout separators as appropriate for each output. Display
+text keeps single-line layout; CSV and JSON outputs sanitize controls while
+preserving layout characters, then CSV quotes fields and optionally neutralizes
+spreadsheet formulas with `--sanitize-csv` (`--no-sanitize-csv` exports cells
+raw except for the structural escaping). CSV formula neutralization handles
+Unicode whitespace and zero-width prefixes before `=`, `+`, `-`, and `@`.
 
-`--delimiter auto` scores comma, semicolon, tab, and pipe candidates on the first
+The scanners enforce record, column, and parse-error limits incrementally, so a
+row flood, very wide record, or malformed-quote flood is rejected before full
+expansion. `--delimiter auto` scores comma, semicolon, tab, and pipe candidates on the first
 50 non-blank records, preferring the delimiter that produces the most multi-field
 records and the widest consistent shape, so a ragged comma file is not mistaken
-for a single-column file.
+for a single-column file. Delimiter values that are empty, multi-byte or multibyte,
+quotes, or control characters (including NUL) are rejected.
 
 ## Snapshots and persistence
 
 `--save FILE` normalizes the table to a rectangular text shape, serializes it as
-JSON, prefixes it with a SHA-256 checksum, writes a unique temporary file (PID,
-time, and counter), and renames it over `FILE`. Before replacing an existing
-snapshot, the previous content is copied to `FILE.bak` through its own unique
+JSON, prefixes it with a SHA-256 checksum, reserves a unique temporary file with
+`files.create_exclusive` (PID, time, nanoseconds, counter, and UUID), and renames
+it over `FILE`. The reserved file is never followed if a candidate already exists
+as a symlink or file. Before replacing an existing snapshot, the previous content
+is captured once, validated from that captured text (including checksum and
+`source_hash`), and copied to `FILE.bak` through its own exclusively reserved
 temporary file only when the existing main file is itself a valid snapshot, so a
-corrupt main file cannot overwrite the last known-good backup. `--no-backup`
-keeps an existing backup untouched, and a failed save removes its temporary
-files instead of leaving debris. The writer never reuses a fixed `FILE.tmp`
-name, so a planted symlink at that name is not followed, and an existing
-candidate path is skipped rather than overwritten.
+corrupt or tampered main file cannot overwrite the last known-good backup.
+`--no-backup` keeps an existing backup untouched, and a failed save removes its
+temporary files instead of leaving debris. Snapshot size, row, column, cell,
+width, and cell-length limits are checked before backup rotation or writing, and
+oversize API tables are rejected instead of saving a snapshot that cannot be
+loaded. Existing snapshot, backup, and lock paths that are symlinks or
+non-regular files are refused before writing. `--save FILE` and its `.bak`
+backup may not alias the input CSV or `--load` snapshot, and negative `--limit`
+or `--offset` values are rejected at CLI parse; API `saved_options` normalize
+negative or non-finite numeric metadata before serialization.
 
-On load, the checksum, version, application name, table shape, metadata types,
-`source_hash`, and trailing-data rules are validated. headers must be unique,
-non-blank text; `saved_at`, `source`, `delimiter`, and `app_version` must be text
-when present; `has_header` must be a boolean; `options` must be an object; and a
-`source_hash` must be a 64-character hexadecimal digest. Every row must be a list
+On load, the checksum (uppercase or lowercase hex), version, application name,
+table shape, metadata types, `source_hash`, options shape, and trailing-data
+rules are validated. Headers must be unique, non-blank text; `saved_at`,
+`source`, `delimiter`, and `app_version` must be text when present; `has_header`,
+boolean options, `sanitize_csv`, and related flags must be booleans;
+`options.filters` must be a list of objects with text `column`, optional text
+`operator`, and scalar `value`; numeric options must be finite with
+non-negative integral `limit`/`offset`/`max_width`; and `source_hash` is
+required and must be a 64-character hexadecimal digest. Every row must be a list
 of text cells whose width matches the header count, a zero-column table cannot
-carry rows, and rows that are not rectangular are rejected before rendering. If
-the main file is corrupt, it is quarantined as `FILE.corrupt.<epoch>` (with
-nanosecond and counter suffixes when that name is already taken), `FILE.bak` is
-tried, and a warning is printed when the backup is used. A missing main file also
-falls back to `FILE.bak`. `--no-recover` disables both fallback and quarantine so
-an operator can inspect the damaged file, and the default `--recover` restores
-the old behavior. Only files that look like snapshots (64 hex characters, a
-space, and a snapshot-shaped body) are quarantined; `--load` never renames an
-arbitrary non-snapshot file. Snapshots preserve headers, rows, source path,
-delimiter, header mode, and a JSON summary of the options used to create them.
-The checksum is an unkeyed SHA-256: it detects accidental corruption but not
-deliberate forgery (see the ledger).
+carry rows, and rows that are not rectangular are rejected before rendering.
+Snapshot sizes, depth, record/column/cell counts, and JSON node counts are
+bounded. If the main file is corrupt, it is quarantined as
+`FILE.corrupt.<epoch>` (with nanosecond and counter suffixes when that name is
+already taken), `FILE.bak` is tried, and a warning is printed when the backup is
+used. A missing main file also falls back to `FILE.bak`. `--no-recover` disables
+both fallback and quarantine so an operator can inspect the damaged file, and the
+default `--recover` restores the old behavior. Only files that look like
+snapshots (64 hex characters, a space, and a snapshot-shaped body) are
+quarantined; `--load` never renames an arbitrary non-snapshot file. Snapshots
+preserve headers, rows, source path, delimiter, header mode, and a JSON summary
+of the options used to create them. The checksum is an unkeyed SHA-256 compared
+without early exit on the digest bytes: it detects accidental corruption and
+stale-table mismatches but not deliberate forgery (see the ledger).
 
 Because Redblue exposes no `fsync`, the final rename is atomic with respect to
 other processes but cannot be forced to stable storage before the command
@@ -125,18 +155,35 @@ policy.
 ## Concurrency
 
 Saving uses a cooperative single-writer lock (default `SNAPSHOT.lock`). The lock
-records the owner PID, session, start time, application, and version. A second
+records the owner PID, unique session token, process start time from
+`/proc/<pid>/stat`, application, and version. Lock creation uses
+`files.create_exclusive`, so two fresh writers cannot both create the lock, and
+a concurrent or malformed lock is reported rather than overwritten. A second
 writer fails with a clear diagnostic while the owner is alive; a stale owner is
+reclaimed, and malformed or partial lock files are refused rather than
 reclaimed. `--lock FILE` overrides the path and `--no-lock` disables locking.
 `--lock-timeout` and `--lock-poll` retry acquisition for a bounded time before
 reporting the live owner. The lock path must not alias the snapshot, its `.bak`,
-or the input/source path, and a failed release prints a warning. Lock files are
-written through a unique temporary file and renamed into place; a failed lock or
-snapshot rename removes its temporary file.
+or the input/source path (including symlinks, hardlinks via `path.same_file`,
+and relative-path aliases); release and stale reclamation verify the owner PID,
+session, and start time. A non-regular or symlink lock path is refused, and lock
+reads are size-bounded. Release and stale reclamation rename the lock to a unique
+tombstone, re-read and verify the detached owner against the expected owner, and
+restore the tombstone if it changed rather than deleting a replacement lock.
 
-Redblue has no advisory file lock, atomic exclusive-create, thread, or select
-API, so a race remains between the stale-owner check and the rename. The
-limitation is tracked as `[BLOCKED_BY_CORE]` in `docs/ledger/csv_inspector.md`.
+`path.lstat`, `path.resolve`, `path.realpath`, `path.same_file`, `path.readlink`,
+`path.list("/proc/self/fd")`, `files.open_lines`, `files.close`, and
+`files.create_exclusive` exist, so the obvious symlink and alias attacks are
+blocked, and bounded reads bind an opened handle to its `/proc/self/fd/N` entry
+and read the payload through that descriptor path so a swap-and-restore cannot
+redirect the content after opening. Redblue still has no advisory file lock,
+conditional unlink/CAS, thread, or select API: after a stale owner or release
+owner is verified, another process can still replace the lock by path between
+the check and the rename to tombstone. The tombstone verification catches the
+mismatch and restores when possible, but strict atomic mutual exclusion is not
+possible without conditional unlink/CAS. The residual race and unavailable
+open-time `O_NOFOLLOW`/`fstat` operations are tracked as `[BLOCKED_BY_CORE]` in
+`docs/ledger/csv_inspector.md`.
 
 ## Statistics
 
@@ -144,10 +191,14 @@ For every column the stats table reports total, present, and missing values,
 numeric count, distinct count, minimum, maximum, sum, mean, median, population
 variance, population standard deviation, and the most common value. Numeric text
 accepts signs, decimals, leading zeros, and scientific notation. Values such as
-`NaN` and `Infinity` are counted as present text but not as numbers. Very large
-finite magnitudes (above roughly `1e150`) use a scaled computation so `sum`,
-`mean`, median, and dispersion do not overflow; if even the scaled sum is not
-representable, that field is reported as missing rather than crashing.
+`NaN` and `Infinity` are counted as present text but not as numbers. Equality,
+filtering, sorting, distinct counts, and min/max use an exact decimal
+representation, so integers above `2^53` do not collapse. Mixed columns sort
+numerics numerically and before text values, and text values lexicographically,
+which is transitive and deterministic. Very large finite magnitudes (above
+roughly `1e150`) use a scaled computation so `sum`, mean, median, and dispersion
+do not overflow; if even the scaled sum is not representable, that field is
+reported as missing rather than crashing.
 
 ## Tests
 
@@ -160,10 +211,16 @@ rb test
 The original suite covers parsing, normalization, column selection, filtering,
 sorting, stats, rendering, argument parsing, and file loading. The hardening
 suite adds delimiter detection, quoted delimiters, CR/CRLF/BOM handling,
-lenient/strict ragged rows, numeric edge cases, transform composition, CSV/JSON
-output round trips, snapshot save/load/backup/quarantine/version rejection,
-cooperative lock contention and stale reclamation, CLI equals forms, and
-end-to-end command runs. The regression suite adds overflow stats, 500 duplicate
+lenient/strict ragged rows and malformed quote diagnostics, delimiter
+validation, numeric edge cases, exact `>2^53` comparison and transitive mixed
+sorting, transform composition, CSV/JSON output round trips and terminal-control
+sanitization, UTF-8 sanitizer coverage, formula neutralization bypasses,
+snapshot save/load/backup/quarantine/version rejection, cooperative lock
+contention and stale reclamation, context-aware `--opt=` forms and `--`
+operands, invalid numeric CLI validation, `skip_blank`/`report_ragged` API
+options, malformed API option/filter tolerance, bounded reader checks, malformed quote/row flood rejection, kernel
+non-finite number exclusion, oversize snapshot rejection, `.bak` alias
+protection, lock wait contention, and end-to-end command runs. The regression suite adds overflow stats, 500 duplicate
 headers, 3,000-row sorting, 30,000-row unique reduction, whole-row separator
 collisions, space delimiters, fractional limits, non-text parsing, formula
 sanitization, non-snapshot load preservation, symlinked temp resistance, lock
@@ -173,21 +230,37 @@ validation, last-known-good backup preservation, `--no-backup` behavior, unique
 quarantine names, temporary-file cleanup after failed saves and locks, bounded
 lock waiting with stale reclamation, snapshot option metadata, and CLI coverage
 for the new flags. The slice 3 hardening suite adds metadata-type and duplicate
-header rejection, `--no-recover` fallback control, session-aware lock release,
-and count/round-trip checks for delimited and Unicode input.
+header rejection, uppercase checksum and missing-`source_hash` handling, invalid
+snapshot option/filter shapes, backup rotation from revalidated captured
+content, unique lock sessions, malformed-lock refusal, path aliases via dot
+segments/symlinks, `--no-recover` fallback control, and count/round-trip checks
+for delimited and Unicode input.
 
 ## Redblue core limitations
 
 - No `fsync`/`fdatasync`, so snapshot durability depends on OS writeback.
-- No advisory file lock, atomic exclusive-create, thread, async, timer, select,
-  or poll API, so the lock is cooperative and recovery runs synchronously.
-- No process-exit/status API, so failures print `Error: ...` and return
-  `{ok: no}` from `run_cli` but the process still exits 0.
-- No `lstat`, `readlink`, `realpath`, or atomic exclusive-create (`O_EXCL`) API,
-  so snapshot temp names are unpredictable and existing paths are skipped but a
-  race remains between the existence check and the write.
-- No keyed MAC/HMAC API, so snapshot checksums detect corruption but not forgery.
-- PID liveness uses Linux `/proc`; on platforms without `/proc` the lock treats
-  owners as stale and cannot detect a live one.
+- No advisory file lock, compare-and-swap, conditional unlink, thread, async,
+  timer, select, or poll API. `files.create_exclusive` prevents two fresh writers
+  from creating a lock, but stale-lock reclamation still checks then deletes by
+  path, so a race remains between the stale-owner check and deletion.
+- No `O_NOFOLLOW`/`fstat` open flags or descriptor-relative unlink/CAS, and
+  `files.read` buffers a whole payload. Bounded readers use `path.lstat` before
+  and after opening, bind the opened handle through `/proc/self/fd/N` and
+  `path.readlink`, read from the descriptor path, and verify `path.same_file`,
+  realpath, regular-file kind, and size; this closes swap-and-restore after open
+  and post-read redirection, but an open-time symlink/FIFO/device swap and
+  growth during the read remain `[BLOCKED_BY_CORE]` residuals. Lock deletion and
+  stale reclamation use tombstone rename plus owner re-verification, with the
+  check-to-rename race remaining documented.
+- No process-spawn API in the Redblue test harness, so true multi-process lock
+  contention and pathname-swap races are approximated with in-process owner
+  sessions and the existing symlink fixture, while the CLI exit status is checked
+  by host shell runs (`sys.exit` is used by the entry point; failures exit 1 and
+  successful commands exit 0).
+- No keyed MAC/HMAC API, so snapshot checksums detect corruption and stale-table
+  mismatches but not deliberate forgery.
+- PID liveness uses Linux `/proc` and `/proc/<pid>/stat` start time; on
+  platforms without `/proc` the lock treats owners as stale and cannot detect a
+  live one.
 
 These limitations are recorded in `docs/ledger/csv_inspector.md`.
