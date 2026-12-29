@@ -84,8 +84,7 @@ end
 test "sealed text opens with the same key"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 2)
-    set t_nonce to "00112233445566778899aabbccddeeff"
-    set t_token to PassManager.seal_with_nonce(t_key, "hello vault", t_nonce)
+    set t_token to PassManager.seal(t_key, "hello vault")
     expect t_token is not "hello vault" to be yes
     expect PassManager.verify_token(t_key, t_token) to be yes
     set t_opened to PassManager.open(t_key, t_token)
@@ -96,7 +95,7 @@ test "sealed text rejects a wrong key and tampering"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 2)
     set t_other to PassManager.derive_key("other", "00112233445566778899aabbccddeeff", 2)
-    set t_token to PassManager.seal_with_nonce(t_key, "hello vault", "10112233445566778899aabbccddeeff")
+    set t_token to PassManager.seal(t_key, "hello vault")
     expect PassManager.open(t_other, t_token).ok to be no
     expect PassManager.open(t_key, t_token + "AAAA").ok to be no
     expect PassManager.open(t_key, "AAAA").ok to be no

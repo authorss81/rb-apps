@@ -65,7 +65,7 @@ test "cli add update get import and export handle url fields"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--url", "https://example.com/a", "add", "alpha", "alice", "s3cret"], 1800000001)
+    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--url", "https://example.com/a", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001)
     expect t_added.ok to be yes
     set t_get to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "get", "alpha"], 1800000002)
     expect t_get.ok to be yes
@@ -182,11 +182,11 @@ test "lock edge cases cover blank paths future epochs and directories"
     expect PassManager.acquire_lock(t_lock, t_pid, "mine", PassManager.default_process_root()).ok to be no
     files.write(t_lock, json.stringify({pid: 0, session: "future", epoch: time.now().seconds + 10000, app: "pass_manager", version: "0.3.0"}))
     set t_future to PassManager.lock_status(t_lock, PassManager.default_process_root())
-    expect t_future.held to be yes
-    expect t_future.stale to be no
+    expect t_future.held to be no
+    expect t_future.stale to be yes
     set t_future_acquire to PassManager.acquire_lock(t_lock, t_pid, "mine", PassManager.default_process_root())
-    expect t_future_acquire.ok to be no
-    expect t_future_acquire.stale to be no
+    expect t_future_acquire.ok to be yes
+    expect t_future_acquire.stale to be yes
     expect PassManager.release_lock(t_lock, t_pid).ok to be yes
     files.write(t_lock, json.stringify({pid: 0, session: "old", epoch: time.now().seconds - 10000, app: "pass_manager", version: "0.3.0"}))
     set t_stale to PassManager.acquire_lock(t_lock, t_pid, "mine", PassManager.default_process_root())
@@ -271,7 +271,7 @@ test "cli aliases cover entry and search commands"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "alpha", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "verify"], 1800000002).ok to be yes
     expect contains(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "show", "alpha"], 1800000003).output, "name: alpha") to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "ls"], 1800000004).output to be "alpha"
@@ -296,7 +296,7 @@ test "cli aliases cover password change and json list search outputs"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "alpha", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--new-password-file", "tests/fixtures/pw/better.txt", "change-password"], 1800000010).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "check"], 1800000011).ok to be no
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "check"], 1800000012).ok to be yes
@@ -324,8 +324,8 @@ test "cli aliases cover json mutation stats audit export and info"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "add", "alpha", "alice", "s3cret"], 1800000001).ok to be yes
-    set t_add_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "add", "beta", "bob", "pw"], 1800000014).output)
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001).ok to be yes
+    set t_add_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "--secret-file", "tests/fixtures/pw/pw.txt", "add", "beta", "bob"], 1800000014).output)
     expect t_add_json.name to be "beta"
     expect t_add_json.entries to be 2
     set t_update_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "--notes", "new", "update", "beta"], 1800000015).output)
@@ -351,13 +351,13 @@ test "cli aliases cover json audit export info remove and final passwd"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "add", "alpha", "alice", "s3cret"], 1800000001).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "add", "beta", "bob", "pw"], 1800000002).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--secret-file", "tests/fixtures/pw/pw.txt", "add", "beta", "bob"], 1800000002).ok to be yes
     set t_audit_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "audit"], 1800000018).output)
     expect t_audit_json.total to be 2
     set t_export_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "export"], 1800000019).output)
     expect length(t_export_json) to be 2
-    set t_info_json to json.parse(PassManager.run_command(t_path, ["--json", "info"], 1800000020).output)
+    set t_info_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "info"], 1800000020).output)
     expect t_info_json.entries to be 2
     set t_remove_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--json", "remove", "beta"], 1800000021).output)
     expect t_remove_json.entries to be 1
@@ -380,7 +380,7 @@ test "cli commands reject extra arguments and bad options"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "alpha", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "alpha", "alice"], 1800000001).ok to be yes
     set t_cases to [["check", "extra"], ["list", "extra"], ["stats", "extra"], ["audit", "extra"], ["export", "extra"], ["info", "extra"], ["backup", "a", "b"], ["recover", "extra"], ["restore", "a", "b"], ["get", "alpha", "extra"], ["remove", "alpha", "extra"], ["update", "alpha", "extra"], ["duplicate", "alpha"], ["rename", "alpha"], ["passwd", "a", "b", "c"], ["init", "extra"], ["generate", "1", "2", "3"], ["add", "a", "b", "c", "d"], ["import", "a", "b"], ["search"]]
     for each t_case in t_cases
         set t_args to chain(["--password-file", "tests/fixtures/pw/master.txt"], t_case)
@@ -467,7 +467,10 @@ test "url entries survive atomic save backup recovery bom and reload"
     expect t_bom.ok to be yes
     expect PassManager.vault_get(t_bom.vault, "master", "beta").entry.url to be "https://beta.example"
     files.write(t_path, "{broken")
-    set t_recovered to PassManager.load_vault_with_recovery(t_path)
+    set t_unauth to PassManager.load_vault_with_recovery(t_path)
+    expect t_unauth.ok to be no
+    expect t_unauth.quarantine to be ""
+    set t_recovered to PassManager.load_vault_with_recovery_auth(t_path, "master")
     expect t_recovered.ok to be yes
     expect t_recovered.recovered to be yes
     expect PassManager.vault_get(t_recovered.vault, "master", "alpha").entry.url to be "https://alpha.example"
@@ -499,7 +502,7 @@ test "list search and update json never expose the stored password"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000091).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "TOPSECRET", "--notes", "private"], 1800000092).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/topsecret.txt", "add", "github", "alice", "--notes", "private"], 1800000092).ok to be yes
     set t_list to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--json", "list"], 1800000093).output)
     expect t_list[0].name to be "github"
     expect t_list[0].username to be "alice"
@@ -564,7 +567,7 @@ test "backup dry-run rejects alias destination and restore dry-run rejects alias
     set t_backup_real to PassManager.run_command(t_path, ["backup", t_alias], 1800000201)
     expect t_backup_real.ok to be no
     expect contains(t_backup_real.message, "same path") to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "a", "u", "p"], 1800000202).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/p.txt", "add", "a", "u"], 1800000202).ok to be yes
     set t_restore_dry to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "restore", t_alias, "--force", "--dry-run"], 1800000203)
     expect t_restore_dry.ok to be no
     expect contains(t_restore_dry.message, "same") to be yes
@@ -589,7 +592,7 @@ test "locked mutation releases lock and persists entry"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000300).ok to be yes
-    set t_result to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "alpha", "a", "1"], 1800000301)
+    set t_result to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/one.txt", "add", "alpha", "a"], 1800000301)
     expect t_result.ok to be yes
     expect files.exists(t_lock) to be no
     set t_loaded to PassManager.load_vault(t_path)
@@ -615,9 +618,9 @@ test "run_command_locked detects a stolen lock session after save"
     set t_pid to PassManager.current_pid()
     expect PassManager.acquire_lock(t_lock, t_pid, "session-a", PassManager.default_process_root()).ok to be yes
     files.write(t_lock, json.stringify({pid: t_pid, session: "session-b", epoch: time.now().seconds, app: "pass_manager", version: "0.3.0"}))
-    set t_options to {file: t_path, password: "master", password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: nothing, url: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes, lock_session: "session-a"}
+    set t_options to {file: t_path, password: "master", password_file: nothing, new_password: nothing, new_password_file: nothing, json: no, quiet: no, lock: yes, dry_run: no, force: no, literal: no, iterations: nothing, seed: nothing, length: nothing, notes: nothing, username: nothing, secret: "1", url: nothing, lowercase: yes, uppercase: yes, digits: yes, symbols: yes, ambiguous: yes, lock_session: "session-a"}
     set t_before to files.read(t_path)
-    set t_result to PassManager.run_command_locked(t_path, ["add", "alpha", "a", "1"], 1800000401, t_options)
+    set t_result to PassManager.run_command_locked(t_path, ["add", "alpha", "a"], 1800000401, t_options)
     expect t_result.ok to be no
     expect contains(t_result.message, "lock was lost") to be yes
     expect t_result.changed to be no

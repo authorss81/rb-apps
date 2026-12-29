@@ -95,7 +95,7 @@ test "password files feed init add check passwd and reject conflicts"
     files.write(t_new_file, "file-new\r\n")
     set t_init to PassManager.run_command(t_path, ["--password-file", t_password_file, "--iterations", "10000", "init"], 1800000000)
     expect t_init.ok to be yes
-    set t_added to PassManager.run_command(t_path, ["--password-file", t_password_file, "add", "github", "alice", "s3cret"], 1800000001)
+    set t_added to PassManager.run_command(t_path, ["--password-file", t_password_file, "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001)
     expect t_added.ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/file-master.txt", "check"], 1800000002).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/wrong.txt", "check"], 1800000003).ok to be no
@@ -103,7 +103,7 @@ test "password files feed init add check passwd and reject conflicts"
     expect t_changed.ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/file-master.txt", "check"], 1800000005).ok to be no
     expect PassManager.run_command(t_path, ["--password-file", t_new_file, "check"], 1800000006).ok to be yes
-    set t_conflict to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/x.txt", "--password-fd", "0", "check"], 1800000007)
+    set t_conflict to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/x.txt", "--password-fd", "3", "check"], 1800000007)
     expect t_conflict.ok to be no
     expect contains(t_conflict.message, "only one") to be yes
     set t_argv_refused to PassManager.run_command(t_path, ["--password", "master", "check"], 1800000007)
@@ -137,9 +137,9 @@ test "restore replaces a vault from a backup with force and dry-run"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["backup"], 1800000002).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "gitlab", "bob", "other"], 1800000003).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/other.txt", "add", "gitlab", "bob"], 1800000003).ok to be yes
     set t_refused to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "restore"], 1800000004)
     expect t_refused.ok to be no
     expect contains(t_refused.message, "use --force") to be yes
@@ -155,7 +155,7 @@ test "restore replaces a vault from a backup with force and dry-run"
     set t_wrong to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/wrong.txt", "--force", "restore"], 1800000010)
     expect t_wrong.ok to be no
     expect PassManager.copy_vault_file(t_path, t_alt).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "third", "c", "p"], 1800000011).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/p.txt", "add", "third", "c"], 1800000011).ok to be yes
     set t_explicit to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--force", "restore", t_alt], 1800000012)
     expect t_explicit.ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "get", "third"], 1800000013).ok to be no
@@ -203,9 +203,9 @@ test "cli search duplicate and audit are complete"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "abc", "--notes", "work"], 1800000001).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "gitlab", "alice", "ReusedPass123!", "--notes", "personal"], 1800000002).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "server", "root", "ReusedPass123!", "--notes", "ops"], 1800000003).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/abc.txt", "add", "github", "alice", "--notes", "work"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/reused.txt", "add", "gitlab", "alice", "--notes", "personal"], 1800000002).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/reused.txt", "add", "server", "root", "--notes", "ops"], 1800000003).ok to be yes
     set t_search to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "search", "alice"], 1800000004)
     expect t_search.ok to be yes
     expect t_search.output to be "github\ngitlab"

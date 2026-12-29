@@ -55,25 +55,41 @@ test "info reports missing present backup and lock state"
     set t_missing to PassManager.run_command(t_path, ["info"], 1800000000)
     expect t_missing.ok to be yes
     expect contains(t_missing.output, "Status: missing") to be yes
-    expect contains(t_missing.output, "Backup: absent") to be yes
-    expect contains(t_missing.output, "Lock: free") to be yes
+    expect contains(t_missing.output, "Metadata: redacted") to be yes
+    expect contains(t_missing.output, "Backup:") to be no
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000001).ok to be yes
-    set t_fresh to PassManager.run_command(t_path, ["info"], 1800000002)
+    set t_fresh to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "info"], 1800000002)
     expect t_fresh.ok to be yes
     expect contains(t_fresh.output, "Entries: 0") to be yes
     expect contains(t_fresh.output, "Backup: absent") to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000003).ok to be yes
-    set t_present to PassManager.run_command(t_path, ["info"], 1800000004)
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000003).ok to be yes
+    set t_present to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "info"], 1800000004)
     expect t_present.ok to be yes
     expect contains(t_present.output, "Status: present") to be yes
     expect contains(t_present.output, "Version: 1") to be yes
     expect contains(t_present.output, "Iterations: 10000") to be yes
     expect contains(t_present.output, "Entries: 1") to be yes
     expect contains(t_present.output, "Backup: present") to be yes
+    set t_redacted to PassManager.run_command(t_path, ["info"], 1800000004)
+    expect t_redacted.ok to be yes
+    expect contains(t_redacted.output, "Status: present") to be yes
+    expect contains(t_redacted.output, "Metadata: redacted") to be yes
+    expect contains(t_redacted.output, "Entries:") to be no
+    expect contains(t_redacted.output, "Iterations:") to be no
+    expect contains(t_redacted.output, "Version:") to be no
+    expect contains(t_redacted.output, "Backup:") to be no
+    expect contains(t_redacted.output, "Lock:") to be no
+    set t_wrong_info to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/wrong.txt", "info"], 1800000004)
+    expect t_wrong_info.ok to be yes
+    expect contains(t_wrong_info.output, "Authenticated: no") to be yes
+    expect contains(t_wrong_info.output, "Entries:") to be no
+    expect contains(t_wrong_info.output, "Backup:") to be no
+    expect contains(t_wrong_info.output, "Lock:") to be no
     expect PassManager.run_command(t_path, ["backup"], 1800000005).ok to be yes
-    set t_backed to PassManager.run_command(t_path, ["--json", "info"], 1800000005)
+    set t_backed to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--json", "info"], 1800000005)
     set t_parsed to json.parse(t_backed.output)
     expect t_parsed.exists to be yes
+    expect t_parsed.authenticated to be yes
     expect t_parsed.version to be 1
     expect t_parsed.iterations to be 10000
     expect t_parsed.entries to be 1
@@ -81,9 +97,13 @@ test "info reports missing present backup and lock state"
     expect t_parsed.lock to be no
     set t_pid to PassManager.current_pid()
     expect PassManager.acquire_lock(t_lock, t_pid, "info-session", PassManager.default_process_root()).ok to be yes
-    set t_held to PassManager.run_command(t_path, ["info"], 1800000006)
+    set t_held to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "info"], 1800000006)
     expect t_held.ok to be yes
     expect contains(t_held.output, "Lock: held by pid " + to_text(t_pid)) to be yes
+    set t_held_redacted to PassManager.run_command(t_path, ["info"], 1800000006)
+    expect t_held_redacted.ok to be yes
+    expect contains(t_held_redacted.output, "Lock:") to be no
+    expect contains(t_held_redacted.output, to_text(t_pid)) to be no
     expect PassManager.release_lock(t_lock, t_pid).ok to be yes
     set t_extra to PassManager.run_command(t_path, ["info", "extra"], 1800000007)
     expect t_extra.ok to be no
@@ -136,7 +156,7 @@ test "run_command import merges files with force dry-run and validation"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "alpha", "a", "old"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/old.txt", "add", "alpha", "a"], 1800000001).ok to be yes
     files.write(t_file, json.stringify([{name: "beta", username: "b", password: "two", notes: "n"}, {name: "alpha", username: "a2", password: "new", notes: "changed"}]))
     set t_conflict to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "import", t_file], 1800000002)
     expect t_conflict.ok to be no
@@ -189,7 +209,7 @@ test "recover restores a missing vault from its backup"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["backup"], 1800000002).ok to be yes
     files.delete(t_path)
     set t_dry to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--dry-run", "recover"], 1800000003)
@@ -231,7 +251,7 @@ test "path alias guards reject identical copy and restore targets"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["backup"], 1800000002).ok to be yes
     set t_before to files.read(t_path)
     set t_copy to PassManager.copy_vault_file(t_path, t_alias)

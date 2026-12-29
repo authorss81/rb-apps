@@ -167,7 +167,11 @@ test "load_vault_with_recovery restores a valid backup"
     set t_backup_result to PassManager.backup_vault_file(t_path)
     expect t_backup_result.ok to be yes
     files.write(t_path, "{broken")
-    set t_recovered to PassManager.load_vault_with_recovery(t_path)
+    set t_unauth to PassManager.load_vault_with_recovery(t_path)
+    expect t_unauth.ok to be no
+    expect t_unauth.quarantine to be ""
+    expect files.read(t_path) to be "{broken"
+    set t_recovered to PassManager.load_vault_with_recovery_auth(t_path, "master")
     expect t_recovered.ok to be yes
     expect t_recovered.recovered to be yes
     expect t_recovered.source to be "backup"
@@ -379,7 +383,7 @@ test "run_command init add get list remove persists and cleans its lock"
     set t_init to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000)
     expect t_init.ok to be yes
     expect files.exists(t_path) to be yes
-    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--notes", "work", "add", "github", "alice", "s3cret"], 1800000001)
+    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--notes", "work", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001)
     expect t_added.ok to be yes
     expect t_added.changed to be yes
     expect contains(t_added.output, "github") to be yes
@@ -417,13 +421,13 @@ test "run_command supports passwd rename update stats and export"
     end
     set t_init to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000)
     expect t_init.ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     set t_changed to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--new-password-file", "tests/fixtures/pw/better.txt", "passwd"], 1800000002)
     expect t_changed.ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "check"], 1800000003).ok to be no
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "check"], 1800000004).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "rename", "github", "gitlab"], 1800000005).ok to be yes
-    set t_updated to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--username", "bob", "--secret", "p2", "--notes", "updated", "update", "gitlab"], 1800000006)
+    set t_updated to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "--username", "bob", "--secret-file", "tests/fixtures/pw/p2.txt", "--notes", "updated", "update", "gitlab"], 1800000006)
     expect t_updated.ok to be yes
     set t_get to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/better.txt", "get", "gitlab"], 1800000007)
     expect contains(t_get.output, "username: bob") to be yes
@@ -486,7 +490,7 @@ test "run_command backup and recover restore a corrupt vault"
         files.delete(t_backup)
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     set t_backed to PassManager.run_command(t_path, ["backup"], 1800000002)
     expect t_backed.ok to be yes
     expect files.exists(t_backup) to be yes
@@ -545,7 +549,7 @@ test "run_command handles help version unknown missing init and force"
 end
 test "parse_cli_options extracts global flags and rejects bad values"
     import PassManager
-    set t_parsed to PassManager.parse_cli_options(["--file", "v.json", "--password-file", "tests/fixtures/pw/pw.txt", "--new-password-file", "tests/fixtures/pw/np.txt", "--json", "--quiet", "--no-lock", "--dry-run", "--force", "--iterations", "10000", "--seed", "42", "--length", "12", "--notes", "n", "--username", "u", "--secret", "s", "--no-lowercase", "--no-uppercase", "--no-digits", "--no-symbols", "--", "list", "--dash"])
+    set t_parsed to PassManager.parse_cli_options(["--file", "v.json", "--password-file", "tests/fixtures/pw/pw.txt", "--new-password-file", "tests/fixtures/pw/np.txt", "--json", "--quiet", "--no-lock", "--dry-run", "--force", "--iterations", "10000", "--seed", "42", "--length", "12", "--notes", "n", "--username", "u", "--secret-file", "tests/fixtures/pw/s3cret.txt", "--no-lowercase", "--no-uppercase", "--no-digits", "--no-symbols", "--", "list", "--dash"])
     expect t_parsed.ok to be yes
     expect t_parsed.options.file to be "v.json"
     expect t_parsed.options.password_file to be "tests/fixtures/pw/pw.txt"
@@ -561,7 +565,8 @@ test "parse_cli_options extracts global flags and rejects bad values"
     expect t_parsed.options.length to be 12
     expect t_parsed.options.notes to be "n"
     expect t_parsed.options.username to be "u"
-    expect t_parsed.options.secret to be "s"
+    expect t_parsed.options.secret_file to be "tests/fixtures/pw/s3cret.txt"
+    expect t_parsed.options.secret to be nothing
     expect t_parsed.options.lowercase to be no
     expect t_parsed.options.uppercase to be no
     expect t_parsed.options.digits to be no
@@ -608,12 +613,12 @@ test "run_command dry-run validates mutations without writing"
     expect t_init_dry.ok to be yes
     expect files.exists(t_path) to be no
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000001).ok to be yes
-    set t_add_dry to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--dry-run", "add", "github", "alice", "s3cret"], 1800000002)
+    set t_add_dry to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--dry-run", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000002)
     expect t_add_dry.ok to be yes
     expect t_add_dry.changed to be yes
     set t_list to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "list"], 1800000003)
     expect t_list.output to be ""
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000004).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000004).ok to be yes
     set t_remove_dry to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--dry-run", "remove", "github"], 1800000005)
     expect t_remove_dry.ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "list"], 1800000006).output to be "github"
@@ -635,7 +640,7 @@ test "run_command end-of-options allows dash-prefixed entry names"
         files.delete(t_path)
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "--", "-dash", "user", "secret"], 1800000001)
+    set t_added to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/secret.txt", "add", "--", "-dash", "user"], 1800000001)
     expect t_added.ok to be yes
     expect contains(t_added.output, "-dash") to be yes
     set t_get to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "get", "-dash"], 1800000002)
@@ -694,7 +699,7 @@ test "authenticated recovery restores a backup after valid base64 tampering"
         files.delete(t_backup)
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "add", "github", "alice", "s3cret"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
     expect PassManager.run_command(t_path, ["backup"], 1800000002).ok to be yes
     set t_record to json.parse(files.read(t_path))
     set t_first to text.slice(t_record.check, 0, 1)
@@ -897,7 +902,7 @@ test "password rotation does not let a stale backup roll back the primary"
         end
     end
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/old-pass.txt", "--iterations", "10000", "init"], 1800001000).ok to be yes
-    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/old-pass.txt", "add", "github", "alice", "s3cret"], 1800001001).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/old-pass.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800001001).ok to be yes
     expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/old-pass.txt", "--new-password-file", "tests/fixtures/pw/new-pass.txt", "passwd"], 1800001002).ok to be yes
     files.write(t_path, "{broken")
     set t_recover_old to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/old-pass.txt", "recover"], 1800001005)
@@ -1116,17 +1121,16 @@ end
 test "seal and open share the same token bound and reject oversized plaintext"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 1)
-    set t_nonce to "10112233445566778899aabbccddeeff"
     set t_limit to 393168
     expect t_limit to be 393168
     set t_over to text.pad("a", t_limit + 1, "a")
-    set t_sealed to PassManager.seal_with_nonce(t_key, t_over, t_nonce)
+    set t_sealed to PassManager.seal(t_key, t_over)
     expect t_sealed.ok to be no
     expect contains(t_sealed.error, "too large") to be yes
     set t_token_over to text.pad("A", 524289, "A")
     expect PassManager.token_status(t_token_over, 1, 524288).ok to be no
     expect PassManager.open(t_key, t_token_over).ok to be no
-    set t_small to PassManager.seal_with_nonce(t_key, text.pad("b", 1024, "b"), t_nonce)
+    set t_small to PassManager.seal(t_key, text.pad("b", 1024, "b"))
     expect is_text(t_small) to be yes
     expect PassManager.open(t_key, t_small).ok to be yes
 end
@@ -1283,11 +1287,15 @@ test "directory detection avoids enumeration and rejects symlink directories"
     expect PassManager.load_vault("tests/fixtures/parent-link/symlink-target.json").ok to be no
     expect PassManager.read_lock("tests/fixtures/parent-link/symlink-target.json").ok to be no
 end
-test "deterministic crypto and sealed-token known-answer vectors"
+test "deterministic crypto known-answer vectors and fresh sealed tokens"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 2)
     expect t_key to be "374f3d961b3470728b6e10f514b6489d10ee678e61fb2ebdb17e43dff2265d9e"
-    expect PassManager.seal_with_nonce(t_key, "hello vault", "00112233445566778899aabbccddeeff") to be "ABEiM0RVZneImaq7zN3u/4tnUYGdK2kY3c/n7G9lbzqmrHVypC2qnSsCWjn0C3Iv6yGnGZVHL35YeC4="
+    set t_token to PassManager.seal(t_key, "hello vault")
+    expect is_text(t_token) to be yes
+    expect PassManager.open(t_key, t_token).value to be "hello vault"
+    set t_token_two to PassManager.seal(t_key, "hello vault")
+    expect t_token_two is not t_token to be yes
     expect PassManager.vault_integrity_value(1, "00112233445566778899aabbccddeeff", 4, "fixed-check-token", []) to be "hmac-sha256:1c8c347c84baa878529c4bb0b0f1fc9d49ae80bdd6119ae3ddffb7d2ccb61da5"
     expect PassManager.equal_bytes([1, 2, 3, 4], [1, 2, 3, 4]) to be yes
     expect PassManager.equal_bytes([1, 2, 3, 4], [1, 2, 3, 4, 5]) to be no
@@ -1534,24 +1542,20 @@ test "PID reuse start identity and portable process-root liveness checks"
     end
 end
 
-test "seal_with_nonce rejects malformed and reused nonces server-side"
+test "seal validates inputs and always derives fresh CSPRNG nonces"
     import PassManager
     set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 1)
-    set t_nonce to "ffffffffffffffffffffffffffffffff"
-    set t_first to PassManager.seal_with_nonce(t_key, "first", t_nonce)
-    expect is_text(t_first) to be yes
-    set t_reused to PassManager.seal_with_nonce(t_key, "second", t_nonce)
-    expect t_reused.ok to be no
-    expect contains(t_reused.error, "already been used") to be yes
-    set t_upper_reuse to PassManager.seal_with_nonce(t_key, "third", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")
-    expect t_upper_reuse.ok to be no
-    expect contains(t_upper_reuse.error, "already been used") to be yes
-    set t_short to PassManager.seal_with_nonce(t_key, "short", "00112233")
-    expect t_short.ok to be no
-    expect contains(t_short.error, "32 hexadecimal") to be yes
-    set t_nonhex to PassManager.seal_with_nonce(t_key, "nonhex", text.pad("z", 32, "z"))
-    expect t_nonhex.ok to be no
-    expect contains(t_nonhex.error, "32 hexadecimal") to be yes
+    set t_prod_a to PassManager.seal(t_key, "first")
+    set t_prod_b to PassManager.seal(t_key, "first")
+    expect is_text(t_prod_a) to be yes
+    expect is_text(t_prod_b) to be yes
+    expect t_prod_a is not t_prod_b to be yes
+    set t_bad_key to PassManager.seal("not-a-key", "first")
+    expect t_bad_key.ok to be no
+    expect contains(t_bad_key.error, "64 hexadecimal") to be yes
+    set t_bad_text to PassManager.seal(t_key, 42)
+    expect t_bad_text.ok to be no
+    expect contains(t_bad_text.error, "plaintext must be text") to be yes
 end
 
 test "init and first-save exclusive path refuse to clobber existing content"
@@ -1686,9 +1690,9 @@ test "password file and stream inputs refuse symlinks empty paths and argv flags
     set t_duplicate to PassManager.parse_cli_options(["--password-file", "a", "--password-file", "b", "check"])
     expect t_duplicate.ok to be no
     expect contains(t_duplicate.message, "more than once") to be yes
-    set t_mixed to PassManager.parse_cli_options(["--password-file", "a", "--password-fd", "0", "check"])
+    set t_mixed to PassManager.parse_cli_options(["--password-file", "a", "--password-fd", "3", "check"])
     expect t_mixed.ok to be yes
-    set t_mixed_run to PassManager.run_command("/tmp/adv_mixed.json", ["--password-file", "a", "--password-fd", "0", "check"], 1800009200)
+    set t_mixed_run to PassManager.run_command("/tmp/adv_mixed.json", ["--password-file", "a", "--password-fd", "3", "check"], 1800009200)
     expect t_mixed_run.ok to be no
     expect contains(t_mixed_run.message, "only one") to be yes
 end
@@ -1940,4 +1944,684 @@ test "review fixes bound password stream reads and remove quadratic scans"
     set t_dup_imported to PassManager.vault_import(t_vault, "master", t_dup_imports, no)
     expect t_dup_imported.ok to be yes
     expect t_dup_imported.added to be 2
+end
+
+// Adversarial regression coverage for the pass_manager security review round.
+// The tests below intentionally exercise failed authentication, malicious CLI
+// input, bounded resource paths, and lock/recovery race boundaries.
+
+test "review adversarial: argv entry secrets are rejected and stream sources are constrained"
+    import PassManager
+    for each t_flag in ["--secret", "--secret=plain", "--entry-password", "--entry-password=plain"]
+        set t_parsed to PassManager.parse_cli_options([t_flag, "add", "github", "alice"])
+        expect t_parsed.ok to be no
+        expect contains(t_parsed.message, "disabled") to be yes
+    end
+    set t_positional to PassManager.parse_add_args(["add", "github", "alice", "plain"], PassManager.default_cli_options())
+    expect t_positional.ok to be no
+    expect contains(t_positional.message, "entry secrets in argv are disabled") to be yes
+    set t_update_positional to PassManager.parse_update_args(["update", "github", "plain"], PassManager.default_cli_options())
+    expect t_update_positional.ok to be no
+    expect contains(t_update_positional.message, "update takes only a name") to be yes
+    set t_secret_file to PassManager.parse_cli_options(["--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"])
+    expect t_secret_file.ok to be yes
+    expect t_secret_file.options.secret is nothing to be yes
+    expect t_secret_file.options.secret_file to be "tests/fixtures/pw/s3cret.txt"
+    set t_secret_eq to PassManager.parse_cli_options(["--secret-file=tests/fixtures/pw/s3cret.txt", "add", "github", "alice"])
+    expect t_secret_eq.options.secret_file to be "tests/fixtures/pw/s3cret.txt"
+    set t_low_fd to PassManager.parse_cli_options(["--secret-fd", "2", "add", "github", "alice"])
+    expect t_low_fd.ok to be no
+    set t_high_fd to PassManager.parse_cli_options(["--secret-fd", "65", "add", "github", "alice"])
+    expect t_high_fd.ok to be no
+    set t_good_fd to PassManager.parse_cli_options(["--secret-fd=3", "add", "github", "alice"])
+    expect t_good_fd.ok to be yes
+    expect t_good_fd.options.secret_fd to be 3
+    set t_file_options to PassManager.default_cli_options()
+    set t_file_options.secret_file to "tests/fixtures/pw/s3cret.txt"
+    set t_applied to PassManager.apply_password_files(t_file_options)
+    expect t_applied.ok to be yes
+    expect t_applied.options.secret to be "s3cret"
+    set t_dual_stdin to PassManager.default_cli_options()
+    set t_dual_stdin.password_stdin to yes
+    set t_dual_stdin.new_password_stdin to yes
+    set t_stdin_result to PassManager.apply_password_files(t_dual_stdin)
+    expect t_stdin_result.ok to be no
+    expect contains(t_stdin_result.message, "only one stdin secret source") to be yes
+    set t_dual_secret_stdin to PassManager.default_cli_options()
+    set t_dual_secret_stdin.password_stdin to yes
+    set t_dual_secret_stdin.secret_stdin to yes
+    set t_secret_stdin_result to PassManager.apply_password_files(t_dual_secret_stdin)
+    expect t_secret_stdin_result.ok to be no
+    expect contains(t_secret_stdin_result.message, "only one stdin secret source") to be yes
+    set t_dup_fd to PassManager.default_cli_options()
+    set t_dup_fd.password_fd to 3
+    set t_dup_fd.secret_fd to 3
+    set t_fd_result to PassManager.apply_password_files(t_dup_fd)
+    expect t_fd_result.ok to be no
+    expect contains(t_fd_result.message, "must not reuse the same file descriptor") to be yes
+    set t_dup_new_fd to PassManager.default_cli_options()
+    set t_dup_new_fd.new_password_fd to 7
+    set t_dup_new_fd.secret_fd to 7
+    set t_fd_result2 to PassManager.apply_password_files(t_dup_new_fd)
+    expect t_fd_result2.ok to be no
+    expect contains(t_fd_result2.message, "must not reuse the same file descriptor") to be yes
+    expect PassManager.fd_source_path(2, "secret").ok to be no
+    expect PassManager.fd_source_path(65, "secret").ok to be no
+    set t_symlink to PassManager.read_password_file("tests/fixtures/symlink-vault.json", "entry secret")
+    expect t_symlink.ok to be no
+    expect contains(t_symlink.message, "symlink") to be yes
+    set t_empty to PassManager.read_password_file("tests/fixtures/pw/empty.txt", "entry secret")
+    expect t_empty.ok to be no
+end
+
+test "review adversarial: forged valid-integrity vault entries are rejected by password MAC"
+    import PassManager
+    set t_salt to "1021324354657687a8b9cadbecfd0e1f"
+    set t_key to PassManager.derive_key("master", t_salt, 10000)
+    expect length(t_key) to be 64
+    set t_check to PassManager.seal(t_key, "pass_manager:vault:v1")
+    expect is_text(t_check) to be yes
+    set t_alpha to PassManager.seal(t_key, json.stringify({name: "alpha", username: "alice", password: "s3cret", notes: ""}))
+    expect is_text(t_alpha) to be yes
+    set t_base to {version: 1, kdf: "pbkdf2-hmac-sha256", salt: t_salt, iterations: 10000, check: t_check, entries: [{label: "alpha", blob: t_alpha}]}
+    set t_vault to PassManager.sealed_vault(t_base, t_base.entries, t_key)
+    expect PassManager.vault_shape(t_vault).ok to be yes
+    expect PassManager.check_vault(t_vault, "master").ok to be yes
+    // Tamper the entry label, recompute the public unkeyed integrity value, and
+    // keep the old password-keyed MAC. Shape accepts it; authentication refuses.
+    set t_forged to PassManager.copy_vault(t_vault)
+    set t_forged.entries to [{label: "beta", blob: t_alpha}]
+    set t_forged.integrity to PassManager.vault_integrity_value(t_forged.version, t_forged.salt, t_forged.iterations, t_forged.check, t_forged.entries)
+    expect PassManager.vault_shape(t_forged).ok to be yes
+    set t_checked to PassManager.check_vault(t_forged, "master")
+    expect t_checked.ok to be no
+    expect contains(t_checked.error, "MAC") to be yes
+    set t_add to PassManager.vault_add(t_forged, "master", {name: "gamma", username: "g", password: "p", notes: ""})
+    expect t_add.ok to be no
+    expect contains(t_add.error, "MAC") to be yes
+    set t_missing to PassManager.copy_vault(t_forged)
+    set t_missing.mac to nothing
+    set t_missing_plain to {version: t_missing.version, salt: t_missing.salt, iterations: t_missing.iterations, check: t_missing.check, entries: t_missing.entries, integrity: t_missing.integrity}
+    set t_missing_shape to PassManager.vault_shape(t_missing_plain)
+    expect t_missing_shape.ok to be no
+    expect t_missing_shape.kind to be "integrity"
+    expect contains(t_missing_shape.error, "authentication tag") to be yes
+    set t_wrong_mac to PassManager.copy_vault(t_forged)
+    set t_wrong_mac.mac to "hmac-sha256:" + text.pad("0", 64, "0")
+    expect PassManager.vault_shape(t_wrong_mac).ok to be yes
+    set t_wrong_checked to PassManager.check_vault(t_wrong_mac, "master")
+    expect t_wrong_checked.ok to be no
+    expect contains(t_wrong_checked.error, "MAC") to be yes
+    // Even a syntactically valid MAC produced with an attacker key is refused.
+    set t_attacker_key to PassManager.derive_key("attacker", t_salt, 10000)
+    set t_wrong_key to PassManager.sealed_vault(t_forged, t_forged.entries, t_attacker_key)
+    expect PassManager.vault_shape(t_wrong_key).ok to be yes
+    set t_wrong_key_checked to PassManager.check_vault(t_wrong_key, "master")
+    expect t_wrong_key_checked.ok to be no
+    expect contains(t_wrong_key_checked.error, "MAC") to be yes
+end
+
+test "review adversarial: recovery is read-only without auth and mutates only after MAC auth"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "adv_recovery.json"
+    set t_backup to t_path + ".bak"
+    set t_prefix to t_tmp + "adv_recovery.json.corrupt."
+    for each t_file in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    set t_vault to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
+    expect PassManager.save_vault(t_vault, t_backup).ok to be yes
+    files.write(t_path, "{corrupt primary")
+    set t_before to files.read(t_path)
+    set t_readonly to PassManager.load_vault_with_recovery(t_path)
+    expect t_readonly.ok to be no
+    expect t_readonly.recovered to be no
+    expect t_readonly.quarantine to be ""
+    expect files.read(t_path) to be t_before
+    set t_wrong to PassManager.load_vault_with_recovery_auth(t_path, "wrong")
+    expect t_wrong.ok to be no
+    expect t_wrong.quarantine to be ""
+    expect files.read(t_path) to be t_before
+    set t_right to PassManager.load_vault_with_recovery_auth(t_path, "master")
+    expect t_right.ok to be yes
+    expect t_right.recovered to be yes
+    expect files.exists(t_path) to be yes
+    expect PassManager.check_vault(PassManager.load_vault(t_path).vault, "master").ok to be yes
+    set t_names to path.list("tests")
+    for each t_name in t_names
+        if starts_with(t_name, t_prefix) then
+            files.delete("tests/" + t_name)
+        end
+    end
+    for each t_file in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+
+test "review adversarial: audit scoring and nonce tracking stay bounded and linear"
+    import PassManager
+    set t_oversized to text.pad("a", 4097, "a")
+    set t_strength to PassManager.password_strength(t_oversized)
+    expect t_strength.ok to be no
+    expect contains(t_strength.error, "too long") to be yes
+    set t_repeat to text.pad("ab", 1024, "ab")
+    set t_repeat_strength to PassManager.password_strength(t_repeat)
+    expect t_repeat_strength.ok to be yes
+    expect t_repeat_strength.bits <= 12 to be yes
+    set t_salt to "2031425364758697a8b9cadbecfd0e1f"
+    set t_key to PassManager.derive_key("master", t_salt, 10000)
+    set t_check to PassManager.seal(t_key, "pass_manager:vault:v1")
+    set t_entries to []
+    append("t_entries", {label: "overlong", blob: PassManager.seal(t_key, json.stringify({name: "overlong", username: "u", password: text.pad("Aa0!", 300, "Aa0!"), notes: ""}))})
+    append("t_entries", {label: "normal", blob: PassManager.seal(t_key, json.stringify({name: "normal", username: "u", password: "Tr0ub4dor&3x", notes: ""}))})
+    set t_base to {version: 1, kdf: "pbkdf2-hmac-sha256", salt: t_salt, iterations: 10000, check: t_check, entries: t_entries}
+    set t_vault to PassManager.sealed_vault(t_base, t_base.entries, t_key)
+    set t_audit to PassManager.vault_audit(t_vault, "master")
+    expect t_audit.ok to be yes
+    expect t_audit.total to be 2
+    set t_saw_overlong to no
+    for each t_weak in t_audit.weak
+        if t_weak.name is "overlong" and t_weak.label is "too long" then
+            set t_saw_overlong to yes
+        end
+    end
+    expect t_saw_overlong to be yes
+
+    // Production seal() must never reuse a nonce and must not depend on unbounded
+    // process-global state. Repeated seals succeed and produce distinct tokens.
+    set t_nonce_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 10000)
+    set t_seen to ""
+    set t_i to 0
+    while t_i < 40
+        set t_tok to PassManager.seal(t_nonce_key, "nonce-check")
+        expect is_text(t_tok) to be yes
+        expect t_tok is not t_seen to be yes
+        set t_seen to t_tok
+        set t_i to t_i + 1
+    end
+    // There is no caller-supplied nonce API: repeated seals use fresh CSPRNG nonces.
+    set t_det_a to PassManager.seal(t_nonce_key, "x")
+    set t_det_b to PassManager.seal(t_nonce_key, "x")
+    expect is_text(t_det_a) to be yes
+    expect is_text(t_det_b) to be yes
+    expect t_det_a is not t_det_b to be yes
+end
+
+test "review adversarial: unicode controls confusable labels and NaN limits fail closed"
+    import PassManager
+    set t_variation to bytes.text([239, 184, 143])
+    set t_tag to bytes.text([243, 160, 128, 161])
+    set t_bidi to bytes.text([226, 128, 174])
+    for each t_control in [t_variation, t_tag, t_bidi]
+        set t_problem to PassManager.entry_shape_error({name: "bad" + t_control, username: "u", password: "p", notes: ""})
+        expect contains(t_problem, "control") to be yes
+        set t_user_problem to PassManager.entry_shape_error({name: "ok", username: "u" + t_control, password: "p", notes: ""})
+        expect contains(t_user_problem, "control") to be yes
+        set t_clean to PassManager.sanitize_text("a" + t_control + "b")
+        expect contains(t_clean, t_control) to be no
+    end
+    set t_precomposed to bytes.text([99, 97, 102, 195, 169])
+    set t_decomposed to bytes.text([99, 97, 102, 101, 204, 129])
+    set t_token to "ABEiM0RVZneImaq7zN3u/4tnUYGdK2kY3c/n7G9lbzqmrHVypC2qnSsCWjn0C3Iv6yGnGZVHL35YeC4="
+    set t_entries to [{label: t_precomposed, blob: t_token}, {label: t_decomposed, blob: t_token}]
+    set t_integrity to PassManager.vault_integrity_value(1, "00112233445566778899aabbccddeeff", 10000, t_token, t_entries)
+    set t_raw to {version: 1, kdf: "pbkdf2-hmac-sha256", salt: "00112233445566778899aabbccddeeff", iterations: 10000, check: t_token, entries: t_entries, integrity: t_integrity, mac: "hmac-sha256:" + text.pad("0", 64, "0")}
+    set t_dup_shape to PassManager.vault_shape(t_raw)
+    expect t_dup_shape.ok to be no
+    expect contains(t_dup_shape.error, "duplicate") to be yes
+    set t_control_entries to [{label: "bad" + t_variation, blob: t_token}]
+    set t_control_integrity to PassManager.vault_integrity_value(1, "00112233445566778899aabbccddeeff", 10000, t_token, t_control_entries)
+    set t_control_raw to {version: 1, kdf: "pbkdf2-hmac-sha256", salt: "00112233445566778899aabbccddeeff", iterations: 10000, check: t_token, entries: t_control_entries, integrity: t_control_integrity, mac: "hmac-sha256:" + text.pad("0", 64, "0")}
+    set t_control_shape to PassManager.vault_shape(t_control_raw)
+    expect t_control_shape.ok to be no
+    expect contains(t_control_shape.error, "control") to be yes
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "adv_nan.txt"
+    if files.exists(t_path) then
+        files.delete(t_path)
+    end
+    files.write(t_path, "0123456789")
+    set t_maybe_nan to nothing
+    try
+        set t_maybe_nan to 0.0 / 0.0
+    catch error
+        set t_maybe_nan to nothing
+    end
+    set t_maybe_inf to nothing
+    try
+        set t_maybe_inf to 1.0 / 0.0
+    catch error
+        set t_maybe_inf to nothing
+    end
+    set t_bad_limits to [-1, -0.5, "NaN", yes, nothing]
+    if t_maybe_nan is not nothing then
+        append("t_bad_limits", t_maybe_nan)
+    end
+    if t_maybe_inf is not nothing then
+        append("t_bad_limits", t_maybe_inf)
+    end
+    for each t_limit in t_bad_limits
+        expect PassManager.is_valid_size_limit(t_limit) to be no
+        set t_pre to PassManager.file_precheck(t_path, t_limit)
+        expect t_pre.ok to be no
+        expect t_pre.category to be "invalid"
+        set t_bounded to PassManager.read_text_bounded(t_path, t_limit)
+        expect t_bounded.ok to be no
+        expect t_bounded.category to be "invalid"
+        set t_limited to PassManager.load_vault_limited(t_path, t_limit)
+        expect t_limited.ok to be no
+        expect t_limited.kind to be "schema"
+    end
+    files.delete(t_path)
+end
+
+test "review adversarial: lock guard ownership and restore boundaries fail closed"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_lock to "tests/" + t_tmp + "adv_boundary.lock"
+    set t_guard to t_lock + ".reclaim"
+    set t_root to PassManager.default_process_root()
+    set t_pid to PassManager.current_pid()
+    for each t_file in [t_lock, t_guard]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    files.write(t_lock, json.stringify({pid: 999999, session: "dead-owner", epoch: time.now().seconds - 10000, app: "pass_manager", version: "0.3.0"}) + "\n")
+    set t_guard_meta to PassManager.lock_payload(t_pid, "active-reclaimer", t_root)
+    files.write(t_guard, json.stringify(t_guard_meta) + "\n")
+    set t_blocked to PassManager.acquire_lock(t_lock, t_pid, "contender", t_root)
+    expect t_blocked.ok to be no
+    expect contains(t_blocked.message, "reclaiming") to be yes
+    expect files.exists(t_lock) to be yes
+    expect files.exists(t_guard) to be yes
+    if files.exists(t_guard) then
+        files.delete(t_guard)
+    end
+    if files.exists(t_lock) then
+        files.delete(t_lock)
+    end
+    set t_acquired to PassManager.acquire_lock(t_lock, t_pid, "owner-session", t_root)
+    expect t_acquired.ok to be yes
+    set t_wrong_release to PassManager.release_lock(t_lock, t_pid + 1)
+    expect t_wrong_release.ok to be no
+    expect files.exists(t_lock) to be yes
+    set t_verify_wrong to PassManager.lock_verify_acquired(t_lock, "other-session", t_acquired.owner, no)
+    expect t_verify_wrong.ok to be no
+    expect contains(t_verify_wrong.message, "already using") to be yes
+    expect PassManager.release_lock(t_lock, t_pid).ok to be yes
+    expect files.exists(t_lock) to be no
+    set t_future_path to "tests/" + t_tmp + "adv_future.json"
+    if files.exists(t_future_path) then
+        files.delete(t_future_path)
+    end
+    files.write(t_lock, json.stringify({pid: 0, session: "future-owner", epoch: time.now().seconds + 10000, app: "pass_manager", version: "0.3.0"}) + "\n")
+    set t_future_status to PassManager.lock_status(t_lock, t_root)
+    expect t_future_status.held to be no
+    expect t_future_status.stale to be yes
+    set t_future_acquire to PassManager.acquire_lock(t_lock, t_pid, "future-reclaim", t_root)
+    expect t_future_acquire.ok to be yes
+    expect t_future_acquire.stale to be yes
+    expect PassManager.release_lock(t_lock, t_pid).ok to be yes
+    if files.exists(t_lock) then
+        files.delete(t_lock)
+    end
+    set t_source_path to "tests/" + t_tmp + "adv_restore_source.json"
+    set t_dest_path to "tests/" + t_tmp + "adv_restore_dest.json"
+    if files.exists(t_source_path) then
+        files.delete(t_source_path)
+    end
+    if files.exists(t_dest_path) then
+        files.delete(t_dest_path)
+    end
+    files.write(t_source_path, "{not a vault")
+    set t_no_pass to PassManager.restore_vault_file(t_source_path, t_dest_path, nothing)
+    expect t_no_pass.ok to be no
+    expect files.exists(t_dest_path) to be no
+    set t_same to PassManager.restore_vault_file(t_source_path, t_source_path, "master")
+    expect t_same.ok to be no
+    expect contains(t_same.error, "same") to be yes
+    for each t_file in [t_source_path, t_dest_path, t_lock, t_guard]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+
+test "app-fix-197: all mutations and recovery enforce password MAC despite recomputed integrity"
+    import PassManager
+    set t_vault to PassManager.new_vault_with_salt("correct horse", "aabbccddeeff00112233445566778899", 10000)
+    set t_added to PassManager.vault_add(t_vault, "correct horse", {name: "github", username: "alice", password: "Sup3rSecret!42", notes: "work"})
+    expect t_added.ok to be yes
+    set t_auth to PassManager.check_vault(t_added.vault, "correct horse")
+    set t_key to t_auth.key
+
+    // Forgery 1: swap entry blob with attacker-sealed token, recompute public integrity, keep old mac.
+    set t_evil_blob to PassManager.seal(t_key, json.stringify({name: "github", username: "mallory", password: "pwned", notes: "evil"}))
+    set t_forged to PassManager.copy_vault(t_added.vault)
+    set t_forged.entries to [{label: "github", blob: t_evil_blob}]
+    set t_forged.integrity to PassManager.vault_integrity_value(t_forged.version, t_forged.salt, t_forged.iterations, t_forged.check, t_forged.entries)
+    expect PassManager.vault_shape(t_forged).ok to be yes
+    expect PassManager.check_vault(t_forged, "correct horse").ok to be no
+
+    // Forgery 2: drop mac entirely (shape must refuse; mutations must refuse).
+    set t_no_mac to {version: t_forged.version, salt: t_forged.salt, iterations: t_forged.iterations, check: t_forged.check, entries: t_forged.entries, integrity: t_forged.integrity, kdf: "pbkdf2-hmac-sha256"}
+    expect PassManager.vault_shape(t_no_mac).ok to be no
+    expect PassManager.check_vault(t_no_mac, "correct horse").ok to be no
+    expect PassManager.vault_add(t_no_mac, "correct horse", {name: "x", username: "u", password: "p", notes: ""}).ok to be no
+    expect PassManager.vault_get(t_no_mac, "correct horse", "github").ok to be no
+    expect PassManager.vault_list(t_no_mac, "correct horse").ok to be no
+
+    // Forgery 3: empty, wrong-prefix, non-hex, and attacker-key MACs.
+    for each t_bad_mac in ["", "hmac-sha256:", "hmac-sha1:" + text.pad("0", 40, "0"), "hmac-sha256:" + text.pad("zz", 32, "zz")]
+        set t_m to PassManager.copy_vault(t_forged)
+        set t_m.mac to t_bad_mac
+        expect PassManager.check_vault(t_m, "correct horse").ok to be no
+        expect PassManager.vault_add(t_m, "correct horse", {name: "y", username: "u", password: "p", notes: ""}).ok to be no
+        expect PassManager.vault_remove(t_m, "correct horse", "github").ok to be no
+        expect PassManager.vault_update(t_m, "correct horse", "github", {notes: "bad"}).ok to be no
+        expect PassManager.vault_rename(t_m, "correct horse", "github", "renamed").ok to be no
+        expect PassManager.vault_duplicate(t_m, "correct horse", "github", "dup").ok to be no
+        expect PassManager.vault_change_password(t_m, "correct horse", "brand new master pass").ok to be no
+    end
+    set t_attacker_key to PassManager.derive_key("attacker-pass", t_forged.salt, 10000)
+    set t_attacker_mac to PassManager.sealed_vault(t_forged, t_forged.entries, t_attacker_key)
+    expect PassManager.check_vault(t_attacker_mac, "correct horse").ok to be no
+    expect PassManager.vault_auth_status(t_attacker_mac, "correct horse").ok to be no
+
+    // On-disk forged primary must never cause mutation of disk state or recovery rollback.
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "mac_enforce.json"
+    set t_backup to t_path + ".bak"
+    for each t_f in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_f) then
+            files.delete(t_f)
+        end
+    end
+    expect PassManager.save_vault(t_added.vault, t_path).ok to be yes
+    expect PassManager.save_vault(t_added.vault, t_backup).ok to be yes
+    expect PassManager.save_vault(t_forged, t_path).ok to be yes
+    set t_disk_before to files.read(t_path)
+    set t_auth_rec to PassManager.load_vault_with_recovery_auth(t_path, "correct horse")
+    expect t_auth_rec.ok to be yes
+    expect t_auth_rec.recovered to be yes
+    // Restore file on disk still intact and valid after recovery.
+    expect PassManager.check_vault(PassManager.load_vault(t_path).vault, "correct horse").ok to be yes
+
+    for each t_f in [t_path, t_backup, t_path + ".lock"]
+        if files.exists(t_f) then
+            files.delete(t_f)
+        end
+    end
+    for each t_name in path.list("tests")
+        if starts_with(t_name, t_tmp) then
+            files.delete("tests/" + t_name)
+        end
+    end
+end
+
+test "app-fix-197: production sealing derives unique CSPRNG nonces and rejects caller nonces"
+    import PassManager
+    set t_key to PassManager.derive_key("master", "00112233445566778899aabbccddeeff", 10000)
+    set t_nonces to []
+    set t_count to 64
+    set t_idx to 0
+    while t_idx < t_count
+        set t_tok to PassManager.seal(t_key, "payload-" + to_text(t_idx))
+        expect is_text(t_tok) to be yes
+        set t_raw to base64.decode(t_tok)
+        expect length(t_raw) >= 48 to be yes
+        set t_nonce_hex to hex.encode(PassManager.byte_slice(t_raw, 0, 16))
+        expect length(t_nonce_hex) to be 32
+        for each t_prev in t_nonces
+            expect t_nonce_hex is not t_prev to be yes
+        end
+        append("t_nonces", t_nonce_hex)
+        expect PassManager.open(t_key, t_tok).value to be "payload-" + to_text(t_idx)
+        set t_idx to t_idx + 1
+    end
+    // Two vaults created with identical deterministic salt/iterations/password still differ
+    // because their check-token nonces come from the kernel CSPRNG, not caller input.
+    set t_salt to "00112233445566778899aabbccddeeff"
+    set t_v1 to PassManager.new_vault_with_salt("master", t_salt, 10000)
+    set t_v2 to PassManager.new_vault_with_salt("master", t_salt, 10000)
+    expect t_v1.check is not t_v2.check to be yes
+    expect PassManager.check_vault(t_v1, "master").ok to be yes
+    expect PassManager.check_vault(t_v2, "master").ok to be yes
+end
+
+test "app-fix-197: fd and stdin password sources refuse unsafe descriptors and conflicts"
+    import PassManager
+    // Standard descriptors 0, 1, 2 must never be accepted by --*-fd options.
+    for each t_fd in [0, 1, 2, -1, 65, 1024, 3.5]
+        expect PassManager.fd_source_path(t_fd, "secret").ok to be no
+        set t_opt to PassManager.default_cli_options()
+        set t_opt.password_fd to t_fd
+        expect PassManager.apply_password_files(t_opt).ok to be no
+    end
+    // Closed or unopened descriptors inside the allowed numeric range are refused cleanly.
+    expect PassManager.fd_source_path(63, "secret").ok to be no
+    // Duplicate descriptor across any two secret options is rejected.
+    set t_conf to PassManager.default_cli_options()
+    set t_conf.password_fd to 5
+    set t_conf.new_password_fd to 5
+    expect PassManager.apply_password_files(t_conf).ok to be no
+    // Triple source (password file + fd) is rejected before reading anything.
+    set t_multi to PassManager.default_cli_options()
+    set t_multi.password_file to "tests/fixtures/pw/one.txt"
+    set t_multi.password_fd to 7
+    expect PassManager.apply_password_files(t_multi).ok to be no
+    // new_password_stdin + secret_stdin and password_stdin + secret_stdin refused.
+    set t_s1 to PassManager.default_cli_options()
+    set t_s1.new_password_stdin to yes
+    set t_s1.secret_stdin to yes
+    expect PassManager.apply_password_files(t_s1).ok to be no
+end
+
+test "app-fix-197 generation advances and rollback anchor rejects replayed vault files"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "rollback_anchor.json"
+    set t_anchor to t_path + ".anchor"
+    for each t_file in [t_path, t_anchor, t_path + ".bak", t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    set t_v0 to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
+    expect PassManager.vault_generation_of(t_v0) >= 1 to be yes
+    set t_v1 to PassManager.vault_add(t_v0, "master", {name: "one", username: "u", password: "p", notes: ""})
+    expect t_v1.ok to be yes
+    expect PassManager.vault_generation_of(t_v1.vault) > PassManager.vault_generation_of(t_v0) to be yes
+    expect PassManager.save_vault(t_v1.vault, t_path).ok to be yes
+    set t_old_text to files.read(t_path)
+    set t_v2 to PassManager.vault_add(t_v1.vault, "master", {name: "two", username: "u", password: "p2", notes: ""})
+    expect t_v2.ok to be yes
+    expect PassManager.vault_generation_of(t_v2.vault) > PassManager.vault_generation_of(t_v1.vault) to be yes
+    expect PassManager.save_vault(t_v2.vault, t_path).ok to be yes
+    // Replaying the older MAC-valid vault file no longer loads because the anchor is newer.
+    files.write(t_path, t_old_text)
+    set t_replayed to PassManager.load_vault(t_path)
+    expect t_replayed.ok to be no
+    expect t_replayed.kind to be "rollback"
+    expect contains(t_replayed.error, "rollback") to be yes
+    // A corrupt anchor fails closed instead of silently trusting the vault.
+    files.write(t_anchor, "{broken")
+    expect PassManager.load_vault(t_path).ok to be no
+    for each t_file in [t_path, t_anchor, t_path + ".bak", t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+
+test "app-fix-197 audit budget labels unscored secrets honestly and bounds hashing"
+    import PassManager
+    set t_maxpw to text.pad("Aa0!", 256, "x")
+    set t_ok to PassManager.audit_grade_secret("Tr0ub4dor&3x", 0)
+    expect t_ok.exhausted to be no
+    expect t_ok.strength.label is "too long" to be no
+    set t_over to PassManager.audit_grade_secret(text.pad("Aa0!", 257, "x"), 0)
+    expect t_over.strength.label to be "too long"
+    expect t_over.strength.weak to be yes
+    expect t_over.used to be 0
+    set t_exact to PassManager.audit_grade_secret(t_maxpw, 65280)
+    expect t_exact.exhausted to be no
+    expect t_exact.used to be 65536
+    set t_over_budget to PassManager.audit_grade_secret(t_maxpw, 65536)
+    expect t_over_budget.exhausted to be yes
+    expect t_over_budget.strength.weak to be no
+    expect t_over_budget.strength.label is "too long" to be no
+    expect contains(t_over_budget.strength.label, "budget") to be yes
+end
+
+test "app-fix-197 fd inspection rejects non-regular and oversized targets"
+    import PassManager
+    expect PassManager.fd_source_path(0, "secret").ok to be no
+    expect PassManager.inspect_fd_path("/dev/fd/2", "secret").ok to be no
+    expect PassManager.inspect_fd_path("tests", "secret").ok to be no
+    expect PassManager.inspect_fd_path("tests/fixtures/pw/master.txt", "secret").ok to be no
+    expect PassManager.read_password_stream("tests", "master password").ok to be no
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_big to "tests/" + t_tmp + "fd_big.txt"
+    if files.exists(t_big) then
+        files.delete(t_big)
+    end
+    files.write(t_big, text.pad("a", 4099, "a"))
+    set t_read to PassManager.read_password_stream(t_big, "master password")
+    expect t_read.ok to be no
+    expect contains(t_read.message, "too large") to be yes
+    files.delete(t_big)
+end
+
+test "app-fix-197: monotonic save rejects lower generations and corrupt anchors"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "anchor_save.json"
+    set t_anchor to t_path + ".anchor"
+    for each t_file in [t_path, t_anchor, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    set t_v0 to PassManager.new_vault_with_salt("master", "00112233445566778899aabbccddeeff", 10000)
+    set t_v1 to PassManager.vault_add(t_v0, "master", {name: "one", username: "u", password: "p", notes: ""}).vault
+    set t_v2 to PassManager.vault_add(t_v1, "master", {name: "two", username: "u", password: "p2", notes: ""}).vault
+    expect PassManager.save_vault(t_v2, t_path).ok to be yes
+    set t_lower to PassManager.save_vault(t_v1, t_path)
+    expect t_lower.ok to be no
+    expect contains(t_lower.error, "rollback") to be yes
+    expect PassManager.load_vault(t_path).vault.generation to be PassManager.vault_generation_of(t_v2)
+    files.write(t_anchor, "{broken")
+    set t_corrupt_anchor to PassManager.save_vault(t_v2, t_path)
+    expect t_corrupt_anchor.ok to be no
+    expect contains(t_corrupt_anchor.error, "anchor") to be yes
+    // Explicit authenticated restore may reset the anchor to the backup generation.
+    set t_restored to PassManager.save_vault_restore(t_v1, t_path)
+    expect t_restored.ok to be yes
+    expect PassManager.load_vault(t_path).vault.generation to be PassManager.vault_generation_of(t_v1)
+    expect PassManager.save_vault(t_v1, t_path).ok to be yes
+    for each t_file in [t_path, t_anchor, t_path + ".lock"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+
+test "app-fix-197: dangling symlink parents and process-root traversal are rejected"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_dangling_path to "tests/fixtures/dangling-parent/" + t_tmp + "vault.json"
+    expect PassManager.path_has_symlink_parent(t_dangling_path) to be yes
+    set t_pre to PassManager.file_precheck(t_dangling_path, 1024)
+    expect t_pre.ok to be no
+    expect t_pre.category to be "not_regular"
+    expect PassManager.read_password_file(t_dangling_path, "master password").ok to be no
+    expect PassManager.load_vault(t_dangling_path).ok to be no
+    expect PassManager.path_has_symlink_component("tests/fixtures/symlink-vault.json") to be yes
+    expect PassManager.file_precheck("tests/fixtures/symlink-vault.json", 1024).ok to be no
+    set t_pid to PassManager.current_pid()
+    expect PassManager.proc_root_path("/" + "proc") to be "/proc"
+    expect PassManager.proc_root_path("/system/" + "proc/") to be "/system/proc"
+    expect PassManager.proc_root_path("/compat/linux/" + "proc") to be "/compat/linux/proc"
+    expect PassManager.proc_root_path("tests/..") to be ""
+    expect PassManager.proc_root_path("/proc/../etc") to be ""
+    expect PassManager.proc_file("/proc/../etc", "passwd") to be ""
+    expect PassManager.proc_file("/proc", "../etc/passwd") to be ""
+    set t_bad_identity to PassManager.process_identity(t_pid, "tests")
+    expect t_bad_identity.ok to be no
+    expect t_bad_identity.unknown to be yes
+    set t_ok_identity to PassManager.process_identity(t_pid, PassManager.default_process_root())
+    expect t_ok_identity.ok to be yes
+    expect t_ok_identity.alive to be yes
+end
+
+test "app-fix-197: info redacts metadata until master password is verified"
+    import PassManager
+    set t_tmp to ".pm_" + text.replace(uuid.generate(), "-", "") + "_"
+    set t_path to "tests/" + t_tmp + "info_redact.json"
+    set t_lock to t_path + ".lock"
+    for each t_file in [t_path, t_path + ".bak", t_lock, t_path + ".anchor"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--iterations", "10000", "init"], 1800000000).ok to be yes
+    expect PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--secret-file", "tests/fixtures/pw/s3cret.txt", "add", "github", "alice"], 1800000001).ok to be yes
+    expect PassManager.run_command(t_path, ["backup"], 1800000002).ok to be yes
+    set t_pid to PassManager.current_pid()
+    expect PassManager.acquire_lock(t_lock, t_pid, "info-lock", PassManager.default_process_root()).ok to be yes
+    set t_plain to PassManager.run_command(t_path, ["info"], 1800000003)
+    expect t_plain.ok to be yes
+    expect contains(t_plain.output, "Status: present") to be yes
+    expect contains(t_plain.output, "Metadata: redacted") to be yes
+    for each t_secret_label in ["Version:", "Iterations:", "Entries:", "Backup:", "Lock:", to_text(t_pid)]
+        expect contains(t_plain.output, t_secret_label) to be no
+    end
+    set t_json_plain to json.parse(PassManager.run_command(t_path, ["--json", "info"], 1800000004).output)
+    expect t_json_plain.exists to be yes
+    expect t_json_plain.authenticated to be no
+    expect t_json_plain.redacted to be yes
+    expect t_json_plain.version to be nothing
+    expect t_json_plain.iterations to be nothing
+    expect t_json_plain.entries to be nothing
+    expect t_json_plain.backup to be nothing
+    expect t_json_plain.lock to be nothing
+    set t_wrong to PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/wrong.txt", "info"], 1800000005)
+    expect t_wrong.ok to be yes
+    expect contains(t_wrong.output, "Authenticated: no") to be yes
+    expect contains(t_wrong.output, "Entries:") to be no
+    expect contains(t_wrong.output, "Lock:") to be no
+    set t_auth_json to json.parse(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "--json", "info"], 1800000006).output)
+    expect t_auth_json.authenticated to be yes
+    expect t_auth_json.redacted to be no
+    expect t_auth_json.entries to be 1
+    expect t_auth_json.backup to be yes
+    expect t_auth_json.lock to be yes
+    expect contains(PassManager.run_command(t_path, ["--password-file", "tests/fixtures/pw/master.txt", "info"], 1800000007).output, "Lock: held by pid " + to_text(t_pid)) to be yes
+    expect PassManager.release_lock(t_lock, t_pid).ok to be yes
+    for each t_file in [t_path, t_path + ".bak", t_path + ".bak.anchor", t_lock, t_path + ".anchor"]
+        if files.exists(t_file) then
+            files.delete(t_file)
+        end
+    end
+end
+
+test "app-fix-197: fd path guard syntax size and host descriptor checks"
+    import PassManager
+    expect PassManager.inspect_fd_path("/dev/fd/", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/dev/fd/abc", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/dev/fd/3/../4", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/proc/self/fd/", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/proc/self/fd/x", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/proc/self/fd/../fd/3", "secret").ok to be no
+    expect PassManager.inspect_fd_path("tests/fixtures/symlink-vault.json", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/proc/self/fd/0", "secret").ok to be no
+    expect PassManager.inspect_fd_path("/dev/fd/1", "secret").ok to be no
+    expect PassManager.read_password_stream("/dev/fd/0", "secret").ok to be no
 end
