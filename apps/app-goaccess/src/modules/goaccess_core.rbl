@@ -17,12 +17,13 @@ module Goaccess
     constant DEFAULT_LIMIT to 20
     constant DEFAULT_PAGE_SIZE to 15
     // Persisted JSON payload schema version. New checkpoints are wrapped in
-    // the v2-salted authenticated envelope (HMAC-SHA-256 over the body and a
-    // per-checkpoint salt). Confidentiality is enforced by the owner-only 0600
-    // checkpoint inode and private directory contract; the tag is not a schema
-    // version bump and the payload is not encrypted at rest.
+    // the v3-encrypted authenticated envelope: the JSON body is encrypted with
+    // a per-checkpoint random salt and key-derived SHA-256/HMAC keystream
+    // (encrypt-then-MAC, HMAC-SHA-256 over the salt and ciphertext). The
+    // envelope tag is not a schema version bump; legacy v1 fixed-salt and
+    // v2-salted plaintext envelopes are rejected fail-closed.
     constant CHECKPOINT_VERSION to 1
-    constant CHECKPOINT_ENVELOPE_FORMAT to "v2-salted"
+    constant CHECKPOINT_ENVELOPE_FORMAT to "v3-encrypted"
     constant DEFAULT_CHECKPOINT_SUFFIX to ".goaccess.ckpt"
     constant MAX_SAFE_INTEGER to 9007199254740991
     constant MAX_PROM_PANEL_ROWS to 50
@@ -36,7 +37,7 @@ module Goaccess
     constant MIN_CHECKPOINT_KEY_DISTINCT_BYTES to 12
     constant MIN_CHECKPOINT_KEY_ENTROPY_BITS to 3.5
     constant MAX_CHECKPOINT_KEY_FILE_BYTES to 8192
-    constant CHECKPOINT_KDF_ITERATIONS to 25000
+    constant CHECKPOINT_KDF_ITERATIONS to 50000
     constant CHECKPOINT_MIN_KEY_HEX_CHARS to 64
     constant NIBBLE_XOR to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
     constant BYTE_HI_NIBBLE to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]
@@ -53,6 +54,9 @@ module Goaccess
     constant MAX_FOLLOW_LOG_BYTES to 16000000
     constant FOLLOW_BYTES_PER_SECOND to 4000000
     constant DEFAULT_MAX_REFRESHES to 1000
+    constant MAX_FOLLOW_REFRESHES to 100000
+    constant DEFAULT_FOLLOW_WALL_SECONDS to 3600
+    constant MAX_FOLLOW_WALL_SECONDS to 86400
     constant MAX_FOLLOW_TOTAL_READ_BYTES to 256000000
     constant SHARED_TEMP_ROOTS to ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"]
     constant MAX_LOG_LINES to 100000
@@ -66,6 +70,7 @@ module Goaccess
     constant MAX_JSON_DEPTH to 32
     constant MAX_JSON_NODES to 200000
     constant MAX_DISPLAY_SANITIZE_CHARS to 4096
+    constant MAX_REGEX_INPUT_CHARS to 256
     constant MAX_PAGE_SIZE to 200
     constant MAX_FORMAT_PLACES to 12
     constant MAX_HTML_BYTES to 8000000
@@ -89,8 +94,11 @@ module Goaccess
     constant NUL_BYTE to bytes.text([0])
     constant PANEL_ORDER to ["visitors", "requests", "hosts", "files", "static", "not_found", "referrers", "referrer_sites", "user_agents", "browsers", "operating_systems", "status_codes", "methods", "mime_types", "hours"]
     constant MAX_CHECKPOINT_KDF_CACHE_ENTRIES to 256
+    constant MAX_CHECKPOINT_NONCE_REGISTRY_ENTRIES to 4096
     set checkpoint_kdf_cache to collections.defaultdict(nothing)
     set checkpoint_kdf_cache_count to 0
+    set checkpoint_encrypt_nonce_registry to collections.defaultdict(nothing)
+    set checkpoint_encrypt_nonce_count to 0
     set collection_wrapper_marker_token to text.replace(to_text(uuid.generate()), "-", "") + text.replace(to_text(uuid.generate()), "-", "")
     to checkpoint_lstat(cls_path)
         try
@@ -310,6 +318,10 @@ module Goaccess
         give back {ok: no, mode_verified: no, mode_known: no, mode_primed: no, message: "private file mode metadata is unavailable: fresh inode mode fails closed"}
     end
     to private_file_creation_proof_reduced(cpf_stat, cpf_metadata_available, cpf_copy_entered)
+        // Compatibility proof entry point now fails closed: procfs priming is
+        // never accepted as a substitute for observed owner-only mode and
+        // ownership metadata. Internal reduced-contract callers must use the
+        // explicitly non-production private_file_priming_contract below.
         if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
         end
@@ -323,15 +335,45 @@ module Goaccess
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming left a non-empty inode"}
         end
         set pfcp_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
-        if pfcp_strict.mode_known is yes then
+        if pfcp_strict.ok is yes then
             give back pfcp_strict
+        end
+        give back {ok: no, mode_verified: no, mode_known: no, mode_primed: no, production_ready: no, release_blocked: yes, message: "private file mode proof requires observed owner-only 0600 and ownership metadata; reduced procfs priming is not production-ready"}
+    end
+    to private_file_priming_contract(cpf_stat, cpf_metadata_available, cpf_copy_entered)
+        // Explicitly non-production reduced contract used only after a fresh
+        // inode was exclusively reserved and kernel-primed. It reports
+        // mode_verified: no / production_ready: no and still rejects any
+        // exposed metadata that fails the strict proof.
+        if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
+            give back {ready: no, mode_verified: no, mode_known: no, production_ready: no, message: "private file is not a regular non-symlink file"}
+        end
+        if cpf_copy_entered is not yes then
+            give back {ready: no, mode_verified: no, mode_known: no, production_ready: no, message: "private file mode priming copy did not run"}
+        end
+        if private_file_priming_available() is not yes then
+            give back {ready: no, mode_verified: no, mode_known: no, production_ready: no, message: "private file priming primitive is unavailable"}
+        end
+        if is_number(cpf_stat.size) is not yes or cpf_stat.size is not 0 then
+            give back {ready: no, mode_verified: no, mode_known: no, production_ready: no, message: "private file priming left a non-empty inode"}
+        end
+        set pfpc_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
+        if pfpc_strict.ok is yes then
+            give back {ready: yes, mode_verified: yes, mode_known: yes, production_ready: yes, message: ""}
+        end
+        if pfpc_strict.mode_known is yes then
+            give back {ready: no, mode_verified: no, mode_known: yes, production_ready: no, message: pfpc_strict.message}
         end
         if cpf_metadata_available is yes then
-            give back pfcp_strict
+            give back {ready: no, mode_verified: no, mode_known: no, production_ready: no, message: pfpc_strict.message}
         end
-        // Explicit reduced procfs-priming contract; callers still surface
-        // mode_verified: no and release_blocked: yes.
-        give back {ok: yes, mode_verified: no, mode_known: no, mode_primed: yes, message: ""}
+        give back {ready: yes, mode_verified: no, mode_known: no, production_ready: no, message: ""}
+    end
+    to checkpoint_production_mode_gate(metadata_available)
+        if metadata_available is not yes then
+            give back {ok: no, production_ready: no, release_blocked: yes, message: "production mode requires observed numeric mode and ownership metadata; reduced procfs priming contract fails closed"}
+        end
+        give back {ok: no, production_ready: no, release_blocked: yes, message: "production mode is blocked: core lacks openat/O_NOFOLLOW, fsync, renameat2, and native crypto primitives"}
     end
     to crypto_token_hex()
         give back text.replace(to_text(uuid.generate()), "-", "")
@@ -419,6 +461,9 @@ module Goaccess
     end
     to is_digits(idg_value)
         if not is_text(idg_value) or idg_value is "" then
+            give back no
+        end
+        if length(idg_value) > MAX_REGEX_INPUT_CHARS then
             give back no
         end
         if text.index_of(idg_value, "\n") is not nothing or text.index_of(idg_value, "\r") is not nothing then
@@ -611,7 +656,7 @@ module Goaccess
         // no UTF-8 decoding, unsafe-codepoint scan, or list rebuilding. The
         // regex is anchored and linear, and every matched code point is one
         // byte so the already-sliced text satisfies the byte budget.
-        if regex.is_match(stb_text, "\\A[ -~]*\\z") then
+        if length(stb_text) <= MAX_LOG_LINE_BYTES and regex.is_match(stb_text, "\\A[ -~]*\\z") then
             give back stb_text
         end
         set stb_bytes to []
@@ -1572,7 +1617,7 @@ module Goaccess
         end
         set pat_second_raw to slice_safe(pat_second_text, 0, pat_space)
         set pat_zone to slice_safe(pat_second_text, pat_space + 1, length(pat_second_text) - pat_space - 1)
-        if length(pat_zone) is not 5 or not regex.is_match(pat_zone, "\\A[+-][0-9][0-9][0-9][0-9]\\z") then
+        if length(pat_zone) > 5 or length(pat_zone) is not 5 or not regex.is_match(pat_zone, "\\A[+-][0-9][0-9][0-9][0-9]\\z") then
             give back {ok: no, message: "timestamp has an invalid timezone"}
         end
         set pat_zone_hour to number_or(slice_safe(pat_zone, 1, 2), -1)
@@ -1727,7 +1772,7 @@ module Goaccess
         if is_http_method_name(prq_method) is no then
             give back {ok: no, method: "-", target: "-", protocol: "-", path: "-", query: "", raw_method: "-", raw_target: "-", raw_protocol: "-", raw_path: "-", raw_query: ""}
         end
-        if regex.is_match(prq_protocol, "\\AHTTP/(?:0\\.9|1\\.0|1\\.1|2(?:\\.0)?|3(?:\\.0)?)\\z") is no then
+        if length(prq_protocol) > 16 or regex.is_match(prq_protocol, "\\AHTTP/(?:0\\.9|1\\.0|1\\.1|2(?:\\.0)?|3(?:\\.0)?)\\z") is no then
             give back {ok: no, method: "-", target: "-", protocol: "-", path: "-", query: "", raw_method: "-", raw_target: "-", raw_protocol: "-", raw_path: "-", raw_query: ""}
         end
         set prq_lower_target to text.lowercase(prq_target)
@@ -3685,7 +3730,9 @@ module Goaccess
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rbl --log FILE [--tui]\n  rb run src/app-goaccess.rbl --log FILE --report\n  rb run src/app-goaccess.rbl --log FILE --json\n  rb run src/app-goaccess.rbl --log FILE --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rbl --serve --out OUT.html\n  rb run src/app-goaccess.rbl --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML file refreshed by --follow or --serve\n  --checkpoint FILE  authenticated atomic tailer checkpoint (owner-only 0600/private directory; default FILE.goaccess.ckpt)\n  --checkpoint-key KEY  refused: argv secrets leak via process listings\n  --checkpoint-key-file FILE  read HMAC key from a regular file (preferred)\n  --reset-checkpoint  quarantine an unreadable/mismatched checkpoint and start fresh\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: 1000; 0 selects the finite default)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic authenticated checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rbl --log FILE [--tui]\n  rb run src/app-goaccess.rbl --log FILE --report\n  rb run src/app-goaccess.rbl --log FILE --json\n  rb run src/app-goaccess.rbl --log FILE --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rbl --serve --out OUT.html\n  rb run src/app-goaccess.rbl --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML output file for one-shot, --follow, or --serve\n  --checkpoint FILE  authenticated atomic tailer checkpoint (owner-only 0600/private directory; default FILE.goaccess.ckpt)\n  --checkpoint-key KEY  refused: argv secrets leak via process listings\n  --checkpoint-key-file FILE  read HMAC key from a regular file (preferred)\n  --reset-checkpoint  quarantine an unreadable/mismatched checkpoint and start fresh\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: 1000; 0 selects the finite default)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nModes --serve, --follow/--tail, and --tui are mutually exclusive. One-shot
+--json/--report/--html/--out/--metrics outputs may be combined and all run.
+Redblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic authenticated checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
     end
     // ---- Prometheus metrics -------------------------------------------------
     to prom_escape_char(pec_char)
@@ -4380,7 +4427,7 @@ module Goaccess
             set chs_umask_observed to no
             set chs_umask_ok to no
         end
-        set chs_blockers to ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks fsync durability", "core lacks atomic renameat2", "path contract remains TOCTOU-prone (race_free: no)", "core lacks native PBKDF2/HMAC/AEAD crypto primitives"]
+        set chs_blockers to ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks fsync durability", "core lacks atomic renameat2", "path contract remains TOCTOU-prone (race_free: no)", "core lacks native PBKDF2/HMAC/AEAD crypto primitives", "core lacks a bounded chunked line-reader for streaming stdin"]
         if chs_anchor_ok is no then
             set chs_blockers to push(chs_blockers, "/proc/self/fd unavailable: descriptor pinning falls back to canonical-path checks")
         end
@@ -4399,7 +4446,7 @@ module Goaccess
             set chs_residual to chs_residual + "; numeric mode metadata is unavailable so 0600 enforcement is provided by kernel /proc/self/mem priming and atomic exclusive reservation rather than post-write lstat verification (mode_verified: no)"
         end
         set chs_blockers to push(chs_blockers, "PBKDF2-HMAC-SHA256 iteration count is interpreter-bounded (" + to_text(CHECKPOINT_KDF_ITERATIONS) + "), far below current native KDF guidance; explicit keys must be generated 256-bit+ lowercase hex material and passphrases are rejected, but this is not a strength guarantee against offline guessing")
-        give back {ok: yes, contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", contract_enforced: yes, production_safe: no, production_ready: no, release_blocked: yes, blockers: chs_blockers, hostile_directory_safe: no, staging: "exclusive-temp-plus-pinned-readback-and-direct-atomic-rename", lock: "exclusive-sidecar", durable: no, fsync_available: no, renameat_available: no, nofollow_open_available: no, race_free: no, race_free_under_contract: yes, mode_copy_used: no, mode_preserved: chs_mode_enforced, mode_metadata_available: chs_mode_metadata, mode_verified: chs_mode_verified, mode_verification_policy: "require-exact-owner-only-0600-plus-ownership-when-exposed; fail-closed-when-existing-mode-is-unverifiable; fresh-creation-requires-actual-proc-self-mem-copy-priming", mode_enforced: chs_mode_enforced, private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming", private_file_fallback: no, private_file_fail_closed: yes, private_file_atomic_claim: yes, private_file_mode_proof: "exact-0600-and-owner-when-metadata-exposed; fail-closed-on-missing-or-mismatch", checkpoint_file_mode: "0600", crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt", kdf_salt_mode: "per-checkpoint-random-128-bit", kdf_iterations: CHECKPOINT_KDF_ITERATIONS, kdf_iteration_guidance: "raised interpreter-bounded work factor; high-entropy generated keys required; native memory-hard/high-cost KDF still required for hostile-host hardening", key_source_policy: "generated-high-entropy-64-to-4096-lowercase-hex-material-required; passphrases-rejected; no-secret-strength-guarantee", legacy_fixed_salt_read_compat: no, legacy_fixed_salt_load_accepted: no, authentication_claim: "hmac-sha256-integrity-tag-over-owner-only-0600-plaintext-checkpoint; confidentiality-requires-private-directory-and-0600-file-mode", key_strength_guarantee: no, native_crypto_available: no, aead_available: no, crypto_release_blocked: yes, crypto_blockers: ["core lacks native PBKDF2/HMAC/AEAD primitives", "pure-Redblue HMAC/KDF uses interpreter arithmetic with residual side channels", "interpreter-bounded PBKDF2 iterations remain below native memory-hard KDF guidance; high-entropy generated keys and 0600 private storage are mandatory"], umask_policy: "require-other-write-masked-private-directory-contract", umask_read_policy: "checkpoint-temp-lock-created-0600-by-priming; directory-metadata-requires-0700", umask_group_other_write_masked: chs_umask.private_write_bits, umask_other_write_masked: chs_umask_ok, umask_observed: chs_umask_observed, world_writable_directory_check: "reject-when-mode-metadata-exposed-require-owner-only-0700-contract", runtime_anchoring_available: chs_anchor_ok, runtime_requirement: "none; /proc/self/fd descriptor pinning used when available with canonical-path fallback under private-directory contract", malformed_utf8_policy: "log-streams-preserve-valid-prefix-and-truncate-at-first-malformed-record; checkpoint-and-key-reads-fail-closed", oversized_record_policy: "per-line-skip-for-logs-via-dropped_oversized-fail-closed-for-checkpoint-and-key-reads", follow_work_budget: "finite-default-max-refreshes-plus-cumulative-read-byte-ceiling", residual: chs_residual, message: ""}
+        give back {ok: yes, contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", contract_enforced: yes, production_safe: no, production_ready: no, release_blocked: yes, blockers: chs_blockers, hostile_directory_safe: no, staging: "exclusive-temp-plus-pinned-readback-and-direct-atomic-rename", lock: "exclusive-sidecar", durable: no, fsync_available: no, renameat_available: no, nofollow_open_available: no, race_free: no, race_free_under_contract: yes, mode_copy_used: no, mode_preserved: chs_mode_enforced, mode_metadata_available: chs_mode_metadata, mode_verified: chs_mode_verified, mode_verification_policy: "require-exact-owner-only-0600-plus-ownership-when-exposed; fail-closed-when-existing-mode-is-unverifiable; fresh-creation-requires-actual-proc-self-mem-copy-priming", mode_enforced: chs_mode_enforced, private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming", private_file_fallback: no, private_file_fail_closed: yes, private_file_atomic_claim: yes, private_file_mode_proof: "exact-0600-and-owner-when-metadata-exposed; fail-closed-on-missing-or-mismatch", checkpoint_file_mode: "0600", crypto_algorithm: "pbkdf2-hmac-sha256-v3-per-checkpoint-salt-etm-stream", kdf_salt_mode: "per-checkpoint-random-128-bit", kdf_iterations: CHECKPOINT_KDF_ITERATIONS, kdf_iteration_guidance: "raised interpreter-bounded work factor; high-entropy generated keys required; native memory-hard/high-cost KDF still required for hostile-host hardening", kdf_cache_max_entries: MAX_CHECKPOINT_KDF_CACHE_ENTRIES, kdf_cache_keyed_by_digest: yes, kdf_cache_cleanup: "checkpoint_crypto_cache_clear and CLI-exit purge", nonce_reuse_rejection: yes, nonce_registry_max_entries: MAX_CHECKPOINT_NONCE_REGISTRY_ENTRIES, key_source_policy: "generated-high-entropy-64-to-4096-lowercase-hex-material-required; passphrases-rejected; no-secret-strength-guarantee", legacy_fixed_salt_read_compat: no, legacy_fixed_salt_load_accepted: no, envelope_format: CHECKPOINT_ENVELOPE_FORMAT, encryption_algorithm: "hmac-sha256-counter-keystream-with-hmac-sha256-encrypt-then-mac", encryption_at_rest: yes, authenticated_encryption: yes, authentication_claim: "hmac-sha256-authenticated-encryption-at-rest-over-v3-encrypted-checkpoint; ciphertext-protects-confidentiality-and-tag-protects-integrity", key_strength_guarantee: no, native_crypto_available: no, aead_available: no, crypto_release_blocked: yes, crypto_blockers: ["core lacks native PBKDF2/HMAC/AEAD primitives", "pure-Redblue HMAC/KDF/encryption uses interpreter arithmetic with residual side channels", "interpreter-bounded PBKDF2 iterations remain below native memory-hard KDF guidance; high-entropy generated keys and 0600 private storage are mandatory"], umask_policy: "require-other-write-masked-private-directory-contract", umask_read_policy: "checkpoint-temp-lock-created-0600-by-priming; directory-metadata-requires-0700", umask_group_other_write_masked: chs_umask.private_write_bits, umask_other_write_masked: chs_umask_ok, umask_observed: chs_umask_observed, world_writable_directory_check: "reject-when-mode-metadata-exposed-require-owner-only-0700-contract", runtime_anchoring_available: chs_anchor_ok, runtime_requirement: "none; /proc/self/fd descriptor pinning used when available with canonical-path fallback under private-directory contract", malformed_utf8_policy: "log-streams-preserve-valid-prefix-and-truncate-at-first-malformed-record; checkpoint-and-key-reads-fail-closed", oversized_record_policy: "per-line-skip-for-logs-via-dropped_oversized-fail-closed-for-checkpoint-and-key-reads", follow_work_budget: "finite-max-refreshes-plus-wall-clock-plus-cumulative-read-byte-ceiling", production_mode_gate: "fail-closed-without-observed-mode-ownership-metadata", production_mode_fail_closed: yes, reduced_priming_production_ready: no, follow_max_refreshes: MAX_FOLLOW_REFRESHES, follow_default_wall_seconds: DEFAULT_FOLLOW_WALL_SECONDS, follow_max_wall_seconds: MAX_FOLLOW_WALL_SECONDS, residual: chs_residual, message: ""}
     end
     to same_file_safe_pst(sfs_left, sfs_right)
         if not is_text(sfs_left) or not is_text(sfs_right) or sfs_left is "" or sfs_right is "" then
@@ -4560,6 +4607,25 @@ module Goaccess
                 set vio_j to vio_j + 1
             end
             set vio_i to vio_i + 1
+        end
+        give back {ok: yes, message: ""}
+    end
+    to preflight_output_paths(pop_options)
+        // Validate configured output contracts before streaming modes open
+        // stdin or read the log, so an invalid/unwritable output fails fast
+        // instead of being masked by later stdin/format failures.
+        if not is_record(pop_options) then
+            give back {ok: no, message: "invalid options"}
+        end
+        set pop_checks to [{key: "html", label: "--html"}, {key: "out", label: "--out"}, {key: "metrics", label: "--metrics"}]
+        for each pop_check in pop_checks
+            set pop_path to record_field_value(pop_options, pop_check.key, nothing)
+            if is_not_blank(pop_path) is yes then
+                set pop_contract to output_path_contract(pop_path)
+                if pop_contract.usable is not yes then
+                    give back {ok: no, message: "cannot write " + pop_check.label + " " + sanitize_display(pop_path, 240) + ": " + sanitize_display(pop_contract.message, 240)}
+                end
+            end
         end
         give back {ok: yes, message: ""}
     end
@@ -5046,7 +5112,7 @@ module Goaccess
             if pps_slash is not nothing then
                 set pps_fd to slice_safe(pps_rest, 0, pps_slash)
                 set pps_leaf to slice_safe(pps_rest, pps_slash + 1, length(pps_rest) - pps_slash - 1)
-                if pps_fd is not "" and regex.is_match(pps_fd, "\\A[0-9]+\\z") is yes and pps_leaf is not "" and text.index_of(pps_leaf, "/") is nothing then
+                if pps_fd is not "" and length(pps_fd) <= 16 and regex.is_match(pps_fd, "\\A[0-9]+\\z") is yes and pps_leaf is not "" and text.index_of(pps_leaf, "/") is nothing then
                     give back no
                 end
             end
@@ -5141,13 +5207,13 @@ module Goaccess
         set cpe_anchored_stat to checkpoint_lstat(cpe_anchored)
         set cpe_path_stat to checkpoint_lstat(cpe_path)
         set cpe_metadata_available to private_file_mode_metadata_available()
-        set cpe_proof to private_file_creation_proof_reduced(cpe_anchored_stat, cpe_metadata_available, cpe_copy_entered)
+        set cpe_proof to private_file_priming_contract(cpe_anchored_stat, cpe_metadata_available, cpe_copy_entered)
         set cpe_identity_ok to no
         if cpe_pinned_ok is yes and same_file_safe_pst(cpe_anchored, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_anchored) is yes and path_real_text(cpe_path) is not "" and path_parent_has_symlink_for_private(cpe_path) is no and path_is_symlink_entry(cpe_path) is no and path_is_symlink_entry(cpe_anchored) is no then
             set cpe_identity_ok to yes
         end
         set cpe_primed to no
-        if cpe_copy_entered is yes and cpe_proof.ok is yes and cpe_identity_ok is yes then
+        if cpe_copy_entered is yes and cpe_proof.ready is yes and cpe_identity_ok is yes then
             // A failed procfs read is expected only after the destination was
             // materialized as an empty regular file; any non-empty/odd state
             // is rejected before writing sensitive checkpoint content.
@@ -5181,6 +5247,15 @@ module Goaccess
             give back yes
         end
         give back no
+    end
+    to create_private_exclusive_file_production(cpep_path, cpep_content)
+        // Production entry point: hard-fails whenever observed mode/owner
+        // metadata is unavailable or the runtime lacks required primitives.
+        set cpep_gate to checkpoint_production_mode_gate(private_file_mode_metadata_available())
+        if cpep_gate.ok is not yes then
+            give back no
+        end
+        give back create_private_exclusive_file(cpep_path, cpep_content)
     end
     to write_text_atomic_limited(wta_path, wta_text, wta_label, wta_limit, wta_tag, wta_protected)
         set wta_safe to sanitize_display(wta_path, 240)
@@ -6067,6 +6142,9 @@ module Goaccess
         if not is_text(pcn_raw) then
             give back {ok: no, value: 0}
         end
+        if length(pcn_raw) <= 0 or length(pcn_raw) > 128 then
+            give back {ok: no, value: 0}
+        end
         if not regex.is_match(pcn_raw, "\\A[+-]?[0-9]+(\\.[0-9]+)?\\z") then
             give back {ok: no, value: 0}
         end
@@ -6309,9 +6387,11 @@ module Goaccess
             give back ""
         end
         // PBKDF2 is deterministic, so memoize the derived key per (key, salt)
-        // within this process. The cache is bounded and only stores successful
-        // fixed-length outputs; validation failures still fail closed below.
-        set ckdk_cache_key to ckdk_key + "|" + hex.encode(ckdk_salt_bytes)
+        // within this process. The cache is bounded, stores successful
+        // fixed-length outputs only, and keys entries by a SHA-256 digest so
+        // raw secret key material is never retained in cache keys. Callers
+        // (and the CLI exit path) can purge it with checkpoint_crypto_cache_clear.
+        set ckdk_cache_key to hash_sha256("goaccess-checkpoint-kdf-cache-v1\n" + ckdk_key + "\n" + hex.encode(ckdk_salt_bytes))
         set ckdk_cached to map_get(checkpoint_kdf_cache, ckdk_cache_key)
         if is_text(ckdk_cached) then
             if length(ckdk_cached) is 64 then
@@ -6392,6 +6472,34 @@ module Goaccess
         set checkpoint_kdf_cache to map_put(checkpoint_kdf_cache, ckdk_cache_key, ckdk_encoded)
         set checkpoint_kdf_cache_count to checkpoint_kdf_cache_count + 1
         give back ckdk_encoded
+    end
+    to checkpoint_kdf_cache_clear()
+        set checkpoint_kdf_cache to collections.defaultdict(nothing)
+        set checkpoint_kdf_cache_count to 0
+        give back yes
+    end
+    to checkpoint_kdf_cache_size()
+        give back checkpoint_kdf_cache_count
+    end
+    to checkpoint_kdf_cache_stats()
+        give back {entries: checkpoint_kdf_cache_count, max_entries: MAX_CHECKPOINT_KDF_CACHE_ENTRIES, keyed_by_digest: yes, bounded: yes, cleanup_function: "checkpoint_crypto_cache_clear"}
+    end
+    to checkpoint_nonce_registry_clear()
+        set checkpoint_encrypt_nonce_registry to collections.defaultdict(nothing)
+        set checkpoint_encrypt_nonce_count to 0
+        give back yes
+    end
+    to checkpoint_nonce_registry_size()
+        give back checkpoint_encrypt_nonce_count
+    end
+    to checkpoint_crypto_cache_clear()
+        set checkpoint_kdf_cache_clear_ok to checkpoint_kdf_cache_clear()
+        set checkpoint_nonce_registry_clear_ok to checkpoint_nonce_registry_clear()
+        give back checkpoint_kdf_cache_clear_ok is yes and checkpoint_nonce_registry_clear_ok is yes
+    end
+    to checkpoint_crypto_cache_stats()
+        set cccs_kdf to checkpoint_kdf_cache_stats()
+        give back {kdf_cache_entries: cccs_kdf.entries, kdf_cache_max_entries: cccs_kdf.max_entries, kdf_cache_keyed_by_digest: cccs_kdf.keyed_by_digest, nonce_registry_entries: checkpoint_encrypt_nonce_count, nonce_registry_max_entries: MAX_CHECKPOINT_NONCE_REGISTRY_ENTRIES, nonce_reuse_rejection: yes, cleanup_function: "checkpoint_crypto_cache_clear"}
     end
     to checkpoint_derive_key_salted(ckdk_key, ckdk_salt_hex)
         if not is_text(ckdk_salt_hex) or length(ckdk_salt_hex) is not 32 then
@@ -6543,40 +6651,18 @@ module Goaccess
         give back ""
     end
     to checkpoint_key_file_meta_exposed_problem(ckm_stat)
-        // Runtime reduced path: enforce mode 0600 and ownership whenever the
-        // runtime exposes those fields, while still rejecting malformed or
-        // foreign metadata. Missing mode/uid metadata remains explicitly
-        // reported by callers as unverified under the reduced contract.
-        if not is_record(ckm_stat) then
-            give back "checkpoint key file metadata is unavailable"
-        end
-        if ckm_stat.is_symlink is yes then
-            give back "checkpoint key file is a symbolic link and not a regular file"
-        end
-        if ckm_stat.kind is not "file" then
-            give back "checkpoint key file is not a regular file"
-        end
-        set ckm_mode to private_mode_permission_bits(ckm_stat)
-        if ckm_mode is not nothing then
-            if ckm_mode is not 384 then
-                give back "checkpoint key file permissions are not owner-only 0600"
-            end
-        end
-        set ckm_has_uid to no
-        for each ckm_name in keys(ckm_stat)
-            if ckm_name is "uid" or ckm_name is "owner_uid" then
-                set ckm_has_uid to yes
-            end
-        end
-        if ckm_has_uid is yes then
-            set ckm_owner to private_record_ownership_problem(ckm_stat)
-            if ckm_owner is not "" then
-                give back "checkpoint key file ownership check failed: " + ckm_owner
-            end
-        end
-        give back ""
+        // Strict fail-closed proof: missing mode or ownership metadata can
+        // never be treated as an implicit pass for a secret key file. This
+        // compatibility entry point now delegates to the strict helper.
+        give back checkpoint_key_file_meta_problem(ckm_stat)
     end
     to checkpoint_key_file_state(ckf_path)
+        // Production entry point: requires observed mode/ownership metadata
+        // through the strict key-file proof. Runtimes whose lstat omits mode
+        // or uid metadata fail closed instead of accepting a reduced proof.
+        give back checkpoint_key_file_state_with_meta(ckf_path, nothing)
+    end
+    to checkpoint_key_file_state_with_meta(ckf_path, ckf_meta_override)
         if not is_text(ckf_path) or text.trim(ckf_path) is "" then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key file path is empty"}
         end
@@ -6586,9 +6672,14 @@ module Goaccess
         if path_in_shared_temp(ckf_path) is yes then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key file must not be in a shared temporary directory"}
         end
-        set ckf_meta to checkpoint_lstat(ckf_path)
+        set ckf_meta to nothing
+        if is_record(ckf_meta_override) then
+            set ckf_meta to ckf_meta_override
+        else
+            set ckf_meta to checkpoint_lstat(ckf_path)
+        end
         if ckf_meta is not nothing then
-            set ckf_meta_problem to checkpoint_key_file_meta_exposed_problem(ckf_meta)
+            set ckf_meta_problem to checkpoint_key_file_meta_problem(ckf_meta)
             if ckf_meta_problem is not "" then
                 set ckf_safe_meta_path to sanitize_display(ckf_path, 240)
                 give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + ckf_safe_meta_path + ": " + ckf_meta_problem}
@@ -6604,11 +6695,16 @@ module Goaccess
             end
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file: " + sanitize_display(ckf_read.message, 200)}
         end
-        set ckf_post_meta to checkpoint_lstat(ckf_path)
+        set ckf_post_meta to nothing
+        if is_record(ckf_meta_override) then
+            set ckf_post_meta to ckf_meta_override
+        else
+            set ckf_post_meta to checkpoint_lstat(ckf_path)
+        end
         if ckf_post_meta is nothing then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + sanitize_display(ckf_path, 240) + ": metadata disappeared"}
         end
-        set ckf_post_problem to checkpoint_key_file_meta_exposed_problem(ckf_post_meta)
+        set ckf_post_problem to checkpoint_key_file_meta_problem(ckf_post_meta)
         if ckf_post_problem is not "" then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + sanitize_display(ckf_path, 240) + ": " + ckf_post_problem}
         end
@@ -6702,7 +6798,48 @@ module Goaccess
         end
         give back {ok: yes, text: rfk_text, message: ""}
     end
+    to checkpoint_env_fd_revalidate(cefr_path, cefr_real, cefr_size, cefr_meta_override)
+        // Re-resolve and re-stat the descriptor path so an FD reuse or leaf
+        // swap between snapshot, read, and post-read validation fails closed.
+        if not is_text(cefr_path) or not is_text(cefr_real) or cefr_path is "" or cefr_real is "" then
+            give back no
+        end
+        set cefr_current to path_real_text(cefr_path)
+        if cefr_current is "" or cefr_current is not cefr_real then
+            give back no
+        end
+        if same_file_safe_pst(cefr_path, cefr_real) is not yes then
+            give back no
+        end
+        set cefr_stat to nothing
+        if is_record(cefr_meta_override) then
+            set cefr_stat to cefr_meta_override
+        else
+            set cefr_stat to checkpoint_lstat(cefr_real)
+        end
+        if cefr_stat is nothing or not is_record(cefr_stat) then
+            give back no
+        end
+        if cefr_stat.is_symlink is yes or cefr_stat.kind is not "file" then
+            give back no
+        end
+        if checkpoint_key_file_meta_problem(cefr_stat) is not "" then
+            give back no
+        end
+        if not is_number(cefr_stat.size) or not is_number(cefr_size) or cefr_stat.size is not cefr_size then
+            give back no
+        end
+        if cefr_stat.size < 0 or cefr_stat.size > MAX_CHECKPOINT_KEY_FILE_BYTES then
+            give back no
+        end
+        give back yes
+    end
     to checkpoint_env_fd_state(cef_fd_text)
+        // Production entry point: strict mode/ownership metadata is required
+        // before and after reading; missing metadata fails closed.
+        give back checkpoint_env_fd_state_with_meta(cef_fd_text, nothing)
+    end
+    to checkpoint_env_fd_state_with_meta(cef_fd_text, cef_meta_override)
         if not is_text(cef_fd_text) or length(cef_fd_text) > 4 or not is_digits(cef_fd_text) then
             give back {ok: no, configured: yes, key: "", message: "invalid checkpoint key file descriptor"}
         end
@@ -6715,36 +6852,53 @@ module Goaccess
         if cef_real is "" or path_is_special_pseudo(cef_real) is yes then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
         end
-        set cef_stat to checkpoint_lstat(cef_real)
+        set cef_stat to nothing
+        if is_record(cef_meta_override) then
+            set cef_stat to cef_meta_override
+        else
+            set cef_stat to checkpoint_lstat(cef_real)
+        end
         if cef_stat is nothing or cef_stat.is_symlink is yes or cef_stat.kind is not "file" then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
         end
-        set cef_meta_problem to checkpoint_key_file_meta_exposed_problem(cef_stat)
+        set cef_meta_problem to checkpoint_key_file_meta_problem(cef_stat)
         if cef_meta_problem is not "" then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: " + cef_meta_problem}
         end
         if not is_number(cef_stat.size) or cef_stat.size < 0 or cef_stat.size > MAX_CHECKPOINT_KEY_FILE_BYTES then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key from file descriptor is too large"}
         end
-        if same_file_safe_pst(cef_path, cef_real) is not yes then
+        if checkpoint_env_fd_revalidate(cef_path, cef_real, cef_stat.size, cef_meta_override) is not yes then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
         end
         set cef_read to read_fd_key_bounded(cef_path, cef_real, cef_stat.size)
         if cef_read.ok is not yes then
             give back {ok: no, configured: yes, key: "", message: cef_read.message}
         end
-        set cef_post_stat to checkpoint_lstat(cef_real)
+        set cef_post_stat to nothing
+        if is_record(cef_meta_override) then
+            set cef_post_stat to cef_meta_override
+        else
+            set cef_post_stat to checkpoint_lstat(cef_real)
+        end
         if cef_post_stat is nothing then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: metadata disappeared"}
         end
-        set cef_post_problem to checkpoint_key_file_meta_exposed_problem(cef_post_stat)
+        set cef_post_problem to checkpoint_key_file_meta_problem(cef_post_stat)
         if cef_post_problem is not "" then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: " + cef_post_problem}
+        end
+        if checkpoint_env_fd_revalidate(cef_path, cef_real, cef_stat.size, cef_meta_override) is not yes then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: descriptor changed while reading"}
         end
         set cef_raw to cef_read.text
         set cef_state to checkpoint_explicit_state(checkpoint_key_clean(cef_raw))
         if cef_state.ok is not yes then
             set cef_state.configured to yes
+            give back cef_state
+        end
+        if checkpoint_env_fd_revalidate(cef_path, cef_real, cef_stat.size, cef_meta_override) is not yes then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: descriptor changed while reading"}
         end
         give back cef_state
     end
@@ -6826,7 +6980,7 @@ module Goaccess
         give back checkpoint_env_state()
     end
     to parse_args(par_arguments)
-        set par_options to {log: nothing, html: nothing, out: nothing, checkpoint: nothing, checkpoint_key: nothing, checkpoint_key_file: nothing, reset_checkpoint: no, metrics: nothing, json: no, report: no, tui: no, serve: no, follow: no, help: no, format: "combined", interval: 1, page_size: DEFAULT_PAGE_SIZE, limit: DEFAULT_LIMIT, max_refreshes: DEFAULT_MAX_REFRESHES, errors: []}
+        set par_options to {log: nothing, html: nothing, out: nothing, checkpoint: nothing, checkpoint_key: nothing, checkpoint_key_file: nothing, reset_checkpoint: no, metrics: nothing, json: no, report: no, tui: no, serve: no, follow: no, help: no, format: "combined", interval: 1, page_size: DEFAULT_PAGE_SIZE, limit: DEFAULT_LIMIT, max_refreshes: DEFAULT_MAX_REFRESHES, max_wall_seconds: DEFAULT_FOLLOW_WALL_SECONDS, errors: []}
         if not is_list(par_arguments) then
             set par_options.errors to ["arguments must be a list"]
             give back par_options
@@ -6945,7 +7099,7 @@ module Goaccess
                     if par_parsed.ok is no then
                         set par_options.errors to push(par_options.errors, "invalid value for --interval: " + sanitize_display(par_arguments[par_index], 80))
                     else
-                        set par_options.interval to par_parsed.value
+                        set par_options.interval to smaller(86400, par_parsed.value)
                     end
                 end
             else if text.starts_with(par_argument, "--interval=") then
@@ -6956,7 +7110,7 @@ module Goaccess
                 else if par_parsed.ok is no then
                     set par_options.errors to push(par_options.errors, "invalid value for --interval: " + sanitize_display(par_value, 80))
                 else
-                    set par_options.interval to par_parsed.value
+                    set par_options.interval to smaller(86400, par_parsed.value)
                 end
             else if par_argument is "--page-size" then
                 if has_option_operand(par_arguments, par_index) is no then
@@ -7085,6 +7239,28 @@ module Goaccess
                 else
                     set par_options.metrics to par_value
                 end
+            else if par_argument is "--max-wall-seconds" then
+                if has_option_operand(par_arguments, par_index) is no then
+                    set par_options.errors to push(par_options.errors, "missing value for --max-wall-seconds")
+                else
+                    set par_index to par_index + 1
+                    set par_parsed to parse_cli_number(par_arguments[par_index], 0, 1000000000, no)
+                    if par_parsed.ok is no then
+                        set par_options.errors to push(par_options.errors, "invalid value for --max-wall-seconds: " + sanitize_display(par_arguments[par_index], 80))
+                    else
+                        set par_options.max_wall_seconds to follow_wall_budget({max_wall_seconds: par_parsed.value})
+                    end
+                end
+            else if text.starts_with(par_argument, "--max-wall-seconds=") then
+                set par_value to slice_safe(par_argument, 20, length(par_argument) - 20)
+                set par_parsed to parse_cli_number(par_value, 0, 1000000000, no)
+                if par_value is "" then
+                    set par_options.errors to push(par_options.errors, "missing value for --max-wall-seconds")
+                else if par_parsed.ok is no then
+                    set par_options.errors to push(par_options.errors, "invalid value for --max-wall-seconds: " + sanitize_display(par_value, 80))
+                else
+                    set par_options.max_wall_seconds to follow_wall_budget({max_wall_seconds: par_parsed.value})
+                end
             else if par_argument is "--max-refreshes" then
                 if has_option_operand(par_arguments, par_index) is no then
                     set par_options.errors to push(par_options.errors, "missing value for --max-refreshes")
@@ -7094,7 +7270,7 @@ module Goaccess
                     if par_parsed.ok is no then
                         set par_options.errors to push(par_options.errors, "invalid value for --max-refreshes: " + sanitize_display(par_arguments[par_index], 80))
                     else
-                        set par_options.max_refreshes to math.floor(par_parsed.value)
+                        set par_options.max_refreshes to smaller(MAX_FOLLOW_REFRESHES, math.floor(par_parsed.value))
                         if par_options.max_refreshes <= 0 then
                             set par_options.max_refreshes to DEFAULT_MAX_REFRESHES
                         end
@@ -7108,7 +7284,7 @@ module Goaccess
                 else if par_parsed.ok is no then
                     set par_options.errors to push(par_options.errors, "invalid value for --max-refreshes: " + sanitize_display(par_value, 80))
                 else
-                    set par_options.max_refreshes to math.floor(par_parsed.value)
+                    set par_options.max_refreshes to smaller(MAX_FOLLOW_REFRESHES, math.floor(par_parsed.value))
                     if par_options.max_refreshes <= 0 then
                         set par_options.max_refreshes to DEFAULT_MAX_REFRESHES
                     end
@@ -7120,6 +7296,53 @@ module Goaccess
         end
         if par_options.format is not "combined" and par_options.format is not "common" and par_options.format is not "vhost" then
             set par_options.errors to push(par_options.errors, "invalid --format: " + sanitize_display(par_options.format, 60) + " (expected combined, common, or vhost)")
+        end
+        // Modes are mutually exclusive. One-shot outputs (--json/--report/
+        // --html/--out/--metrics) may be combined and are all executed by
+        // run_once; daemon/interactive modes accept only their documented
+        // outputs (--serve: --out/--metrics; --follow: --html/--out/--metrics;
+        // --tui: --metrics).
+        if par_options.serve is yes and par_options.follow is yes then
+            set par_options.errors to push(par_options.errors, "conflicting modes: --serve and --follow cannot be combined")
+        end
+        if par_options.serve is yes and par_options.tui is yes then
+            set par_options.errors to push(par_options.errors, "conflicting modes: --serve and --tui cannot be combined")
+        end
+        if par_options.follow is yes and par_options.tui is yes then
+            set par_options.errors to push(par_options.errors, "conflicting modes: --follow and --tui cannot be combined")
+        end
+        if par_options.serve is yes then
+            if par_options.json is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --serve cannot be combined with --json")
+            end
+            if par_options.report is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --serve cannot be combined with --report")
+            end
+            if par_options.html is not nothing then
+                set par_options.errors to push(par_options.errors, "conflicting options: --serve uses --out (not --html) for dashboard output")
+            end
+        end
+        if par_options.follow is yes then
+            if par_options.json is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --follow cannot be combined with --json")
+            end
+            if par_options.report is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --follow cannot be combined with --report")
+            end
+        end
+        if par_options.tui is yes then
+            if par_options.json is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --tui cannot be combined with --json")
+            end
+            if par_options.report is yes then
+                set par_options.errors to push(par_options.errors, "conflicting options: --tui cannot be combined with --report")
+            end
+            if par_options.html is not nothing then
+                set par_options.errors to push(par_options.errors, "conflicting options: --tui cannot be combined with --html")
+            end
+            if par_options.out is not nothing then
+                set par_options.errors to push(par_options.errors, "conflicting options: --tui cannot be combined with --out")
+            end
         end
         give back par_options
     end
@@ -7190,7 +7413,9 @@ module Goaccess
     end
     to hmac_sha256_bytes(hmb_key_bytes, hmb_message_bytes)
         // RFC 2104 HMAC-SHA-256 over raw byte lists. Keys longer than the
-        // 64-byte block are hashed first; shorter keys are zero-padded.
+        // 64-byte block are hashed first; shorter keys are zero-padded. Build
+        // the inner/outer buffers with chain instead of per-byte push loops so
+        // large checkpoint ciphertexts stay inside the interpreter step budget.
         set hmb_block to 64
         set hmb_key to []
         if is_list(hmb_key_bytes) then
@@ -7207,27 +7432,17 @@ module Goaccess
             if hmb_i < length(hmb_key) then
                 set hmb_byte to hmb_key[hmb_i]
             end
-            set hmb_ipad to push(hmb_ipad, xor_byte(hmb_byte, 54))
-            set hmb_opad to push(hmb_opad, xor_byte(hmb_byte, 92))
+            append("hmb_ipad", xor_byte(hmb_byte, 54))
+            append("hmb_opad", xor_byte(hmb_byte, 92))
             set hmb_i to hmb_i + 1
         end
         set hmb_msg to []
         if is_list(hmb_message_bytes) then
             set hmb_msg to hmb_message_bytes
         end
-        set hmb_j to 0
-        while hmb_j < length(hmb_msg)
-            set hmb_ipad to push(hmb_ipad, hmb_msg[hmb_j])
-            set hmb_j to hmb_j + 1
-        end
-        set hmb_inner_hex to hash.sha256(hmb_ipad)
+        set hmb_inner_hex to hash.sha256(chain(hmb_ipad, hmb_msg))
         set hmb_inner_bytes to hex.decode(hmb_inner_hex)
-        set hmb_k to 0
-        while hmb_k < length(hmb_inner_bytes)
-            set hmb_opad to push(hmb_opad, hmb_inner_bytes[hmb_k])
-            set hmb_k to hmb_k + 1
-        end
-        give back hash.sha256(hmb_opad)
+        give back hash.sha256(chain(hmb_opad, hmb_inner_bytes))
     end
     to hmac_sha256(hmc_key, hmc_message)
         if not is_text(hmc_key) or not is_text(hmc_message) then
@@ -7411,24 +7626,307 @@ module Goaccess
         end
         give back hash_sha256("goaccess-prefix-v2\n" + to_text(lph_end) + "\n" + text.join(lph_parts, "\n") + "\n")
     end
-    to checkpoint_digest_state_salted(chd_body, chd_state, chd_salt_hex)
-        if not is_text(chd_body) or not is_record(chd_state) or chd_state.ok is not yes then
+    to checkpoint_master_state_salted(ckms_state, ckms_salt_hex)
+        if not is_record(ckms_state) or ckms_state.ok is not yes then
             give back ""
         end
-        if not is_text(chd_state.key) or chd_state.key is "" then
+        if not is_text(ckms_state.key) or ckms_state.key is "" then
             give back ""
         end
-        set chd_derived to checkpoint_derive_key_salted(chd_state.key, chd_salt_hex)
-        if chd_derived is "" then
+        if not is_text(ckms_salt_hex) or length(ckms_salt_hex) is not 32 or is_lower_hex_text(ckms_salt_hex) is no then
             give back ""
         end
-        give back hmac_sha256(chd_derived, "goaccess-checkpoint-v2\n" + chd_salt_hex + "\n" + chd_body)
+        set ckms_master to checkpoint_derive_key_salted(ckms_state.key, ckms_salt_hex)
+        if length(ckms_master) is not 64 then
+            give back ""
+        end
+        give back ckms_master
     end
-    to checkpoint_digest_keyed_salted(chd_body, chd_key, chd_salt_hex)
-        if not is_text(chd_body) then
+    to checkpoint_subkey_master_salted(ckas_master, ckas_salt_hex, ckas_purpose)
+        if not is_text(ckas_master) or length(ckas_master) is not 64 or is_lower_hex_text(ckas_master) is no then
             give back ""
         end
-        give back checkpoint_digest_state_salted(chd_body, checkpoint_explicit_state(chd_key), chd_salt_hex)
+        if not is_text(ckas_purpose) or ckas_purpose is "" then
+            give back ""
+        end
+        if not is_text(ckas_salt_hex) or length(ckas_salt_hex) is not 32 or is_lower_hex_text(ckas_salt_hex) is no then
+            give back ""
+        end
+        set ckas_subkey to hmac_sha256(ckas_master, "goaccess-checkpoint-v3-key\n" + ckas_purpose + "\n" + ckas_salt_hex)
+        if length(ckas_subkey) is not 64 then
+            give back ""
+        end
+        give back ckas_subkey
+    end
+    to checkpoint_subkey_state_salted(ckas_state, ckas_salt_hex, ckas_purpose)
+        set ckas_master to checkpoint_master_state_salted(ckas_state, ckas_salt_hex)
+        if ckas_master is "" then
+            give back ""
+        end
+        give back checkpoint_subkey_master_salted(ckas_master, ckas_salt_hex, ckas_purpose)
+    end
+    to checkpoint_stream_block_fast_hex(csbf_pads, csbf_salt_bytes, csbf_counter_int)
+        // Caller has already validated pads, salt bytes and the counter range;
+        // keep this inner loop free of repeated hex/byte validation so large
+        // checkpoint payloads stay fast and within the interpreter step budget.
+        if not is_record(csbf_pads) or csbf_pads.ok is not yes then
+            give back ""
+        end
+        if not is_list(csbf_salt_bytes) or length(csbf_salt_bytes) is not 16 then
+            give back ""
+        end
+        if not is_finite_number(csbf_counter_int) or csbf_counter_int < 0 or math.floor(csbf_counter_int) is not csbf_counter_int or csbf_counter_int > 4294967295 then
+            give back ""
+        end
+        set csbf_counter_bytes to [
+            math.floor(csbf_counter_int / 16777216) % 256,
+            math.floor(csbf_counter_int / 65536) % 256,
+            math.floor(csbf_counter_int / 256) % 256,
+            csbf_counter_int % 256,
+        ]
+        set csbf_inner_hex to hash.sha256(chain(csbf_pads.ipad, chain(csbf_salt_bytes, csbf_counter_bytes)))
+        set csbf_inner_bytes to hex.decode(csbf_inner_hex)
+        give back hash.sha256(chain(csbf_pads.opad, csbf_inner_bytes))
+    end
+    to checkpoint_stream_block_padded_hex(csbp_pads, csbp_salt_hex, csbp_counter)
+        if not is_record(csbp_pads) or csbp_pads.ok is not yes then
+            give back ""
+        end
+        if not is_text(csbp_salt_hex) or length(csbp_salt_hex) is not 32 or is_lower_hex_text(csbp_salt_hex) is no then
+            give back ""
+        end
+        if not is_finite_number(csbp_counter) or csbp_counter < 0 or math.floor(csbp_counter) is not csbp_counter then
+            give back ""
+        end
+        set csbp_counter_int to math.floor(csbp_counter)
+        if csbp_counter_int > 4294967295 then
+            give back ""
+        end
+        set csbp_salt_bytes to hex.decode(csbp_salt_hex)
+        if length(csbp_salt_bytes) is not 16 then
+            give back ""
+        end
+        give back checkpoint_stream_block_fast_hex(csbp_pads, csbp_salt_bytes, csbp_counter_int)
+    end
+    to checkpoint_stream_block_hex(csbh_key_hex, csbh_salt_hex, csbh_counter)
+        if not is_text(csbh_key_hex) or length(csbh_key_hex) is not 64 or is_lower_hex_text(csbh_key_hex) is no then
+            give back ""
+        end
+        set csbh_key_bytes to hex.decode(csbh_key_hex)
+        if length(csbh_key_bytes) is not 32 then
+            give back ""
+        end
+        set csbh_pads to checkpoint_hmac_pads(csbh_key_bytes)
+        if not is_record(csbh_pads) or csbh_pads.ok is not yes then
+            give back ""
+        end
+        // HMAC-SHA-256 counter-mode keystream: 32 bytes per block, keyed with
+        // a dedicated subkey derived from the checkpoint secret and salt.
+        give back checkpoint_stream_block_padded_hex(csbh_pads, csbh_salt_hex, csbh_counter)
+    end
+    to checkpoint_mac_master_salted(cmas_ciphertext_hex, cmas_master, cmas_salt_hex)
+        if not is_text(cmas_ciphertext_hex) or not is_text(cmas_salt_hex) then
+            give back ""
+        end
+        if length(cmas_salt_hex) is not 32 or is_lower_hex_text(cmas_salt_hex) is no then
+            give back ""
+        end
+        set cmas_mac_key to checkpoint_subkey_master_salted(cmas_master, cmas_salt_hex, "mac")
+        if cmas_mac_key is "" then
+            give back ""
+        end
+        give back hmac_sha256(cmas_mac_key, "goaccess-checkpoint-v3\n" + cmas_salt_hex + "\n" + cmas_ciphertext_hex)
+    end
+    to checkpoint_mac_state_salted(cmas_ciphertext_hex, cmas_state, cmas_salt_hex)
+        set cmas_master to checkpoint_master_state_salted(cmas_state, cmas_salt_hex)
+        if cmas_master is "" then
+            give back ""
+        end
+        give back checkpoint_mac_master_salted(cmas_ciphertext_hex, cmas_master, cmas_salt_hex)
+    end
+    to checkpoint_mac_keyed_salted(cmak_ciphertext_hex, cmak_key, cmak_salt_hex)
+        if not is_text(cmak_ciphertext_hex) then
+            give back ""
+        end
+        give back checkpoint_mac_state_salted(cmak_ciphertext_hex, checkpoint_explicit_state(cmak_key), cmak_salt_hex)
+    end
+    to checkpoint_encrypt_master_salted(ckes_plaintext, ckes_master, ckes_salt_hex)
+        import goaccess_tables
+        if not is_text(ckes_plaintext) then
+            give back {ok: no, ciphertext: "", message: "invalid checkpoint plaintext"}
+        end
+        if not is_text(ckes_salt_hex) or length(ckes_salt_hex) is not 32 or is_lower_hex_text(ckes_salt_hex) is no then
+            give back {ok: no, ciphertext: "", message: "invalid checkpoint salt"}
+        end
+        // Reject same-derived-key/salt encryption reuse fail-closed: counter-
+        // mode keystream reuse would expose plaintext relationships even
+        // though each ciphertext carries an authentication tag.
+        set ckes_nonce_key to hash_sha256("goaccess-checkpoint-encrypt-nonce-v1\n" + ckes_master + "\n" + ckes_salt_hex)
+        if map_get(checkpoint_encrypt_nonce_registry, ckes_nonce_key) is yes then
+            give back {ok: no, ciphertext: "", message: "checkpoint salt reuse rejected for the same derived key"}
+        end
+        if checkpoint_encrypt_nonce_count >= MAX_CHECKPOINT_NONCE_REGISTRY_ENTRIES then
+            set checkpoint_encrypt_nonce_registry to collections.defaultdict(nothing)
+            set checkpoint_encrypt_nonce_count to 0
+        end
+        set checkpoint_encrypt_nonce_registry to map_put(checkpoint_encrypt_nonce_registry, ckes_nonce_key, yes)
+        set checkpoint_encrypt_nonce_count to checkpoint_encrypt_nonce_count + 1
+        set ckes_stream_key to checkpoint_subkey_master_salted(ckes_master, ckes_salt_hex, "stream")
+        if ckes_stream_key is "" then
+            give back {ok: no, ciphertext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        set ckes_pads to checkpoint_hmac_pads(hex.decode(ckes_stream_key))
+        if not is_record(ckes_pads) or ckes_pads.ok is not yes then
+            give back {ok: no, ciphertext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        set ckes_plain_bytes to bytes.from_text(ckes_plaintext)
+        set ckes_salt_bytes to hex.decode(ckes_salt_hex)
+        if length(ckes_salt_bytes) is not 16 then
+            give back {ok: no, ciphertext: "", message: "invalid checkpoint salt"}
+        end
+        set ckes_plain_len to length(ckes_plain_bytes)
+        set ckes_cipher_bytes to []
+        set ckes_xor_table to goaccess_tables.xor_byte_table()
+        set ckes_block_index to 0
+        while ckes_block_index * 32 < ckes_plain_len
+            set ckes_pos to ckes_block_index * 32
+            set ckes_block_hex to checkpoint_stream_block_fast_hex(ckes_pads, ckes_salt_bytes, ckes_block_index)
+            set ckes_keystream_bytes to hex.decode(ckes_block_hex)
+            if length(ckes_keystream_bytes) is not 32 then
+                give back {ok: no, ciphertext: "", message: "cannot generate checkpoint keystream"}
+            end
+            set ckes_offset to 0
+            while ckes_offset < 32 and ckes_pos + ckes_offset < ckes_plain_len
+                set ckes_plain_byte to ckes_plain_bytes[ckes_pos + ckes_offset]
+                set ckes_key_byte to ckes_keystream_bytes[ckes_offset]
+                append("ckes_cipher_bytes", ckes_xor_table[ckes_plain_byte * 256 + ckes_key_byte])
+                set ckes_offset to ckes_offset + 1
+            end
+            set ckes_block_index to ckes_block_index + 1
+        end
+        set ckes_ciphertext_hex to hex.encode(ckes_cipher_bytes)
+        give back {ok: yes, ciphertext: ckes_ciphertext_hex, message: ""}
+    end
+    to checkpoint_encrypt_state_salted(ckes_plaintext, ckes_state, ckes_salt_hex)
+        if not is_text(ckes_plaintext) then
+            give back {ok: no, ciphertext: "", message: "invalid checkpoint plaintext"}
+        end
+        if not is_text(ckes_salt_hex) or length(ckes_salt_hex) is not 32 or is_lower_hex_text(ckes_salt_hex) is no then
+            give back {ok: no, ciphertext: "", message: "invalid checkpoint salt"}
+        end
+        if not is_record(ckes_state) or ckes_state.ok is not yes then
+            give back {ok: no, ciphertext: "", message: "checkpoint authentication is unavailable"}
+        end
+        set ckes_master to checkpoint_master_state_salted(ckes_state, ckes_salt_hex)
+        if ckes_master is "" then
+            give back {ok: no, ciphertext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        give back checkpoint_encrypt_master_salted(ckes_plaintext, ckes_master, ckes_salt_hex)
+    end
+    to checkpoint_decrypt_master_salted(ckds_ciphertext_hex, ckds_master, ckds_salt_hex)
+        import goaccess_tables
+        if not is_text(ckds_ciphertext_hex) or ckds_ciphertext_hex is "" then
+            give back {ok: no, plaintext: "", message: "checkpoint ciphertext is empty"}
+        end
+        if length(ckds_ciphertext_hex) % 2 is not 0 or is_lower_hex_text(ckds_ciphertext_hex) is no then
+            give back {ok: no, plaintext: "", message: "checkpoint ciphertext is invalid"}
+        end
+        if not is_text(ckds_salt_hex) or length(ckds_salt_hex) is not 32 or is_lower_hex_text(ckds_salt_hex) is no then
+            give back {ok: no, plaintext: "", message: "invalid checkpoint salt"}
+        end
+        set ckds_stream_key to checkpoint_subkey_master_salted(ckds_master, ckds_salt_hex, "stream")
+        if ckds_stream_key is "" then
+            give back {ok: no, plaintext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        set ckds_pads to checkpoint_hmac_pads(hex.decode(ckds_stream_key))
+        if not is_record(ckds_pads) or ckds_pads.ok is not yes then
+            give back {ok: no, plaintext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        set ckds_cipher_bytes to hex.decode(ckds_ciphertext_hex)
+        set ckds_salt_bytes to hex.decode(ckds_salt_hex)
+        if length(ckds_salt_bytes) is not 16 then
+            give back {ok: no, plaintext: "", message: "invalid checkpoint salt"}
+        end
+        set ckds_plain_bytes to []
+        set ckds_xor_table to goaccess_tables.xor_byte_table()
+        set ckds_cipher_len to length(ckds_cipher_bytes)
+        set ckds_block_index to 0
+        while ckds_block_index * 32 < ckds_cipher_len
+            set ckds_pos to ckds_block_index * 32
+            set ckds_block_hex to checkpoint_stream_block_fast_hex(ckds_pads, ckds_salt_bytes, ckds_block_index)
+            set ckds_keystream_bytes to hex.decode(ckds_block_hex)
+            if length(ckds_keystream_bytes) is not 32 then
+                give back {ok: no, plaintext: "", message: "cannot generate checkpoint keystream"}
+            end
+            set ckds_offset to 0
+            while ckds_offset < 32 and ckds_pos + ckds_offset < ckds_cipher_len
+                set ckds_cipher_byte to ckds_cipher_bytes[ckds_pos + ckds_offset]
+                set ckds_key_byte to ckds_keystream_bytes[ckds_offset]
+                append("ckds_plain_bytes", ckds_xor_table[ckds_cipher_byte * 256 + ckds_key_byte])
+                set ckds_offset to ckds_offset + 1
+            end
+            set ckds_block_index to ckds_block_index + 1
+        end
+        set ckds_plaintext to ""
+        try
+            set ckds_plaintext to bytes.text(ckds_plain_bytes)
+        catch ckds_text_error
+            give back {ok: no, plaintext: "", message: "checkpoint plaintext is not valid text"}
+        end
+        give back {ok: yes, plaintext: ckds_plaintext, message: ""}
+    end
+    to checkpoint_decrypt_state_salted(ckds_ciphertext_hex, ckds_state, ckds_salt_hex)
+        if not is_text(ckds_ciphertext_hex) or ckds_ciphertext_hex is "" then
+            give back {ok: no, plaintext: "", message: "checkpoint ciphertext is empty"}
+        end
+        if length(ckds_ciphertext_hex) % 2 is not 0 or is_lower_hex_text(ckds_ciphertext_hex) is no then
+            give back {ok: no, plaintext: "", message: "checkpoint ciphertext is invalid"}
+        end
+        if not is_text(ckds_salt_hex) or length(ckds_salt_hex) is not 32 or is_lower_hex_text(ckds_salt_hex) is no then
+            give back {ok: no, plaintext: "", message: "invalid checkpoint salt"}
+        end
+        if not is_record(ckds_state) or ckds_state.ok is not yes then
+            give back {ok: no, plaintext: "", message: "checkpoint authentication is unavailable"}
+        end
+        set ckds_master to checkpoint_master_state_salted(ckds_state, ckds_salt_hex)
+        if ckds_master is "" then
+            give back {ok: no, plaintext: "", message: "cannot derive checkpoint encryption key"}
+        end
+        give back checkpoint_decrypt_master_salted(ckds_ciphertext_hex, ckds_master, ckds_salt_hex)
+    end
+    to checkpoint_seal_state_salted(csss_plaintext, csss_state, csss_salt_hex)
+        if not is_text(csss_plaintext) or not is_text(csss_salt_hex) then
+            give back {ok: no, content: "", message: "cannot encrypt checkpoint"}
+        end
+        if length(csss_salt_hex) is not 32 or is_lower_hex_text(csss_salt_hex) is no then
+            give back {ok: no, content: "", message: "cannot generate checkpoint salt"}
+        end
+        if not is_record(csss_state) or csss_state.ok is not yes then
+            give back {ok: no, content: "", message: "checkpoint authentication is unavailable"}
+        end
+        set csss_master to checkpoint_master_state_salted(csss_state, csss_salt_hex)
+        if csss_master is "" then
+            give back {ok: no, content: "", message: "cannot derive checkpoint encryption key"}
+        end
+        set csss_enc to checkpoint_encrypt_master_salted(csss_plaintext, csss_master, csss_salt_hex)
+        if csss_enc.ok is not yes then
+            give back {ok: no, content: "", message: csss_enc.message}
+        end
+        set csss_mac to checkpoint_mac_master_salted(csss_enc.ciphertext, csss_master, csss_salt_hex)
+        if length(csss_mac) is not 64 then
+            give back {ok: no, content: "", message: "cannot authenticate checkpoint"}
+        end
+        give back {ok: yes, content: csss_mac + " " + csss_salt_hex + " " + csss_enc.ciphertext, message: "", salt: csss_salt_hex, format: CHECKPOINT_ENVELOPE_FORMAT}
+    end
+    to checkpoint_seal_keyed_salted(csks_plaintext, csks_key, csks_salt_hex)
+        if not is_text(csks_plaintext) then
+            give back ""
+        end
+        set csks_sealed to checkpoint_seal_state_salted(csks_plaintext, checkpoint_explicit_state(csks_key), csks_salt_hex)
+        if csks_sealed.ok is yes then
+            give back csks_sealed.content
+        end
+        give back ""
     end
     to constant_time_text_equal(cte_left, cte_right)
         if not is_text(cte_left) or not is_text(cte_right) then
@@ -7539,11 +8037,11 @@ module Goaccess
         if length(fcp_salt) is not 32 or is_lower_hex_text(fcp_salt) is no then
             give back {ok: no, content: "", message: "cannot generate checkpoint salt"}
         end
-        set fcp_digest to checkpoint_digest_state_salted(fcp_body, fcp_state, fcp_salt)
-        if length(fcp_digest) is not 64 then
-            give back {ok: no, content: "", message: "cannot authenticate checkpoint"}
+        set fcp_sealed to checkpoint_seal_state_salted(fcp_body, fcp_state, fcp_salt)
+        if fcp_sealed.ok is no then
+            give back {ok: no, content: "", message: fcp_sealed.message}
         end
-        give back {ok: yes, content: fcp_digest + " " + fcp_salt + " " + fcp_body + "\n", message: "", format: CHECKPOINT_ENVELOPE_FORMAT, salt: fcp_salt}
+        give back {ok: yes, content: fcp_sealed.content + "\n", message: "", format: CHECKPOINT_ENVELOPE_FORMAT, salt: fcp_salt}
     end
     to format_checkpoint(fcp_payload)
         set fcp_formatted to format_checkpoint_state(fcp_payload, checkpoint_env_state())
@@ -8458,22 +8956,40 @@ module Goaccess
             end
         end
         if lpl_v2 is no then
-            // Legacy fixed-salt v1 envelopes are intentionally rejected so an
-            // attacker cannot downgrade a checkpoint to the precomputed static
-            // salt derivation. Only fresh per-checkpoint salted envelopes load.
-            give back {ok: no, payload: nothing, code: "unauthenticated", message: "legacy fixed-salt checkpoint envelope is not accepted; checkpoint must use v2-salted format"}
+            // Legacy fixed-salt v1 envelopes and v2-salted plaintext envelopes
+            // are intentionally rejected so an attacker cannot downgrade a
+            // checkpoint to plaintext or a precomputed static-salt derivation.
+            give back {ok: no, payload: nothing, code: "unauthenticated", message: "legacy checkpoint envelope is not accepted; checkpoint must use v3-encrypted format"}
         end
-        set lpl_expected to checkpoint_digest_state_salted(lpl_body, lpl_key_state, lpl_salt)
+        if lpl_body is "" or length(lpl_body) % 2 is not 0 or is_lower_hex_text(lpl_body) is no then
+            if text.starts_with(text.trim(lpl_body), "{") then
+                give back {ok: no, payload: nothing, code: "unauthenticated", message: "legacy v2-salted plaintext checkpoint envelope is not accepted; checkpoint must use v3-encrypted format"}
+            end
+            give back {ok: no, payload: nothing, code: "corrupt", message: "checkpoint ciphertext is invalid"}
+        end
+        set lpl_master to checkpoint_master_state_salted(lpl_key_state, lpl_salt)
+        if lpl_master is "" then
+            give back {ok: no, payload: nothing, code: "unauthenticated", message: "checkpoint authentication is unavailable"}
+        end
+        set lpl_expected to checkpoint_mac_master_salted(lpl_body, lpl_master, lpl_salt)
+        if length(lpl_expected) is not 64 then
+            give back {ok: no, payload: nothing, code: "unauthenticated", message: "checkpoint authentication is unavailable"}
+        end
         if constant_time_text_equal(lpl_expected, lpl_checksum) is no then
             give back {ok: no, payload: nothing, code: "unauthenticated", message: "checkpoint checksum mismatch"}
         end
-        set lpl_structure to json_structure_valid(lpl_body)
+        set lpl_decrypted to checkpoint_decrypt_master_salted(lpl_body, lpl_master, lpl_salt)
+        if lpl_decrypted.ok is not yes then
+            give back {ok: no, payload: nothing, code: "corrupt", message: lpl_decrypted.message}
+        end
+        set lpl_plain to lpl_decrypted.plaintext
+        set lpl_structure to json_structure_valid(lpl_plain)
         if lpl_structure.ok is no then
             give back {ok: no, payload: nothing, code: "corrupt", message: lpl_structure.message}
         end
         set lpl_payload to nothing
         try
-            set lpl_payload to json.parse(lpl_body)
+            set lpl_payload to json.parse(lpl_plain)
         catch error
             give back {ok: no, payload: nothing, code: "corrupt", message: "checkpoint is not valid JSON"}
         end
@@ -9848,30 +10364,57 @@ module Goaccess
         end
         set ron_ok to yes
         set ron_message to ""
-        if ron_options.metrics is not nothing then
-            set ron_metrics to write_metrics(ron_options.metrics, ron_result.stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 0})
+        set ron_metrics_path to record_field_value(ron_options, "metrics", nothing)
+        set ron_json_flag to record_field_value(ron_options, "json", no)
+        set ron_report_flag to record_field_value(ron_options, "report", no)
+        set ron_html_path to record_field_value(ron_options, "html", nothing)
+        set ron_out_path to record_field_value(ron_options, "out", nothing)
+        if ron_metrics_path is not nothing then
+            set ron_metrics to write_metrics(ron_metrics_path, ron_result.stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 0})
             if ron_metrics.ok is no then
                 console.error("Error: " + ron_metrics.message)
-                set ron_ok to no
-                set ron_message to ron_metrics.message
+                if ron_ok is yes then
+                    set ron_ok to no
+                    set ron_message to ron_metrics.message
+                end
             end
         end
-        if ron_options.json is yes then
+        if ron_json_flag is yes then
             say json.stringify(ron_result.stats)
-            give back {ok: ron_ok, message: ron_message}
         end
-        if ron_options.report is yes then
+        if ron_report_flag is yes then
             say render_report(ron_result.stats, ron_options)
-            give back {ok: ron_ok, message: ron_message}
         end
-        if ron_options.html is not nothing then
-            set ron_write to write_html(ron_options.html, ron_result.stats, ron_options)
+        if ron_html_path is not nothing then
+            set ron_write to write_html(ron_html_path, ron_result.stats, ron_options)
             if ron_write.ok is no then
                 console.error("Error: " + ron_write.message)
-                set ron_ok to no
-                set ron_message to ron_write.message
+                if ron_ok is yes then
+                    set ron_ok to no
+                    set ron_message to ron_write.message
+                end
             else
-                say "Wrote HTML dashboard to " + sanitize_display(ron_options.html, 240)
+                say "Wrote HTML dashboard to " + sanitize_display(ron_html_path, 240)
+            end
+        end
+        if ron_out_path is not nothing then
+            set ron_write_out to no
+            if ron_html_path is nothing then
+                set ron_write_out to yes
+            else if paths_alias_safe(ron_html_path, ron_out_path) is no then
+                set ron_write_out to yes
+            end
+            if ron_write_out is yes then
+                set ron_write to write_html(ron_out_path, ron_result.stats, ron_options)
+                if ron_write.ok is no then
+                    console.error("Error: " + ron_write.message)
+                    if ron_ok is yes then
+                        set ron_ok to no
+                        set ron_message to ron_write.message
+                    end
+                else
+                    say "Wrote HTML dashboard to " + sanitize_display(ron_out_path, 240)
+                end
             end
         end
         give back {ok: ron_ok, message: ron_message}
@@ -9907,80 +10450,211 @@ module Goaccess
         end
         give back {ok: yes, lines: sba_lines + 1, bytes: sba_bytes + sba_size + 1, message: ""}
     end
+    to stream_stdin_resolve_target(ssrt_path)
+        // Resolve the real stdin target through Linux /proc/self/fd/0 (or an
+        // explicitly supplied path for precheck tests). Pipe/socket/anon
+        // descriptors resolve to non-path strings such as pipe:[...]; those
+        // are returned verbatim so the precheck can reject them fail-closed.
+        if not is_text(ssrt_path) or ssrt_path is "" then
+            give back ""
+        end
+        set ssrt_link to ""
+        try
+            set ssrt_link to to_text(path.readlink(ssrt_path))
+        catch ssrt_error
+            set ssrt_link to ""
+        end
+        if is_text(ssrt_link) and ssrt_link is not "" then
+            set ssrt_hops to 0
+            while ssrt_hops < 4
+                if text.starts_with(ssrt_link, "/proc/self/fd/") or text.starts_with(ssrt_link, "/dev/fd/") then
+                    set ssrt_next to ""
+                    try
+                        set ssrt_next to to_text(path.readlink(ssrt_link))
+                    catch ssrt_next_error
+                        set ssrt_next to ""
+                    end
+                    if is_text(ssrt_next) and ssrt_next is not "" then
+                        set ssrt_link to ssrt_next
+                        set ssrt_hops to ssrt_hops + 1
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+            end
+            give back ssrt_link
+        end
+        give back ssrt_path
+    end
+    to stream_stdin_precheck_path(sspp_path)
+        // Core exposes no bounded byte/chunk line reader. Streaming modes
+        // therefore fail closed for pipes, FIFOs, sockets, directories and
+        // special devices/pseudo files, and only accept a bounded regular
+        // file (or /dev/null as an immediate clean EOF). This prevents
+        // unbounded next_line materialization from /dev/zero or a pipe.
+        set sspp_target to stream_stdin_resolve_target(sspp_path)
+        if not is_text(sspp_target) or sspp_target is "" then
+            give back {ok: no, message: "stdin stream target is unavailable", checked: yes, kind: "", real: ""}
+        end
+        if text.starts_with(sspp_target, "pipe:") or text.starts_with(sspp_target, "socket:") or text.starts_with(sspp_target, "anon_inode:") then
+            give back {ok: no, message: "stdin stream must be a regular file (pipes, FIFOs, sockets and devices are rejected because core lacks a bounded line reader)", checked: yes, kind: "", real: ""}
+        end
+        if sspp_target is "/dev/null" then
+            give back {ok: yes, message: "", checked: yes, kind: "null", real: "/dev/null"}
+        end
+        if path_text_safe(sspp_target) is "" then
+            give back {ok: no, message: "stdin stream must be a regular file", checked: yes, kind: "", real: ""}
+        end
+        if path_is_special_pseudo(sspp_target) is yes then
+            give back {ok: no, message: "stdin stream must be a regular file (special devices and pseudo files are rejected)", checked: yes, kind: "", real: ""}
+        end
+        set sspp_real to path_real_text(sspp_target)
+        if sspp_real is "" then
+            give back {ok: no, message: "stdin stream must be a regular file", checked: yes, kind: "", real: ""}
+        end
+        if sspp_real is "/dev/null" then
+            give back {ok: yes, message: "", checked: yes, kind: "null", real: "/dev/null"}
+        end
+        if path_is_special_pseudo(sspp_real) is yes then
+            give back {ok: no, message: "stdin stream must be a regular file (special devices and pseudo files are rejected)", checked: yes, kind: "", real: ""}
+        end
+        set sspp_stat to checkpoint_lstat(sspp_real)
+        if sspp_stat is nothing or not is_record(sspp_stat) then
+            give back {ok: no, message: "stdin stream must be a readable regular file", checked: yes, kind: "", real: ""}
+        end
+        if sspp_stat.is_symlink is yes or sspp_stat.kind is "symlink" then
+            give back {ok: no, message: "stdin stream must be a regular file (symbolic links are rejected)", checked: yes, kind: "", real: ""}
+        end
+        if sspp_stat.kind is not "file" then
+            give back {ok: no, message: "stdin stream must be a regular file (pipes, FIFOs, sockets, devices and directories are rejected)", checked: yes, kind: "", real: ""}
+        end
+        if not is_number(sspp_stat.size) or sspp_stat.size < 0 then
+            give back {ok: no, message: "stdin stream size is unavailable", checked: yes, kind: "", real: ""}
+        end
+        if sspp_stat.size > MAX_LOG_BYTES then
+            give back {ok: no, message: "stdin stream exceeds maximum byte size", checked: yes, kind: "", real: ""}
+        end
+        give back {ok: yes, message: "", checked: yes, kind: "file", real: sspp_real, size: sspp_stat.size}
+    end
     to stream_stdin_precheck()
-        // Core exposes no bounded line reader; at minimum reject a redirected
-        // regular-file stdin whose total size already exceeds the stream byte
-        // ceiling before opening a line reader. Pipes/FIFOs remain governed by
-        // the per-line budget after core materializes each line.
-        set ssp_real to path_real_text("/proc/self/fd/0")
-        if ssp_real is "" then
-            set ssp_real to path_real_text("/dev/stdin")
+        set ssp_stdin_path to "/proc/self/fd/0"
+        if files.exists("/proc/self/fd/0") is no then
+            set ssp_stdin_path to "/dev/stdin"
         end
-        if ssp_real is "" or path_is_special_pseudo(ssp_real) is yes then
-            give back {ok: yes, message: "", checked: no}
+        give back stream_stdin_precheck_path(ssp_stdin_path)
+    end
+    to stream_stdin_read_lines_path(ssrlp_path)
+        set ssrlp_check to stream_stdin_precheck_path(ssrlp_path)
+        if ssrlp_check.ok is no then
+            give back {ok: no, lines: [], message: ssrlp_check.message, kind: "", real: ""}
         end
-        set ssp_stat to checkpoint_lstat(ssp_real)
-        if is_record(ssp_stat) then
-            if ssp_stat.kind is "directory" then
-                give back {ok: no, message: "stdin stream is not a readable file or pipe", checked: yes}
+        if ssrlp_check.kind is "null" then
+            give back {ok: yes, lines: [], message: "", kind: "null", real: "/dev/null"}
+        end
+        // Read regular-file stdin through the same bounded line/size reader
+        // used for logs (fail closed on any over-ceiling line, byte total,
+        // line count, identity change, symlink/non-regular path or invalid
+        // UTF-8) before TUI/server ingestion sees any line.
+        set ssrlp_read to safe_read_regular_capped(ssrlp_check.real, MAX_LOG_BYTES, yes, MAX_LOG_LINE_BYTES, no)
+        if ssrlp_read.ok is no then
+            set ssrlp_message to ssrlp_read.message
+            if ssrlp_message is "line is too large" then
+                set ssrlp_message to "input line exceeds maximum length"
+            else if ssrlp_message is "file has too many lines" then
+                set ssrlp_message to "input stream exceeds maximum line count"
+            else if ssrlp_message is "file is too large" then
+                set ssrlp_message to "input stream exceeds maximum byte size"
+            else if ssrlp_message is "file contains invalid UTF-8 (text-runtime boundary: cannot skip malformed record)" then
+                set ssrlp_message to "input stream contains invalid UTF-8"
+            else if ssrlp_message is "file changed while reading" or ssrlp_message is "file changed while opening" then
+                set ssrlp_message to "stdin stream changed while reading"
+            else if ssrlp_message is "path is not a regular file" or ssrlp_message is "path is a symbolic link" then
+                set ssrlp_message to "stdin stream must be a regular file"
+            else if ssrlp_message is "not found" then
+                set ssrlp_message to "stdin stream not found"
+            else if ssrlp_message is "cannot read line" then
+                set ssrlp_message to "cannot read stdin stream line"
             end
-            if ssp_stat.kind is "file" and is_number(ssp_stat.size) and ssp_stat.size > MAX_LOG_BYTES then
-                give back {ok: no, message: "stdin stream exceeds maximum byte size", checked: yes}
-            end
+            give back {ok: no, lines: [], message: ssrlp_message, kind: "", real: ssrlp_check.real}
         end
-        give back {ok: yes, message: "", checked: yes}
+        give back {ok: yes, lines: ssrlp_read.lines, message: "", kind: "file", real: ssrlp_check.real}
+    end
+    to stream_stdin_read_lines()
+        set ssrl_stdin_path to "/proc/self/fd/0"
+        if files.exists("/proc/self/fd/0") is no then
+            set ssrl_stdin_path to "/dev/stdin"
+        end
+        give back stream_stdin_read_lines_path(ssrl_stdin_path)
     end
     to run_tui(rtu_options)
         if not is_record(rtu_options) then
             console.error("Error: invalid options")
             give back {ok: no, message: "invalid options"}
         end
-        if is_blank(rtu_options.log) is yes then
+        set rtu_log to record_field_value(rtu_options, "log", nothing)
+        if is_blank(rtu_log) is yes then
             console.error("Error: --log FILE is required for the TUI.")
             give back {ok: no, message: "--log FILE is required for the TUI."}
         end
-        set rtu_explicit_checkpoint to rtu_options.checkpoint is not nothing
-        if rtu_options.checkpoint is nothing then
-            set rtu_checkpoint to default_checkpoint_path(rtu_options.log)
-        else
-            set rtu_checkpoint to rtu_options.checkpoint
+        set rtu_format to record_field_value(rtu_options, "format", "combined")
+        if not is_text(rtu_format) or (rtu_format is not "combined" and rtu_format is not "common" and rtu_format is not "vhost") then
+            set rtu_format_message to "invalid --format for TUI (expected combined, common, or vhost)"
+            console.error("Error: " + rtu_format_message)
+            give back {ok: no, message: rtu_format_message}
         end
-        set rtu_options.checkpoint to rtu_checkpoint
-        set rtu_validate to validate_io_paths(rtu_options, yes)
+        set rtu_checkpoint_value to record_field_value(rtu_options, "checkpoint", nothing)
+        set rtu_explicit_checkpoint to rtu_checkpoint_value is not nothing
+        if rtu_checkpoint_value is nothing then
+            set rtu_checkpoint to default_checkpoint_path(rtu_log)
+        else
+            set rtu_checkpoint to rtu_checkpoint_value
+        end
+        set rtu_html_value to record_field_value(rtu_options, "html", nothing)
+        set rtu_out_value to record_field_value(rtu_options, "out", nothing)
+        set rtu_metrics_value to record_field_value(rtu_options, "metrics", nothing)
+        set rtu_validate_options to {log: rtu_log, checkpoint: rtu_checkpoint, html: rtu_html_value, out: rtu_out_value, metrics: rtu_metrics_value, checkpoint_key_file: record_field_value(rtu_options, "checkpoint_key_file", nothing)}
+        if record_field_value(rtu_options, "_stdin_path", nothing) is not nothing then
+            set rtu_validate_options._stdin_path to record_field_value(rtu_options, "_stdin_path", nothing)
+        end
+        set rtu_validate to validate_io_paths(rtu_validate_options, yes)
         if rtu_validate.ok is no then
             console.error("Error: " + rtu_validate.message)
             give back {ok: no, message: rtu_validate.message}
         end
-        set rtu_key_state to checkpoint_option_key_state(rtu_options)
+        set rtu_preflight to preflight_output_paths(rtu_options)
+        if rtu_preflight.ok is no then
+            console.error("Error: " + rtu_preflight.message)
+            give back {ok: no, message: rtu_preflight.message}
+        end
+        set rtu_key_state to checkpoint_option_key_state({checkpoint_key: record_field_value(rtu_options, "checkpoint_key", nothing), checkpoint_key_file: record_field_value(rtu_options, "checkpoint_key_file", nothing)})
         set rtu_reset to record_field_value(rtu_options, "reset_checkpoint", no)
-        set rtu_open to open_tailer_state_reset(rtu_options.log, rtu_options.format, rtu_checkpoint, rtu_key_state, rtu_reset)
+        set rtu_open to open_tailer_state_reset(rtu_log, rtu_format, rtu_checkpoint, rtu_key_state, rtu_reset)
         if rtu_open.ok is not yes then
             console.error("Error: " + rtu_open.message)
             give back {ok: no, message: rtu_open.message}
         end
         set rtu_tailer to rtu_open.tailer
         set rtu_stats to rtu_tailer.stats
-        set rtu_state to initial_state(rtu_options.page_size)
+        set rtu_page_size to record_field_value(rtu_options, "page_size", DEFAULT_PAGE_SIZE)
+        set rtu_state to initial_state(rtu_page_size)
+        set rtu_interval_raw to record_field_value(rtu_options, "interval", 1)
+        set rtu_interval to follow_interval({interval: rtu_interval_raw})
+        if is_number(rtu_interval_raw) and is_finite_number(rtu_interval_raw) and rtu_interval_raw <= 0 then
+            set rtu_interval to 0
+        end
         set rtu_warned to no
         set rtu_commands to 0
         set rtu_lines to 0
         set rtu_bytes to 0
-        set rtu_stream_check to stream_stdin_precheck()
-        if rtu_stream_check.ok is no then
-            console.error("Error: " + rtu_stream_check.message)
-            give back {ok: no, message: rtu_stream_check.message}
+        set rtu_stream_lines to stream_stdin_read_lines()
+        if rtu_stream_lines.ok is no then
+            console.error("Error: " + rtu_stream_lines.message)
+            give back {ok: no, message: rtu_stream_lines.message}
         end
-        set rtu_stdin to nothing
-        try
-            set rtu_stdin to files.open_lines("/dev/stdin")
-        catch rtu_stdin_error
-            set rtu_stdin to nothing
-        end
-        if rtu_stdin is nothing then
-            console.error("Error: cannot open stdin stream")
-            give back {ok: no, message: "cannot open stdin stream"}
-        end
-        try
+        set rtu_stdin_lines to rtu_stream_lines.lines
+        set rtu_stdin_index to 0
         while rtu_state.running is yes
             set rtu_result to tailer_read(rtu_tailer)
             if rtu_result.ok is no then
@@ -10006,8 +10680,8 @@ module Goaccess
                     give back {ok: no, message: rtu_saved.message}
                 end
             end
-            if rtu_options.metrics is not nothing then
-                set rtu_metrics to write_metrics(rtu_options.metrics, rtu_tailer.stats, rtu_tailer)
+            if rtu_metrics_value is not nothing then
+                set rtu_metrics to write_metrics(rtu_metrics_value, rtu_tailer.stats, rtu_tailer)
                 if rtu_metrics.ok is no then
                     console.error("Error: " + rtu_metrics.message)
                     give back {ok: no, message: rtu_metrics.message}
@@ -10018,10 +10692,9 @@ module Goaccess
             print "> "
             set rtu_key to "q"
             set rtu_key_line to nothing
-            try
-                set rtu_key_line to files.next_line(rtu_stdin)
-            catch rtu_input_error
-                set rtu_key_line to nothing
+            if rtu_stdin_index < length(rtu_stdin_lines) then
+                set rtu_key_line to rtu_stdin_lines[rtu_stdin_index]
+                set rtu_stdin_index to rtu_stdin_index + 1
             end
             if is_text(rtu_key_line) then
                 set rtu_budget to stream_budget_accept(rtu_key_line, rtu_lines, rtu_bytes)
@@ -10041,13 +10714,10 @@ module Goaccess
             set rtu_count to length(rows_for(rtu_stats, rtu_state))
             set rtu_state to apply_key(rtu_state, rtu_key, rtu_count)
             if rtu_state.running is yes and rtu_state.paused is no then
-                if rtu_options.interval > 0 then
-                    time.sleep(rtu_options.interval)
+                if rtu_interval > 0 then
+                    time.sleep(rtu_interval)
                 end
             end
-        end
-        finally
-            close_handle_quiet(rtu_stdin)
         end
         say "Goodbye."
         give back {ok: yes, message: ""}
@@ -10057,17 +10727,34 @@ module Goaccess
             console.error("Error: invalid options")
             give back {ok: no, message: "invalid options"}
         end
-        set rsv_validate to validate_io_paths(rsv_options, no)
+        set rsv_log to record_field_value(rsv_options, "log", nothing)
+        set rsv_format to record_field_value(rsv_options, "format", "combined")
+        if not is_text(rsv_format) or (rsv_format is not "combined" and rsv_format is not "common" and rsv_format is not "vhost") then
+            set rsv_format_message to "invalid log format"
+            console.error("Error: " + rsv_format_message)
+            give back {ok: no, message: rsv_format_message}
+        end
+        set rsv_out to record_field_value(rsv_options, "out", nothing)
+        set rsv_metrics_path to record_field_value(rsv_options, "metrics", nothing)
+        set rsv_validate_options to {log: rsv_log, html: record_field_value(rsv_options, "html", nothing), out: rsv_out, metrics: rsv_metrics_path, checkpoint: record_field_value(rsv_options, "checkpoint", nothing), checkpoint_key_file: record_field_value(rsv_options, "checkpoint_key_file", nothing)}
+        if record_field_value(rsv_options, "_stdin_path", nothing) is not nothing then
+            set rsv_validate_options._stdin_path to record_field_value(rsv_options, "_stdin_path", nothing)
+        end
+        set rsv_validate to validate_io_paths(rsv_validate_options, no)
         if rsv_validate.ok is no then
             console.error("Error: " + rsv_validate.message)
             give back {ok: no, message: rsv_validate.message}
         end
-        set rsv_stdin_path to "/dev/stdin"
+        set rsv_preflight to preflight_output_paths(rsv_options)
+        if rsv_preflight.ok is no then
+            console.error("Error: " + rsv_preflight.message)
+            give back {ok: no, message: rsv_preflight.message}
+        end
         set rsv_acc to empty_accumulator(0)
         set rsv_lines to 0
         set rsv_bytes to 0
-        if rsv_options.log is not nothing then
-            set rsv_seed to read_log_lines(rsv_options.log)
+        if rsv_log is not nothing then
+            set rsv_seed to read_log_lines(rsv_log)
             if rsv_seed.ok is no then
                 console.error("Error: " + rsv_seed.message)
                 give back {ok: no, message: rsv_seed.message}
@@ -10080,65 +10767,44 @@ module Goaccess
                 end
                 set rsv_lines to rsv_seed_budget.lines
                 set rsv_bytes to rsv_seed_budget.bytes
-                set rsv_acc to accumulate_line(rsv_acc, rsv_seed_line, rsv_options.format)
+                set rsv_acc to accumulate_line(rsv_acc, rsv_seed_line, rsv_format)
             end
         end
-        set rsv_stream_check to stream_stdin_precheck()
-        if rsv_stream_check.ok is no then
-            console.error("Error: " + rsv_stream_check.message)
-            give back {ok: no, message: rsv_stream_check.message}
+        set rsv_stream_lines to stream_stdin_read_lines()
+        if rsv_stream_lines.ok is no then
+            console.error("Error: " + rsv_stream_lines.message)
+            give back {ok: no, message: rsv_stream_lines.message}
         end
-        if rsv_options.out is nothing then
+        set rsv_stdin_lines to rsv_stream_lines.lines
+        if rsv_out is nothing then
             set rsv_failed to no
             set rsv_fail_message to ""
-            // Read /dev/stdin through the line reader so EOF is a distinct
-            // event (next_line returns nothing) and blank records are skipped
-            // without being confused for end-of-input.
-            set rsv_stdin to nothing
-            try
-                set rsv_stdin to files.open_lines(rsv_stdin_path)
-            catch rsv_stdin_error
-                set rsv_failed to yes
-                set rsv_fail_message to "cannot open stdin stream"
-            end
-            if rsv_failed is no and rsv_stdin is nothing then
-                set rsv_failed to yes
-                set rsv_fail_message to "cannot open stdin stream"
-            end
-            if rsv_failed is no then
-                while yes
-                    set rsv_line to nothing
-                    try
-                        set rsv_line to files.next_line(rsv_stdin)
-                    catch rsv_next_error
-                        set rsv_failed to yes
-                        set rsv_fail_message to "cannot read stdin stream line"
-                        break
-                    end
-                    if not is_text(rsv_line) then
-                        break
-                    end
-                    set rsv_budget to stream_budget_accept(rsv_line, rsv_lines, rsv_bytes)
-                    if rsv_budget.ok is no then
-                        set rsv_failed to yes
-                        set rsv_fail_message to rsv_budget.message
-                        break
-                    end
-                    set rsv_lines to rsv_budget.lines
-                    set rsv_bytes to rsv_budget.bytes
-                    if text.trim(rsv_line) is not "" then
-                        set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
-                    end
+            // Stdin is prevalidated into bounded lines (regular file or
+            // clean /dev/null EOF), so EOF is simply the end of the list and
+            // blank records are still budgeted and skipped.
+            set rsv_stdin_index to 0
+            while rsv_stdin_index < length(rsv_stdin_lines)
+                set rsv_line to rsv_stdin_lines[rsv_stdin_index]
+                set rsv_stdin_index to rsv_stdin_index + 1
+                set rsv_budget to stream_budget_accept(rsv_line, rsv_lines, rsv_bytes)
+                if rsv_budget.ok is no then
+                    set rsv_failed to yes
+                    set rsv_fail_message to rsv_budget.message
+                    break
                 end
-                close_handle_quiet(rsv_stdin)
+                set rsv_lines to rsv_budget.lines
+                set rsv_bytes to rsv_budget.bytes
+                if text.trim(rsv_line) is not "" then
+                    set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_format)
+                end
             end
             if rsv_failed is yes then
                 console.error("Error: " + rsv_fail_message)
                 give back {ok: no, message: rsv_fail_message}
             end
             set rsv_stats to finalize_accumulator(rsv_acc)
-            if rsv_options.metrics is not nothing then
-                set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+            if rsv_metrics_path is not nothing then
+                set rsv_metrics to write_metrics(rsv_metrics_path, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
                 if rsv_metrics.ok is no then
                     console.error("Error: " + rsv_metrics.message)
                     set rsv_failed to yes
@@ -10152,50 +10818,28 @@ module Goaccess
             give back {ok: yes, message: ""}
         end
         set rsv_stats to finalize_accumulator(rsv_acc)
-        set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+        set rsv_write to write_html(rsv_out, rsv_stats, rsv_options)
         if rsv_write.ok is no then
             console.error("Error: " + rsv_write.message)
             give back {ok: no, message: rsv_write.message}
         end
-        if rsv_options.metrics is not nothing then
-            set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+        if rsv_metrics_path is not nothing then
+            set rsv_metrics to write_metrics(rsv_metrics_path, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
             if rsv_metrics.ok is no then
                 console.error("Error: " + rsv_metrics.message)
                 give back {ok: no, message: rsv_metrics.message}
             end
         end
-        say "Serving dashboard to " + sanitize_display(rsv_options.out, 240) + " (stdin line stream; Ctrl-D to stop)."
+        say "Serving dashboard to " + sanitize_display(rsv_out, 240) + " (stdin line stream; Ctrl-D to stop)."
         set rsv_failed to no
         set rsv_fail_message to ""
         set rsv_pending to 0
         set rsv_last_flush to time.now().seconds
-        set rsv_stdin to nothing
-        try
-            set rsv_stdin to files.open_lines(rsv_stdin_path)
-        catch rsv_stdin_error
-            console.error("Error: cannot open stdin stream")
-            set rsv_failed to yes
-            set rsv_fail_message to "cannot open stdin stream"
-        end
-        if rsv_failed is no and rsv_stdin is nothing then
-            console.error("Error: cannot open stdin stream")
-            set rsv_failed to yes
-            set rsv_fail_message to "cannot open stdin stream"
-        end
         if rsv_failed is no then
-            while yes
-                set rsv_line to nothing
-                try
-                    set rsv_line to files.next_line(rsv_stdin)
-                catch rsv_next_error
-                    console.error("Error: cannot read stdin stream line")
-                    set rsv_failed to yes
-                    set rsv_fail_message to "cannot read stdin stream line"
-                    break
-                end
-                if not is_text(rsv_line) then
-                    break
-                end
+            set rsv_stdin_index to 0
+            while rsv_stdin_index < length(rsv_stdin_lines)
+                set rsv_line to rsv_stdin_lines[rsv_stdin_index]
+                set rsv_stdin_index to rsv_stdin_index + 1
                 set rsv_budget to stream_budget_accept(rsv_line, rsv_lines, rsv_bytes)
                 if rsv_budget.ok is no then
                     console.error("Error: " + rsv_budget.message)
@@ -10206,12 +10850,12 @@ module Goaccess
                 set rsv_lines to rsv_budget.lines
                 set rsv_bytes to rsv_budget.bytes
                 if text.trim(rsv_line) is not "" then
-                    set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_options.format)
+                    set rsv_acc to accumulate_line(rsv_acc, rsv_line, rsv_format)
                     set rsv_pending to rsv_pending + 1
                     set rsv_now to time.now().seconds
                     if serve_flush_due(rsv_now, rsv_last_flush) is yes then
                         set rsv_stats to finalize_accumulator(rsv_acc)
-                        set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+                        set rsv_write to write_html(rsv_out, rsv_stats, rsv_options)
                         if rsv_write.ok is no then
                             console.error("Error: " + rsv_write.message)
                             if rsv_failed is no then
@@ -10219,8 +10863,8 @@ module Goaccess
                                 set rsv_fail_message to rsv_write.message
                             end
                         end
-                        if rsv_options.metrics is not nothing then
-                            set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+                        if rsv_metrics_path is not nothing then
+                            set rsv_metrics to write_metrics(rsv_metrics_path, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
                             if rsv_metrics.ok is no then
                                 console.error("Error: " + rsv_metrics.message)
                                 if rsv_failed is no then
@@ -10234,18 +10878,17 @@ module Goaccess
                     end
                 end
             end
-            close_handle_quiet(rsv_stdin)
         end
         if rsv_pending > 0 and rsv_failed is no then
             set rsv_stats to finalize_accumulator(rsv_acc)
-            set rsv_write to write_html(rsv_options.out, rsv_stats, rsv_options)
+            set rsv_write to write_html(rsv_out, rsv_stats, rsv_options)
             if rsv_write.ok is no then
                 console.error("Error: " + rsv_write.message)
                 set rsv_failed to yes
                 set rsv_fail_message to rsv_write.message
             end
-            if rsv_options.metrics is not nothing then
-                set rsv_metrics to write_metrics(rsv_options.metrics, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
+            if rsv_metrics_path is not nothing then
+                set rsv_metrics to write_metrics(rsv_metrics_path, rsv_stats, {offset: 0, appended: 0, rebuilds: 0, checkpoint_saves: 0, checkpoint_errors: 0, up: 1})
                 if rsv_metrics.ok is no then
                     console.error("Error: " + rsv_metrics.message)
                     if rsv_failed is no then
@@ -10262,10 +10905,8 @@ module Goaccess
     end
     to follow_interval(fiv_options)
         set fiv_interval to 1
-        set fiv_max to 0
         if is_record(fiv_options) then
-            set fiv_interval to number_or(fiv_options.interval, 1)
-            set fiv_max to number_or(fiv_options.max_refreshes, 0)
+            set fiv_interval to number_or(record_field_value(fiv_options, "interval", 1), 1)
         end
         if is_finite_number(fiv_interval) is no then
             set fiv_interval to 1
@@ -10280,6 +10921,41 @@ module Goaccess
             set fiv_interval to 1
         end
         give back fiv_interval
+    end
+    to follow_max_refreshes(fmr_options)
+        set fmr_max to DEFAULT_MAX_REFRESHES
+        if is_record(fmr_options) then
+            set fmr_raw to number_or(record_field_value(fmr_options, "max_refreshes", DEFAULT_MAX_REFRESHES), DEFAULT_MAX_REFRESHES)
+            if is_finite_number(fmr_raw) is yes and fmr_raw > 0 then
+                set fmr_max to smaller(MAX_FOLLOW_REFRESHES, math.floor(fmr_raw))
+            end
+        end
+        if fmr_max < 1 then
+            set fmr_max to DEFAULT_MAX_REFRESHES
+        end
+        if fmr_max > MAX_FOLLOW_REFRESHES then
+            set fmr_max to MAX_FOLLOW_REFRESHES
+        end
+        give back fmr_max
+    end
+    to follow_wall_budget(fwb_options)
+        set fwb_budget to DEFAULT_FOLLOW_WALL_SECONDS
+        if is_record(fwb_options) then
+            set fwb_raw to number_or(record_field_value(fwb_options, "max_wall_seconds", DEFAULT_FOLLOW_WALL_SECONDS), DEFAULT_FOLLOW_WALL_SECONDS)
+            if is_finite_number(fwb_raw) is yes and fwb_raw > 0 then
+                set fwb_budget to fwb_raw
+            end
+        end
+        if is_finite_number(fwb_budget) is no or fwb_budget <= 0 then
+            set fwb_budget to DEFAULT_FOLLOW_WALL_SECONDS
+        end
+        if fwb_budget > MAX_FOLLOW_WALL_SECONDS then
+            set fwb_budget to MAX_FOLLOW_WALL_SECONDS
+        end
+        if fwb_budget < 0.001 then
+            set fwb_budget to 0.001
+        end
+        give back fwb_budget
     end
     to follow_backoff_interval(fbi_interval, fbi_bytes)
         set fbi_sleep to 1
@@ -10309,27 +10985,40 @@ module Goaccess
             console.error("Error: invalid options")
             give back {ok: no, message: "invalid options"}
         end
-        if is_blank(rfl_options.log) is yes then
+        set rfl_log to record_field_value(rfl_options, "log", nothing)
+        if is_blank(rfl_log) is yes then
             console.error("Error: --log FILE is required for --follow.")
             give back {ok: no, message: "--log FILE is required for --follow."}
         end
-        set rfl_explicit_checkpoint to rfl_options.checkpoint is not nothing
-        set rfl_checkpoint to rfl_options.checkpoint
+        set rfl_format to record_field_value(rfl_options, "format", "combined")
+        if not is_text(rfl_format) or (rfl_format is not "combined" and rfl_format is not "common" and rfl_format is not "vhost") then
+            set rfl_format_message to "invalid log format"
+            console.error("Error: " + rfl_format_message)
+            give back {ok: no, message: rfl_format_message}
+        end
+        set rfl_explicit_checkpoint to record_field_value(rfl_options, "checkpoint", nothing) is not nothing
+        set rfl_checkpoint to record_field_value(rfl_options, "checkpoint", nothing)
         if rfl_checkpoint is nothing then
-            set rfl_checkpoint to default_checkpoint_path(rfl_options.log)
+            set rfl_checkpoint to default_checkpoint_path(rfl_log)
         end
-        if rfl_options.html is nothing and rfl_options.out is not nothing then
-            set rfl_options.html to rfl_options.out
+        set rfl_html to record_field_value(rfl_options, "html", nothing)
+        set rfl_out to record_field_value(rfl_options, "out", nothing)
+        set rfl_metrics_path to record_field_value(rfl_options, "metrics", nothing)
+        if rfl_html is nothing and rfl_out is not nothing then
+            set rfl_html to rfl_out
         end
-        set rfl_validate_options to {log: rfl_options.log, checkpoint: rfl_checkpoint, html: rfl_options.html, out: rfl_options.out, metrics: rfl_options.metrics}
+        set rfl_validate_options to {log: rfl_log, checkpoint: rfl_checkpoint, html: rfl_html, out: rfl_out, metrics: rfl_metrics_path}
+        if record_field_value(rfl_options, "_stdin_path", nothing) is not nothing then
+            set rfl_validate_options._stdin_path to record_field_value(rfl_options, "_stdin_path", nothing)
+        end
         set rfl_validate to validate_io_paths(rfl_validate_options, yes)
         if rfl_validate.ok is no then
             console.error("Error: " + rfl_validate.message)
             give back {ok: no, message: rfl_validate.message}
         end
-        set rfl_key_state to checkpoint_option_key_state(rfl_options)
+        set rfl_key_state to checkpoint_option_key_state({checkpoint_key: record_field_value(rfl_options, "checkpoint_key", nothing), checkpoint_key_file: record_field_value(rfl_options, "checkpoint_key_file", nothing)})
         set rfl_reset to record_field_value(rfl_options, "reset_checkpoint", no)
-        set rfl_open to open_tailer_state_reset(rfl_options.log, rfl_options.format, rfl_checkpoint, rfl_key_state, rfl_reset)
+        set rfl_open to open_tailer_state_reset(rfl_log, rfl_format, rfl_checkpoint, rfl_key_state, rfl_reset)
         if rfl_open.ok is not yes then
             console.error("Error: " + rfl_open.message)
             give back {ok: no, message: rfl_open.message}
@@ -10341,10 +11030,22 @@ module Goaccess
             say "Starting fresh (" + rfl_open.message + ")."
         end
         set rfl_interval to follow_interval(rfl_options)
+        set rfl_max to follow_max_refreshes(rfl_options)
+        set rfl_wall to follow_wall_budget(rfl_options)
+        set rfl_started to time.now().seconds
+        if not is_finite_number(rfl_started) then
+            set rfl_started to 0
+        end
         set rfl_rounds to 0
         set rfl_total_read to 0
         set rfl_warned to no
         while yes
+            set rfl_now to time.now().seconds
+            if is_finite_number(rfl_now) and is_finite_number(rfl_started) then
+                if rfl_now - rfl_started >= rfl_wall then
+                    break
+                end
+            end
             set rfl_read to tailer_read(rfl_tailer)
             if rfl_read.ok is no then
                 console.error("Error: " + rfl_read.message)
@@ -10380,29 +11081,35 @@ module Goaccess
                     end
                 end
             end
-            if (rfl_rounds is 0 or rfl_read.appended > 0 or rfl_read.rebuilt is yes or rfl_read.transient is yes) and rfl_options.html is not nothing then
-                set rfl_write to write_html(rfl_options.html, rfl_tailer.stats, rfl_options)
+            if (rfl_rounds is 0 or rfl_read.appended > 0 or rfl_read.rebuilt is yes or rfl_read.transient is yes) and rfl_html is not nothing then
+                set rfl_write to write_html(rfl_html, rfl_tailer.stats, rfl_options)
                 if rfl_write.ok is no then
                     console.error("Error: " + rfl_write.message)
                     give back {ok: no, message: rfl_write.message}
                 end
             end
-            if (rfl_rounds is 0 or rfl_read.appended > 0 or rfl_read.rebuilt is yes or rfl_read.transient is yes) and rfl_options.metrics is not nothing then
-                set rfl_metrics to write_metrics(rfl_options.metrics, rfl_tailer.stats, rfl_tailer)
+            if (rfl_rounds is 0 or rfl_read.appended > 0 or rfl_read.rebuilt is yes or rfl_read.transient is yes) and rfl_metrics_path is not nothing then
+                set rfl_metrics to write_metrics(rfl_metrics_path, rfl_tailer.stats, rfl_tailer)
                 if rfl_metrics.ok is no then
                     console.error("Error: " + rfl_metrics.message)
                     give back {ok: no, message: rfl_metrics.message}
                 end
             end
             set rfl_rounds to rfl_rounds + 1
-            set rfl_max to number_or(rfl_options.max_refreshes, DEFAULT_MAX_REFRESHES)
-            if not is_finite_number(rfl_max) or rfl_max <= 0 then
-                set rfl_max to DEFAULT_MAX_REFRESHES
-            end
             if rfl_rounds >= rfl_max then
                 break
             end
             set rfl_sleep to follow_backoff_interval(rfl_interval, rfl_tailer.last_read_bytes)
+            set rfl_now to time.now().seconds
+            if is_finite_number(rfl_now) and is_finite_number(rfl_started) then
+                set rfl_remaining to rfl_wall - (rfl_now - rfl_started)
+                if rfl_remaining <= 0 or rfl_sleep >= rfl_remaining then
+                    break
+                end
+                if rfl_sleep > rfl_remaining then
+                    set rfl_sleep to rfl_remaining
+                end
+            end
             if rfl_sleep > 0 then
                 time.sleep(rfl_sleep)
             end
@@ -10432,15 +11139,28 @@ module Goaccess
             give back {ok: no, message: text.join(mna_options.errors, "; ")}
         end
         if mna_options.serve is yes then
-            give back run_server(mna_options)
+            set mna_serve_result to run_server(mna_options)
+            checkpoint_crypto_cache_clear()
+            give back mna_serve_result
         end
         if mna_options.follow is yes then
-            give back run_follow(mna_options)
+            set mna_follow_result to run_follow(mna_options)
+            checkpoint_crypto_cache_clear()
+            give back mna_follow_result
         end
-        if mna_options.json is yes or mna_options.report is yes or mna_options.html is not nothing or mna_options.metrics is not nothing then
-            give back run_once(mna_options)
+        if mna_options.tui is yes then
+            set mna_tui_result to run_tui(mna_options)
+            checkpoint_crypto_cache_clear()
+            give back mna_tui_result
         end
-        give back run_tui(mna_options)
+        if mna_options.json is yes or mna_options.report is yes or mna_options.html is not nothing or mna_options.out is not nothing or mna_options.metrics is not nothing then
+            set mna_once_result to run_once(mna_options)
+            checkpoint_crypto_cache_clear()
+            give back mna_once_result
+        end
+        set mna_result to run_tui(mna_options)
+        checkpoint_crypto_cache_clear()
+        give back mna_result
     end
     export all
 end

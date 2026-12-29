@@ -31,8 +31,8 @@ Redblue implementation with no third-party dependencies and no network access.
 - A `--serve` line stream that rewrites the HTML dashboard as log lines arrive,
   feeding only new lines into the running accumulator.
 - A `--follow` tailer that consumes only new complete log lines, rebuilds after
-  rotation or truncation, and persists an atomic checksummed checkpoint so a
-  restart resumes exactly where it stopped.
+  rotation or truncation, and persists an atomic encrypted authenticated
+  checkpoint so a restart resumes exactly where it stopped.
 - Prometheus metrics in the text exposition format for counters, panel rows, and
   tailer/checkpoint health, ready for a node_exporter textfile collector.
 - Deterministic unit and integration tests with an access-log fixture.
@@ -73,8 +73,10 @@ rb run src/app-goaccess.rbl --log tests/fixtures/access.log --json
 # Write a standalone HTML dashboard
 rb run src/app-goaccess.rbl --log tests/fixtures/access.log --html dashboard.html
 
-# Stream log lines from stdin and refresh the HTML dashboard file
-tail -F /var/log/nginx/access.log | rb run src/app-goaccess.rbl --serve --out dashboard.html
+# Serve a prevalidated regular-file stdin stream and refresh the HTML dashboard.
+# Pipes/FIFOs/special devices are rejected because core lacks a bounded line
+# reader; use --follow for live tailing of a regular log file.
+rb run src/app-goaccess.rbl --serve --out dashboard.html < /var/log/nginx/access.log
 
 # Tail a log file with incremental aggregation, checkpointing and metrics
 rb run src/app-goaccess.rbl --log /var/log/nginx/access.log --follow \
@@ -97,24 +99,33 @@ After each refresh the full accumulator (counters, unique-visitor sets, and
 every panel group) is written to the checkpoint atomically:
 
 1. the payload is serialised to JSON (schema `version: 1`, checked
-   exactly by the loader; `v2-salted` is the KDF/envelope format tag, not a
-   schema version bump) and written in the `v2-salted` format
-   (`<64-hex hmac> <32-hex per-checkpoint salt> <json>`) using an HMAC-SHA-256
-   tag computed with a domain-separated PBKDF2-HMAC-SHA-256 KDF (25000
-   iterations, capped by the pure-Redblue interpreter step budget, using a
-   precomputed byte XOR table to stay within that budget) over the
-   configured key and a fresh random 128-bit salt for every checkpoint. The
-   random salt prevents cross-checkpoint precomputation and makes identical
-   payloads produce different tags, while the full 64-hex digest still covers
-   the complete body. Legacy fixed-salt v1 checkpoints (`<64-hex hmac> <json>`)
-   are rejected fail-closed so an attacker cannot downgrade to the static-salt
-   derivation; all loads require the `v2-salted` envelope. `--checkpoint-key`
+   exactly by the loader; `v3-encrypted` is the KDF/envelope format tag, not a
+   schema version bump), encrypted, and written in the `v3-encrypted` format
+   (`<64-hex hmac> <32-hex per-checkpoint salt> <hex ciphertext>`). A
+   pure-Redblue domain-separated PBKDF2-HMAC-SHA-256 KDF (50000 iterations,
+   capped by the interpreter step budget, using a precomputed byte XOR table)
+   derives a master key for the configured key and a fresh random 128-bit salt;
+   HMAC-SHA-256 domain separation derives dedicated stream and MAC subkeys.
+   The JSON bytes are encrypted with an HMAC-SHA-256 counter-mode keystream
+   (XOR table) and authenticated encrypt-then-MAC over the salt and
+   ciphertext with HMAC-SHA-256, so the file exposes neither plaintext JSON nor
+   sensitive payload fields. The random salt prevents cross-checkpoint
+   precomputation and makes identical payloads produce different ciphertexts
+   and tags. Legacy fixed-salt v1 checkpoints (`<64-hex hmac> <json>`) and
+   plaintext `v2-salted` checkpoints are rejected fail-closed so an attacker
+   cannot downgrade to plaintext or the static-salt derivation; all loads
+   require the `v3-encrypted` envelope. `--checkpoint-key`
    and `--checkpoint-key=...` on the command line are refused because argv
    secrets leak through process listings and shell history; keys are accepted
    only from
    `--checkpoint-key-file`, `GOACCESS_CHECKPOINT_KEY`,
    `GOACCESS_CHECKPOINT_KEY_FILE`, or `GOACCESS_CHECKPOINT_KEY_FD` (a
-   readable regular file descriptor inherited by the process). Explicit keys
+   readable regular file descriptor inherited by the process). Key-file and
+   environment-FD delivery require strict observed owner-only `0600` plus
+   current-process ownership metadata before and after the bounded snapshot
+   read (plus descriptor target/size revalidation after reading); missing
+   mode/uid metadata, wrong ownership, wrong mode, or an FD target change all
+   fail closed. Explicit keys
    must be generated-material shaped: 64 to 4096 lowercase hex characters
    (256-bit+ material matching `checkpoint_generate_key()` output; surrounding
    ASCII spaces are preserved verbatim). Passphrases are rejected because
@@ -132,8 +143,8 @@ every panel group) is written to the checkpoint atomically:
    is no silent unkeyed SHA-256 fallback, and the explicit `*_keyed` helpers
    also reject empty, short, or weak keys). Prefer key files or descriptors
    over `GOACCESS_CHECKPOINT_KEY`, because environment values can be exposed
-   to other local processes; keys are never echoed in error or status
-   messages;
+   to other local processes when strict metadata is available; keys are never
+   echoed in error or status messages;
 2. a persistent sidecar lock marker (`FILE.lock`) serialises writers and is
    created in owner-only mode via exclusive private-file priming; if private
    mode cannot be proven the acquisition fails closed (no umask-inherited
@@ -211,10 +222,17 @@ every panel group) is written to the checkpoint atomically:
    `checkpoint_file_mode: "0600"`, and `mode_metadata_available: no`.
    Checkpoint cryptography is reported with its reduced threat model and
    remaining core blockers:
-   `crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"`,
-   `kdf_iterations: 25000`, `legacy_fixed_salt_read_compat: no`,
-   `legacy_fixed_salt_load_accepted: no`, `authentication_claim:
-   "hmac-sha256-integrity-tag-over-owner-only-0600-plaintext-checkpoint; confidentiality-requires-private-directory-and-0600-file-mode"`,
+   `crypto_algorithm: "pbkdf2-hmac-sha256-v3-per-checkpoint-salt-etm-stream"`,
+   `envelope_format: "v3-encrypted"`, `kdf_iterations: 50000`,
+   `kdf_cache_max_entries: 256`, `kdf_cache_keyed_by_digest: yes`,
+   `kdf_cache_cleanup: "checkpoint_crypto_cache_clear and CLI-exit purge"`,
+   `nonce_reuse_rejection: yes`, `nonce_registry_max_entries: 4096`,
+   `legacy_fixed_salt_read_compat: no`,
+   `legacy_fixed_salt_load_accepted: no`, `encryption_at_rest: yes`,
+   `authenticated_encryption: yes`, `encryption_algorithm:
+   "hmac-sha256-counter-keystream-with-hmac-sha256-encrypt-then-mac"`,
+   `authentication_claim:
+   "hmac-sha256-authenticated-encryption-at-rest-over-v3-encrypted-checkpoint; ciphertext-protects-confidentiality-and-tag-protects-integrity"`,
    `mode_verification_policy: "require-exact-owner-only-0600-plus-ownership-when-exposed; fail-closed-when-existing-mode-is-unverifiable; fresh-creation-requires-actual-proc-self-mem-copy-priming"`,
    `native_crypto_available: no`, `aead_available: no`,
    `crypto_release_blocked: yes`, with explicit `crypto_blockers` for missing
@@ -227,11 +245,12 @@ every panel group) is written to the checkpoint atomically:
 The checkpoint payload omits in-memory dedupe maps; loading reconstructs both
 list and group membership indexes from the validated lists/groups so resumed
 tailers handle repeated hosts, paths and visitors without duplication. The
-payload itself is plaintext inside the owner-only `0600` checkpoint inode:
-confidentiality relies on the file-mode enforcement plus the operator-private
-directory boundary, and the pure-Redblue HMAC provides an authentication
-and integrity tag only (no AEAD is available, so the payload is not encrypted
-at rest and remains inside the documented reduced private-directory threat model).
+JSON payload is encrypted at rest with authenticated encrypt-then-MAC inside
+the owner-only `0600` checkpoint inode, so raw files do not contain log paths,
+hosts, URLs, user agents, or JSON field names; wrong keys, swapped salts,
+modified ciphertexts, and legacy plaintext envelopes fail closed. This remains
+a pure-Redblue construction without native AEAD/KDF primitives inside the
+documented reduced private-directory threat model.
 Log and checkpoint reads stream lines with a line-count ceiling, enforce the
 65,536-byte per-line ceiling inside the read loop (checkpoint JSON gets its
 bounded checkpoint line allowance), and count newline separators toward the
@@ -319,10 +338,14 @@ offset-read API, follow mode re-reads the log prefix on every refresh; its read
 ceiling is 16 MB (below the 50 MB one-shot limit), each refresh sleeps at
 least one second and at least one second per 4 MB read (capped at 24 hours),
 `--max-refreshes` defaults to a finite `1000` rounds (an explicit `0` or
-missing value selects that finite default), and `run_follow` enforces a
-cumulative `256,000,000`-byte read budget across rounds (returning
-`code: "work_budget"` when exhausted). Together these bound sustained re-read
-amplification. `--follow` intervals below one second are raised to one second
+missing value selects that finite default, and values above `100000` are
+clamped to that ceiling), `--max-wall-seconds` bounds total follow wall time
+(default `3600`, clamped to `1..86400`; the loop stops before a sleep or round
+would exceed the deadline), and `run_follow` enforces a cumulative
+`256,000,000`-byte read budget across rounds (returning `code: "work_budget"`
+when exhausted). Together these bound sustained re-read amplification. The TUI
+uses the same `1..86400` interval clamp for refresh sleeps while preserving an
+explicit `--interval 0` as no-sleep interactive mode. `--follow` intervals below one second are raised to one second
 even when `--max-refreshes` bounds the loop, so `--interval 0` cannot
 busy-spin. Follow rounds that found no new lines skip checkpoint writes and
 dashboard/metrics re-rendering, and unchanged prefixes skip rebuilding the
@@ -373,6 +396,8 @@ static metrics bridge; app-goaccess itself never opens a network socket.
 
 ### Options
 
+Modes are mutually exclusive: `--serve`, `--follow`/`--tail`, and `--tui`/implicit interactive mode cannot be combined. One-shot `--json`, `--report`, `--html`, `--out`, and `--metrics` may be requested together and are all executed in one pass; `--serve` accepts `--out`/`--metrics`, `--follow` accepts `--html`/`--out`/`--metrics`, and `--tui` accepts `--metrics`.
+
 | Option | Meaning |
 |---|---|
 | `--log FILE` | Access log to analyze. |
@@ -381,15 +406,16 @@ static metrics bridge; app-goaccess itself never opens a network socket.
 | `--report` | Print a plain-text report and exit. |
 | `--json` | Print the aggregate statistics as JSON and exit. |
 | `--tui` | Run the interactive terminal dashboard. |
-| `--serve` | Read log lines from stdin and rewrite `--out`. |
+| `--serve` | Read log lines from a prevalidated regular-file stdin (or `/dev/null` EOF) and rewrite `--out`; pipes, FIFOs, sockets, directories, `/proc`/`/sys` pseudo files, and special devices such as `/dev/zero` are rejected fail-closed; symlinked stdin targets are resolved and validated before opening. |
 | `--follow` | Tail `--log` with incremental aggregation and checkpoints. |
-| `--out FILE` | HTML file refreshed by `--follow` or `--serve`. |
+| `--out FILE` | HTML output file for one-shot analysis or dashboards refreshed by `--follow` / `--serve`. |
 | `--checkpoint FILE` | Checkpoint path for `--follow` (default `FILE.goaccess.ckpt`, or a private `.goaccess-<hash>.ckpt` sibling in the current directory when `FILE` is under a shared temporary root). |
 | `--checkpoint-key KEY` | Refused: command-line secrets leak through process listings and shell history. Use `--checkpoint-key-file`, `GOACCESS_CHECKPOINT_KEY_FILE`, `GOACCESS_CHECKPOINT_KEY_FD`, or `GOACCESS_CHECKPOINT_KEY`. Checkpointing fails closed without a valid key. |
 | `--checkpoint-key-file FILE` | Read the HMAC key from a regular file (trailing newline stripped). |
 | `--reset-checkpoint` | Quarantine an existing corrupt, unauthenticated, or mismatched checkpoint and start a fresh tailer. |
 | `--metrics FILE` | Write Prometheus metrics to `FILE`. |
-| `--max-refreshes N` | Stop `--follow` after `N` rounds (default `1000`; `0` selects the finite default). |
+| `--max-refreshes N` | Stop `--follow` after `N` rounds (default `1000`; `0` selects the finite default; clamped to `100000`). |
+| `--max-wall-seconds N` | Wall-clock budget for `--follow` (default `3600`, clamped to `0.001..86400`). |
 | `--interval N` | Seconds between refreshes (default `1`). |
 | `--page-size N` | TUI rows per page (default `15`). |
 | `--limit N` | Rows per panel in reports and HTML (default `20`). |
@@ -487,11 +513,14 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    log or each other; `output_hardening_status()` reports the explicit
    `sandboxed-output-directory` contract (`production_safe: no`,
    `release_blocked: yes`, `race_free: no`, `race_free_under_contract: yes`).
-   Cryptography remains pure-Redblue with capped 25000-iteration PBKDF2,
-   128-bit per-checkpoint salts, HMAC-SHA-256, and a byte-difference
-   constant-time compare; core exposes no native PBKDF2/AEAD/HMAC or
-   constant-time primitive, so release stays explicitly blocked and the
-   checkpoint payload is plaintext inside the owner-only `0600` file. They
+   Cryptography remains pure-Redblue with capped 50000-iteration PBKDF2,
+   bounded/cleared digest-keyed KDF cache, fail-closed per-key/salt nonce
+   reuse rejection,
+   128-bit per-checkpoint salts, HMAC-SHA-256 encrypt-then-MAC authenticated
+   encryption, and a byte-difference constant-time compare; core exposes no
+   native PBKDF2/AEAD/HMAC or constant-time primitive, so release stays
+   explicitly blocked even though checkpoint payloads are encrypted at rest.
+   They
    cannot call `fsync`/`chmod`, inspect directory mode bits in production,
    detect world-readable/writable non-temp directories without mode metadata,
    or use no-follow opens/`renameat`; power-loss durability depends on the OS
@@ -502,9 +531,13 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    `mode_enforced: yes`, and `mode_metadata_available: no` because numeric
    mode metadata is not exposed by `path.lstat`). The strict mode proof fails
    closed whenever numeric mode metadata is missing and verifies owner identity
-   when `uid` is exposed; only the separate documented procfs-priming creation
-   contract can proceed without metadata, and it always reports
-   `mode_verified: no`. The JSON structure validator
+   when `uid` is exposed; only the separate documented non-production
+   procfs-priming creation contract can proceed without metadata, and it
+   always reports `mode_verified: no` and `production_ready: no`.
+   `create_private_exclusive_file_production` and
+   `checkpoint_production_mode_gate` hard-fail closed while observed
+   mode/ownership metadata is unavailable or the runtime lacks
+   `openat`/`O_NOFOLLOW`, `fsync`, and `renameat2`. The JSON structure validator
    rejects duplicate keys, unpaired surrogate escapes, non-finite or oversized
    numbers, raw control bytes, excessive nesting, and trailing data before
    `json.parse` runs. Exported parsing helpers enforce `MAX_LOG_LINE_BYTES`,
@@ -525,14 +558,21 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    the `sanitized-prefix-fallback-at-malformed-record` policy, and stop there;
    checkpoint/key reads fail closed with `invalid_utf8` (oversized records are
    skipped per line for logs). Stdin lines in `--serve` and TUI commands are
-   capped by line, count, and total-byte budgets and both paths now read
-   `/dev/stdin` through the same `files.open_lines`/`files.next_line` budgeted
-   reader (with a pre-read metadata guard that rejects redirected regular files
-   larger than the 50 MB stream ceiling before opening them). Core still has no
-   bounded line-reader primitive, so a single adversarial physical line on a
-   pipe is rejected only after core materializes it into memory. `--serve`
-   distinguishes EOF (`nothing`) from blank lines, ignores blank lines instead
-   of treating them as end-of-stream, and only stops at actual Ctrl-D/EOF.
+   prevalidated before ingestion through the bounded regular-file reader and
+   line/count/total-byte budgets; configured output paths are preflighted
+   before stdin streaming begins so unwritable/invalid outputs fail fast
+   regardless of stdin type. Both streaming paths resolve stdin through
+   `/proc/self/fd/0` (or `/dev/stdin`) and fail closed for pipes, FIFOs,
+   sockets, directories, symbolic links, special devices, and `/proc`/`/sys`
+   pseudo files; `/dev/null` is accepted as an immediate clean EOF. Regular
+   redirected files larger than the 50 MB stream ceiling and oversized
+   no-newline lines are rejected before TUI/server ingestion begins. Core still
+   has no bounded chunked line-reader primitive, so regular-file stdin uses the
+   same snapshot-bounded `files.open_lines`/`files.next_line` reader (a line
+   over 64 KiB is materialized only within the bounded snapshot and then
+   rejected). `--serve` distinguishes EOF from blank lines, ignores blank lines
+   instead of treating them as end-of-stream, and only stops at actual
+   Ctrl-D/EOF.
 - The CLI cannot return a non-zero process exit status, so failed runs print
   `Error: ...` and return an `{ok: no, message: ...}` result but still exit 0.
 

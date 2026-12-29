@@ -1023,18 +1023,33 @@ test "goaccess: parse_args reads every option"
     expect defaults.page_size to be 15
     expect defaults.limit to be 20
     expect defaults.json to be no
-    set options to goaccess_core.parse_args(["--log", "a.log", "--json", "--report", "--html", "d.html", "--out", "o.html", "--serve", "--tui", "--format", "vhost", "--interval=2", "--page-size", "8", "--limit=5"])
+    set options to goaccess_core.parse_args(["--log", "a.log", "--json", "--report", "--html", "d.html", "--out", "o.html", "--format", "vhost", "--interval=2", "--page-size", "8", "--limit=5"])
     expect options.log to be "a.log"
     expect options.json to be yes
     expect options.report to be yes
     expect options.html to be "d.html"
     expect options.out to be "o.html"
-    expect options.serve to be yes
-    expect options.tui to be yes
     expect options.format to be "vhost"
     expect options.interval to be 2
     expect options.page_size to be 8
     expect options.limit to be 5
+    set mixed_modes to goaccess_core.parse_args(["--log", "a.log", "--serve", "--tui"])
+    expect length(mixed_modes.errors) > 0 to be yes
+    expect text.contains(mixed_modes.errors[0], "conflicting modes") to be yes
+    set mixed_outputs to goaccess_core.parse_args(["--log", "a.log", "--serve", "--json", "--html", "x.html"])
+    expect length(mixed_outputs.errors) >= 2 to be yes
+    set mixed_follow_tui to goaccess_core.parse_args(["--follow", "--tui", "--log", "a.log"])
+    expect length(mixed_follow_tui.errors) > 0 to be yes
+    expect text.contains(mixed_follow_tui.errors[0], "conflicting modes") to be yes
+    set serve_ok to goaccess_core.parse_args(["--serve", "--log", "a.log", "--out", "o.html", "--metrics", "m.prom"])
+    expect length(serve_ok.errors) to be 0
+    set follow_ok to goaccess_core.parse_args(["--follow", "--log", "a.log", "--html", "h.html", "--out", "o.html", "--metrics", "m.prom", "--max-refreshes=1000000000"])
+    expect length(follow_ok.errors) to be 0
+    expect follow_ok.max_refreshes to be 100000
+    set tui_ok to goaccess_core.parse_args(["--tui", "--log", "a.log", "--metrics", "m.prom"])
+    expect length(tui_ok.errors) to be 0
+    set clamped_interval to goaccess_core.parse_args(["--interval=1000000000"])
+    expect clamped_interval.interval to be 86400
     set equal to goaccess_core.parse_args(["--log=b.log", "--html=c.html", "--out=d.html", "--format=common", "--interval=0", "--page-size=0", "--limit=0"])
     expect equal.log to be "b.log"
     expect equal.html to be "c.html"
@@ -1397,21 +1412,28 @@ test "goaccess: checkpoint rejects tampered bodies and versions"
     try
         set payload to {version: 1, format: "combined", offset: 2, prefix_hash: "abc", acc: goaccess_core.empty_accumulator(0)}
         set body to json.stringify(payload)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
         set tampered to "{\"version\": 1, \"format\": \"combined\", \"offset\": 9}"
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + tampered + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        set sealed_line to goaccess_core.checkpoint_seal_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt)
+        set sealed_parts to text.split(sealed_line, " ")
+        set tampered_ciphertext to hex.encode(bytes.from_text(tampered))
+        files.write(path, sealed_parts[0] + " " + sealed_parts[1] + " " + tampered_ciphertext + "\n")
         set checked to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect checked.ok to be no
         expect text.contains(checked.message, "checksum") to be yes
         set versioned to {version: 99, format: "combined", offset: 2, prefix_hash: "abc", acc: goaccess_core.empty_accumulator(0)}
         set version_body to json.stringify(versioned)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(version_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + version_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(version_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
         set old to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect old.ok to be no
         expect text.contains(old.message, "version") to be yes
         set broken to {version: 1, format: "combined", offset: 2, prefix_hash: "abc", acc: {total: 1}}
         set broken_body to json.stringify(broken)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(broken_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + broken_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(broken_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
         set invalid to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect invalid.ok to be no
         expect text.contains(invalid.message, "accumulator") to be yes
@@ -1910,18 +1932,21 @@ test "goaccess: checkpoint rejects cross-field inconsistencies and trailing data
     set base to {version: 1, format: "combined", offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set body to json.stringify(base)
     try
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set ok_load to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect ok_load.ok to be yes
     set bad_format to {version: 1, format: "banana", offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set bad_format_body to json.stringify(bad_format)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(bad_format_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + bad_format_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(bad_format_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set bad_format_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect bad_format_result.ok to be no
     expect text.contains(bad_format_result.message, "metadata") to be yes
     set bad_offset to {version: 1, format: "combined", offset: 1.5, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set bad_offset_body to json.stringify(bad_offset)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(bad_offset_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + bad_offset_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(bad_offset_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set bad_offset_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect bad_offset_result.ok to be no
     expect text.contains(bad_offset_result.message, "offset") to be yes
@@ -1929,7 +1954,8 @@ test "goaccess: checkpoint rejects cross-field inconsistencies and trailing data
     set bad_acc.total to "not-a-number"
     set bad_acc_payload to {version: 1, format: "combined", offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: bad_acc}
     set bad_acc_body to json.stringify(bad_acc_payload)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(bad_acc_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + bad_acc_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(bad_acc_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set bad_acc_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect bad_acc_result.ok to be no
     expect text.contains(bad_acc_result.message, "accumulator") to be yes
@@ -1937,17 +1963,20 @@ test "goaccess: checkpoint rejects cross-field inconsistencies and trailing data
     set bad_groups.host_groups to {entries: [["h", {key: "h", hits: 1, bandwidth: 1, visitors: [123]}]]}
     set bad_groups_payload to {version: 1, format: "combined", offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: bad_groups}
     set bad_groups_body to json.stringify(bad_groups_payload)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(bad_groups_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + bad_groups_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(bad_groups_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set bad_groups_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect bad_groups_result.ok to be no
     expect text.contains(bad_groups_result.message, "accumulator") to be yes
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + body + "\n{\"x\": 1}\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n{\"x\": 1}\n")
     set trailing to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect trailing.ok to be no
     expect text.contains(trailing.message, "trailing") to be yes
     set bad_hash to {version: 1, format: "combined", offset: 0, prefix_hash: "not-a-hash", valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set bad_hash_body to json.stringify(bad_hash)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(bad_hash_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + bad_hash_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(bad_hash_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set bad_hash_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect bad_hash_result.ok to be no
     expect text.contains(bad_hash_result.message, "metadata") to be yes
@@ -1955,19 +1984,22 @@ test "goaccess: checkpoint rejects cross-field inconsistencies and trailing data
     set wrong_consumed.lines_consumed to 1
     set wrong_consumed_payload to {version: 1, format: "combined", offset: 0, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: wrong_consumed}
     set wrong_consumed_body to json.stringify(wrong_consumed_payload)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(wrong_consumed_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + wrong_consumed_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(wrong_consumed_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set wrong_consumed_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect wrong_consumed_result.ok to be no
     expect text.contains(wrong_consumed_result.message, "offset") to be yes
     set wrong_totals to {version: 1, format: "combined", offset: 0, prefix_hash: empty_hash, valid_total: 1, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set wrong_totals_body to json.stringify(wrong_totals)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(wrong_totals_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + wrong_totals_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(wrong_totals_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set wrong_totals_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect wrong_totals_result.ok to be no
     expect text.contains(wrong_totals_result.message, "totals") to be yes
     set wrong_prefix_zero to {version: 1, format: "combined", offset: 0, prefix_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: goaccess_core.empty_accumulator(0)}
     set wrong_prefix_zero_body to json.stringify(wrong_prefix_zero)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(wrong_prefix_zero_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + wrong_prefix_zero_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(wrong_prefix_zero_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set wrong_prefix_zero_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect wrong_prefix_zero_result.ok to be no
     expect text.contains(wrong_prefix_zero_result.message, "prefix") to be yes
@@ -1975,12 +2007,14 @@ test "goaccess: checkpoint rejects cross-field inconsistencies and trailing data
     set one_line_acc.lines_consumed to 1
     set wrong_prefix_one to {version: 1, format: "combined", offset: 1, prefix_hash: empty_hash, valid_total: 0, invalid_total: 0, bandwidth_total: 0, rebuilds: 0, acc: one_line_acc}
     set wrong_prefix_one_body to json.stringify(wrong_prefix_one)
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(wrong_prefix_one_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + wrong_prefix_one_body + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(wrong_prefix_one_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set wrong_prefix_one_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect wrong_prefix_one_result.ok to be no
     expect text.contains(wrong_prefix_one_result.message, "prefix") to be yes
     set duplicate_json to "{\"version\": 1, \"version\": 1}"
-    files.write(path, goaccess_core.checkpoint_digest_keyed_salted(duplicate_json, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + " " + salt + " " + duplicate_json + "\n")
+    goaccess_core.checkpoint_nonce_registry_clear()
+    files.write(path, goaccess_core.checkpoint_seal_keyed_salted(duplicate_json, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", salt) + "\n")
     set duplicate_result to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
     expect duplicate_result.ok to be no
     expect text.contains(duplicate_result.message, "duplicate") to be yes
@@ -2605,7 +2639,7 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
         set salt_i to salt_i + 1
     end
     set pbkdf_key to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
-    expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, salt_bytes) to be "a94d80f2da07ec1b4698ac7d49ea6aa27a693218112949964299ed41064bd35a"
+    expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, salt_bytes) to be "670a104e1a2c7354689e4ebba4fbd327b072f2884154599a55191caf386a0ed8"
     expect goaccess_core.checkpoint_derive_key_with_salt("", bytes.from_text("salt")) to be ""
     expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, []) to be ""
     expect goaccess_core.checkpoint_derive_key_with_salt(nothing, bytes.from_text("salt")) to be ""
@@ -2674,7 +2708,7 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
         set legacy_loaded to goaccess_core.load_checkpoint_keyed(legacy_path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect legacy_loaded.ok to be no
         expect legacy_loaded.code to be "unauthenticated"
-        expect text.contains(legacy_loaded.message, "v2-salted") to be yes
+        expect text.contains(legacy_loaded.message, "v3-encrypted") to be yes
         set tampered_body to text.replace(legacy_body, "\"offset\": 0", "\"offset\": 1")
         files.write(legacy_path, legacy_strong_digest + " " + tampered_body + "\n")
         set tampered_loaded to goaccess_core.load_checkpoint_keyed(legacy_path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
@@ -2746,9 +2780,10 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
         // Explicit reset quarantines and replaces the old executable with a
         // fresh owner-only temporary: its ELF bytes and size are not copied.
         expect path.lstat(perm_path).size < 100000 to be yes
-        expect text.contains(files.read(perm_path), "\"version\": 1") to be yes
+        expect text.contains(files.read(perm_path), "\"version\": 1") to be no
+        expect text.contains(files.read(perm_path), "\"format\"") to be no
         files.append(perm_path, "")
-        expect text.contains(files.read(perm_path), "\"version\": 1") to be yes
+        expect text.contains(files.read(perm_path), "\"version\": 1") to be no
         set sh_after to path.lstat("/bin/sh")
         expect sh_after.kind to be sh_before.kind
         expect sh_after.is_symlink to be sh_before.is_symlink
@@ -2788,7 +2823,7 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
         expect hardening.checkpoint_file_mode to be "0600"
         expect hardening.malformed_utf8_policy to be "log-streams-preserve-valid-prefix-and-truncate-at-first-malformed-record; checkpoint-and-key-reads-fail-closed"
         expect hardening.oversized_record_policy to be "per-line-skip-for-logs-via-dropped_oversized-fail-closed-for-checkpoint-and-key-reads"
-        expect hardening.follow_work_budget to be "finite-default-max-refreshes-plus-cumulative-read-byte-ceiling"
+        expect hardening.follow_work_budget to be "finite-max-refreshes-plus-wall-clock-plus-cumulative-read-byte-ceiling"
         expect hardening.umask_group_other_write_masked to be yes
         expect hardening.runtime_requirement to be "none; /proc/self/fd descriptor pinning used when available with canonical-path fallback under private-directory contract"
     finally
@@ -3071,12 +3106,18 @@ test "goaccess: prefix integrity uses SHA-256 over the full consumed prefix"
         set saved to goaccess_core.save_checkpoint_keyed(path, refreshed.tailer, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect saved.ok to be yes
         set raw to files.read(path)
-        expect text.contains(raw, "\"prefix_hash\": \"" + one + "\"") to be yes
-        expect text.contains(raw, "\"prefix_lanes\": ") to be yes
+        expect text.contains(raw, "\"prefix_hash\"") to be no
+        expect text.contains(raw, "\"prefix_lanes\"") to be no
+        expect text.contains(raw, one) to be no
+        expect text.contains(raw, line) to be no
+        set loaded_clean to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
+        expect loaded_clean.ok to be yes
+        expect loaded_clean.state.prefix_hash to be one
         set tampered_payload to goaccess_core.checkpoint_payload(refreshed.tailer)
         set tampered_payload.prefix_lanes to "not-a-valid-lanes-digest"
         set tampered_body to json.stringify(tampered_payload)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(tampered_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + tampered_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(tampered_body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + "\n")
         set rejected to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect rejected.ok to be no
         expect text.contains(rejected.message, "metadata") to be yes
@@ -3410,9 +3451,9 @@ test "goaccess: checkpoint authentication fails closed without an explicit key"
     import goaccess_core
     import files
     set empty_salt to "00112233445566778899aabbccddeeff"
-    expect goaccess_core.checkpoint_digest_state_salted("{}", {ok: yes, configured: no, key: "", message: ""}, empty_salt) to be ""
-    expect goaccess_core.checkpoint_digest_state_salted("{}", {ok: no, configured: no, key: "", message: "missing"}, empty_salt) to be ""
-    expect goaccess_core.checkpoint_digest_state_salted("{}", {ok: yes, configured: yes, key: ""}, empty_salt) to be ""
+    expect goaccess_core.checkpoint_master_state_salted({ok: yes, configured: no, key: "", message: ""}, empty_salt) to be ""
+    expect goaccess_core.checkpoint_master_state_salted({ok: no, configured: no, key: "", message: "missing"}, empty_salt) to be ""
+    expect goaccess_core.checkpoint_master_state_salted({ok: yes, configured: yes, key: ""}, empty_salt) to be ""
     set env_state to goaccess_core.checkpoint_env_state()
     set env_empty to goaccess_core.checkpoint_env_state_from_text("")
     expect env_empty.ok to be no
@@ -3732,7 +3773,8 @@ test "goaccess: checkpoint truncation accounting and key strength are validated"
         set payload_acc.date_groups to {entries: []}
         set payload.acc to payload_acc
         set body to json.stringify(payload)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + "\n")
         set untruncated to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect untruncated.ok to be no
         expect text.contains(untruncated.message, "accumulator") to be yes
@@ -3740,14 +3782,16 @@ test "goaccess: checkpoint truncation accounting and key strength are validated"
         set payload_acc.dropped_groups to 1
         set payload.acc to payload_acc
         set body_bad to json.stringify(payload)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body_bad, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + body_bad + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body_bad, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + "\n")
         set unmarked to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect unmarked.ok to be no
         expect text.contains(unmarked.message, "accumulator") to be yes
         set payload_acc.truncated to yes
         set payload.acc to payload_acc
         set body_ok to json.stringify(payload)
-        files.write(path, goaccess_core.checkpoint_digest_keyed_salted(body_ok, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + body_ok + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(path, goaccess_core.checkpoint_seal_keyed_salted(body_ok, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", "00112233445566778899aabbccddeeff") + "\n")
         set marked to goaccess_core.load_checkpoint_keyed(path, "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1")
         expect marked.ok to be yes
         expect marked.state.acc.truncated to be yes
@@ -4268,6 +4312,29 @@ test "goaccess: checkpoint key files are protected from output aliases"
         files.write(log, base)
         files.write(key_file, strong)
         set key_content to files.read(key_file)
+        // Strict key-file proof: missing mode/uid metadata and foreign owners
+        // fail closed, while an explicit runtime metadata snapshot succeeds.
+        set self_uid to goaccess_core.private_process_uid()
+        set key_stat to path.lstat(key_file)
+        set key_stat.mode to 384
+        set key_stat.uid to self_uid
+        set strict_default to goaccess_core.checkpoint_key_file_state(key_file)
+        expect strict_default.ok to be no
+        expect text.contains(strict_default.message, "metadata is unavailable") to be yes
+        set strict_ok to goaccess_core.checkpoint_key_file_state_with_meta(key_file, key_stat)
+        expect strict_ok.ok to be yes
+        set missing_mode_meta to {kind: "file", is_symlink: no, size: key_stat.size, uid: self_uid}
+        set missing_mode_state to goaccess_core.checkpoint_key_file_state_with_meta(key_file, missing_mode_meta)
+        expect missing_mode_state.ok to be no
+        expect text.contains(missing_mode_state.message, "mode metadata is unavailable") to be yes
+        set missing_uid_meta to {kind: "file", is_symlink: no, size: key_stat.size, mode: 384}
+        set missing_uid_state to goaccess_core.checkpoint_key_file_state_with_meta(key_file, missing_uid_meta)
+        expect missing_uid_state.ok to be no
+        expect text.contains(missing_uid_state.message, "ownership") to be yes
+        set mismatch_uid_meta to {kind: "file", is_symlink: no, size: key_stat.size, mode: 384, uid: 999999}
+        set mismatch_uid_state to goaccess_core.checkpoint_key_file_state_with_meta(key_file, mismatch_uid_meta)
+        expect mismatch_uid_state.ok to be no
+        expect text.contains(mismatch_uid_state.message, "owner") to be yes
         set stats to goaccess_core.aggregate_lines(goaccess_core.read_log_lines(log).lines, "combined")
         set metrics_key to goaccess_core.write_metrics(key_file, stats, {log: log, checkpoint_key_file: key_file})
         expect metrics_key.ok to be no
@@ -4319,6 +4386,7 @@ test "goaccess: checkpoint key delivery strength and env fd validation"
     import goaccess_core
     import files
     import path
+    set self_uid to goaccess_core.private_process_uid()
     set strong to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
     set suffix to text.replace(uuid.generate(), "-", "")
     set key_file to "tests/fixtures/tmp-" + suffix + "-key.txt"
@@ -4336,15 +4404,33 @@ test "goaccess: checkpoint key delivery strength and env fd validation"
         set valid_explicit to goaccess_core.checkpoint_explicit_state(strong)
         expect valid_explicit.ok to be yes
         files.write(key_file, strong + "\n")
-        set from_file to goaccess_core.checkpoint_key_file_state(key_file)
+        set key_meta to path.lstat(key_file)
+        set key_meta.mode to 384
+        set key_meta.uid to self_uid
+        set default_from_file to goaccess_core.checkpoint_key_file_state(key_file)
+        expect default_from_file.ok to be no
+        expect text.contains(default_from_file.message, "metadata is unavailable") to be yes
+        set from_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, key_meta)
         expect from_file.ok to be yes
         expect from_file.key to be strong
+        set missing_mode_meta to {kind: "file", is_symlink: no, size: key_meta.size, uid: self_uid}
+        set missing_mode_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, missing_mode_meta)
+        expect missing_mode_file.ok to be no
+        expect text.contains(missing_mode_file.message, "mode metadata is unavailable") to be yes
+        set missing_uid_meta to {kind: "file", is_symlink: no, size: key_meta.size, mode: 384}
+        set missing_uid_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, missing_uid_meta)
+        expect missing_uid_file.ok to be no
+        expect text.contains(missing_uid_file.message, "ownership") to be yes
+        set mismatch_uid_meta to {kind: "file", is_symlink: no, size: key_meta.size, mode: 384, uid: 999999}
+        set mismatch_uid_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, mismatch_uid_meta)
+        expect mismatch_uid_file.ok to be no
+        expect text.contains(mismatch_uid_file.message, "owner") to be yes
         files.write(short_file, "short\n")
-        set short_from_file to goaccess_core.checkpoint_key_file_state(short_file)
+        set short_from_file to goaccess_core.checkpoint_key_file_state_with_meta(short_file, key_meta)
         expect short_from_file.ok to be no
         expect text.contains(short_from_file.message, "too short") to be yes
         files.write(weak_file, text.pad("", 64, "b"))
-        set weak_from_file to goaccess_core.checkpoint_key_file_state(weak_file)
+        set weak_from_file to goaccess_core.checkpoint_key_file_state_with_meta(weak_file, key_meta)
         expect weak_from_file.ok to be no
         expect text.contains(weak_from_file.message, "entropy") to be yes
         set missing_state to goaccess_core.checkpoint_key_file_state(missing_file)
@@ -4382,12 +4468,36 @@ test "goaccess: checkpoint key delivery strength and env fd validation"
             end
         end
         if matched_fd is not "" then
-            set from_fd to goaccess_core.checkpoint_env_fd_state(matched_fd)
+            set default_from_fd to goaccess_core.checkpoint_env_fd_state(matched_fd)
+            expect default_from_fd.ok to be no
+            expect text.contains(default_from_fd.message, "metadata is unavailable") to be yes
+            set from_fd to goaccess_core.checkpoint_env_fd_state_with_meta(matched_fd, key_meta)
             expect from_fd.ok to be yes
             expect from_fd.key to be strong
+            set fd_missing_mode to {kind: "file", is_symlink: no, size: key_meta.size, uid: self_uid}
+            set fd_missing_mode_state to goaccess_core.checkpoint_env_fd_state_with_meta(matched_fd, fd_missing_mode)
+            expect fd_missing_mode_state.ok to be no
+            expect text.contains(fd_missing_mode_state.message, "mode metadata is unavailable") to be yes
+            set fd_missing_uid to {kind: "file", is_symlink: no, size: key_meta.size, mode: 384}
+            set fd_missing_uid_state to goaccess_core.checkpoint_env_fd_state_with_meta(matched_fd, fd_missing_uid)
+            expect fd_missing_uid_state.ok to be no
+            expect text.contains(fd_missing_uid_state.message, "ownership") to be yes
+            set fd_mismatch_uid to {kind: "file", is_symlink: no, size: key_meta.size, mode: 384, uid: 999999}
+            set fd_mismatch_uid_state to goaccess_core.checkpoint_env_fd_state_with_meta(matched_fd, fd_mismatch_uid)
+            expect fd_mismatch_uid_state.ok to be no
+            expect text.contains(fd_mismatch_uid_state.message, "owner") to be yes
+            // Post-open and post-read identity revalidation fails closed when
+            // descriptor target path, snapshot size, or metadata changes.
+            set fd_path to "/proc/self/fd/" + matched_fd
+            set key_real to goaccess_core.path_real_text(key_file)
+            expect goaccess_core.checkpoint_env_fd_revalidate(fd_path, key_real, key_meta.size, key_meta) to be yes
+            expect goaccess_core.checkpoint_env_fd_revalidate(fd_path, key_real, key_meta.size + 1, key_meta) to be no
+            expect goaccess_core.checkpoint_env_fd_revalidate(fd_path, goaccess_core.path_real_text("tests/fixtures/access.log"), key_meta.size, key_meta) to be no
+            expect goaccess_core.checkpoint_env_fd_revalidate(fd_path, key_real, key_meta.size, fd_missing_mode) to be no
+            expect goaccess_core.checkpoint_env_fd_revalidate(fd_path, key_real, key_meta.size, fd_mismatch_uid) to be no
         end
         files.close(handle)
-        set options to {log: "tests/fixtures/access.log", format: "combined", checkpoint: cp, checkpoint_key_file: key_file, html: nothing, out: nothing, metrics: nothing, max_refreshes: 1, interval: 0, limit: 5}
+        set options to {log: "tests/fixtures/access.log", format: "combined", checkpoint: cp, checkpoint_key: strong, html: nothing, out: nothing, metrics: nothing, max_refreshes: 1, interval: 0, limit: 5}
         set followed to goaccess_core.run_follow(options)
         expect followed.ok to be yes
         set loaded to goaccess_core.load_checkpoint_keyed(cp, strong)
@@ -4445,7 +4555,7 @@ test "goaccess: checkpoint load failures require explicit reset and quarantine"
         set valid_line to text.trim(files.read(cp))
         set line_parts to text.split(valid_line, " ")
         set tampered_body to "{\"version\": 1, \"format\": \"combined\", \"offset\": 9}"
-        files.write(cp, line_parts[0] + " " + line_parts[1] + " " + tampered_body + "\n")
+        files.write(cp, line_parts[0] + " " + line_parts[1] + " " + hex.encode(bytes.from_text(tampered_body)) + "\n")
         set tampered to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect tampered.ok to be no
         expect tampered.code to be "unauthenticated"
@@ -4608,7 +4718,8 @@ test "goaccess: calendar validation rejects malformed dates and checkpoint bound
         set bad_acc.first_date to "2000-02-30"
         set payload.acc to bad_acc
         set bad_body to json.stringify(payload)
-        files.write(cp, goaccess_core.checkpoint_digest_keyed_salted(bad_body, strong, "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + bad_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(cp, goaccess_core.checkpoint_seal_keyed_salted(bad_body, strong, "00112233445566778899aabbccddeeff") + "\n")
         set malformed_load to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect malformed_load.ok to be no
         expect text.contains(malformed_load.message, "accumulator") to be yes
@@ -4618,7 +4729,8 @@ test "goaccess: calendar validation rejects malformed dates and checkpoint bound
         set mismatch_acc.last_date to "2000-10-11"
         set payload2.acc to mismatch_acc
         set mismatch_body to json.stringify(payload2)
-        files.write(cp, goaccess_core.checkpoint_digest_keyed_salted(mismatch_body, strong, "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + mismatch_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(cp, goaccess_core.checkpoint_seal_keyed_salted(mismatch_body, strong, "00112233445566778899aabbccddeeff") + "\n")
         set mismatch_load to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect mismatch_load.ok to be no
         expect text.contains(mismatch_load.message, "accumulator") to be yes
@@ -4628,7 +4740,8 @@ test "goaccess: calendar validation rejects malformed dates and checkpoint bound
         set reverse_acc.last_date to "2000-10-10"
         set payload3.acc to reverse_acc
         set reverse_body to json.stringify(payload3)
-        files.write(cp, goaccess_core.checkpoint_digest_keyed_salted(reverse_body, strong, "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + reverse_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(cp, goaccess_core.checkpoint_seal_keyed_salted(reverse_body, strong, "00112233445566778899aabbccddeeff") + "\n")
         set reverse_load to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect reverse_load.ok to be no
         expect text.contains(reverse_load.message, "accumulator") to be yes
@@ -4649,7 +4762,8 @@ test "goaccess: calendar validation rejects malformed dates and checkpoint bound
         set bad_group_acc.date_groups to bad_groups
         set payload4.acc to bad_group_acc
         set bad_group_body to json.stringify(payload4)
-        files.write(cp, goaccess_core.checkpoint_digest_keyed_salted(bad_group_body, strong, "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + bad_group_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(cp, goaccess_core.checkpoint_seal_keyed_salted(bad_group_body, strong, "00112233445566778899aabbccddeeff") + "\n")
         set bad_group_load to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect bad_group_load.ok to be no
         expect text.contains(bad_group_load.message, "accumulator") to be yes
@@ -4678,7 +4792,14 @@ test "goaccess: whitespace-bearing checkpoint keys preserve bytes across env fil
         expect trimmed.ok to be yes
         expect trimmed.key is not strong to be yes
         files.write(key_file, strong + "\n")
-        set from_file to goaccess_core.checkpoint_key_file_state(key_file)
+        set self_uid to goaccess_core.private_process_uid()
+        set key_meta to path.lstat(key_file)
+        set key_meta.mode to 384
+        set key_meta.uid to self_uid
+        set default_from_file to goaccess_core.checkpoint_key_file_state(key_file)
+        expect default_from_file.ok to be no
+        expect text.contains(default_from_file.message, "metadata is unavailable") to be yes
+        set from_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, key_meta)
         expect from_file.ok to be yes
         expect from_file.key to be strong
         set env_text to "GOACCESS_CHECKPOINT_KEY=" + strong + "\u0000"
@@ -4762,7 +4883,11 @@ test "goaccess: max-size key validation period detection and deterministic bound
     set cp to "tests/fixtures/tmp-" + suffix + "-maxkey.ckpt"
     try
         files.write(key_file, high + "\n")
-        set from_file to goaccess_core.checkpoint_key_file_state(key_file)
+        set self_uid to goaccess_core.private_process_uid()
+        set key_meta to path.lstat(key_file)
+        set key_meta.mode to 384
+        set key_meta.uid to self_uid
+        set from_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, key_meta)
         expect from_file.ok to be yes
         expect from_file.key to be high
         set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", cp)
@@ -4773,7 +4898,7 @@ test "goaccess: max-size key validation period detection and deterministic bound
         expect loaded.ok to be yes
         expect loaded.state.offset to be 6
         files.write(key_file, high + text.pad("", 5000, "x"))
-        set oversized_file to goaccess_core.checkpoint_key_file_state(key_file)
+        set oversized_file to goaccess_core.checkpoint_key_file_state_with_meta(key_file, key_meta)
         expect oversized_file.ok to be no
         expect text.contains(oversized_file.message, "too large") to be yes
     finally
@@ -4824,7 +4949,8 @@ test "goaccess: invalid-line checkpoint round trip and total invariant are valid
         set bad_acc.total to 1
         set payload.acc to bad_acc
         set bad_body to json.stringify(payload)
-        files.write(cp, goaccess_core.checkpoint_digest_keyed_salted(bad_body, strong, "00112233445566778899aabbccddeeff") + " 00112233445566778899aabbccddeeff " + bad_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        files.write(cp, goaccess_core.checkpoint_seal_keyed_salted(bad_body, strong, "00112233445566778899aabbccddeeff") + "\n")
         set rejected to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect rejected.ok to be no
         expect text.contains(rejected.message, "accumulator") to be yes
@@ -5168,9 +5294,9 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
     set extra_line to "4.4.4.4 - - [12/Oct/2000:01:00:00 +0000] \"GET /z HTTP/1.1\" 200 30 \"-\" \"curl/7.68.0\""
     try
         set status to goaccess_core.checkpoint_hardening_status()
-        expect status.crypto_algorithm to be "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"
+        expect status.crypto_algorithm to be "pbkdf2-hmac-sha256-v3-per-checkpoint-salt-etm-stream"
         expect status.kdf_salt_mode to be "per-checkpoint-random-128-bit"
-        expect status.kdf_iterations to be 25000
+        expect status.kdf_iterations to be 50000
         expect status.legacy_fixed_salt_read_compat to be no
         expect status.legacy_fixed_salt_load_accepted to be no
         expect status.private_file_fallback to be no
@@ -5180,25 +5306,35 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
         expect status.crypto_release_blocked to be yes
         expect status.production_safe to be no
         expect status.release_blocked to be yes
+        expect status.envelope_format to be "v3-encrypted"
+        expect status.encryption_at_rest to be yes
+        expect status.authenticated_encryption to be yes
+        expect text.contains(status.authentication_claim, "authenticated-encryption-at-rest") to be yes
         set body to "{\"version\":1}"
         set salt_one to goaccess_core.crypto_token_hex()
         set salt_two to goaccess_core.crypto_token_hex()
         expect length(salt_one) to be 32
         expect length(salt_two) to be 32
         expect salt_one is not salt_two to be yes
-        set salted_digest to goaccess_core.checkpoint_digest_keyed_salted(body, strong, salt_one)
-        expect salted_digest to be goaccess_core.checkpoint_digest_keyed_salted(body, strong, salt_one)
-        expect length(salted_digest) to be 64
-        expect salted_digest to be goaccess_core.hmac_sha256(goaccess_core.checkpoint_derive_key_salted(strong, salt_one), "goaccess-checkpoint-v2\n" + salt_one + "\n" + body)
-        set legacy_derived_for_test to goaccess_core.checkpoint_derive_key_with_salt(strong, bytes.from_text("goaccess-checkpoint-kdf-v2"))
-        set legacy_digest_for_test to goaccess_core.hmac_sha256(legacy_derived_for_test, "goaccess-checkpoint-v1\n" + body)
-        expect salted_digest is not legacy_digest_for_test to be yes
-        expect goaccess_core.checkpoint_digest_keyed_salted(body, strong, "") to be ""
-        expect goaccess_core.checkpoint_digest_keyed_salted(body, strong, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") to be ""
-        expect goaccess_core.checkpoint_digest_keyed_salted(body, strong, "ABCDEF0123456789ABCDEF0123456789") to be ""
+        set sealed_a to goaccess_core.checkpoint_seal_keyed_salted(body, strong, salt_one)
+        set sealed_b to goaccess_core.checkpoint_seal_keyed_salted(body, strong, salt_two)
+        expect sealed_a is not sealed_b to be yes
+        expect text.contains(sealed_a, body) to be no
+        expect text.contains(sealed_a, "version") to be no
+        set sealed_parts_a to text.split(sealed_a, " ")
+        expect length(sealed_parts_a) to be 3
+        expect length(sealed_parts_a[0]) to be 64
+        expect sealed_parts_a[1] to be salt_one
+        expect length(sealed_parts_a[2]) % 2 to be 0
+        expect goaccess_core.is_lower_hex_text(sealed_parts_a[2]) to be yes
+        set sealed_load to goaccess_core.load_payload_keyed(sealed_a, strong)
+        expect sealed_load.ok to be yes
+        expect sealed_load.payload.version to be 1
+        expect goaccess_core.checkpoint_seal_keyed_salted(body, strong, "") to be ""
+        expect goaccess_core.checkpoint_seal_keyed_salted(body, strong, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") to be ""
+        expect goaccess_core.checkpoint_seal_keyed_salted(body, strong, "ABCDEF0123456789ABCDEF0123456789") to be ""
         set legacy_derived to goaccess_core.checkpoint_derive_key_with_salt(strong, bytes.from_text("goaccess-checkpoint-kdf-v2"))
         set legacy_digest to goaccess_core.hmac_sha256(legacy_derived, "goaccess-checkpoint-v1\n" + body)
-        expect legacy_digest to be goaccess_core.hmac_sha256(legacy_derived, "goaccess-checkpoint-v1\n" + body)
         files.write(log, files.read("tests/fixtures/access.log"))
         set tailer to goaccess_core.new_tailer("combined", log, cp)
         set refreshed to goaccess_core.tailer_refresh(tailer, files.read(log))
@@ -5208,29 +5344,40 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
         set fmt_b to goaccess_core.format_checkpoint_state(payload, goaccess_core.checkpoint_explicit_state(strong))
         expect fmt_a.ok to be yes
         expect fmt_b.ok to be yes
-        expect fmt_a.format to be "v2-salted"
-        expect fmt_b.format to be "v2-salted"
+        expect fmt_a.format to be "v3-encrypted"
+        expect fmt_b.format to be "v3-encrypted"
         expect length(fmt_a.salt) to be 32
         expect length(fmt_b.salt) to be 32
         expect fmt_a.salt is not fmt_b.salt to be yes
         expect fmt_a.content is not fmt_b.content to be yes
+        expect text.contains(fmt_a.content, "log_path") to be no
+        expect text.contains(fmt_a.content, "{") to be no
         set line_a to goaccess_core.slice_safe(fmt_a.content, 0, length(fmt_a.content) - 1)
+        set line_b to goaccess_core.slice_safe(fmt_b.content, 0, length(fmt_b.content) - 1)
         set parts_a to text.split(line_a, " ")
+        set parts_b to text.split(line_b, " ")
         expect length(parts_a[0]) to be 64
         expect parts_a[1] to be fmt_a.salt
+        expect length(parts_a[2]) % 2 to be 0
+        expect goaccess_core.is_lower_hex_text(parts_a[2]) to be yes
+        expect parts_a[2] is not parts_b[2] to be yes
         set loaded_a to goaccess_core.load_payload_keyed(line_a, strong)
         expect loaded_a.ok to be yes
         set wrong_key_load to goaccess_core.load_payload_keyed(line_a, "26a4c393d2baa573c59047d709cdd073dcb2f107eb68a879bc2ed8106f4e3d6f")
         expect wrong_key_load.ok to be no
         expect wrong_key_load.code to be "unauthenticated"
-        set tampered_body_line to parts_a[0] + " " + parts_a[1] + " " + "{\"version\":1,\"offset\":9}"
+        set tampered_body_line to parts_a[0] + " " + parts_a[1] + " " + hex.encode(bytes.from_text("{\"version\":1,\"offset\":9}"))
         set tampered_body_load to goaccess_core.load_payload_keyed(tampered_body_line, strong)
         expect tampered_body_load.ok to be no
         expect tampered_body_load.code to be "unauthenticated"
-        set swapped_salt_line to parts_a[0] + " " + salt_two + " " + body_text
+        set swapped_salt_line to parts_a[0] + " " + salt_two + " " + parts_a[2]
         set swapped_salt_load to goaccess_core.load_payload_keyed(swapped_salt_line, strong)
         expect swapped_salt_load.ok to be no
         expect swapped_salt_load.code to be "unauthenticated"
+        set swapped_cipher_line to parts_a[0] + " " + parts_a[1] + " " + parts_b[2]
+        set swapped_cipher_load to goaccess_core.load_payload_keyed(swapped_cipher_line, strong)
+        expect swapped_cipher_load.ok to be no
+        expect swapped_cipher_load.code to be "unauthenticated"
         set truncated_line to goaccess_core.slice_safe(line_a, 0, length(line_a) - 5)
         set truncated_load to goaccess_core.load_payload_keyed(truncated_line, strong)
         expect truncated_load.ok to be no
@@ -5239,7 +5386,13 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
         set legacy_load to goaccess_core.load_payload_keyed(legacy_line, strong)
         expect legacy_load.ok to be no
         expect legacy_load.code to be "unauthenticated"
-        expect text.contains(legacy_load.message, "v2-salted") to be yes
+        expect text.contains(legacy_load.message, "v3-encrypted") to be yes
+        set legacy_v2_digest to goaccess_core.hmac_sha256(goaccess_core.checkpoint_derive_key_salted(strong, salt_one), "goaccess-checkpoint-v2\n" + salt_one + "\n" + body_text)
+        set legacy_v2_line to legacy_v2_digest + " " + salt_one + " " + body_text
+        set legacy_v2_load to goaccess_core.load_payload_keyed(legacy_v2_line, strong)
+        expect legacy_v2_load.ok to be no
+        expect legacy_v2_load.code to be "unauthenticated"
+        expect text.contains(legacy_v2_load.message, "v3-encrypted") to be yes
         set legacy_salted_load to goaccess_core.load_payload_keyed(legacy_line, "26a4c393d2baa573c59047d709cdd073dcb2f107eb68a879bc2ed8106f4e3d6f")
         expect legacy_salted_load.ok to be no
         expect legacy_salted_load.code to be "unauthenticated"
@@ -5249,7 +5402,11 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
         set file_parts to text.split(file_text, " ")
         expect length(file_parts[0]) to be 64
         expect length(file_parts[1]) to be 32
-        expect text.starts_with(file_parts[2], "{") to be yes
+        expect text.starts_with(file_parts[2], "{") to be no
+        expect text.contains(file_text, "log_path") to be no
+        expect text.contains(file_text, "GET /") to be no
+        expect text.contains(file_text, "version") to be no
+        expect goaccess_core.is_lower_hex_text(file_parts[2]) to be yes
         files.append(log, extra_line + "\n")
         set newer_tailer to goaccess_core.new_tailer("combined", log, cp)
         set newer_read to goaccess_core.tailer_read(newer_tailer)
@@ -5545,7 +5702,7 @@ test "goaccess: checkpoint KDF salt bounds wrong-key and cross-key replay fail c
         expect length(salt_one) to be 32
         expect salt_one is not salt_two to be yes
         set status to goaccess_core.checkpoint_hardening_status()
-        expect status.kdf_iterations to be 25000
+        expect status.kdf_iterations to be 50000
         expect status.kdf_salt_mode to be "per-checkpoint-random-128-bit"
         set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", cp)
         set refreshed to goaccess_core.tailer_refresh(tailer, files.read("tests/fixtures/access.log"))
@@ -5798,8 +5955,8 @@ test "goaccess: checkpoint schema version and envelope format cannot drift"
         expect payload.version to be 1
         set formatted to goaccess_core.format_checkpoint_state(payload, goaccess_core.checkpoint_explicit_state(strong))
         expect formatted.ok to be yes
-        expect formatted.format to be "v2-salted"
-        expect formatted.format is "v2-salted" to be yes
+        expect formatted.format to be "v3-encrypted"
+        expect formatted.format is "v3-encrypted" to be yes
         set saved to goaccess_core.save_checkpoint_keyed(cp, refreshed.tailer, strong)
         expect saved.ok to be yes
         set loaded to goaccess_core.load_checkpoint_keyed(cp, strong)
@@ -5814,8 +5971,9 @@ test "goaccess: checkpoint schema version and envelope format cannot drift"
             expect refused_format.ok to be no
             expect text.contains(refused_format.message, "version") to be yes
             set body to json.stringify(bumped)
-            set digest to goaccess_core.checkpoint_digest_keyed_salted(body, strong, formatted.salt)
-            files.write(cp, digest + " " + formatted.salt + " " + body + "\n")
+            goaccess_core.checkpoint_nonce_registry_clear()
+            set sealed_bad to goaccess_core.checkpoint_seal_keyed_salted(body, strong, formatted.salt)
+            files.write(cp, sealed_bad + "\n")
             set refused_load to goaccess_core.load_checkpoint_keyed(cp, strong)
             expect refused_load.ok to be no
             expect refused_load.code to be "corrupt"
@@ -5824,8 +5982,9 @@ test "goaccess: checkpoint schema version and envelope format cannot drift"
         set salted_bumped to goaccess_core.checkpoint_payload(refreshed.tailer)
         set salted_bumped.version to 2
         set salted_body to json.stringify(salted_bumped)
-        set salted_digest to goaccess_core.checkpoint_digest_keyed_salted(salted_body, strong, formatted.salt)
-        files.write(cp, salted_digest + " " + formatted.salt + " " + salted_body + "\n")
+        goaccess_core.checkpoint_nonce_registry_clear()
+        set salted_sealed to goaccess_core.checkpoint_seal_keyed_salted(salted_body, strong, formatted.salt)
+        files.write(cp, salted_sealed + "\n")
         set refused_salted_load to goaccess_core.load_checkpoint_keyed(cp, strong)
         expect refused_salted_load.ok to be no
         expect refused_salted_load.code to be "corrupt"
@@ -5884,10 +6043,16 @@ test "goaccess: review round 4 lock release private creation downgrade overwrite
         // --serve over an empty EOF stream terminates with the initial render
         // instead of spinning forever on repeated empty input records.
         set serve_options to {log: "tests/fixtures/access.log", format: "combined", out: serve_out, html: nothing, metrics: nothing, checkpoint: nothing, checkpoint_key: nothing, checkpoint_key_file: nothing, reset_checkpoint: no, limit: 5, page_size: 5}
+        set stdin_state to goaccess_core.stream_stdin_precheck()
         set serve_eof to goaccess_core.run_server(serve_options)
-        expect serve_eof.ok to be yes
-        expect files.exists(serve_out) to be yes
-        expect text.contains(files.read(serve_out), "app-goaccess dashboard") to be yes
+        if stdin_state.ok is yes then
+            expect serve_eof.ok to be yes
+            expect files.exists(serve_out) to be yes
+            expect text.contains(files.read(serve_out), "app-goaccess dashboard") to be yes
+        else
+            expect serve_eof.ok to be no
+            expect text.contains(serve_eof.message, "regular file") to be yes
+        end
     finally
         for each tmp in [lock_path, existing_path, cp, cp + ".lock", log, serve_out]
             if files.exists(tmp) then
@@ -6375,6 +6540,28 @@ test "goaccess: private file strict mode proof fails closed and priming is a red
     expect status.aead_available to be no
     expect status.private_file_fallback to be no
     expect status.private_file_fail_closed to be yes
+    expect status.production_mode_fail_closed to be yes
+    expect status.reduced_priming_production_ready to be no
+    expect status.production_mode_gate is not "" to be yes
+    // Reduced compatibility proof fails closed; the explicit non-production
+    // priming contract reports mode_verified: no and production_ready: no.
+    set bare_zero to {kind: "file", is_symlink: no, size: 0}
+    set reduced_strict to goaccess_core.private_file_creation_proof_reduced(bare_zero, no, yes)
+    expect reduced_strict.ok to be no
+    expect reduced_strict.mode_verified to be no
+    set reduced_contract to goaccess_core.private_file_priming_contract(bare_zero, no, yes)
+    expect reduced_contract.ready to be yes
+    expect reduced_contract.mode_verified to be no
+    expect reduced_contract.production_ready to be no
+    set gate_missing to goaccess_core.checkpoint_production_mode_gate(no)
+    expect gate_missing.ok to be no
+    expect gate_missing.production_ready to be no
+    expect gate_missing.release_blocked to be yes
+    set gate_known to goaccess_core.checkpoint_production_mode_gate(yes)
+    expect gate_known.ok to be no
+    expect gate_known.release_blocked to be yes
+    expect goaccess_core.create_private_exclusive_file_production("tests/fixtures/tmp-prod-gate.ckpt", "x") to be no
+    expect files.exists("tests/fixtures/tmp-prod-gate.ckpt") to be no
 end
 test "goaccess: adversarial review fixes cover calendar metadata ambiguity cloning and bounded fd keys"
     import goaccess_core
@@ -6530,4 +6717,277 @@ test "goaccess: release-blocked contracts fail closed and metadata gaps are expl
     expect goaccess_core.days_in_month(2, 10000) to be 0
     expect goaccess_core.days_in_month(2, 2000.5) to be 0
     expect goaccess_core.days_in_month("NaN", "NaN") to be 0
+end
+test "goaccess: checkpoint v3 encrypts sensitive payload at rest and authenticates tampering"
+    import goaccess_core
+    import files
+    set strong to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set log to "tests/fixtures/tmp-" + suffix + "-confidential.log"
+    set cp to "tests/fixtures/tmp-" + suffix + "-confidential.ckpt"
+    set secret_host to "203.0.113.77"
+    set secret_path to "/secret-path-review-195"
+    set secret_agent to "agent-secret-review-195"
+    set line to secret_host + " - - [12/Oct/2000:01:00:00 +0000] \"GET " + secret_path + " HTTP/1.1\" 200 128 \"-\" \"" + secret_agent + "\""
+    try
+        files.write(log, line + "\n")
+        set tailer to goaccess_core.new_tailer("combined", log, cp)
+        set refreshed to goaccess_core.tailer_refresh(tailer, line + "\n")
+        set saved to goaccess_core.save_checkpoint_keyed(cp, refreshed.tailer, strong)
+        expect saved.ok to be yes
+        set raw to files.read(cp)
+        expect text.contains(raw, secret_host) to be no
+        expect text.contains(raw, secret_path) to be no
+        expect text.contains(raw, secret_agent) to be no
+        expect text.contains(raw, "host_groups") to be no
+        expect text.contains(raw, "request_groups") to be no
+        expect text.contains(raw, "agent_groups") to be no
+        expect text.contains(raw, "\"acc\"") to be no
+        expect text.contains(raw, "{") to be no
+        set raw_trim to text.trim(raw)
+        set parts to text.split(raw_trim, " ")
+        expect length(parts) to be 3
+        expect length(parts[0]) to be 64
+        expect length(parts[1]) to be 32
+        expect goaccess_core.is_lower_hex_text(parts[0]) to be yes
+        expect goaccess_core.is_lower_hex_text(parts[1]) to be yes
+        expect goaccess_core.is_lower_hex_text(parts[2]) to be yes
+        expect length(parts[2]) % 2 to be 0
+        expect text.starts_with(parts[2], "{") to be no
+        set loaded to goaccess_core.load_checkpoint_keyed(cp, strong)
+        expect loaded.ok to be yes
+        set loaded_json to json.stringify(loaded.state)
+        expect text.contains(loaded_json, secret_host) to be yes
+        expect text.contains(loaded_json, secret_path) to be yes
+        expect text.contains(loaded_json, secret_agent) to be yes
+        set wrong_key to goaccess_core.load_payload_keyed(raw_trim, "26a4c393d2baa573c59047d709cdd073dcb2f107eb68a879bc2ed8106f4e3d6f")
+        expect wrong_key.ok to be no
+        expect wrong_key.code to be "unauthenticated"
+        set first_hex to text.slice(parts[2], 0, 1)
+        set flipped_first to "1"
+        if first_hex is "1" then
+            set flipped_first to "0"
+        end
+        set mutated_cipher to flipped_first + goaccess_core.slice_safe(parts[2], 1, length(parts[2]) - 1)
+        expect mutated_cipher is not parts[2] to be yes
+        files.write(cp, parts[0] + " " + parts[1] + " " + mutated_cipher + "\n")
+        set tampered to goaccess_core.load_checkpoint_keyed(cp, strong)
+        expect tampered.ok to be no
+        expect tampered.code to be "unauthenticated"
+        expect text.contains(tampered.message, "checksum") to be yes
+    finally
+        for each name in [log, cp, cp + ".lock"]
+            if files.exists(name) then
+                files.delete(name)
+            end
+        end
+    end
+end
+test "goaccess: stdin ingestion rejects special devices pipes and oversized no-newline runs"
+    import goaccess_core
+    import files
+    set oversized_path to "tests/fixtures/tmp-" + text.replace(uuid.generate(), "-", "") + "-stdin-noline.log"
+    // Streaming TUI/server ingestion resolves stdin and rejects non-regular
+    // sources before any line-reader or budget path can materialize them.
+    set zero_check to goaccess_core.stream_stdin_precheck_path("/dev/zero")
+    expect zero_check.ok to be no
+    expect text.contains(zero_check.message, "regular file") to be yes
+    set zero_read to goaccess_core.stream_stdin_read_lines_path("/dev/zero")
+    expect zero_read.ok to be no
+    expect length(zero_read.lines) to be 0
+    set pipe_check to goaccess_core.stream_stdin_precheck_path("pipe:[195195]")
+    expect pipe_check.ok to be no
+    expect text.contains(pipe_check.message, "pipes") to be yes
+    set fifo_check to goaccess_core.stream_stdin_precheck_path("fifo:[195195]")
+    expect fifo_check.ok to be no
+    expect text.contains(fifo_check.message, "regular file") to be yes
+    set dir_check to goaccess_core.stream_stdin_precheck_path("tests/fixtures")
+    expect dir_check.ok to be no
+    expect text.contains(dir_check.message, "regular file") to be yes
+    set dev_check to goaccess_core.stream_stdin_precheck_path("/dev")
+    expect dev_check.ok to be no
+    set null_read to goaccess_core.stream_stdin_read_lines_path("/dev/null")
+    expect null_read.ok to be yes
+    expect null_read.kind to be "null"
+    expect length(null_read.lines) to be 0
+    try
+        // A huge single line without a newline is rejected by the bounded
+        // prevalidation used by both TUI and --serve before ingestion.
+        files.write(oversized_path, text.pad("", 70000, "x"))
+        set oversized_read to goaccess_core.stream_stdin_read_lines_path(oversized_path)
+        expect oversized_read.ok to be no
+        expect text.contains(oversized_read.message, "maximum length") to be yes
+        expect length(oversized_read.lines) to be 0
+        // Oversized lines also never pass the post-read stream budget.
+        set budget to goaccess_core.stream_budget_accept(text.pad("", 70000, "x"), 0, 0)
+        expect budget.ok to be no
+        // Normal regular-file stdin prevalidation still yields bounded lines.
+        files.write(oversized_path, "q\n\n")
+        set regular_read to goaccess_core.stream_stdin_read_lines_path(oversized_path)
+        expect regular_read.ok to be yes
+        expect regular_read.kind to be "file"
+        expect length(regular_read.lines) to be 2
+        expect regular_read.lines[0] to be "q"
+        expect regular_read.lines[1] to be ""
+    finally
+        if files.exists(oversized_path) then
+            files.delete(oversized_path)
+        end
+    end
+end
+test "goaccess: CLI modes are exclusive and one-shot executes all outputs"
+    import goaccess_core
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set html_a to "tests/fixtures/tmp-" + suffix + "-all-a.html"
+    set html_b to "tests/fixtures/tmp-" + suffix + "-all-b.html"
+    set metrics to "tests/fixtures/tmp-" + suffix + "-all.prom"
+    try
+        set conflicts to goaccess_core.main(["--serve", "--follow", "--log", "tests/fixtures/access.log"])
+        expect conflicts.ok to be no
+        expect text.contains(conflicts.message, "conflicting modes") to be yes
+        set serve_json to goaccess_core.main(["--serve", "--json", "--log", "tests/fixtures/access.log"])
+        expect serve_json.ok to be no
+        expect text.contains(serve_json.message, "--serve") to be yes
+        set tui_html to goaccess_core.main(["--tui", "--html", html_a, "--log", "tests/fixtures/access.log"])
+        expect tui_html.ok to be no
+        expect text.contains(tui_html.message, "--tui") to be yes
+        set follow_report to goaccess_core.main(["--follow", "--report", "--log", "tests/fixtures/access.log"])
+        expect follow_report.ok to be no
+        expect text.contains(follow_report.message, "--report") to be yes
+        set all_options to {log: "tests/fixtures/access.log", format: "combined", html: html_a, out: html_b, metrics: metrics, json: no, report: no}
+        set all_result to goaccess_core.run_once(all_options)
+        expect all_result.ok to be yes
+        expect files.exists(html_a) to be yes
+        expect files.exists(html_b) to be yes
+        expect files.exists(metrics) to be yes
+        expect text.contains(files.read(html_a), "app-goaccess dashboard") to be yes
+        expect text.contains(files.read(metrics), "goaccess_requests_total") to be yes
+        set out_only to goaccess_core.main(["--log", "tests/fixtures/access.log", "--out", html_a])
+        expect out_only.ok to be yes
+    finally
+        for each tmp_file in [html_a, html_b, metrics]
+            if files.exists(tmp_file) then
+                files.delete(tmp_file)
+            end
+        end
+    end
+end
+test "goaccess: follow refresh wall and interval bounds terminate huge finite values"
+    import goaccess_core
+    import files
+    expect goaccess_core.follow_max_refreshes({max_refreshes: 999999999}) to be 100000
+    expect goaccess_core.follow_max_refreshes({max_refreshes: 1e308}) to be 100000
+    expect goaccess_core.follow_max_refreshes({max_refreshes: -5}) to be 1000
+    expect goaccess_core.follow_wall_budget({max_wall_seconds: 1e308}) to be 86400
+    expect goaccess_core.follow_wall_budget({max_wall_seconds: -1}) to be 3600
+    expect goaccess_core.follow_wall_budget({max_wall_seconds: 0.001}) to be 0.001
+    set clamp_refresh to goaccess_core.parse_args(["--max-refreshes=999999999"])
+    expect clamp_refresh.max_refreshes to be 100000
+    set clamp_wall to goaccess_core.parse_args(["--max-wall-seconds=999999999"])
+    expect clamp_wall.max_wall_seconds to be 86400
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set cp to "tests/fixtures/tmp-" + suffix + "-wall.ckpt"
+    try
+        set options to {log: "tests/fixtures/access.log", format: "combined", checkpoint: cp, checkpoint_key: "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1", html: nothing, out: nothing, metrics: nothing, max_refreshes: 999999999, max_wall_seconds: 0.001, interval: 999999999, limit: 5}
+        set result to goaccess_core.run_follow(options)
+        expect result.ok to be yes
+        expect files.exists(cp) to be yes
+    finally
+        for each tmp_file in [cp, cp + ".lock"]
+            if files.exists(tmp_file) then
+                files.delete(tmp_file)
+            end
+        end
+    end
+end
+test "goaccess: TUI end-to-end clamps intervals and handles malformed options and records"
+    import goaccess_core
+    import files
+    import path
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set log to "tests/fixtures/tmp-" + suffix + "-tui.log"
+    set cp to "tests/fixtures/tmp-" + suffix + "-tui.ckpt"
+    try
+        set malformed to "not a valid log record\n" + "1.1.1.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /tui HTTP/1.1\" 200 17 \"-\" \"curl/7.68.0\"\n"
+        files.write(log, malformed)
+        set bad_format to goaccess_core.run_tui({log: log, format: "bogus", checkpoint: cp, interval: 0, page_size: 5, limit: 5})
+        expect bad_format.ok to be no
+        expect text.contains(bad_format.message, "format") to be yes
+        set missing_log to goaccess_core.run_tui(nothing)
+        expect missing_log.ok to be no
+        set tui_options to {log: log, format: "combined", checkpoint: nothing, checkpoint_key: nothing, html: nothing, out: nothing, metrics: nothing, interval: 999999999, page_size: 0, limit: 0}
+        set stdin_state to goaccess_core.stream_stdin_precheck()
+        set tui_result to goaccess_core.run_tui(tui_options)
+        // Minimal option records must not fail on missing optional fields.
+        set minimal to {log: log}
+        set minimal_result to goaccess_core.run_tui(minimal)
+        if stdin_state.ok is yes then
+            expect tui_result.ok to be yes
+            expect minimal_result.ok to be yes
+        else
+            expect tui_result.ok to be no
+            expect text.contains(tui_result.message, "regular file") to be yes
+            expect minimal_result.ok to be no
+            expect text.contains(minimal_result.message, "regular file") to be yes
+        end
+    finally
+        for each name in path.list("tests/fixtures")
+            if text.contains(name, suffix) then
+                files.delete("tests/fixtures/" + name)
+            end
+        end
+        if files.exists("tests/fixtures/access.log.goaccess.ckpt") then
+            files.delete("tests/fixtures/access.log.goaccess.ckpt")
+        end
+        if files.exists("tests/fixtures/access.log.goaccess.ckpt.lock") then
+            files.delete("tests/fixtures/access.log.goaccess.ckpt.lock")
+        end
+    end
+end
+test "goaccess: KDF cache cleanup and same-key-salt reuse rejection"
+    import goaccess_core
+    set strong to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
+    set body to "{\"version\":1}"
+    expect goaccess_core.checkpoint_crypto_cache_clear() to be yes
+    expect goaccess_core.checkpoint_kdf_cache_size() to be 0
+    set salt to goaccess_core.crypto_token_hex()
+    set first to goaccess_core.checkpoint_seal_keyed_salted(body, strong, salt)
+    expect first is not "" to be yes
+    set second to goaccess_core.checkpoint_seal_keyed_salted(body, strong, salt)
+    expect second to be ""
+    expect goaccess_core.checkpoint_nonce_registry_size() >= 1 to be yes
+    set stats to goaccess_core.checkpoint_kdf_cache_stats()
+    expect stats.keyed_by_digest to be yes
+    expect stats.bounded to be yes
+    expect stats.max_entries to be 256
+    set crypto_stats to goaccess_core.checkpoint_crypto_cache_stats()
+    expect crypto_stats.kdf_cache_keyed_by_digest to be yes
+    expect crypto_stats.nonce_reuse_rejection to be yes
+    expect crypto_stats.cleanup_function to be "checkpoint_crypto_cache_clear"
+    expect goaccess_core.checkpoint_crypto_cache_clear() to be yes
+    expect goaccess_core.checkpoint_kdf_cache_size() to be 0
+    expect goaccess_core.checkpoint_nonce_registry_size() to be 0
+    // After explicit cleanup, the same key/salt is usable again.
+    set third to goaccess_core.checkpoint_seal_keyed_salted(body, strong, salt)
+    expect third is not "" to be yes
+    expect goaccess_core.checkpoint_crypto_cache_clear() to be yes
+end
+test "goaccess: server and follow reject malformed option records"
+    import goaccess_core
+    set bad_server_format to goaccess_core.run_server({format: 5})
+    expect bad_server_format.ok to be no
+    expect text.contains(bad_server_format.message, "format") to be yes
+    set bad_server_stdin to goaccess_core.run_server({_stdin_path: "/dev/null"})
+    expect bad_server_stdin.ok to be no
+    expect text.contains(bad_server_stdin.message, "_stdin_path") to be yes
+    set empty_follow to goaccess_core.run_follow({})
+    expect empty_follow.ok to be no
+    expect text.contains(empty_follow.message, "--log") to be yes
+    set bad_follow_format to goaccess_core.run_follow({log: "tests/fixtures/access.log", format: 5})
+    expect bad_follow_format.ok to be no
+    expect text.contains(bad_follow_format.message, "format") to be yes
+    set bad_tui_stdin to goaccess_core.run_tui({log: "tests/fixtures/access.log", _stdin_path: "/dev/null"})
+    expect bad_tui_stdin.ok to be no
+    expect text.contains(bad_tui_stdin.message, "_stdin_path") to be yes
 end
