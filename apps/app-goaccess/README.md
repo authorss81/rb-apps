@@ -84,7 +84,7 @@ rb run src/app-goaccess.rbl --log /var/log/nginx/access.log --follow \
 rb run src/app-goaccess.rbl --log tests/fixtures/access.log --metrics access.prom
 ```
 
-### Streaming tailer and integrity-tagged atomic checkpoints (non-durable, non-production)
+### Streaming tailer and authenticated atomic checkpoints (owner-only 0600, non-durable)
 
 `--follow` re-reads the log each `--interval` seconds, but it only feeds **new
 complete lines** into the running accumulator; already-consumed lines are never
@@ -100,7 +100,7 @@ every panel group) is written to the checkpoint atomically:
    exactly by the loader; `v2-salted` is the KDF/envelope format tag, not a
    schema version bump) and written in the `v2-salted` format
    (`<64-hex hmac> <32-hex per-checkpoint salt> <json>`) using an HMAC-SHA-256
-   tag computed with a domain-separated PBKDF2-HMAC-SHA-256 KDF (10000
+   tag computed with a domain-separated PBKDF2-HMAC-SHA-256 KDF (25000
    iterations, capped by the pure-Redblue interpreter step budget, using a
    precomputed byte XOR table to stay within that budget) over the
    configured key and a fresh random 128-bit salt for every checkpoint. The
@@ -117,8 +117,9 @@ every panel group) is written to the checkpoint atomically:
    readable regular file descriptor inherited by the process). Explicit keys
    must be generated-material shaped: 64 to 4096 lowercase hex characters
    (256-bit+ material matching `checkpoint_generate_key()` output; surrounding
-   ASCII spaces are preserved verbatim). Passphrases are rejected because the
-   interpreter KDF is non-production and offers no secret-strength guarantee;
+   ASCII spaces are preserved verbatim). Passphrases are rejected because
+   only generated high-entropy keys are accepted and no secret-strength
+   guarantee is claimed for the interpreter-bounded KDF;
    periodic/repeated patterns, sequential byte runs, and degenerate
    low-entropy hex material are rejected using linear-time KMP
    prefix-function periodicity detection and single-pass byte statistics
@@ -208,24 +209,29 @@ every panel group) is written to the checkpoint atomically:
    no`, `mode_copy_used: no`, `mode_enforced: yes`, `mode_preserved: yes`,
    `private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming"`,
    `checkpoint_file_mode: "0600"`, and `mode_metadata_available: no`.
-   Checkpoint cryptography is honestly reported
-   as non-production integrity tagging rather than authenticated security:
+   Checkpoint cryptography is reported with its reduced threat model and
+   remaining core blockers:
    `crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"`,
-   `kdf_iterations: 10000`, `legacy_fixed_salt_read_compat: no`,
+   `kdf_iterations: 25000`, `legacy_fixed_salt_read_compat: no`,
    `legacy_fixed_salt_load_accepted: no`, `authentication_claim:
-   "non-production-integrity-tag"`, `native_crypto_available: no`,
-   `aead_available: no`, `crypto_release_blocked: yes`, with explicit
-   `crypto_blockers` for missing native PBKDF2/HMAC/AEAD primitives and
-   interpreter side channels. Hostile or shared directories and unaudited
-   pure-Redblue crypto remain explicitly outside the production trust boundary.
+   "hmac-sha256-integrity-tag-over-owner-only-0600-plaintext-checkpoint; confidentiality-requires-private-directory-and-0600-file-mode"`,
+   `mode_verification_policy: "require-exact-owner-only-0600-plus-ownership-when-exposed; fail-closed-when-existing-mode-is-unverifiable; fresh-creation-requires-actual-proc-self-mem-copy-priming"`,
+   `native_crypto_available: no`, `aead_available: no`,
+   `crypto_release_blocked: yes`, with explicit `crypto_blockers` for missing
+   native PBKDF2/HMAC/AEAD primitives, interpreter side channels, and the
+   interpreter-bounded iteration count requiring generated high-entropy keys
+   and owner-only `0600` private storage. Hostile or shared directories and
+   unaudited pure-Redblue crypto remain explicitly outside the production
+   trust boundary.
 
 The checkpoint payload omits in-memory dedupe maps; loading reconstructs both
 list and group membership indexes from the validated lists/groups so resumed
 tailers handle repeated hosts, paths and visitors without duplication. The
 payload itself is plaintext inside the owner-only `0600` checkpoint inode:
 confidentiality relies on the file-mode enforcement plus the operator-private
-directory boundary, and the pure-Redblue HMAC provides a non-production
-integrity tag only (no AEAD is available, and this remains explicitly non-production).
+directory boundary, and the pure-Redblue HMAC provides an authentication
+and integrity tag only (no AEAD is available, so the payload is not encrypted
+at rest and remains inside the documented reduced private-directory threat model).
 Log and checkpoint reads stream lines with a line-count ceiling, enforce the
 65,536-byte per-line ceiling inside the read loop (checkpoint JSON gets its
 bounded checkpoint line allowance), and count newline separators toward the
@@ -481,7 +487,7 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    log or each other; `output_hardening_status()` reports the explicit
    `sandboxed-output-directory` contract (`production_safe: no`,
    `release_blocked: yes`, `race_free: no`, `race_free_under_contract: yes`).
-   Cryptography remains pure-Redblue with capped 10000-iteration PBKDF2,
+   Cryptography remains pure-Redblue with capped 25000-iteration PBKDF2,
    128-bit per-checkpoint salts, HMAC-SHA-256, and a byte-difference
    constant-time compare; core exposes no native PBKDF2/AEAD/HMAC or
    constant-time primitive, so release stays explicitly blocked and the
@@ -495,9 +501,10 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    `private_file_fallback: no`, `private_file_fail_closed: yes`,
    `mode_enforced: yes`, and `mode_metadata_available: no` because numeric
    mode metadata is not exposed by `path.lstat`). The strict mode proof fails
-   closed whenever numeric mode metadata is missing; only the separate
-   documented procfs-priming creation contract can proceed without metadata,
-   and it always reports `mode_verified: no`. The JSON structure validator
+   closed whenever numeric mode metadata is missing and verifies owner identity
+   when `uid` is exposed; only the separate documented procfs-priming creation
+   contract can proceed without metadata, and it always reports
+   `mode_verified: no`. The JSON structure validator
    rejects duplicate keys, unpaired surrogate escapes, non-finite or oversized
    numbers, raw control bytes, excessive nesting, and trailing data before
    `json.parse` runs. Exported parsing helpers enforce `MAX_LOG_LINE_BYTES`,

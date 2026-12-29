@@ -144,7 +144,13 @@ test "goaccess: parse_time validates calendar dates and sane years"
     expect bad_zone.ok to be no
     set epoch_west_rollover to goaccess_core.parse_time("01/Jan/1970:00:00:00 +2359")
     expect epoch_west_rollover.ok to be no
-    expect text.contains(epoch_west_rollover.message, "supported date range") to be yes
+    expect goaccess_core.parse_time("10/Oct/2000:13:55:36 +1400").ok to be yes
+    expect goaccess_core.parse_time("10/Oct/2000:13:55:36 -1200").ok to be yes
+    for each invalid_offset in ["+1401", "-1401", "+1500", "-1500", "+2359", "-2359", "+1260", "-9999"]
+        set invalid_zone to goaccess_core.parse_time("10/Oct/2000:13:55:36 " + invalid_offset)
+        expect invalid_zone.ok to be no
+        expect text.contains(invalid_zone.message, "timezone") to be yes
+    end
 end
 test "goaccess: sanitizer rejects bidi and invisible formatting controls"
     import goaccess_core
@@ -256,6 +262,11 @@ test "goaccess: parse_line rejects fractional status and junk bytes"
     expect low_status.ok to be no
     set high_status to goaccess_core.parse_line(prefix + "600 1 \"-\" \"x\"", "combined")
     expect high_status.ok to be no
+    for each bad_status in ["000200", "2000", "20", "0200", "2", "00200"]
+        set overlong_status to goaccess_core.parse_line(prefix + bad_status + " 1 \"-\" \"x\"", "combined")
+        expect overlong_status.ok to be no
+        expect overlong_status.entry is nothing to be yes
+    end
     set zero_bytes to goaccess_core.parse_line(prefix + "200 0 \"-\" \"x\"", "combined")
     expect zero_bytes.ok to be yes
     expect zero_bytes.entry.bytes to be 0
@@ -2585,7 +2596,8 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
     import files
     import path
     expect goaccess_core.hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
-    expect goaccess_core.checkpoint_derive_key_with_salt("password", bytes.from_text("salt")) to be "5ec02b91a4b59c6f59dd5fbe4ca649ece4fa8568cdb8ba36cf41426e8805522b"
+    expect goaccess_core.checkpoint_derive_key_with_salt("password", bytes.from_text("salt")) to be ""
+    expect goaccess_core.checkpoint_derive_key_with_salt("correct horse battery staple correct horse battery staple", bytes.from_text("salt")) to be ""
     set salt_bytes to []
     set salt_i to 0
     while salt_i < 16
@@ -2593,7 +2605,7 @@ test "goaccess: checkpoint counters HMAC permissions and documented persistence 
         set salt_i to salt_i + 1
     end
     set pbkdf_key to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
-    expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, salt_bytes) to be "3344f360e740a6025b7c5c0dad4bb3ac179b2414a165777332377ac13fda8d4a"
+    expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, salt_bytes) to be "a94d80f2da07ec1b4698ac7d49ea6aa27a693218112949964299ed41064bd35a"
     expect goaccess_core.checkpoint_derive_key_with_salt("", bytes.from_text("salt")) to be ""
     expect goaccess_core.checkpoint_derive_key_with_salt(pbkdf_key, []) to be ""
     expect goaccess_core.checkpoint_derive_key_with_salt(nothing, bytes.from_text("salt")) to be ""
@@ -3193,7 +3205,14 @@ test "goaccess: panel rendering budget streams rows without amplification"
     set empty_panel to goaccess_core.render_panel_html_bounded(stats, "files", 10000, 64)
     expect empty_panel to be ""
     set minimal_panel to goaccess_core.render_panel_html_bounded(stats, "files", 10000, 100)
-    expect text.contains(minimal_panel, "No data.") to be yes
+    expect text.contains(minimal_panel, "Output truncated.") to be yes
+    expect text.contains(minimal_panel, "No data.") to be no
+    expect length(bytes.from_text(minimal_panel)) <= 100 to be yes
+    set empty_stats_low to goaccess_core.empty_stats(0)
+    set empty_minimal to goaccess_core.render_panel_html_bounded(empty_stats_low, "files", 10000, 100)
+    expect text.contains(empty_minimal, "No data.") to be yes
+    expect text.contains(empty_minimal, "Output truncated.") to be no
+    expect length(bytes.from_text(empty_minimal)) <= 100 to be yes
     set small_stats to goaccess_core.empty_stats(0)
     set small_stats.files to [{label: "only", key: "only", hits: 1, visitors: 1, bandwidth: 1}]
     set small_panel to goaccess_core.render_panel_html_bounded(small_stats, "files", 5, 4000)
@@ -3279,6 +3298,20 @@ test "goaccess: multibyte parser limits use UTF-8 byte budgets consistently"
     set truncated to goaccess_core.sanitize_display(giant_path, 2048)
     expect length(bytes.from_text(truncated)) <= 2048 to be yes
     expect text.ends_with(truncated, "\u00e9") to be yes
+    // Multibyte timestamp boundary: byte length (not character count) governs
+    // the line ceiling, and non-ASCII timestamps fail closed before slicing.
+    set timestamp_under_bytes to "10/Oct/2000:13:55:36 -0700" + text.pad("", 32754, "\u00e9")
+    expect length(bytes.from_text(timestamp_under_bytes)) <= 65536 to be yes
+    set under_result to goaccess_core.parse_time(timestamp_under_bytes)
+    expect under_result.ok to be no
+    expect text.contains(under_result.message, "non-ASCII") to be yes
+    set timestamp_over_bytes to "10/Oct/2000:13:55:36 -0700" + text.pad("", 32761, "\u00e9")
+    expect length(bytes.from_text(timestamp_over_bytes)) > 65536 to be yes
+    set over_result to goaccess_core.parse_time(timestamp_over_bytes)
+    expect over_result.ok to be no
+    expect text.contains(over_result.message, "too long") to be yes
+    set multibyte_zone to goaccess_core.parse_time("10/Oct/2000:13:55:36 +05\u00e90")
+    expect multibyte_zone.ok to be no
 end
 test "goaccess: vhost rejects vhost-less and empty-vhost records while regex anchors reject newlines"
     import goaccess_core
@@ -3507,7 +3540,8 @@ test "goaccess: default checkpoints avoid shared temp and stream budgets are enf
     expect text.starts_with(private_default, "/tmp/") to be no
     expect goaccess_core.path_in_shared_temp(private_default) to be no
     set private_contract to goaccess_core.checkpoint_path_contract(private_default)
-    expect private_contract.ok to be yes
+    expect private_contract.ok to be no
+    expect private_contract.usable to be yes
     expect private_contract.production_safe to be no
     expect private_contract.production_ready to be no
     expect private_contract.release_blocked to be yes
@@ -3637,6 +3671,17 @@ test "goaccess: group_visit large visitor cardinality stays indexed and capped"
     set c4 to goaccess_core.group_visit_indexed_capped(c3.groups, "k", 1, "v3", c3.indexes, "d", 1, 2)
     expect c4.dropped_visitors to be 1
     expect length(goaccess_core.map_get(c4.groups, "k").visitors) to be 2
+    set legacy_groups to collections.defaultdict(nothing)
+    set legacy_one to goaccess_core.group_visit_capped(legacy_groups, "g1", 1, "v1", 1, 1)
+    expect legacy_one.dropped_groups to be 0
+    expect legacy_one.dropped_visitors to be 0
+    set legacy_two to goaccess_core.group_visit_capped(legacy_one.groups, "g2", 1, "v2", 1, 1)
+    expect legacy_two.dropped_groups to be 1
+    expect length(legacy_two.groups.entries) to be 1
+    set legacy_three to goaccess_core.group_visit_capped(legacy_two.groups, "g1", 1, "v2", 1, 1)
+    expect legacy_three.dropped_groups to be 0
+    expect legacy_three.dropped_visitors to be 1
+    expect length(goaccess_core.map_get(legacy_three.groups, "g1").visitors) to be 1
 end
 test "goaccess: hostile stats rows and labels stay within render budgets"
     import goaccess_core
@@ -3890,14 +3935,18 @@ test "goaccess: oversized pre-existing targets are replaced without whole-file c
 end
 test "goaccess: checkpoint path contract rejects shared temp roots and writable directory metadata"
     import goaccess_core
+    set self_uid to goaccess_core.private_process_uid()
     for each shared in ["/tmp/app-goaccess.ckpt", "/var/tmp/app-goaccess.ckpt", "/dev/shm/app-goaccess.ckpt", "/run/lock/app-goaccess.ckpt"]
         set denied to goaccess_core.checkpoint_path_contract(shared)
         expect denied.ok to be no
+        expect denied.usable to be no
         expect text.contains(denied.message, "shared temporary directory") to be yes
     end
-    set clean_meta to {kind: "directory", size: 4096, is_symlink: no, mode: 448}
+    set clean_meta to {kind: "directory", size: 4096, is_symlink: no, mode: 448, uid: self_uid}
     set clean_contract to goaccess_core.checkpoint_path_contract_with_meta("tests/fixtures/tmp-contract.ckpt", clean_meta)
-    expect clean_contract.ok to be yes
+    expect clean_contract.ok to be no
+    expect clean_contract.usable to be yes
+    expect clean_contract.release_blocked to be yes
     expect clean_contract.mode_checked to be yes
     set world_meta to {kind: "directory", size: 4096, is_symlink: no, mode: 511}
     set world_contract to goaccess_core.checkpoint_path_contract_with_meta("tests/fixtures/tmp-contract.ckpt", world_meta)
@@ -3912,10 +3961,12 @@ test "goaccess: checkpoint path contract rejects shared temp roots and writable 
     expect sticky_contract.ok to be no
     set unknown_meta to {kind: "directory", size: 4096, is_symlink: no}
     set unknown_contract to goaccess_core.checkpoint_path_contract_with_meta("tests/fixtures/tmp-contract.ckpt", unknown_meta)
-    expect unknown_contract.ok to be yes
-    expect unknown_contract.mode_checked to be no
+    expect unknown_contract.ok to be no
+    expect unknown_contract.usable to be no
+    expect text.contains(unknown_contract.message, "unavailable") to be yes
     set prod_contract to goaccess_core.checkpoint_path_contract("tests/fixtures/tmp-contract.ckpt")
-    expect prod_contract.ok to be yes
+    expect prod_contract.ok to be no
+    expect prod_contract.usable to be yes
     expect prod_contract.production_safe to be no
     expect prod_contract.production_ready to be no
     expect prod_contract.release_blocked to be yes
@@ -5016,7 +5067,11 @@ test "goaccess: output sandbox contract rejects shared temp and documents limits
     set missing_parent to "tests/fixtures/no-such-parent-" + text.replace(uuid.generate(), "-", "") + "/out.html"
     expect goaccess_core.output_path_contract(missing_parent).ok to be no
     expect text.contains(goaccess_core.output_path_contract(missing_parent).message, "cannot anchor parent directory") to be yes
-    expect goaccess_core.output_path_contract("tests/fixtures/tmp-contract.html").ok to be yes
+    set good_contract to goaccess_core.output_path_contract("tests/fixtures/tmp-contract.html")
+    expect good_contract.ok to be no
+    expect good_contract.usable to be yes
+    expect good_contract.release_blocked to be yes
+    expect good_contract.mode_checked to be no
 end
 
 
@@ -5115,7 +5170,7 @@ test "goaccess: salted checkpoint v2 authenticates and rejects tamper replay tru
         set status to goaccess_core.checkpoint_hardening_status()
         expect status.crypto_algorithm to be "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"
         expect status.kdf_salt_mode to be "per-checkpoint-random-128-bit"
-        expect status.kdf_iterations to be 10000
+        expect status.kdf_iterations to be 25000
         expect status.legacy_fixed_salt_read_compat to be no
         expect status.legacy_fixed_salt_load_accepted to be no
         expect status.private_file_fallback to be no
@@ -5396,7 +5451,8 @@ end
 
 test "goaccess: checkpoint path contract rejects dot dot root and trailing slash paths"
     import goaccess_core
-    set clean_meta to {kind: "directory", size: 4096, is_symlink: no, mode: 448}
+    set self_uid to goaccess_core.private_process_uid()
+    set clean_meta to {kind: "directory", size: 4096, is_symlink: no, mode: 448, uid: self_uid}
     for each invalid in [".", "..", "/", "tests/fixtures/", "tests/fixtures/.", "tests/fixtures/.."]
         set rejected to goaccess_core.checkpoint_path_contract(invalid)
         expect rejected.ok to be no
@@ -5409,7 +5465,7 @@ test "goaccess: checkpoint path contract rejects dot dot root and trailing slash
     expect world_denied.checked to be yes
     set group_denied to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 509})
     expect group_denied.ok to be no
-    set private_ok to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 448})
+    set private_ok to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 448, uid: self_uid})
     expect private_ok.ok to be yes
     expect private_ok.checked to be yes
 end
@@ -5489,7 +5545,7 @@ test "goaccess: checkpoint KDF salt bounds wrong-key and cross-key replay fail c
         expect length(salt_one) to be 32
         expect salt_one is not salt_two to be yes
         set status to goaccess_core.checkpoint_hardening_status()
-        expect status.kdf_iterations to be 10000
+        expect status.kdf_iterations to be 25000
         expect status.kdf_salt_mode to be "per-checkpoint-random-128-bit"
         set tailer to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", cp)
         set refreshed to goaccess_core.tailer_refresh(tailer, files.read("tests/fixtures/access.log"))
@@ -6146,24 +6202,76 @@ test "goaccess: public helper caps and tokenizer reject newline-injected fields"
     set clean_tokens to goaccess_core.split_log_tokens("a \"b c\" [d e] f")
     expect clean_tokens to be ["a", "b c", "d e", "f"]
 end
-test "goaccess: tiny raw identity caps stay bounded and escape reserved markers"
+test "goaccess: tiny raw identity caps reject truncated digest exposure"
     import goaccess_core
     set over to text.pad("", 80, "x") + "a"
-    for each cap in [0, 1, 2, 5, 9, 16, 32, 33]
+    set over_b to text.pad("", 80, "x") + "b"
+    set cap to 0
+    while cap <= 32
         set marker to goaccess_core.raw_field_identity(over, cap)
+        expect marker to be ""
         expect length(bytes.from_text(marker)) <= cap to be yes
         expect goaccess_core.raw_field_identity(over, cap) to be marker
+        expect goaccess_core.raw_field_identity(over_b, cap) to be ""
+        set cap to cap + 1
     end
+    set capped_a to goaccess_core.raw_field_identity(over, 33)
+    set capped_b to goaccess_core.raw_field_identity(over_b, 33)
+    expect length(bytes.from_text(capped_a)) to be 33
+    expect text.starts_with(capped_a, "~") to be yes
+    expect capped_a is not capped_b to be yes
+    expect capped_b is not "" to be yes
     set tagged_literal to "~nontext-" + text.pad("", 8, "a")
-    set escaped_tagged to goaccess_core.raw_field_identity(tagged_literal, 20)
+    set escaped_tagged to goaccess_core.raw_field_identity(tagged_literal, 64)
     expect escaped_tagged is not tagged_literal to be yes
-    expect length(bytes.from_text(escaped_tagged)) <= 20 to be yes
-    set small_gen to goaccess_core.raw_field_identity(text.pad("", 40, "z"), 16)
-    set small_again to goaccess_core.raw_field_identity(small_gen, 16)
+    expect length(bytes.from_text(escaped_tagged)) <= 64 to be yes
+    expect goaccess_core.raw_field_identity(nothing, 32) to be ""
+    expect goaccess_core.raw_field_identity(nothing, 40) to be ""
+    set nontext_marker to goaccess_core.raw_field_identity(nothing, 41)
+    expect length(bytes.from_text(nontext_marker)) to be 41
+    expect text.starts_with(nontext_marker, "~nontext-") to be yes
+    set small_gen to goaccess_core.raw_field_identity(text.pad("", 100, "z"), 64)
+    expect length(bytes.from_text(small_gen)) to be 64
+    set small_again to goaccess_core.raw_field_identity(small_gen, 64)
     expect small_again is not small_gen to be yes
-    expect length(bytes.from_text(small_again)) <= 16 to be yes
+    expect length(bytes.from_text(small_again)) to be 64
     expect goaccess_core.raw_field_identity("a", 0) to be ""
     expect goaccess_core.raw_field_identity("b", 0) to be ""
+end
+test "goaccess: safe_label_value rejects caps that cannot carry 128-bit markers"
+    import goaccess_core
+    set raw to text.pad("", 300, "x") + "a"
+    set raw_two to text.pad("", 300, "x") + "b"
+    set cap to 0
+    while cap < 33
+        expect goaccess_core.safe_label_value(raw, cap) to be ""
+        set cap to cap + 1
+    end
+    expect goaccess_core.safe_label_value("tiny", 4) to be "tiny"
+    set marker33 to goaccess_core.safe_label_value(raw, 33)
+    set marker33_two to goaccess_core.safe_label_value(raw_two, 33)
+    expect length(bytes.from_text(marker33)) to be 33
+    expect text.starts_with(marker33, "~") to be yes
+    expect marker33_two is not marker33 to be yes
+    set cap to 33
+    while cap <= 69
+        set label_a to goaccess_core.safe_label_value(raw, cap)
+        set label_b to goaccess_core.safe_label_value(raw_two, cap)
+        expect label_a is not label_b to be yes
+        expect length(bytes.from_text(label_a)) <= cap to be yes
+        expect length(bytes.from_text(label_b)) <= cap to be yes
+        set reescaped to goaccess_core.safe_label_value(label_a, cap)
+        expect reescaped is not label_a to be yes
+        expect length(bytes.from_text(reescaped)) <= cap to be yes
+        set cap to cap + 1
+    end
+    set raw_long to text.pad("", 3000, "y")
+    set generated64 to goaccess_core.safe_label_value(raw_long, 2048)
+    expect length(bytes.from_text(generated64)) <= 2048 to be yes
+    expect goaccess_core.safe_label_value(generated64, 33) to be ""
+    set re34 to goaccess_core.safe_label_value(generated64, 34)
+    expect length(bytes.from_text(re34)) to be 34
+    expect text.ends_with(re34, "!") to be yes
 end
 test "goaccess: collection unwrapping only unwraps the runtime map wrapper shape"
     import goaccess_core
@@ -6182,6 +6290,12 @@ test "goaccess: collection unwrapping only unwraps the runtime map wrapper shape
     set fake_fetched to goaccess_core.map_get(m, "fake")
     expect is_record(fake_fetched) to be yes
     expect fake_fetched.value to be 1
+    set shaped_like_wrapper to {value: 123, dict: {entries: [], factory: nothing}}
+    set m to goaccess_core.map_put(m, "wrapper-shaped", shaped_like_wrapper)
+    set shaped_fetched to goaccess_core.map_get(m, "wrapper-shaped")
+    expect shaped_fetched is shaped_like_wrapper to be yes
+    expect shaped_fetched.value to be 123
+    expect goaccess_core.unwrap_collection_value(shaped_like_wrapper) is shaped_like_wrapper to be yes
     expect goaccess_core.map_get(m, "missing") is nothing to be yes
     expect goaccess_core.map_has_key(m, "p") to be yes
     expect goaccess_core.map_has_key(m, "missing") to be no
@@ -6197,6 +6311,7 @@ test "goaccess: JSON validator rejects parser differential edge cases"
 end
 test "goaccess: private file strict mode proof fails closed and priming is a reduced contract"
     import goaccess_core
+    set self_uid to goaccess_core.private_process_uid()
     set bare_stat to {kind: "file", is_symlink: no, size: 12}
     set strict_missing to goaccess_core.private_file_mode_proof(bare_stat, no)
     expect strict_missing.ok to be no
@@ -6208,7 +6323,10 @@ test "goaccess: private file strict mode proof fails closed and priming is a red
     expect strict_meta_yes.mode_known to be no
     set strict_symlink to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: yes, mode: 384}, yes)
     expect strict_symlink.ok to be no
-    set strict_0600 to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: no, mode: 384}, yes)
+    set strict_no_owner to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: no, mode: 384}, yes)
+    expect strict_no_owner.ok to be no
+    expect text.contains(strict_no_owner.message, "ownership") to be yes
+    set strict_0600 to goaccess_core.private_file_mode_proof({kind: "file", is_symlink: no, mode: 384, uid: self_uid}, yes)
     expect strict_0600.ok to be yes
     expect strict_0600.mode_verified to be yes
     expect strict_0600.mode_known to be yes
@@ -6218,15 +6336,37 @@ test "goaccess: private file strict mode proof fails closed and priming is a red
     expect strict_0644.mode_verified to be yes
     set priming_available to goaccess_core.private_file_priming_available()
     set priming_proof to goaccess_core.private_file_priming_proof(bare_stat, no)
-    if priming_available is yes then
-        expect priming_proof.ok to be yes
-    else
-        expect priming_proof.ok to be no
-    end
+    expect priming_proof.ok to be no
     expect priming_proof.mode_verified to be no
     expect priming_proof.mode_known to be no
+    expect text.contains(priming_proof.message, "fails closed") to be yes
     set priming_wrong_mode to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 420}, yes)
     expect priming_wrong_mode.ok to be no
+    set priming_world_writable to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 438}, yes)
+    expect priming_world_writable.ok to be no
+    set priming_good_mode to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 384, uid: self_uid}, yes)
+    expect priming_good_mode.ok to be yes
+    expect priming_good_mode.mode_verified to be yes
+    set priming_wrong_owner to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 384, uid: 999999}, yes)
+    expect priming_wrong_owner.ok to be no
+    set priming_invalid_owner to goaccess_core.private_file_priming_proof({kind: "file", is_symlink: no, mode: 384, uid: nothing}, yes)
+    expect priming_invalid_owner.ok to be no
+    expect text.contains(priming_invalid_owner.message, "ownership") to be yes
+    set dir_good to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 448, uid: self_uid})
+    expect dir_good.ok to be yes
+    set dir_unknown to goaccess_core.path_directory_meta_write_problem({kind: "directory", size: 4096})
+    expect dir_unknown.ok to be no
+    expect text.contains(dir_unknown.message, "unavailable") to be yes
+    set dir_insecure to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 493})
+    expect dir_insecure.ok to be no
+    set dir_wrong_owner to goaccess_core.path_directory_meta_write_problem({kind: "directory", mode: 448, uid: 999999})
+    expect dir_wrong_owner.ok to be no
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0, mode: 384}, yes, no).ok to be no
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0, mode: 420}, yes, yes).ok to be no
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0, mode: 384, uid: self_uid}, yes, yes).ok to be yes
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0}, no, yes).ok to be no
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 1, mode: 384}, yes, yes).ok to be no
+    expect goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 1}, no, yes).ok to be no
     set status to goaccess_core.checkpoint_hardening_status()
     expect status.production_safe to be no
     expect status.release_blocked to be yes
@@ -6235,4 +6375,159 @@ test "goaccess: private file strict mode proof fails closed and priming is a red
     expect status.aead_available to be no
     expect status.private_file_fallback to be no
     expect status.private_file_fail_closed to be yes
+end
+test "goaccess: adversarial review fixes cover calendar metadata ambiguity cloning and bounded fd keys"
+    import goaccess_core
+    import files
+    import path
+    set self_uid to goaccess_core.private_process_uid()
+    // Calendar helpers reject NaN-shaped/non-number/fraction/out-of-range values.
+    expect goaccess_core.days_in_month("NaN", 2000) to be 0
+    expect goaccess_core.days_in_month(nothing, 2000) to be 0
+    expect goaccess_core.days_in_month(1.5, 2000) to be 0
+    expect goaccess_core.days_in_month(0, 2000) to be 0
+    expect goaccess_core.days_in_month(13, 2000) to be 0
+    expect goaccess_core.days_in_month(2, 2000) to be 29
+    expect goaccess_core.days_in_month(2, 1900) to be 28
+    expect goaccess_core.is_leap_year("NaN") to be no
+    expect goaccess_core.is_leap_year(2000.5) to be no
+    // Conflicting environment key sources are rejected instead of silently prioritized.
+    set strong to "8f3a6170e18b7d53ae14be6b70b9ae2dae37542d6219404cd1639c2a1e47cab1"
+    set env_key_ok to goaccess_core.checkpoint_env_state_from_text("GOACCESS_CHECKPOINT_KEY=" + strong + "\u0000")
+    expect env_key_ok.ok to be yes
+    expect env_key_ok.key to be strong
+    for each ambiguous_env in [
+        "GOACCESS_CHECKPOINT_KEY=" + strong + "\u0000GOACCESS_CHECKPOINT_KEY_FILE=/tmp/other\u0000",
+        "GOACCESS_CHECKPOINT_KEY=" + strong + "\u0000GOACCESS_CHECKPOINT_KEY_FD=0\u0000",
+        "GOACCESS_CHECKPOINT_KEY_FILE=/tmp/other\u0000GOACCESS_CHECKPOINT_KEY_FD=0\u0000",
+    ]
+        set ambiguous to goaccess_core.checkpoint_env_state_from_text(ambiguous_env)
+        expect ambiguous.ok to be no
+        expect ambiguous.configured to be yes
+        expect text.contains(ambiguous.message, "ambiguous") to be yes
+    end
+    // Key-file metadata proof rejects exposed readable or foreign-owned key files.
+    expect goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384, uid: self_uid}) to be ""
+    set missing_mode_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, uid: self_uid})
+    expect text.contains(missing_mode_key, "mode metadata is unavailable") to be yes
+    set missing_uid_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384})
+    expect text.contains(missing_uid_key, "ownership") to be yes
+    set readable_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 420, uid: self_uid})
+    expect text.contains(readable_key, "0600") to be yes
+    set symlink_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: yes, mode: 384, uid: self_uid})
+    expect text.contains(symlink_key, "regular") to be yes
+    set foreign_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384, uid: 999999})
+    expect foreign_key is not "" to be yes
+    set invalid_uid_key to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384, uid: nothing})
+    expect invalid_uid_key is not "" to be yes
+    // Tailer refresh/read/checkpoint return cloned records and never mutate caller state.
+    set line_a to "1.1.1.1 - - [10/Oct/2000:01:00:00 +0000] \"GET /a HTTP/1.1\" 200 100 \"-\" \"curl/7.68.0\"\n"
+    set line_b to "2.2.2.2 - - [10/Oct/2000:01:00:01 +0000] \"GET /b HTTP/1.1\" 200 100 \"-\" \"curl/7.68.0\"\n"
+    set base to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", nothing)
+    set first to goaccess_core.tailer_refresh(base, line_a)
+    expect base.offset to be 0
+    expect base.acc.total to be 0
+    expect base.stats.total to be 0
+    expect goaccess_core.map_get(base.acc.host_groups, "1.1.1.1") is nothing to be yes
+    set first_total to first.tailer.stats.total
+    set first_host_hits to goaccess_core.map_get(first.tailer.acc.host_groups, "1.1.1.1").hits
+    set second to goaccess_core.tailer_refresh(first.tailer, line_a + line_b)
+    expect first.tailer.stats.total to be first_total
+    expect goaccess_core.map_get(first.tailer.acc.host_groups, "1.1.1.1").hits to be first_host_hits
+    expect goaccess_core.map_get(second.tailer.acc.host_groups, "2.2.2.2").hits to be 1
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set temp_checkpoint to "tests/fixtures/tmp-" + suffix + "-fail.ckpt"
+    set base_checkpoint to goaccess_core.new_tailer("combined", "tests/fixtures/access.log", temp_checkpoint)
+    set failed_key to goaccess_core.tailer_checkpoint_state(base_checkpoint, goaccess_core.checkpoint_explicit_state("short"))
+    expect failed_key.ok to be no
+    expect base_checkpoint.checkpoint_errors to be 0
+    expect base_checkpoint.last_error to be ""
+    expect failed_key.tailer.checkpoint_errors to be 1
+    set temp_log to "tests/fixtures/tmp-" + suffix + "-clone.log"
+    set temp_key to "tests/fixtures/tmp-" + suffix + "-fdkey.txt"
+    try
+        files.write(temp_log, line_a)
+        set t0 to goaccess_core.new_tailer("combined", temp_log, nothing)
+        set r1 to goaccess_core.tailer_read(t0)
+        expect r1.ok to be yes
+        expect t0.offset to be 0
+        expect t0.up to be 1
+        expect r1.tailer.offset to be 1
+        files.write(temp_log, line_a + line_b)
+        set r2 to goaccess_core.tailer_read(r1.tailer)
+        expect r1.tailer.offset to be 1
+        expect r1.tailer.stats.total to be 1
+        expect r2.tailer.stats.total to be 2
+        files.delete(temp_log)
+        set r3 to goaccess_core.tailer_read(r2.tailer)
+        expect r3.transient to be yes
+        expect r3.tailer.up to be 0
+        expect r2.tailer.up to be 1
+        expect r2.tailer.offset to be 2
+        // Snapshot-bounded FD key read never returns bytes appended past the stat snapshot.
+        files.write(temp_key, strong + "\nappended-secret")
+        set bounded to goaccess_core.read_fd_key_bounded(temp_key, goaccess_core.path_real_text(temp_key), length(strong) + 1)
+        expect bounded.ok to be yes
+        expect bounded.text is strong + "\n" to be yes
+        expect text.contains(bounded.text, "appended-secret") to be no
+        files.write(temp_key, text.pad("", 8193, "a"))
+        set oversized to goaccess_core.read_fd_key_bounded(temp_key, goaccess_core.path_real_text(temp_key), 8193)
+        expect oversized.ok to be no
+        expect text.contains(oversized.message, "too large") to be yes
+    finally
+        for each cleanup_name in [temp_log, temp_key, temp_checkpoint, temp_checkpoint + ".lock"]
+            if files.exists(cleanup_name) then
+                files.delete(cleanup_name)
+            end
+        end
+    end
+end
+test "goaccess: release-blocked contracts fail closed and metadata gaps are explicit"
+    import goaccess_core
+    set self_uid to goaccess_core.private_process_uid()
+    // Release-blocked contracts never report ok: yes; reduced callers must use
+    // the explicit usable field and still see release_blocked: yes.
+    set out_contract to goaccess_core.output_path_contract("tests/fixtures/tmp-contract.html")
+    expect out_contract.ok to be no
+    expect out_contract.usable to be yes
+    expect out_contract.release_blocked to be yes
+    set cp_contract to goaccess_core.checkpoint_path_contract("tests/fixtures/tmp-contract.ckpt")
+    expect cp_contract.ok to be no
+    expect cp_contract.usable to be yes
+    expect cp_contract.release_blocked to be yes
+    // Missing directory/owner metadata fails closed in the strict helpers.
+    set missing_dir_meta to goaccess_core.path_directory_meta_write_problem({kind: "directory", size: 4096})
+    expect missing_dir_meta.ok to be no
+    expect missing_dir_meta.checked to be no
+    expect text.contains(missing_dir_meta.message, "unavailable") to be yes
+    set missing_owner to goaccess_core.private_record_ownership_problem({kind: "file", mode: 384})
+    expect text.contains(missing_owner, "ownership metadata is unavailable") to be yes
+    set invalid_owner to goaccess_core.private_record_ownership_problem({kind: "file", mode: 384, uid: nothing})
+    expect text.contains(invalid_owner, "ownership") to be yes
+    set foreign_owner to goaccess_core.private_record_ownership_problem({kind: "file", mode: 384, uid: 999999})
+    expect text.contains(foreign_owner, "does not match") to be yes
+    // Fresh-inode proof requires observed metadata; the reduced creation path
+    // remains explicitly mode_verified: no.
+    set missing_fresh_proof to goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0}, no, yes)
+    expect missing_fresh_proof.ok to be no
+    expect missing_fresh_proof.mode_verified to be no
+    set fresh_proof to goaccess_core.private_file_creation_proof({kind: "file", is_symlink: no, size: 0, mode: 384, uid: self_uid}, yes, yes)
+    expect fresh_proof.ok to be yes
+    expect fresh_proof.mode_verified to be yes
+    // Key metadata strict proof and exposed-metadata runtime check both reject
+    // insecure/ambiguous metadata; missing metadata is explicit, not a pass.
+    set key_missing_mode to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, uid: self_uid})
+    expect text.contains(key_missing_mode, "mode metadata is unavailable") to be yes
+    set key_missing_uid to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384})
+    expect text.contains(key_missing_uid, "ownership") to be yes
+    set key_readable to goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 420, uid: self_uid})
+    expect text.contains(key_readable, "0600") to be yes
+    set key_group_readable to goaccess_core.checkpoint_key_file_meta_exposed_problem({kind: "file", is_symlink: no, mode: 416, uid: self_uid})
+    expect text.contains(key_group_readable, "0600") to be yes
+    expect goaccess_core.checkpoint_key_file_meta_problem({kind: "file", is_symlink: no, mode: 384, uid: self_uid}) to be ""
+    // Calendar hardening rejects additional non-finite/out-of-range inputs.
+    expect goaccess_core.days_in_month(2, -1) to be 0
+    expect goaccess_core.days_in_month(2, 10000) to be 0
+    expect goaccess_core.days_in_month(2, 2000.5) to be 0
+    expect goaccess_core.days_in_month("NaN", "NaN") to be 0
 end

@@ -17,8 +17,10 @@ module Goaccess
     constant DEFAULT_LIMIT to 20
     constant DEFAULT_PAGE_SIZE to 15
     // Persisted JSON payload schema version. New checkpoints are wrapped in
-    // the v2-salted integrity-tagged envelope (non-production); the envelope tag is not a schema
-    // version bump.
+    // the v2-salted authenticated envelope (HMAC-SHA-256 over the body and a
+    // per-checkpoint salt). Confidentiality is enforced by the owner-only 0600
+    // checkpoint inode and private directory contract; the tag is not a schema
+    // version bump and the payload is not encrypted at rest.
     constant CHECKPOINT_VERSION to 1
     constant CHECKPOINT_ENVELOPE_FORMAT to "v2-salted"
     constant DEFAULT_CHECKPOINT_SUFFIX to ".goaccess.ckpt"
@@ -34,7 +36,7 @@ module Goaccess
     constant MIN_CHECKPOINT_KEY_DISTINCT_BYTES to 12
     constant MIN_CHECKPOINT_KEY_ENTROPY_BITS to 3.5
     constant MAX_CHECKPOINT_KEY_FILE_BYTES to 8192
-    constant CHECKPOINT_KDF_ITERATIONS to 10000
+    constant CHECKPOINT_KDF_ITERATIONS to 25000
     constant CHECKPOINT_MIN_KEY_HEX_CHARS to 64
     constant NIBBLE_XOR to [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
     constant BYTE_HI_NIBBLE to [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]
@@ -89,6 +91,7 @@ module Goaccess
     constant MAX_CHECKPOINT_KDF_CACHE_ENTRIES to 256
     set checkpoint_kdf_cache to collections.defaultdict(nothing)
     set checkpoint_kdf_cache_count to 0
+    set collection_wrapper_marker_token to text.replace(to_text(uuid.generate()), "-", "") + text.replace(to_text(uuid.generate()), "-", "")
     to checkpoint_lstat(cls_path)
         try
             set cls_stat to path.lstat(cls_path)
@@ -157,6 +160,72 @@ module Goaccess
         end
         give back pmo_bits is 384
     end
+    to private_process_uid()
+        set ppu_raw to nothing
+        try
+            set ppu_raw to files.read("/proc/self/status")
+        catch ppu_error
+            give back -1
+        end
+        if not is_text(ppu_raw) then
+            give back -1
+        end
+        for each ppu_line in text.split(ppu_raw, "\n")
+            set ppu_trimmed to text.trim(ppu_line)
+            if text.starts_with(ppu_trimmed, "Uid:") then
+                set ppu_rest to text.trim(slice_safe(ppu_trimmed, 4, length(ppu_trimmed) - 4))
+                set ppu_rest to text.replace(ppu_rest, "\t", " ")
+                for each ppu_token in text.split(ppu_rest, " ")
+                    if ppu_token is not "" then
+                        if is_digits(ppu_token) then
+                            give back to_number(ppu_token)
+                        end
+                        give back -1
+                    end
+                end
+                give back -1
+            end
+        end
+        give back -1
+    end
+    to private_record_ownership_problem(prop_stat)
+        // Ownership is enforced when lstat exposes numeric uid metadata: a
+        // checkpoint/directory owned by another local user must never pass the
+        // owner-only contract even if its mode happens to be 0600/0700.
+        if not is_record(prop_stat) then
+            give back "unverifiable ownership metadata"
+        end
+        set prop_uid to nothing
+        set prop_has_uid to no
+        for each prop_name in keys(prop_stat)
+            if prop_name is "uid" or prop_name is "owner_uid" then
+                set prop_has_uid to yes
+                set prop_uid to collections.field(prop_stat, prop_name)
+            end
+        end
+        if prop_has_uid is no then
+            give back "ownership metadata is unavailable (cannot verify current process owner)"
+        end
+        if not is_number(prop_uid) then
+            give back "invalid ownership metadata"
+        end
+        if is_finite_number(prop_uid) is no then
+            give back "invalid ownership metadata"
+        end
+        if math.floor(prop_uid) is not prop_uid or prop_uid < 0 then
+            give back "invalid ownership metadata"
+        end
+        set prop_self_uid to private_process_uid()
+        if prop_self_uid < 0 then
+            // If uid metadata exists but the current process owner cannot be
+            // established, fail closed rather than accepting an unverifiable owner.
+            give back "cannot verify current process owner"
+        end
+        if prop_uid is not prop_self_uid then
+            give back "private file owner does not match current process"
+        end
+        give back ""
+    end
     to private_file_mode_metadata_available()
         set pfma_probe to checkpoint_lstat("/proc/self/mem")
         if file_mode_metadata_available(pfma_probe) is yes then
@@ -176,6 +245,10 @@ module Goaccess
         end
         set cpf_mode_known to private_mode_is_owner_only(cpf_stat)
         if cpf_mode_known is yes then
+            set cpf_owner_problem to private_record_ownership_problem(cpf_stat)
+            if cpf_owner_problem is not "" then
+                give back {ok: no, mode_verified: no, mode_known: yes, message: cpf_owner_problem}
+            end
             give back {ok: yes, mode_verified: yes, mode_known: yes, message: ""}
         end
         if cpf_mode_known is no then
@@ -187,27 +260,78 @@ module Goaccess
         give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode metadata is unavailable: unverifiable 0600 fails closed"}
     end
     to private_file_priming_proof(cpf_stat, cpf_metadata_available)
-        // Creation-time reduced contract for runtimes whose lstat omits mode
-        // metadata. If metadata is exposed, the strict proof is authoritative
-        // and must pass. Without metadata, only Linux /proc/self/mem priming
-        // provides the 0600 mode, so that path is accepted only while the
-        // priming primitive is present and the caller has verified the
-        // private-directory/umask contract; status still reports
-        // mode_verified: no and the strict proof always fails closed.
+        // Fail closed: a checkpoint confidentiality proof requires verified
+        // owner-only 0600 mode metadata (plus ownership when exposed). The mere
+        // presence of /proc/self/mem is never a substitute for proof, because a
+        // pre-existing 0644/0666 checkpoint would still be world-readable.
+        // Runtimes whose lstat omits mode metadata cannot verify an existing
+        // inode and therefore reject the proof rather than returning ok.
         set pfpp_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
-        if pfpp_strict.mode_known is yes then
+        if pfpp_strict.ok is yes then
             give back pfpp_strict
         end
-        if cpf_metadata_available is yes then
+        if pfpp_strict.mode_known is yes then
             give back pfpp_strict
         end
         if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
         end
+        give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode metadata is unavailable: unverifiable 0600 fails closed (procfs presence is not a mode proof)"}
+    end
+    to private_file_creation_proof(cpf_stat, cpf_metadata_available, cpf_copy_entered)
+        // Fresh inode creation is the only path where the kernel copy from the
+        // owner-only /proc/self/mem source (mode 0600) establishes the inode
+        // mode. Require the copy operation to have actually been attempted,
+        // the pinned inode to be a regular empty non-symlink file, and any
+        // exposed mode/ownership metadata to pass the strict proof. If mode
+        // metadata is exposed it is always authoritative; if absent, the
+        // creation contract still records mode_verified: no so status never
+        // claims post-write verification.
+        if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
+        end
+        if cpf_copy_entered is not yes then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode priming copy did not run"}
+        end
         if private_file_priming_available() is not yes then
             give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming primitive is unavailable"}
         end
-        give back {ok: yes, mode_verified: no, mode_known: no, message: ""}
+        if is_number(cpf_stat.size) is not yes or cpf_stat.size is not 0 then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming left a non-empty inode"}
+        end
+        set pfcp_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
+        if pfcp_strict.mode_known is yes then
+            give back pfcp_strict
+        end
+        // Strict mode proof: never accept a fresh inode without observed mode
+        // and owner metadata. The separate reduced proof below is used only by
+        // the explicit procfs-priming creation path and is always reported as
+        // mode_verified: no.
+        give back {ok: no, mode_verified: no, mode_known: no, mode_primed: no, message: "private file mode metadata is unavailable: fresh inode mode fails closed"}
+    end
+    to private_file_creation_proof_reduced(cpf_stat, cpf_metadata_available, cpf_copy_entered)
+        if not is_record(cpf_stat) or cpf_stat.is_symlink is yes or cpf_stat.kind is not "file" then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file is not a regular non-symlink file"}
+        end
+        if cpf_copy_entered is not yes then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file mode priming copy did not run"}
+        end
+        if private_file_priming_available() is not yes then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming primitive is unavailable"}
+        end
+        if is_number(cpf_stat.size) is not yes or cpf_stat.size is not 0 then
+            give back {ok: no, mode_verified: no, mode_known: no, message: "private file priming left a non-empty inode"}
+        end
+        set pfcp_strict to private_file_mode_proof(cpf_stat, cpf_metadata_available)
+        if pfcp_strict.mode_known is yes then
+            give back pfcp_strict
+        end
+        if cpf_metadata_available is yes then
+            give back pfcp_strict
+        end
+        // Explicit reduced procfs-priming contract; callers still surface
+        // mode_verified: no and release_blocked: yes.
+        give back {ok: yes, mode_verified: no, mode_known: no, mode_primed: yes, message: ""}
     end
     to crypto_token_hex()
         give back text.replace(to_text(uuid.generate()), "-", "")
@@ -736,17 +860,21 @@ module Goaccess
         give back no
     end
     to raw_identity_fit_marker(ri_fm_tag, ri_fm_digest, ri_fm_limit)
-        // Every generated identity must respect the caller's byte ceiling.
-        // For tiny caps use the longest prefix of the reserved namespace and
-        // digest that fits; zero width can only produce the empty marker.
+        // Every generated identity must respect the caller's byte ceiling and
+        // retain at least 128 bits (32 hex chars) of SHA-256 digest. Caps that
+        // cannot fit the reserved prefix plus that suffix are rejected instead
+        // of collapsing distinct hostile inputs onto a truncated prefix.
         if ri_fm_limit <= 0 then
             give back ""
         end
         set ri_fm_prefix to "~" + ri_fm_tag
-        if ri_fm_limit <= length(ri_fm_prefix) then
-            give back slice_safe(ri_fm_prefix, 0, ri_fm_limit)
+        if ri_fm_limit < length(ri_fm_prefix) + 32 then
+            give back ""
         end
         set ri_fm_remaining to ri_fm_limit - length(ri_fm_prefix)
+        if ri_fm_remaining > 64 then
+            set ri_fm_remaining to 64
+        end
         give back ri_fm_prefix + slice_safe(ri_fm_digest, 0, ri_fm_remaining)
     end
     to raw_field_identity(rfi_value, rfi_max)
@@ -833,10 +961,9 @@ module Goaccess
         if slv_limit > MAX_DISPLAY_SANITIZE_CHARS then
             set slv_limit to MAX_DISPLAY_SANITIZE_CHARS
         end
-        if slv_limit < 18 then
-            give back ""
-        end
-        set slv_suffix_len to 16
+        // Never shorten generated markers below 128 bits of digest. Tight caps
+        // are rejected when the frozen suffix cannot fit.
+        set slv_suffix_len to 32
         if slv_limit >= 70 then
             set slv_suffix_len to 64
         end
@@ -845,14 +972,14 @@ module Goaccess
         if is_number(slv_tilde) then
             if slv_tilde >= 0 then
                 set slv_tail to slice_safe(slv_text, slv_tilde + 1, length(slv_text) - slv_tilde - 1)
-                // Accept both generated `~<hex>` and escaped `~<hex>!`
-                // outputs (and repeated escaped bangs) so resubmitting an
-                // escaped label is always re-escaped instead of returned
-                // verbatim as a collision against another identity. Trim all
-                // trailing bangs in one linear backward byte scan.
+                // Accept generated `~<hex>` and escaped `~<hex>!` outputs
+                // (including legacy 16-hex markers) so resubmitting an escaped
+                // label is always re-escaped instead of returned verbatim as a
+                // collision against another identity. Trim all trailing bangs
+                // in one linear backward byte scan.
                 set slv_tail_len to trailing_bang_trimmed_length(slv_tail)
                 set slv_tail to slice_safe(slv_tail, 0, slv_tail_len)
-                if (length(slv_tail) is slv_suffix_len or length(slv_tail) is 16 or length(slv_tail) is 64) and is_lower_hex_text(slv_tail) is yes then
+                if (length(slv_tail) is slv_suffix_len or length(slv_tail) is 16 or length(slv_tail) is 32 or length(slv_tail) is 64) and is_lower_hex_text(slv_tail) is yes then
                     set slv_marked to yes
                 end
             end
@@ -869,10 +996,10 @@ module Goaccess
             set slv_suffix to slv_suffix + "!"
         end
         set slv_suffix_bytes to length(bytes.from_text(slv_suffix))
-        set slv_prefix_limit to slv_limit - slv_suffix_bytes
-        if slv_prefix_limit < 0 then
-            set slv_prefix_limit to 0
+        if slv_suffix_bytes > slv_limit then
+            give back ""
         end
+        set slv_prefix_limit to slv_limit - slv_suffix_bytes
         set slv_prefix to sanitize_display(slv_text, slv_prefix_limit)
         give back slv_prefix + slv_suffix
     end
@@ -1348,6 +1475,15 @@ module Goaccess
         give back 0
     end
     to is_leap_year(ily_year)
+        if is_finite_number(ily_year) is no then
+            give back no
+        end
+        if math.floor(ily_year) is not ily_year then
+            give back no
+        end
+        if ily_year < 1 or ily_year > 9999 then
+            give back no
+        end
         if ily_year % 4 is not 0 then
             give back no
         end
@@ -1360,6 +1496,21 @@ module Goaccess
         give back no
     end
     to days_in_month(dim_month, dim_year)
+        // Fail closed on NaN, non-numbers, fractions, and out-of-range values:
+        // NaN comparisons are always false and would otherwise index the table
+        // with a non-integer / out-of-bounds key.
+        if is_finite_number(dim_month) is no or is_finite_number(dim_year) is no then
+            give back 0
+        end
+        if math.floor(dim_month) is not dim_month or math.floor(dim_year) is not dim_year then
+            give back 0
+        end
+        if dim_month < 1 or dim_month > 12 then
+            give back 0
+        end
+        if dim_year < 1 or dim_year > 9999 then
+            give back 0
+        end
         if dim_month is 2 then
             if is_leap_year(dim_year) is yes then
                 give back 29
@@ -1367,9 +1518,6 @@ module Goaccess
             give back 28
         end
         set dim_days to [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        if dim_month < 1 or dim_month > 12 then
-            give back 0
-        end
         give back dim_days[dim_month - 1]
     end
     to parse_time(pat_value)
@@ -1385,6 +1533,9 @@ module Goaccess
         end
         if text.index_of(pat_value, "\n") is not nothing or text.index_of(pat_value, "\r") is not nothing then
             give back {ok: no, message: "timestamp contains control characters"}
+        end
+        if pat_size is not length(pat_value) then
+            give back {ok: no, message: "timestamp contains non-ASCII characters"}
         end
         set pat_clean to text.trim(pat_value)
         set pat_parts to text.split(pat_clean, ":")
@@ -1426,7 +1577,13 @@ module Goaccess
         end
         set pat_zone_hour to number_or(slice_safe(pat_zone, 1, 2), -1)
         set pat_zone_minute to number_or(slice_safe(pat_zone, 3, 2), -1)
-        if pat_zone_hour < 0 or pat_zone_hour > 23 or pat_zone_minute < 0 or pat_zone_minute > 59 then
+        if pat_zone_hour < 0 or pat_zone_hour > 14 or pat_zone_minute < 0 or pat_zone_minute > 59 then
+            give back {ok: no, message: "timestamp has an invalid timezone"}
+        end
+        // Real UTC offsets never exceed +/-14:00 (the maximum is UTC+14:00);
+        // reject unsigned-invalid clocks such as +14:01 or +23:59 early so
+        // rollover arithmetic only sees real timezone offsets.
+        if pat_zone_hour is 14 and pat_zone_minute is not 0 then
             give back {ok: no, message: "timestamp has an invalid timezone"}
         end
         set pat_offset_minutes to pat_zone_hour * 60 + pat_zone_minute
@@ -1852,7 +2009,7 @@ module Goaccess
         if pln_host is "" then
             give back {ok: no, message: "line has no host", entry: nothing}
         end
-        if not is_digits(pln_status_text) then
+        if length(pln_status_text) is not 3 or not is_digits(pln_status_text) then
             give back {ok: no, message: "line has an invalid status", entry: nothing}
         end
         set pln_status to number_or(pln_status_text, -1)
@@ -2158,47 +2315,57 @@ module Goaccess
         end
         give back lad_result
     end
+    to collection_wrapper_tagged(cwt_raw)
+        // Attach an opaque per-process random runtime marker to a value
+        // returned by collections.get. Structural duck-typing cannot forge
+        // this marker, and JSON/checkpoint-loaded records cannot encode it.
+        if not is_record(cwt_raw) then
+            give back cwt_raw
+        end
+        set cwt_value to record_field_value(cwt_raw, "value", nothing)
+        set cwt_dict to record_field_value(cwt_raw, "dict", nothing)
+        give back {value: cwt_value, dict: cwt_dict, _goaccess_collection_wrapper_marker: collection_wrapper_marker_token}
+    end
     to unwrap_collection_value(ucv_value)
-        // collections.get returns the runtime wrapper `{value, dict}` where
-        // `dict` is the backing map. Only unwrap that exact shape; arbitrary
-        // stored records containing a `value` field must pass through intact.
-        if is_record(ucv_value) then
-            set ucv_keys to keys(ucv_value)
-            if length(ucv_keys) is 2 then
-                set ucv_has_value to no
-                set ucv_has_dict to no
-                for each ucv_name in ucv_keys
-                    if ucv_name is "value" then
-                        set ucv_has_value to yes
-                    else if ucv_name is "dict" then
-                        set ucv_has_dict to yes
-                    end
-                end
-                if ucv_has_value is yes and ucv_has_dict is yes then
-                    set ucv_dict to record_field_value(ucv_value, "dict", nothing)
-                    if is_record(ucv_dict) then
-                        set ucv_entries to record_field_value(ucv_dict, "entries", nothing)
-                        set ucv_has_factory to no
-                        for each ucv_dict_name in keys(ucv_dict)
-                            if ucv_dict_name is "factory" then
-                                set ucv_has_factory to yes
-                            end
-                        end
-                        if is_list(ucv_entries) and ucv_has_factory is yes then
-                            give back record_field_value(ucv_value, "value", nothing)
-                        end
-                    end
-                end
+        // Only unwrap records carrying the opaque runtime wrapper marker (plus
+        // the genuine value/dict pair). Arbitrary stored or checkpoint-loaded
+        // records shaped like {value, dict:{entries, factory}} pass through
+        // intact.
+        if not is_record(ucv_value) then
+            give back ucv_value
+        end
+        set ucv_keys to keys(ucv_value)
+        if length(ucv_keys) is not 3 then
+            give back ucv_value
+        end
+        set ucv_has_marker to no
+        set ucv_marker to nothing
+        set ucv_has_value to no
+        set ucv_has_dict to no
+        for each ucv_name in ucv_keys
+            if ucv_name is "_goaccess_collection_wrapper_marker" then
+                set ucv_has_marker to yes
+                set ucv_marker to collections.field(ucv_value, "_goaccess_collection_wrapper_marker")
+            else if ucv_name is "value" then
+                set ucv_has_value to yes
+            else if ucv_name is "dict" then
+                set ucv_has_dict to yes
             end
         end
-        give back ucv_value
+        if ucv_has_marker is not yes or ucv_has_value is not yes or ucv_has_dict is not yes then
+            give back ucv_value
+        end
+        if not is_text(ucv_marker) or ucv_marker is not collection_wrapper_marker_token then
+            give back ucv_value
+        end
+        give back record_field_value(ucv_value, "value", nothing)
     end
     to map_has_key(mhk_map, mhk_key)
         if not is_record(mhk_map) then
             give back no
         end
         try
-            set mhk_entry to unwrap_collection_value(collections.get(mhk_map, mhk_key))
+            set mhk_entry to unwrap_collection_value(collection_wrapper_tagged(collections.get(mhk_map, mhk_key)))
             if mhk_entry is not nothing then
                 give back yes
             end
@@ -2212,7 +2379,7 @@ module Goaccess
             give back nothing
         end
         try
-            give back unwrap_collection_value(collections.get(mge_map, mge_key))
+            give back unwrap_collection_value(collection_wrapper_tagged(collections.get(mge_map, mge_key)))
         catch error
             give back nothing
         end
@@ -2401,34 +2568,46 @@ module Goaccess
         end
         give back gvvi_index
     end
+    to group_visit_capped(gvc_groups, gvc_key, gvc_bytes, gvc_visitor, gvc_key_cap, gvc_visitor_cap)
+        // Legacy non-indexed visitor path with explicit drop accounting matching
+        // the indexed capped path. Returns the full accounting record; the
+        // legacy group_visit wrapper returns only .groups for compatibility.
+        set gvc_resolved to group_resolve_key(gvc_groups, gvc_key)
+        set gvc_map_key to gvc_resolved.map_key
+        set gvc_label to gvc_resolved.label
+        set gvc_existing to gvc_resolved.existing
+        set gvc_hits to 1
+        set gvc_bandwidth to safe_bytes_value(gvc_bytes)
+        set gvc_visitors to []
+        set gvc_dropped_groups to 0
+        set gvc_dropped_visitors to 0
+        if gvc_existing is not nothing then
+            set gvc_hits to saturated_add(gvc_existing.hits, 1)
+            set gvc_bandwidth to saturated_add(gvc_existing.bandwidth, safe_bytes_value(gvc_bytes))
+            set gvc_visitors to gvc_existing.visitors
+        end
+        if gvc_existing is nothing and length(gvc_groups.entries) >= gvc_key_cap then
+            give back {groups: gvc_groups, dropped_groups: 1, dropped_visitors: 0, bytes_used: 0}
+        end
+        set gvc_visitor_index to group_visit_visitor_index(gvc_existing, gvc_map_key)
+        if gvc_visitor is not nothing then
+            set gvc_vkey to index_key("gv", gvc_map_key, to_text(gvc_visitor))
+            if map_get(gvc_visitor_index, gvc_vkey) is not yes then
+                if length(gvc_visitors) >= gvc_visitor_cap then
+                    set gvc_dropped_visitors to 1
+                else
+                    set gvc_visitor_index to collections.put(gvc_visitor_index, gvc_vkey, yes)
+                    set gvc_visitors to push(gvc_visitors, gvc_visitor)
+                end
+            end
+        end
+        set gvc_record to {key: gvc_label, identity: gvc_resolved.identity, hits: gvc_hits, visitors: gvc_visitors, bandwidth: gvc_bandwidth, visitor_index: gvc_visitor_index}
+        give back {groups: collections.put(gvc_groups, gvc_map_key, gvc_record), dropped_groups: gvc_dropped_groups, dropped_visitors: gvc_dropped_visitors, bytes_used: 0}
+    end
     to group_visit(gvs_groups, gvs_key, gvs_bytes, gvs_visitor)
         // Keep lossless raw identity separate from the sanitized display label
         // so distinct keys that sanitize to the same text never merge.
-        set gvs_resolved to group_resolve_key(gvs_groups, gvs_key)
-        set gvs_map_key to gvs_resolved.map_key
-        set gvs_label to gvs_resolved.label
-        set gvs_existing to gvs_resolved.existing
-        set gvs_hits to 1
-        set gvs_bandwidth to safe_bytes_value(gvs_bytes)
-        set gvs_visitors to []
-        if gvs_existing is not nothing then
-            set gvs_hits to saturated_add(gvs_existing.hits, 1)
-            set gvs_bandwidth to saturated_add(gvs_existing.bandwidth, safe_bytes_value(gvs_bytes))
-            set gvs_visitors to gvs_existing.visitors
-        end
-        set gvs_visitor_index to group_visit_visitor_index(gvs_existing, gvs_map_key)
-        if gvs_visitor is not nothing then
-            set gvs_vkey to index_key("gv", gvs_map_key, to_text(gvs_visitor))
-            if map_get(gvs_visitor_index, gvs_vkey) is not yes and length(gvs_visitors) < MAX_UNIQUE_ITEMS then
-                set gvs_visitor_index to collections.put(gvs_visitor_index, gvs_vkey, yes)
-                set gvs_visitors to push(gvs_visitors, gvs_visitor)
-            end
-        end
-        set gvs_record to {key: gvs_label, identity: gvs_resolved.identity, hits: gvs_hits, visitors: gvs_visitors, bandwidth: gvs_bandwidth, visitor_index: gvs_visitor_index}
-        if gvs_existing is nothing and length(gvs_groups.entries) >= MAX_GROUP_KEYS then
-            give back gvs_groups
-        end
-        give back collections.put(gvs_groups, gvs_map_key, gvs_record)
+        give back group_visit_capped(gvs_groups, gvs_key, gvs_bytes, gvs_visitor, MAX_GROUP_KEYS, MAX_UNIQUE_ITEMS).groups
     end
     to groups_to_rows(gtr_groups)
         set gtr_rows to []
@@ -3506,7 +3685,7 @@ module Goaccess
         give back text.join(rsc_lines, "\n")
     end
     to help_text(hlt_marker)
-        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rbl --log FILE [--tui]\n  rb run src/app-goaccess.rbl --log FILE --report\n  rb run src/app-goaccess.rbl --log FILE --json\n  rb run src/app-goaccess.rbl --log FILE --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rbl --serve --out OUT.html\n  rb run src/app-goaccess.rbl --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML file refreshed by --follow or --serve\n  --checkpoint FILE  atomic integrity-tagged tailer checkpoint, non-production (default FILE.goaccess.ckpt)\n  --checkpoint-key KEY  refused: argv secrets leak via process listings\n  --checkpoint-key-file FILE  read HMAC key from a regular file (preferred)\n  --reset-checkpoint  quarantine an unreadable/mismatched checkpoint and start fresh\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: 1000; 0 selects the finite default)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic checksummed checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
+        give back APP_NAME + " " + APP_VERSION + " - a real-time Redblue web log analyzer\n\nUsage:\n  rb run src/app-goaccess.rbl --log FILE [--tui]\n  rb run src/app-goaccess.rbl --log FILE --report\n  rb run src/app-goaccess.rbl --log FILE --json\n  rb run src/app-goaccess.rbl --log FILE --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --follow --html OUT.html\n  rb run src/app-goaccess.rbl --log FILE --metrics metrics.prom\n  rb run src/app-goaccess.rbl --serve --out OUT.html\n  rb run src/app-goaccess.rbl --help\n\nOptions:\n  --log FILE         access log to analyze\n  --format FORMAT    combined (default), common, or vhost\n  --html FILE        write the HTML dashboard and exit\n  --report           print a plain-text report and exit\n  --json             print the aggregate stats as JSON and exit\n  --tui              run the interactive terminal dashboard\n  --serve            read log lines from stdin and rewrite --out HTML\n  --follow           tail the log with incremental aggregation\n  --out FILE         HTML file refreshed by --follow or --serve\n  --checkpoint FILE  authenticated atomic tailer checkpoint (owner-only 0600/private directory; default FILE.goaccess.ckpt)\n  --checkpoint-key KEY  refused: argv secrets leak via process listings\n  --checkpoint-key-file FILE  read HMAC key from a regular file (preferred)\n  --reset-checkpoint  quarantine an unreadable/mismatched checkpoint and start fresh\n  --metrics FILE     write Prometheus metrics (text exposition format)\n  --max-refreshes N  stop --follow after N refresh rounds (default: 1000; 0 selects the finite default)\n  --interval N       seconds between refreshes (default 1)\n  --page-size N      TUI rows per page (default 15)\n  --limit N          rows per panel in HTML/report (default 20)\n  --help             show this help\n\nKeys:\n  tab / [            next or previous panel\n  j/down, k/up       move the selection\n  next/prev          page down or up\n  g/home, end        first or last row\n  s                  cycle sort: hits, visitors, bandwidth, label\n  p                  pause or resume refresh\n  h/?                toggle help\n  c                  clear the status message\n  r                  refresh the analyzer\n  q / blank line     quit (a blank line is also end-of-input)\n\nRedblue has no TCP listener, raw key or terminal-size API, so --serve rewrites\nan HTML file for an external static server and the TUI waits for Enter. --follow\nre-reads the log and feeds only new complete lines into the incremental\naccumulator, saving an atomic authenticated checkpoint after every round. See\ndocs/OUT_OF_SCOPE_FINDINGS_LEDGER.md for the tracked core limitations."
     end
     // ---- Prometheus metrics -------------------------------------------------
     to prom_escape_char(pec_char)
@@ -4022,35 +4201,39 @@ module Goaccess
         give back {ok: yes, parent: psp_parent, leaf: psp_leaf}
     end
     to path_directory_meta_write_problem(pdm_meta)
-        // Core path.lstat currently omits mode, so production cannot inspect
-        // directory permissions. When mode metadata is supplied (future core
-        // or tests), fail closed for group/other writable parent directories.
+        // Fail closed whenever directory mode metadata is unavailable. This
+        // strict helper is used by injected-metadata contracts; the runtime
+        // reduced contract explicitly records mode_checked: no instead of
+        // treating missing metadata as proof.
         if not is_record(pdm_meta) then
-            give back {ok: no, checked: no, message: ""}
+            give back {ok: no, checked: no, metadata_available: no, message: "directory owner/mode metadata is unavailable"}
         end
         set pdm_mode to record_field_value(pdm_meta, "mode", nothing)
         if not is_number(pdm_mode) then
-            give back {ok: no, checked: no, message: ""}
+            give back {ok: no, checked: no, metadata_available: no, message: "directory owner/mode metadata is unavailable"}
         end
         if not is_finite_number(pdm_mode) or pdm_mode < 0 or pdm_mode > 4294967295 or math.floor(pdm_mode) is not pdm_mode then
             give back {ok: no, checked: yes, message: "invalid directory mode metadata"}
         end
         // Require an owner-only directory (no group/other read, write, or
-        // execute bits) whenever numeric mode metadata is exposed.
+        // execute bits) whenever numeric mode metadata is exposed, plus owner
+        // identity when lstat supplies uid metadata.
         if pdm_mode % 64 is not 0 then
             give back {ok: no, checked: yes, message: "checkpoint directory is group or other readable, writable, or executable"}
+        end
+        set pdm_owner_problem to private_record_ownership_problem(pdm_meta)
+        if pdm_owner_problem is not "" then
+            give back {ok: no, checked: yes, message: "checkpoint directory ownership check failed: " + pdm_owner_problem}
         end
         give back {ok: yes, checked: yes, message: ""}
     end
     to checkpoint_contract_ok_fields(cco_mode_checked)
-        // Fail closed: the reduced private-directory contract is usable with an
-        // explicit operator threat model, but core lacks owner/mode metadata,
-        // no-follow opens, fsync, and atomic renameat2, so it is not production
-        // safe or release-ready.
-        give back {ok: yes, message: "", contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", mode_checked: cco_mode_checked, production_safe: no, production_ready: no, release_blocked: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks fsync durability", "core lacks atomic renameat2", "path contract remains TOCTOU-prone (race_free: no)"], hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes}
+        // Release-blocked contracts never report ok: yes. `usable` records the
+        // explicit reduced operator-private-directory contract used by callers.
+        give back {ok: no, usable: yes, message: "release-blocked private-checkpoint-directory reduced contract", contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", mode_checked: cco_mode_checked, production_safe: no, production_ready: no, release_blocked: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks fsync durability", "core lacks atomic renameat2", "path contract remains TOCTOU-prone (race_free: no)"], hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes}
     end
     to output_contract_fail(ocf_message)
-        give back {ok: no, message: ocf_message, contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks renameat2", "path contract remains TOCTOU-prone (race_free: no)"]}
+        give back {ok: no, usable: no, message: ocf_message, contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks renameat2", "path contract remains TOCTOU-prone (race_free: no)"]}
     end
     to output_path_contract(opc_path)
         if not is_text(opc_path) or opc_path is "" then
@@ -4090,6 +4273,10 @@ module Goaccess
             give back output_contract_fail("cannot anchor parent directory")
         end
         set opc_meta to path_directory_meta_write_problem(opc_parent_stat)
+        set opc_mode_checked to no
+        if opc_meta.checked is yes then
+            set opc_mode_checked to yes
+        end
         if opc_meta.ok is no and opc_meta.checked is yes then
             give back output_contract_fail(opc_meta.message)
         end
@@ -4103,35 +4290,38 @@ module Goaccess
                 give back output_contract_fail("path is not a regular file")
             end
         end
-        give back {ok: yes, message: "", contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks renameat2", "path contract remains TOCTOU-prone (race_free: no)"]}
+        if opc_mode_checked is no then
+            give back {ok: no, usable: yes, message: "release-blocked sandboxed-output-directory reduced contract (directory owner/mode metadata unavailable)", contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", mode_checked: no, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks renameat2", "path contract remains TOCTOU-prone (race_free: no)"]}
+        end
+        give back {ok: no, usable: yes, message: "release-blocked sandboxed-output-directory reduced contract", contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", mode_checked: yes, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no, race_free_under_contract: yes, blockers: ["core path.lstat omits directory owner/mode metadata", "core lacks openat/O_NOFOLLOW", "core lacks renameat2", "path contract remains TOCTOU-prone (race_free: no)"]}
     end
     to output_hardening_status()
         give back {ok: yes, contract: "sandboxed-output-directory", threat_model: "operator-private-output-directory-no-hostile-local-writer", contract_enforced: yes, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, shared_temp_rejected: yes, allowlist_centralized: yes, durable: no, fsync_available: no, renameat_available: no, nofollow_open_available: no, race_free: no, race_free_under_contract: yes, blockers: ["core lacks openat/O_NOFOLLOW", "core lacks fsync durability", "core lacks atomic renameat2", "path contract remains TOCTOU-prone (race_free: no)"], message: "outputs require an operator-private, non-shared-temp directory; core descriptor-relative no-follow semantics remain unavailable"}
     end
     to checkpoint_path_contract(cpc_path)
         if not is_text(cpc_path) or cpc_path is "" then
-            give back {ok: no, message: "invalid checkpoint path", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "invalid checkpoint path", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         if path_in_shared_temp(cpc_path) is yes then
-            give back {ok: no, message: "checkpoint path must not be in a shared temporary directory", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "checkpoint path must not be in a shared temporary directory", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         if path_parent_has_symlink(cpc_path) is yes then
-            give back {ok: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         if path_is_symlink_entry(cpc_path) is yes then
-            give back {ok: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         set cpc_split to path_split_parent_leaf(cpc_path)
         if cpc_split.ok is no then
-            give back {ok: no, message: "invalid checkpoint path", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "invalid checkpoint path", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         set cpc_parent_meta to checkpoint_lstat(cpc_split.parent)
         set cpc_meta_result to path_directory_meta_write_problem(cpc_parent_meta)
         if cpc_meta_result.ok is no and cpc_meta_result.checked is yes then
-            give back {ok: no, message: cpc_meta_result.message, contract: "private-checkpoint-directory", mode_checked: yes, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: cpc_meta_result.message, contract: "private-checkpoint-directory", mode_checked: yes, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         if path_is_special_pseudo(cpc_path) is yes then
-            give back {ok: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+            give back {ok: no, usable: no, message: "path is not a regular file", contract: "private-checkpoint-directory", production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         set cpc_checked to no
         if cpc_meta_result.checked is yes then
@@ -4141,12 +4331,12 @@ module Goaccess
     end
     to checkpoint_path_contract_with_meta(cpwm_path, cpwm_parent_meta)
         set cpwm_base to checkpoint_path_contract(cpwm_path)
-        if cpwm_base.ok is not yes then
+        if cpwm_base.usable is not yes then
             give back cpwm_base
         end
         set cpwm_meta_check to path_directory_meta_write_problem(cpwm_parent_meta)
-        if cpwm_meta_check.ok is no and cpwm_meta_check.checked is yes then
-            give back {ok: no, message: cpwm_meta_check.message, contract: "private-checkpoint-directory", mode_checked: yes, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
+        if cpwm_meta_check.ok is no then
+            give back {ok: no, usable: no, message: cpwm_meta_check.message, contract: "private-checkpoint-directory", mode_checked: cpwm_meta_check.checked, production_safe: no, production_ready: no, release_blocked: yes, hostile_directory_safe: no, durable: no, race_free: no}
         end
         set cpwm_checked to no
         if cpwm_meta_check.checked is yes then
@@ -4209,7 +4399,7 @@ module Goaccess
             set chs_residual to chs_residual + "; numeric mode metadata is unavailable so 0600 enforcement is provided by kernel /proc/self/mem priming and atomic exclusive reservation rather than post-write lstat verification (mode_verified: no)"
         end
         set chs_blockers to push(chs_blockers, "PBKDF2-HMAC-SHA256 iteration count is interpreter-bounded (" + to_text(CHECKPOINT_KDF_ITERATIONS) + "), far below current native KDF guidance; explicit keys must be generated 256-bit+ lowercase hex material and passphrases are rejected, but this is not a strength guarantee against offline guessing")
-        give back {ok: yes, contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", contract_enforced: yes, production_safe: no, production_ready: no, release_blocked: yes, blockers: chs_blockers, hostile_directory_safe: no, staging: "exclusive-temp-plus-pinned-readback-and-direct-atomic-rename", lock: "exclusive-sidecar", durable: no, fsync_available: no, renameat_available: no, nofollow_open_available: no, race_free: no, race_free_under_contract: yes, mode_copy_used: no, mode_preserved: chs_mode_enforced, mode_metadata_available: chs_mode_metadata, mode_verified: chs_mode_verified, mode_verification_policy: "require-exact-0600-when-mode-metadata-exposed; kernel-procfs-priming-contract-otherwise", mode_enforced: chs_mode_enforced, private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming", private_file_fallback: no, private_file_fail_closed: yes, private_file_atomic_claim: yes, private_file_mode_proof: "exact-0600-when-metadata-exposed; fail-closed-on-mismatch", checkpoint_file_mode: "0600", crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt", kdf_salt_mode: "per-checkpoint-random-128-bit", kdf_iterations: CHECKPOINT_KDF_ITERATIONS, kdf_iteration_guidance: "interpreter-bounded-non-production; native-high-cost-KDF-required-for-release", key_source_policy: "generated-high-entropy-64-to-4096-lowercase-hex-material-required; passphrases-rejected; no-secret-strength-guarantee", legacy_fixed_salt_read_compat: no, legacy_fixed_salt_load_accepted: no, authentication_claim: "non-production-integrity-tag", key_strength_guarantee: no, native_crypto_available: no, aead_available: no, crypto_release_blocked: yes, crypto_blockers: ["core lacks native PBKDF2/HMAC/AEAD primitives", "pure-Redblue HMAC/KDF uses interpreter arithmetic with residual side channels", "interpreter-bounded KDF iteration policy is below modern native KDF guidance"], umask_policy: "require-other-write-masked-private-directory-contract", umask_read_policy: "checkpoint-temp-lock-created-0600-by-priming; directory-metadata-requires-0700", umask_group_other_write_masked: chs_umask.private_write_bits, umask_other_write_masked: chs_umask_ok, umask_observed: chs_umask_observed, world_writable_directory_check: "reject-when-mode-metadata-exposed-require-owner-only-0700-contract", runtime_anchoring_available: chs_anchor_ok, runtime_requirement: "none; /proc/self/fd descriptor pinning used when available with canonical-path fallback under private-directory contract", malformed_utf8_policy: "log-streams-preserve-valid-prefix-and-truncate-at-first-malformed-record; checkpoint-and-key-reads-fail-closed", oversized_record_policy: "per-line-skip-for-logs-via-dropped_oversized-fail-closed-for-checkpoint-and-key-reads", follow_work_budget: "finite-default-max-refreshes-plus-cumulative-read-byte-ceiling", residual: chs_residual, message: ""}
+        give back {ok: yes, contract: "private-checkpoint-directory", threat_model: "operator-private-directory-no-hostile-local-writer", contract_enforced: yes, production_safe: no, production_ready: no, release_blocked: yes, blockers: chs_blockers, hostile_directory_safe: no, staging: "exclusive-temp-plus-pinned-readback-and-direct-atomic-rename", lock: "exclusive-sidecar", durable: no, fsync_available: no, renameat_available: no, nofollow_open_available: no, race_free: no, race_free_under_contract: yes, mode_copy_used: no, mode_preserved: chs_mode_enforced, mode_metadata_available: chs_mode_metadata, mode_verified: chs_mode_verified, mode_verification_policy: "require-exact-owner-only-0600-plus-ownership-when-exposed; fail-closed-when-existing-mode-is-unverifiable; fresh-creation-requires-actual-proc-self-mem-copy-priming", mode_enforced: chs_mode_enforced, private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming", private_file_fallback: no, private_file_fail_closed: yes, private_file_atomic_claim: yes, private_file_mode_proof: "exact-0600-and-owner-when-metadata-exposed; fail-closed-on-missing-or-mismatch", checkpoint_file_mode: "0600", crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt", kdf_salt_mode: "per-checkpoint-random-128-bit", kdf_iterations: CHECKPOINT_KDF_ITERATIONS, kdf_iteration_guidance: "raised interpreter-bounded work factor; high-entropy generated keys required; native memory-hard/high-cost KDF still required for hostile-host hardening", key_source_policy: "generated-high-entropy-64-to-4096-lowercase-hex-material-required; passphrases-rejected; no-secret-strength-guarantee", legacy_fixed_salt_read_compat: no, legacy_fixed_salt_load_accepted: no, authentication_claim: "hmac-sha256-integrity-tag-over-owner-only-0600-plaintext-checkpoint; confidentiality-requires-private-directory-and-0600-file-mode", key_strength_guarantee: no, native_crypto_available: no, aead_available: no, crypto_release_blocked: yes, crypto_blockers: ["core lacks native PBKDF2/HMAC/AEAD primitives", "pure-Redblue HMAC/KDF uses interpreter arithmetic with residual side channels", "interpreter-bounded PBKDF2 iterations remain below native memory-hard KDF guidance; high-entropy generated keys and 0600 private storage are mandatory"], umask_policy: "require-other-write-masked-private-directory-contract", umask_read_policy: "checkpoint-temp-lock-created-0600-by-priming; directory-metadata-requires-0700", umask_group_other_write_masked: chs_umask.private_write_bits, umask_other_write_masked: chs_umask_ok, umask_observed: chs_umask_observed, world_writable_directory_check: "reject-when-mode-metadata-exposed-require-owner-only-0700-contract", runtime_anchoring_available: chs_anchor_ok, runtime_requirement: "none; /proc/self/fd descriptor pinning used when available with canonical-path fallback under private-directory contract", malformed_utf8_policy: "log-streams-preserve-valid-prefix-and-truncate-at-first-malformed-record; checkpoint-and-key-reads-fail-closed", oversized_record_policy: "per-line-skip-for-logs-via-dropped_oversized-fail-closed-for-checkpoint-and-key-reads", follow_work_budget: "finite-default-max-refreshes-plus-cumulative-read-byte-ceiling", residual: chs_residual, message: ""}
     end
     to same_file_safe_pst(sfs_left, sfs_right)
         if not is_text(sfs_left) or not is_text(sfs_right) or sfs_left is "" or sfs_right is "" then
@@ -4840,7 +5030,7 @@ module Goaccess
             give back {ok: no, message: "refusing output " + voa_label + " path that aliases another protected artifact"}
         end
         set voa_contract to output_path_contract(voa_path)
-        if voa_contract.ok is not yes then
+        if voa_contract.usable is not yes then
             set voa_contract.path_message to voa_contract.message
             give back {ok: no, message: "cannot write " + voa_label + sanitize_display(voa_path, 240) + ": " + sanitize_display(voa_contract.message, 240)}
         end
@@ -4951,7 +5141,7 @@ module Goaccess
         set cpe_anchored_stat to checkpoint_lstat(cpe_anchored)
         set cpe_path_stat to checkpoint_lstat(cpe_path)
         set cpe_metadata_available to private_file_mode_metadata_available()
-        set cpe_proof to private_file_priming_proof(cpe_anchored_stat, cpe_metadata_available)
+        set cpe_proof to private_file_creation_proof_reduced(cpe_anchored_stat, cpe_metadata_available, cpe_copy_entered)
         set cpe_identity_ok to no
         if cpe_pinned_ok is yes and same_file_safe_pst(cpe_anchored, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_pin.fd_path) is yes and same_file_safe_pst(cpe_path, cpe_anchored) is yes and path_real_text(cpe_path) is not "" and path_parent_has_symlink_for_private(cpe_path) is no and path_is_symlink_entry(cpe_path) is no and path_is_symlink_entry(cpe_anchored) is no then
             set cpe_identity_ok to yes
@@ -5501,6 +5691,20 @@ module Goaccess
     to render_panel_minimal()
         give back "<section class=\"panel\"><p class=\"empty\">No data.</p></section>"
     end
+    to render_panel_truncated_minimal()
+        give back "<section class=\"panel\"><p class=\"empty\">Output truncated.</p></section>"
+    end
+    to render_panel_budget_fallback(rpbf_has_rows, rpbf_budget)
+        if rpbf_has_rows then
+            set rpbf_html to render_panel_truncated_minimal()
+        else
+            set rpbf_html to render_panel_minimal()
+        end
+        if rpbf_budget >= 65 and rpbf_budget >= length(bytes.from_text(rpbf_html)) then
+            give back rpbf_html
+        end
+        give back ""
+    end
     to percent_rounded_clamped(pct_numerator, pct_denominator)
         // Exact integer arithmetic for 100*numerator/denominator: avoids IEEE
         // doubles above MAX_SAFE_INTEGER by long-dividing with safe additions.
@@ -5557,12 +5761,6 @@ module Goaccess
         give back "<tr><td class=\"label\">" + html_escape(rpr_label) + "</td><td class=\"num\">" + html_escape(to_text(rpr_hits_n)) + "</td><td class=\"num\">" + html_escape(to_text(rpr_visitors_n)) + "</td><td class=\"num\">" + html_escape(format_bytes(rpr_bandwidth_n)) + "</td><td><span class=\"bar\" style=\"width:" + to_text(rpr_pct) + "%\"></span></td></tr>"
     end
     to render_panel_body(rph_stats, rph_panel, rph_limit, rph_budget)
-        if rph_budget < 600 then
-            if rph_budget >= 65 then
-                give back render_panel_minimal()
-            end
-            give back ""
-        end
         set rph_safe_limit to rph_limit
         if is_finite_number(rph_safe_limit) is no then
             set rph_safe_limit to DEFAULT_LIMIT
@@ -5577,6 +5775,9 @@ module Goaccess
         set rph_bounded to stats_panel_rows_bounded(rph_stats, rph_panel, MAX_RENDER_PANEL_ROWS)
         set rph_rows to sort_panel(rph_bounded.rows, "hits", yes)
         set rph_max to panel_max_hits(rph_rows)
+        if rph_budget < 600 then
+            give back render_panel_budget_fallback(length(rph_rows) > 0, rph_budget)
+        end
         set rph_prefix to ["<section class=\"panel\">", "<h2>" + html_escape(panel_title(rph_panel)) + "</h2>"]
         set rph_closing to ["</section>"]
         set rph_last to 0
@@ -5655,10 +5856,7 @@ module Goaccess
                     set rph_lines to push(rph_lines, rph_marker)
                     set rph_used to rph_used + 1 + length(bytes.from_text(rph_marker))
                 else
-                    if rph_budget >= 65 then
-                        give back render_panel_minimal()
-                    end
-                    give back ""
+                    give back render_panel_budget_fallback(length(rph_rows) > 0, rph_budget)
                 end
             end
         end
@@ -5667,10 +5865,7 @@ module Goaccess
             set rph_used to rph_used + 1 + length(bytes.from_text(rph_line))
         end
         if rph_used > rph_budget then
-            if rph_budget >= 65 then
-                give back render_panel_minimal()
-            end
-            give back ""
+            give back render_panel_budget_fallback(length(rph_rows) > 0, rph_budget)
         end
         give back text.join(rph_lines, "\n")
     end
@@ -5894,7 +6089,7 @@ module Goaccess
         end
         give back {ok: yes, value: pcn_value}
     end
-    // ---- integrity-tagged atomic checkpointing (non-durable, non-production; see hardening) --
+    // ---- authenticated atomic checkpointing (owner-only 0600; see hardening) --
     to checkpoint_key_clean(ckc_raw)
         // Single linear byte scan from the end; no repeated char_at/slice
         // rescans. Callers still enforce MAX_CHECKPOINT_KEY_BYTES on the raw
@@ -6093,12 +6288,21 @@ module Goaccess
     to checkpoint_derive_key_with_salt(ckdk_key, ckdk_salt_bytes)
         import goaccess_tables
         // PBKDF2-HMAC-SHA256 (one 256-bit output block) with a caller-provided
-        // salt and a CHECKPOINT_KDF_ITERATIONS work factor. Redblue exposes no native
-        // PBKDF2/HMAC/AEAD primitive, so iteration is pure interpreter code.
+        // salt and a CHECKPOINT_KDF_ITERATIONS work factor. Redblue exposes no
+        // native PBKDF2/HMAC/AEAD primitive, so stretching is pure interpreter
+        // code. Production keys must already be generated 256-bit+ lowercase-hex
+        // material; passphrases and weak human-chosen strings are rejected here
+        // as well as at every persistence boundary.
         if not is_text(ckdk_key) or ckdk_key is "" then
             give back ""
         end
         if text_byte_length_safe(ckdk_key) < 0 then
+            give back ""
+        end
+        if checkpoint_key_is_generated_material(ckdk_key) is not yes then
+            give back ""
+        end
+        if checkpoint_explicit_state(ckdk_key).ok is not yes then
             give back ""
         end
         if not is_list(ckdk_salt_bytes) or length(ckdk_salt_bytes) is 0 then
@@ -6276,7 +6480,7 @@ module Goaccess
         end
         // One canonical rule for every key source: only trailing CR/LF
         // transport newlines are removed; all other bytes (including leading
-        // and trailing spaces) are covered by the non-production integrity tag verbatim.
+        // and trailing spaces) are covered by the authenticated integrity tag verbatim.
         set cex_canonical to checkpoint_key_clean(cex_key)
         if cex_canonical is "" then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key is empty"}
@@ -6292,13 +6496,14 @@ module Goaccess
             give back {ok: no, configured: yes, key: "", message: "checkpoint key is too short (minimum " + to_text(CHECKPOINT_MIN_KEY_HEX_CHARS) + " lowercase hex characters / " + to_text(MIN_CHECKPOINT_KEY_BYTES) + " bytes)"}
         end
         if checkpoint_key_is_generated_material(cex_canonical) is no then
-            give back {ok: no, configured: yes, key: "", message: "checkpoint key material is not high entropy generated material (use checkpoint_generate_key: at least " + to_text(CHECKPOINT_MIN_KEY_HEX_CHARS) + " lowercase hex characters; passphrases are rejected because the interpreter KDF is non-production)"}
+            give back {ok: no, configured: yes, key: "", message: "checkpoint key material is not high entropy generated material (use checkpoint_generate_key: at least " + to_text(CHECKPOINT_MIN_KEY_HEX_CHARS) + " lowercase hex characters; passphrases are rejected; use checkpoint_generate_key)"}
         end
         set cex_material to text.trim(cex_canonical)
         set cex_material_bytes to bytes.from_text(cex_material)
         // Reject repeated/periodic patterns, sequential runs, and degenerate
         // hex material as defense-in-depth; this is not a strength guarantee
-        // for user-supplied secrets and the output contract stays non-production.
+        // for user-supplied secrets; callers must still keep checkpoint files
+        // and directories inside the owner-only private-directory contract.
         if checkpoint_key_has_period(cex_material_bytes) is yes then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key is not high entropy (repeated periodic pattern)"}
         end
@@ -6311,12 +6516,83 @@ module Goaccess
         end
         give back {ok: yes, configured: yes, key: cex_canonical, message: ""}
     end
+    to checkpoint_key_file_meta_problem(ckm_stat)
+        // Strict key-file confidentiality proof: regular non-symlink file,
+        // exact owner-only 0600 mode, and verified current-process ownership.
+        // Missing or malformed metadata fails closed here.
+        if not is_record(ckm_stat) then
+            give back "checkpoint key file metadata is unavailable"
+        end
+        if ckm_stat.is_symlink is yes then
+            give back "checkpoint key file is a symbolic link and not a regular file"
+        end
+        if ckm_stat.kind is not "file" then
+            give back "checkpoint key file is not a regular file"
+        end
+        set ckm_mode to private_mode_permission_bits(ckm_stat)
+        if ckm_mode is nothing then
+            give back "checkpoint key file mode metadata is unavailable; cannot verify owner-only 0600"
+        end
+        if ckm_mode is not 384 then
+            give back "checkpoint key file permissions are not owner-only 0600"
+        end
+        set ckm_owner to private_record_ownership_problem(ckm_stat)
+        if ckm_owner is not "" then
+            give back "checkpoint key file ownership check failed: " + ckm_owner
+        end
+        give back ""
+    end
+    to checkpoint_key_file_meta_exposed_problem(ckm_stat)
+        // Runtime reduced path: enforce mode 0600 and ownership whenever the
+        // runtime exposes those fields, while still rejecting malformed or
+        // foreign metadata. Missing mode/uid metadata remains explicitly
+        // reported by callers as unverified under the reduced contract.
+        if not is_record(ckm_stat) then
+            give back "checkpoint key file metadata is unavailable"
+        end
+        if ckm_stat.is_symlink is yes then
+            give back "checkpoint key file is a symbolic link and not a regular file"
+        end
+        if ckm_stat.kind is not "file" then
+            give back "checkpoint key file is not a regular file"
+        end
+        set ckm_mode to private_mode_permission_bits(ckm_stat)
+        if ckm_mode is not nothing then
+            if ckm_mode is not 384 then
+                give back "checkpoint key file permissions are not owner-only 0600"
+            end
+        end
+        set ckm_has_uid to no
+        for each ckm_name in keys(ckm_stat)
+            if ckm_name is "uid" or ckm_name is "owner_uid" then
+                set ckm_has_uid to yes
+            end
+        end
+        if ckm_has_uid is yes then
+            set ckm_owner to private_record_ownership_problem(ckm_stat)
+            if ckm_owner is not "" then
+                give back "checkpoint key file ownership check failed: " + ckm_owner
+            end
+        end
+        give back ""
+    end
     to checkpoint_key_file_state(ckf_path)
         if not is_text(ckf_path) or text.trim(ckf_path) is "" then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key file path is empty"}
         end
         if path_text_safe(ckf_path) is "" then
             give back {ok: no, configured: yes, key: "", message: "invalid checkpoint key file path"}
+        end
+        if path_in_shared_temp(ckf_path) is yes then
+            give back {ok: no, configured: yes, key: "", message: "checkpoint key file must not be in a shared temporary directory"}
+        end
+        set ckf_meta to checkpoint_lstat(ckf_path)
+        if ckf_meta is not nothing then
+            set ckf_meta_problem to checkpoint_key_file_meta_exposed_problem(ckf_meta)
+            if ckf_meta_problem is not "" then
+                set ckf_safe_meta_path to sanitize_display(ckf_path, 240)
+                give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + ckf_safe_meta_path + ": " + ckf_meta_problem}
+            end
         end
         set ckf_read to safe_read_regular(ckf_path, MAX_CHECKPOINT_KEY_FILE_BYTES, yes)
         if ckf_read.ok is no then
@@ -6328,12 +6604,103 @@ module Goaccess
             end
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file: " + sanitize_display(ckf_read.message, 200)}
         end
+        set ckf_post_meta to checkpoint_lstat(ckf_path)
+        if ckf_post_meta is nothing then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + sanitize_display(ckf_path, 240) + ": metadata disappeared"}
+        end
+        set ckf_post_problem to checkpoint_key_file_meta_exposed_problem(ckf_post_meta)
+        if ckf_post_problem is not "" then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key file " + sanitize_display(ckf_path, 240) + ": " + ckf_post_problem}
+        end
         set ckf_value to checkpoint_key_clean(ckf_read.text)
         set ckf_state to checkpoint_explicit_state(ckf_value)
         if ckf_state.ok is not yes then
             set ckf_state.configured to yes
         end
         give back ckf_state
+    end
+    to read_fd_key_bounded(rfk_path, rfk_real, rfk_size)
+        // Stream through a line handle with an explicit snapshot byte budget
+        // instead of files.read(), so a concurrent append cannot force the
+        // runtime to materialize an unbounded key string before rejection.
+        set rfk_handle to nothing
+        try
+            set rfk_handle to files.open_lines(rfk_path)
+        catch rfk_open_error
+            give back {ok: no, text: "", message: "cannot open checkpoint key file descriptor"}
+        end
+        if rfk_handle is nothing then
+            give back {ok: no, text: "", message: "cannot open checkpoint key file descriptor"}
+        end
+        if same_file_safe_pst(rfk_path, rfk_real) is not yes then
+            close_handle_quiet(rfk_handle)
+            give back {ok: no, text: "", message: "checkpoint key file descriptor changed while opening"}
+        end
+        set rfk_lines to []
+        set rfk_bytes to 0
+        set rfk_count to 0
+        set rfk_done to no
+        set rfk_message to ""
+        while rfk_done is not yes
+            if rfk_bytes + rfk_count >= rfk_size then
+                set rfk_done to yes
+            else if rfk_bytes + rfk_count > MAX_CHECKPOINT_KEY_FILE_BYTES then
+                set rfk_message to "checkpoint key from file descriptor is too large"
+                set rfk_done to yes
+            else
+                set rfk_line to nothing
+                try
+                    set rfk_line to files.next_line(rfk_handle)
+                catch rfk_read_error
+                    set rfk_message to "cannot read checkpoint key from file descriptor"
+                    set rfk_done to yes
+                end
+                if rfk_done is not yes then
+                    if rfk_line is nothing then
+                        set rfk_done to yes
+                    else if not is_text(rfk_line) then
+                        set rfk_message to "cannot read checkpoint key from file descriptor"
+                        set rfk_done to yes
+                    else
+                        set rfk_line_bytes to text_byte_length_safe(rfk_line)
+                        if rfk_line_bytes < 0 then
+                            set rfk_message to "cannot read checkpoint key from file descriptor"
+                            set rfk_done to yes
+                        else if rfk_bytes + rfk_line_bytes + rfk_count + 1 > MAX_CHECKPOINT_KEY_FILE_BYTES + 1 then
+                            set rfk_message to "checkpoint key from file descriptor is too large"
+                            set rfk_done to yes
+                        else if rfk_bytes + rfk_line_bytes > rfk_size then
+                            // Line starts at or beyond the pinned snapshot;
+                            // leave concurrent appends for a later read.
+                            set rfk_done to yes
+                        else
+                            set rfk_lines to push(rfk_lines, rfk_line)
+                            set rfk_bytes to rfk_bytes + rfk_line_bytes
+                            set rfk_count to rfk_count + 1
+                        end
+                    end
+                end
+            end
+        end
+        close_handle_quiet(rfk_handle)
+        if rfk_message is not "" then
+            give back {ok: no, text: "", message: rfk_message}
+        end
+        if same_file_safe_pst(rfk_path, rfk_real) is not yes then
+            give back {ok: no, text: "", message: "checkpoint key file descriptor changed while reading"}
+        end
+        set rfk_text to ""
+        if rfk_count > 0 then
+            set rfk_text to text.join(rfk_lines, "\n")
+            set rfk_seps to rfk_size - rfk_bytes
+            if rfk_seps >= rfk_count then
+                set rfk_text to rfk_text + "\n"
+            end
+        end
+        if text_byte_length_safe(rfk_text) < 0 or text_byte_length_safe(rfk_text) > MAX_CHECKPOINT_KEY_FILE_BYTES then
+            give back {ok: no, text: "", message: "checkpoint key from file descriptor is too large"}
+        end
+        give back {ok: yes, text: rfk_text, message: ""}
     end
     to checkpoint_env_fd_state(cef_fd_text)
         if not is_text(cef_fd_text) or length(cef_fd_text) > 4 or not is_digits(cef_fd_text) then
@@ -6352,21 +6719,29 @@ module Goaccess
         if cef_stat is nothing or cef_stat.is_symlink is yes or cef_stat.kind is not "file" then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
         end
+        set cef_meta_problem to checkpoint_key_file_meta_exposed_problem(cef_stat)
+        if cef_meta_problem is not "" then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: " + cef_meta_problem}
+        end
         if not is_number(cef_stat.size) or cef_stat.size < 0 or cef_stat.size > MAX_CHECKPOINT_KEY_FILE_BYTES then
             give back {ok: no, configured: yes, key: "", message: "checkpoint key from file descriptor is too large"}
         end
         if same_file_safe_pst(cef_path, cef_real) is not yes then
             give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
         end
-        set cef_raw to nothing
-        try
-            set cef_raw to files.read(cef_path)
-        catch cef_error
-            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor"}
+        set cef_read to read_fd_key_bounded(cef_path, cef_real, cef_stat.size)
+        if cef_read.ok is not yes then
+            give back {ok: no, configured: yes, key: "", message: cef_read.message}
         end
-        if not is_text(cef_raw) or length(bytes.from_text(cef_raw)) > MAX_CHECKPOINT_KEY_FILE_BYTES then
-            give back {ok: no, configured: yes, key: "", message: "checkpoint key from file descriptor is too large"}
+        set cef_post_stat to checkpoint_lstat(cef_real)
+        if cef_post_stat is nothing then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: metadata disappeared"}
         end
+        set cef_post_problem to checkpoint_key_file_meta_exposed_problem(cef_post_stat)
+        if cef_post_problem is not "" then
+            give back {ok: no, configured: yes, key: "", message: "cannot read checkpoint key from file descriptor: " + cef_post_problem}
+        end
+        set cef_raw to cef_read.text
         set cef_state to checkpoint_explicit_state(checkpoint_key_clean(cef_raw))
         if cef_state.ok is not yes then
             set cef_state.configured to yes
@@ -6383,19 +6758,26 @@ module Goaccess
         set ces_file_value to ""
         set ces_fd_seen to no
         set ces_fd_value to ""
+        set ces_source_count to 0
         for each ces_entry in text.split(ces_raw, "\u0000")
             if text.starts_with(ces_entry, "GOACCESS_CHECKPOINT_KEY=") then
                 set ces_key_seen to yes
+                set ces_source_count to ces_source_count + 1
                 // Preserve key bytes verbatim; canonical CRLF stripping is
                 // applied uniformly by checkpoint_explicit_state.
                 set ces_key_value to slice_safe(ces_entry, 24, length(ces_entry) - 24)
             else if text.starts_with(ces_entry, "GOACCESS_CHECKPOINT_KEY_FILE=") then
                 set ces_file_seen to yes
+                set ces_source_count to ces_source_count + 1
                 set ces_file_value to text.trim(slice_safe(ces_entry, 29, length(ces_entry) - 29))
             else if text.starts_with(ces_entry, "GOACCESS_CHECKPOINT_KEY_FD=") then
                 set ces_fd_seen to yes
+                set ces_source_count to ces_source_count + 1
                 set ces_fd_value to text.trim(slice_safe(ces_entry, 27, length(ces_entry) - 27))
             end
+        end
+        if ces_source_count > 1 then
+            give back {ok: no, configured: yes, key: "", message: "ambiguous checkpoint key configuration: set exactly one of GOACCESS_CHECKPOINT_KEY, GOACCESS_CHECKPOINT_KEY_FILE, or GOACCESS_CHECKPOINT_KEY_FD"}
         end
         if ces_file_seen is yes then
             if ces_file_value is "" then
@@ -8833,9 +9215,26 @@ module Goaccess
             set quar_now to time.now()
             set quar_candidate_leaf to quar_split.leaf + ".corrupt-" + to_text(quar_now.seconds) + "-" + to_text(quar_now.nanoseconds) + "-" + crypto_token_hex()
             set quar_candidate to anchored_child_path(quar_anchor, quar_candidate_leaf)
-            if files.exists(quar_candidate) is no and paths_alias_safe(quar_candidate, quar_path) is no then
-                set quar_dest to quar_candidate
-                set quar_leaf to quar_candidate_leaf
+            if paths_alias_safe(quar_candidate, quar_path) is no then
+                // Reserve the destination with an exclusive create. A bare
+                // exists-then-rename check can overwrite a file created in the
+                // race window because POSIX rename replaces existing leaves.
+                set quar_reserved to no
+                try
+                    files.create_exclusive(quar_candidate, "")
+                    set quar_reserved to yes
+                catch quar_reserve_error
+                    set quar_reserved to no
+                end
+                if quar_reserved is yes then
+                    set quar_candidate_stat to checkpoint_lstat(quar_candidate)
+                    if is_record(quar_candidate_stat) and quar_candidate_stat.is_symlink is not yes and quar_candidate_stat.kind is "file" and is_number(quar_candidate_stat.size) and quar_candidate_stat.size is 0 then
+                        set quar_dest to quar_candidate
+                        set quar_leaf to quar_candidate_leaf
+                    else
+                        checkpoint_delete_quiet(quar_candidate)
+                    end
+                end
             end
             set quar_attempt to quar_attempt + 1
         end
@@ -8856,6 +9255,11 @@ module Goaccess
                 try
                     files.rename(quar_dest, quar_src)
                 catch quar_restore_error
+                end
+            else if quar_moved is no then
+                set quar_cleanup_stat to checkpoint_lstat(quar_dest)
+                if is_record(quar_cleanup_stat) and quar_cleanup_stat.is_symlink is not yes and quar_cleanup_stat.kind is "file" and is_number(quar_cleanup_stat.size) and quar_cleanup_stat.size is 0 and same_file_safe_pst(quar_dest, quar_pin.fd_path) is no then
+                    checkpoint_delete_quiet(quar_dest)
                 end
             end
             close_handle_quiet(quar_pin.handle)
@@ -8882,7 +9286,7 @@ module Goaccess
         end
         set scp_safe to sanitize_display(scp_path, 240)
         set scp_contract to checkpoint_path_contract(scp_path)
-        if scp_contract.ok is not yes then
+        if scp_contract.usable is not yes then
             give back {ok: no, message: "cannot write checkpoint " + scp_safe + ": " + sanitize_display(scp_contract.message, 240)}
         end
         if path_parent_has_symlink(scp_path) is yes then
@@ -9147,7 +9551,32 @@ module Goaccess
     to open_tailer_keyed_reset(opt_log, opt_format, opt_checkpoint, opt_key, opt_reset)
         give back open_tailer_state_reset(opt_log, opt_format, opt_checkpoint, checkpoint_explicit_state(opt_key), opt_reset)
     end
+    to clone_record_shallow(crs_record)
+        if not is_record(crs_record) then
+            give back nothing
+        end
+        set crs_keys to keys(crs_record)
+        if length(crs_keys) > 128 then
+            give back nothing
+        end
+        set crs_values to []
+        for each crs_key in crs_keys
+            set crs_values to push(crs_values, collections.field(crs_record, crs_key))
+        end
+        give back collections.namedtuple(crs_keys, crs_values)
+    end
     to tailer_refresh(trf_tailer, trf_text)
+        // Exported tailer operations must never mutate the caller's record:
+        // retained snapshots and earlier results are observable by callers.
+        set trf_out to clone_record_shallow(trf_tailer)
+        if trf_out is nothing then
+            give back {ok: no, tailer: trf_tailer, appended: 0, rebuilt: no, code: "invalid_tailer", message: "invalid tailer state"}
+        end
+        set trf_tailer to trf_out
+        set trf_acc_clone to clone_record_shallow(record_field_value(trf_tailer, "acc", nothing))
+        if trf_acc_clone is not nothing then
+            set trf_tailer.acc to trf_acc_clone
+        end
         set trf_info to complete_lines_info(trf_text)
         if trf_info.over_bytes is yes then
             give back {ok: no, tailer: trf_tailer, appended: 0, rebuilt: no, code: "too_large", message: "tailer input exceeds maximum byte limit"}
@@ -9329,6 +9758,11 @@ module Goaccess
         give back {ok: yes, text: txt_read.text, message: ""}
     end
     to tailer_read(tlr_tailer)
+        set tlr_out to clone_record_shallow(tlr_tailer)
+        if tlr_out is nothing then
+            give back {ok: no, tailer: tlr_tailer, appended: 0, rebuilt: no, transient: no, message: "invalid tailer state"}
+        end
+        set tlr_tailer to tlr_out
         set tlr_read to tailer_text(tlr_tailer)
         if tlr_read.ok is no then
             if tlr_tailer.offset > 0 or tlr_tailer.ingested > 0 then
@@ -9356,7 +9790,12 @@ module Goaccess
         if not is_text(tcp_tailer.checkpoint_path) or tcp_tailer.checkpoint_path is "" then
             give back {ok: no, tailer: tcp_tailer, message: "no checkpoint path"}
         end
-        set tcp_pending to tcp_tailer
+        set tcp_out to clone_record_shallow(tcp_tailer)
+        if tcp_out is nothing then
+            give back {ok: no, tailer: tcp_tailer, message: "invalid tailer state"}
+        end
+        set tcp_tailer to tcp_out
+        set tcp_pending to clone_record_shallow(tcp_tailer)
         set tcp_pending.checkpoint_saves to saturated_add(tcp_tailer.checkpoint_saves, 1)
         set tcp_saved to save_checkpoint_state(tcp_tailer.checkpoint_path, tcp_pending, tcp_key_state)
         if tcp_saved.ok is yes then
@@ -9383,7 +9822,13 @@ module Goaccess
         end
         // Shared temporary log directories cannot host the private-checkpoint
         // contract; derive a stable sibling in the current working directory.
+        // Re-check the derived fallback too: if the process CWD itself is a
+        // shared temporary directory, fail closed instead of returning a path
+        // that the checkpoint contract would later reject.
         set dcp_private to ".goaccess-" + slice_safe(hash_sha256(dcp_log), 0, 16) + ".ckpt"
+        if path_in_shared_temp(dcp_private) is yes then
+            give back ""
+        end
         give back dcp_private
     end
     to run_once(ron_options)
