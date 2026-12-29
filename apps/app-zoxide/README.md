@@ -53,8 +53,13 @@ rb run src/app-zoxide.rb init zsh
 rb run src/app-zoxide.rb init fish
 ```
 
-The default database is `~/.zoxide.db` (falling back to `/tmp/.zoxide.db` when
-`HOME` is unavailable). Pass `--db` to choose another location.
+The default database is `~/.zoxide.db` (falling back to `/run/user/<uid>/.zoxide.db`
+when `HOME` is unavailable). Pass `--db` to choose another location inside the
+verified per-user `HOME` or `/run/user/<uid>` state directory; shared, system,
+symlinked, and non-regular paths are rejected.
+
+The entry point exits `0` on success, `2` for option/usage errors, and `1` for
+other failures, using `sys.exit` with the validated code from `main`.
 
 ## Commands
 
@@ -75,7 +80,7 @@ The default database is `~/.zoxide.db` (falling back to `/tmp/.zoxide.db` when
 
 | Option | Description |
 | --- | --- |
-| `--db FILE` | Database path (default `~/.zoxide.db`, `/tmp/.zoxide.db` fallback). |
+| `--db FILE` | Database path (default `~/.zoxide.db`, `/run/user/<uid>/.zoxide.db` fallback) under the verified per-user state root. |
 | `--now SECONDS` | Inject a clock for deterministic runs and tests. |
 | `--exclude PATTERN` | Exclude a glob or regular expression. Repeatable. |
 | `--exclude-file FILE` | Read one exclusion pattern per line, ignoring blanks and `#` comments. |
@@ -95,39 +100,70 @@ When no command is supplied, arguments are treated as a `query`.
 
 ## Picker keys
 
-`zi` reads one key or query line at a time. A blank line cancels, matching the
-EOF of a closed stdin.
+`zi` reads one key or query line at a time. A blank line (or `enter`) accepts
+the current match; EOF on a closed stdin cancels. Named control keys are
+case-insensitive; single-letter navigation keys are lowercase only so uppercase
+`J`, `K`, and `G` remain usable in filter queries.
 
 | Input | Action |
 | --- | --- |
-| `enter`, `return`, `accept`, `tab` | Accept the current match. |
+| `enter`, `return`, `accept`, `tab`, blank line | Accept the current match. |
 | `down`, `j`, `ctrl-n` | Move down. |
 | `up`, `k`, `ctrl-p` | Move up. |
 | `home`, `g` | First match. |
 | `end` | Last match. |
 | `backspace`, `ctrl-h` | Delete the last query character. |
 | `ctrl-u`, `clear` | Clear the query. |
-| `esc`, `q`, `ctrl-c`, `abort` | Cancel. |
-| any other text | Append to the query. |
+| `esc`, `escape`, `cancel`, `ctrl-c`, `abort` | Cancel. |
+| any other text (including `q` and uppercase `J`/`K`/`G`) | Append to the query. |
+
+Picker queries, keys, key lists, line-mode inputs, and aggregate line-mode
+bytes are capped. Terminal control/C1 characters are rejected in input and
+escaped in output.
 
 ## Database and recovery
 
-Native databases start with `app-zoxide-db <version> <sha256>` followed by a
-single JSON payload line. Writes go to a unique `.tmp.<token>` file and are
-renamed into place; the previous valid file is copied to `.bak` first.
+Native databases are authenticated with keyed HMAC-SHA-256 and start with
+`app-zoxide-db 1 <64-hex-hmac>` followed by a single JSON payload line. The
+per-user key lives at `~/.zoxide.key` (or `/run/user/<uid>/.zoxide.key` when
+`HOME` is unavailable) and is created exclusively with a `0600` mode hint; the
+key must be a regular non-symlink file outside shared temporary directories.
+Database, lock, quarantine, backup, and key paths reject directories, symlinks,
+devices, sensitive `/proc`/`/sys`/system targets, control characters, shared
+roots (`/tmp`, `/var/tmp`, `/dev/shm`, `/srv`, `/opt`, `/mnt`, `/media`, etc.),
+other users' home directories, and overlong or non-regular files; metadata-less
+`path.lstat` records are accepted only in a verified per-user state root after
+symlink and path checks.
+
+Strict format versioning is enforced: unsupported versions, bad/missing HMACs,
+header-stripped JSON, and tampered payloads are rejected as corrupt. Plain-text
+legacy zoxide files (`path|rank|timestamp`) are accepted only for explicit
+migration and are backed up as `.bak`. Writes go to a unique `.tmp.<token>`
+file and are renamed into place; the previous valid file is copied to `.bak`
+first. Export is bounded before writing.
 
 On open:
 
-- A valid legacy zoxide database is migrated and the original is kept as `.bak`.
+- A valid legacy zoxide database is migrated under the lock and the original is
+  kept as `.bak`.
 - A corrupt database is moved to `.corrupt.<token>`.
-- A valid `.bak` is restored; otherwise unverified payloads are never salvaged and
-  an empty database is rebuilt.
+- A valid `.bak` is restored under the lock; otherwise unverified payloads are
+  never salvaged and an empty database is rebuilt, with a locked recheck so a
+  concurrent valid save is not overwritten.
 
 Concurrent updates use an exclusive-create lock file plus a read-merge-write
-cycle. The merge keeps on-disk paths that the writer did not know about and,
-when a base snapshot is supplied, adds rank deltas so concurrent visits to the
-same path accumulate. Stale locks are recovered; lock release verifies the owner
-token.
+cycle. Stale locks are reclaimed through an exclusive claim/tombstone protocol
+that rechecks ownership and restores racing fresh locks; release renames to an
+owner-token tombstone and deletes only its own payload. The merge keeps
+on-disk paths that the writer did not know about and, when a base snapshot is
+supplied, adds rank deltas so concurrent visits to the same path accumulate.
+
+Safety limits bound database/export bytes, entry counts, query bytes, exclusion
+patterns, regex quantifiers/nesting, glob/step work, picker input, legacy line
+length, and terminal output. See `docs/ledger/app-zoxide.md` and
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` for core API limitations (file mode/owner
+metadata, `openat`/`O_NOFOLLOW`/`fstat`, `fsync`, symlink creation fixtures, and
+process spawning).
 
 ## Tests
 
@@ -138,6 +174,9 @@ rb test
 ```
 
 The suite covers frecency, visits, ranking and partial resolution, exclusions,
-native and legacy parsing, checksum tampering, migration, quarantine, backup
-recovery, concurrent merges, persistent add/remove/import/export, the picker,
-shell hooks for all three shells, CLI option parsing, and end-to-end CLI usage.
+native and legacy parsing, keyed-HMAC forgery/version/stripped-JSON rejection,
+terminal control sanitization, symlink/directory/sensitive-path rejection,
+migration, quarantine, backup recovery, concurrent merges and stale-lock
+claims, byte/query/regex/export/picker limits, malformed inputs, persistent
+add/remove/import/export, the picker, shell hooks for all three shells, CLI
+option parsing, and end-to-end CLI usage.
