@@ -1,4 +1,4 @@
 [package]
 name = "app-goaccess"
 version = "0.2.0"
-description = "Streaming web log analyzer with incremental aggregation, authenticated atomic checkpoints, a TUI, HTML dashboard, and Prometheus metrics"
+description = "Streaming web log analyzer with incremental aggregation, non-production integrity-tagged atomic checkpoints, a TUI, HTML dashboard, and Prometheus metrics"

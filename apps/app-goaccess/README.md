@@ -46,6 +46,7 @@ apps/app-goaccess/
   redblue.manifest
   src/app-goaccess.rbl                 entry point
   src/modules/goaccess_core.rbl        parser, accumulator, tailer, metrics, TUI, HTML and CLI
+  src/modules/goaccess_tables.rbl      generated 256x256 byte XOR lookup table for the KDF
   modules/                            symlink used by imports from the app root
   tests/app-goaccess_test.rbl          unit and integration tests
   tests/fixtures/access.log           sample combined access log
@@ -83,7 +84,7 @@ rb run src/app-goaccess.rbl --log /var/log/nginx/access.log --follow \
 rb run src/app-goaccess.rbl --log tests/fixtures/access.log --metrics access.prom
 ```
 
-### Streaming tailer and authenticated atomic checkpoints (non-durable)
+### Streaming tailer and integrity-tagged atomic checkpoints (non-durable, non-production)
 
 `--follow` re-reads the log each `--interval` seconds, but it only feeds **new
 complete lines** into the running accumulator; already-consumed lines are never
@@ -95,26 +96,37 @@ back.
 After each refresh the full accumulator (counters, unique-visitor sets, and
 every panel group) is written to the checkpoint atomically:
 
-1. the payload is serialised to JSON and written in the `v2-salted` format
+1. the payload is serialised to JSON (schema `version: 1`, checked
+   exactly by the loader; `v2-salted` is the KDF/envelope format tag, not a
+   schema version bump) and written in the `v2-salted` format
    (`<64-hex hmac> <32-hex per-checkpoint salt> <json>`) using an HMAC-SHA-256
-   tag computed with a domain-separated PBKDF2-HMAC-SHA-256 KDF (4096
-   iterations, capped by the pure-Redblue interpreter step budget) over the
+   tag computed with a domain-separated PBKDF2-HMAC-SHA-256 KDF (10000
+   iterations, capped by the pure-Redblue interpreter step budget, using a
+   precomputed byte XOR table to stay within that budget) over the
    configured key and a fresh random 128-bit salt for every checkpoint. The
    random salt prevents cross-checkpoint precomputation and makes identical
    payloads produce different tags, while the full 64-hex digest still covers
-   the complete body. Legacy v1 checkpoints (`<64-hex hmac> <json>`) remain
-   loadable through the fixed-salt compatibility path, but all new saves use
-   the salted format. `--checkpoint-key` and `--checkpoint-key=...` on the
-   command line are refused because argv secrets leak through process
-   listings and shell history; keys are accepted only from
+   the complete body. Legacy fixed-salt v1 checkpoints (`<64-hex hmac> <json>`)
+   are rejected fail-closed so an attacker cannot downgrade to the static-salt
+   derivation; all loads require the `v2-salted` envelope. `--checkpoint-key`
+   and `--checkpoint-key=...` on the command line are refused because argv
+   secrets leak through process listings and shell history; keys are accepted
+   only from
    `--checkpoint-key-file`, `GOACCESS_CHECKPOINT_KEY`,
    `GOACCESS_CHECKPOINT_KEY_FILE`, or `GOACCESS_CHECKPOINT_KEY_FD` (a
-   readable regular file descriptor inherited by the process). Keys must be
-   at least 32 bytes (up to 4096 bytes) with at least 8 distinct byte values
-   and high entropy, with repeated patterns and sequential byte runs
-   rejected; trailing CR/LF is stripped from key files, and short, empty,
-   oversized, or low-entropy keys fail closed. `checkpoint_generate_key()`
-   produces a random 64-hex-byte key from kernel UUID entropy. Checkpoint
+   readable regular file descriptor inherited by the process). Explicit keys
+   must be generated-material shaped: 64 to 4096 lowercase hex characters
+   (256-bit+ material matching `checkpoint_generate_key()` output; surrounding
+   ASCII spaces are preserved verbatim). Passphrases are rejected because the
+   interpreter KDF is non-production and offers no secret-strength guarantee;
+   periodic/repeated patterns, sequential byte runs, and degenerate
+   low-entropy hex material are rejected using linear-time KMP
+   prefix-function periodicity detection and single-pass byte statistics
+   (at least 12 distinct bytes and 3.5 bits/byte). Trailing CR/LF is stripped
+   from key files (key files are capped at 8192 bytes), and short, empty,
+   oversized, passphrase-shaped, or low-entropy keys fail closed.
+   `checkpoint_generate_key()` produces a random 64-hex-character key from
+   kernel UUID entropy. Checkpoint
    writes and reads always fail closed when no valid key is configured (there
    is no silent unkeyed SHA-256 fallback, and the explicit `*_keyed` helpers
    also reject empty, short, or weak keys). Prefer key files or descriptors
@@ -122,18 +134,25 @@ every panel group) is written to the checkpoint atomically:
    to other local processes; keys are never echoed in error or status
    messages;
 2. a persistent sidecar lock marker (`FILE.lock`) serialises writers and is
-   created atomically with `files.create_exclusive`. The marker is never
-   unlinked on completion while active, avoiding the classic lock-unlink race
-   where a second writer locks a fresh inode while the first still holds the
-   old one; the owning process is re-entrant, and a marker whose recorded
-   owner process is dead is reclaimed by pinning its inode, re-reading and
-   re-verifying it, atomically renaming it to a unique sibling tombstone,
-   verifying the moved inode identity, and deleting only that verified
-   tombstone. While holding the lock, a save whose offset trails a valid
+   created in owner-only mode via exclusive private-file priming; if private
+   mode cannot be proven the acquisition fails closed (no umask-inherited
+   fallback). The marker is never
+   unlinked on completion of a successful save while active, avoiding the
+   classic lock-unlink race where a second writer locks a fresh inode while
+   the first still holds the old one; the owning process is re-entrant, and a
+   marker whose recorded owner process is dead is reclaimed by pinning its
+   inode, re-reading and re-verifying it, atomically renaming it to a unique
+   sibling tombstone, verifying the moved inode identity, and deleting only
+   that verified tombstone. Any failed save after lock acquisition verifies
+   and removes its own lock marker so other writers are not blocked until
+   process death. While holding the lock, a save whose offset trails a valid
    existing checkpoint is rejected as stale instead of rolling state
-   backward. Lock ownership uses a UUIDv4-entropy nonce plus `/proc` PID/start
-   identity parsed comm-safely from `/proc/<pid>/stat` with bounded canonical
-   numeric tokens, and fails closed when process identity cannot be read;
+   backward. Lock ownership uses strict four-field metadata
+   (`goaccess-lock-v2 <pid> <start> <64-lowercase-hex-nonce>`), parsed
+   comm-safely from `/proc/<pid>/stat` with bounded canonical numeric tokens;
+   malformed or missing metadata and unreadable process identity fail closed
+   as held, while a valid owner with a dead PID or mismatched start time
+   (PID reuse) is reclaimable;
    temporary, backup, tombstone, and quarantine names use cryptographic random
    tokens instead of `math.random`. Output, metrics, HTML, checkpoint, lock,
    temporary, and backup paths are rejected when their canonical path or file
@@ -142,23 +161,40 @@ every panel group) is written to the checkpoint atomically:
    mask the other-write bit (for example `0022`, `0077`, or `0002` under the
    private-directory contract); an unreadable, malformed, or unobserved umask
    fails closed rather than claiming success or creating a 0666-derived
-   replacement. No existing-target mode or content is copied: the private
-   random sibling temporary is created
+   replacement. Every checkpoint, sidecar lock, quarantine, and temporary file
+   is created in owner-only `0600` mode using Linux exclusive private-file
+   priming (`files.copy("/proc/self/mem", path)` creates the destination with
+   owner-only permissions before failing, then the string write API populates
+   that inode). Private creation reserves the leaf through a pinned parent
+   directory descriptor, pins the reserved inode with `/proc/self/fd/N`,
+   verifies parent/leaf/inode identity, and performs priming, write, and
+   readback exclusively through that pinned descriptor rather than writing
+   sensitive bytes by pathname, so a leaf-swap/symlink race between proof and
+   write cannot redirect checkpoint or lock contents to another inode; if procfs priming is unavailable private creation fails closed
+   instead of falling back to a umask-inherited `create_exclusive` file, and
+   the status reports `mode_enforced: yes`, `mode_preserved: yes`,
+   `private_file_creation:
+   "exclusive-reserve-plus-0600-proc-self-mem-priming"`,
+   `checkpoint_file_mode: "0600"`, `mode_metadata_available: no`,
+   `private_file_fallback: no`, and `private_file_fail_closed: yes`. No existing-target
+   mode or content is copied: the private random sibling temporary is created
    exclusively, written through a pinned descriptor, verified as a regular
-   file with exact size and matching readback, and then installed through a
-   pinned parent descriptor. Any existing target is first moved to a unique
-   verified sibling backup without reading or copying its contents (so
-   oversized targets are replaced without whole-file copies), and the
-   installed path/identity/size is rechecked; on mismatch or failure the
-   backup is renamed back and the previous inode is verified. Symlink,
-   non-regular and read-only targets are rejected, the pre-rename
-   path/identity is rechecked fail-closed, and temporary/backup siblings are
-   cleaned up. The save path fails closed for shared temporary roots (`/tmp`,
+   file with exact size and matching readback, and then committed with a single
+   same-directory atomic rename through the pinned parent descriptor. This
+   keeps checkpoint payloads owner-only even under a typical `022` umask. A
+   POSIX rename atomically replaces any existing target, so a crash or failure
+   cannot leave the target absent and no move-aside backup window exists;
+   oversized targets are still replaced without whole-file copies and the
+   installed path/identity/size is rechecked. Symlink, non-regular and
+   read-only targets are rejected, the pre-rename path/identity is rechecked
+   fail-closed, and uncommitted temporary siblings are cleaned up. The save path fails closed for shared temporary roots (`/tmp`,
    `/var/tmp`, `/dev/shm`, `/run/lock`) and symlinked paths, and rejects
-   group/other-writable parent-directory metadata whenever the runtime
-   exposes numeric mode metadata. Because current core `path.lstat` exposes
-   no mode field, production cannot inspect the mode of a world-writable
-   non-temp directory; checkpoints must live in an operator-private directory.
+   group/other-readable/writable/executable parent-directory metadata whenever
+   the runtime exposes numeric mode metadata (requiring an owner-only `0700`
+   contract). Because current core `path.lstat` exposes no mode field,
+   production cannot inspect the directory mode through the normal API;
+   checkpoints must live in an operator-private directory and callers may
+   pass metadata to `checkpoint_path_contract_with_meta`.
    `checkpoint_hardening_status()` and `checkpoint_path_contract()` report the
    explicit reduced threat model
    (`operator-private-directory-no-hostile-local-writer`) and
@@ -169,11 +205,15 @@ every panel group) is written to the checkpoint atomically:
    and `renameat2`, plus the residual TOCTOU-prone path contract. They also
    report `hostile_directory_safe: no`, `durable: no`, `race_free: no`,
    `fsync_available: no`, `renameat_available: no`, `nofollow_open_available:
-   no`, `mode_copy_used: no`, `mode_preserved: no`, and
-   `mode_metadata_available: no`. Checkpoint cryptography is honestly reported
-   as non-production crypto: `crypto_algorithm:
-   "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"`, `kdf_iterations: 4096`,
-   `legacy_fixed_salt_read_compat: yes`, `native_crypto_available: no`,
+   no`, `mode_copy_used: no`, `mode_enforced: yes`, `mode_preserved: yes`,
+   `private_file_creation: "exclusive-reserve-plus-0600-proc-self-mem-priming"`,
+   `checkpoint_file_mode: "0600"`, and `mode_metadata_available: no`.
+   Checkpoint cryptography is honestly reported
+   as non-production integrity tagging rather than authenticated security:
+   `crypto_algorithm: "pbkdf2-hmac-sha256-v2-per-checkpoint-salt"`,
+   `kdf_iterations: 10000`, `legacy_fixed_salt_read_compat: no`,
+   `legacy_fixed_salt_load_accepted: no`, `authentication_claim:
+   "non-production-integrity-tag"`, `native_crypto_available: no`,
    `aead_available: no`, `crypto_release_blocked: yes`, with explicit
    `crypto_blockers` for missing native PBKDF2/HMAC/AEAD primitives and
    interpreter side channels. Hostile or shared directories and unaudited
@@ -181,12 +221,28 @@ every panel group) is written to the checkpoint atomically:
 
 The checkpoint payload omits in-memory dedupe maps; loading reconstructs both
 list and group membership indexes from the validated lists/groups so resumed
-tailers handle repeated hosts, paths and visitors without duplication. Log and
-checkpoint reads stream lines with a line-count ceiling, enforce the 65,536-byte
-per-line ceiling inside the read loop (checkpoint JSON gets its bounded
-checkpoint line allowance), and count newline separators toward the byte
-budget, bounding empty-line amplification and oversized-line allocation before
-lines are pushed into the result list. They also pin parent directories and
+tailers handle repeated hosts, paths and visitors without duplication. The
+payload itself is plaintext inside the owner-only `0600` checkpoint inode:
+confidentiality relies on the file-mode enforcement plus the operator-private
+directory boundary, and the pure-Redblue HMAC provides a non-production
+integrity tag only (no AEAD is available, and this remains explicitly non-production).
+Log and checkpoint reads stream lines with a line-count ceiling, enforce the
+65,536-byte per-line ceiling inside the read loop (checkpoint JSON gets its
+bounded checkpoint line allowance), and count newline separators toward the
+byte budget, bounding empty-line amplification and over-budget allocation.
+Log reads recover per line from oversized records: an over-ceiling log line is
+skipped and counted in `read_log_lines(...).dropped_oversized`, and later valid
+lines are still returned. Checkpoint, lock, and key-file reads remain
+fail-closed on an over-ceiling record. Invalid UTF-8 remains an explicit
+runtime boundary: Redblue exposes only UTF-8-strict text streams and discards
+the stream position after the first malformed byte, so log reads apply an
+explicit sanitized-prefix fallback: valid records already read are preserved
+and returned, the stream stops at the first malformed record with
+`dropped_malformed` incremented, `truncated: yes`, and
+`policy: "sanitized-prefix-fallback-at-malformed-record"` instead of aborting
+the entire analysis. Checkpoint, lock, and key-file reads still fail closed on
+invalid UTF-8, and callers that need records after the malformed byte should
+sanitize/rewrite the log first. They also pin parent directories and
 open descriptors through `/proc/self/fd` when procfs is available, verifying
 descriptor/file identity and size before and during reads. When `/proc/self/fd` is available but pinning, descriptor
 discovery, or identity verification fails, reads and writes fail closed; on
@@ -196,6 +252,25 @@ private-directory contract (reported by
 `checkpoint_hardening_status().runtime_anchoring_available` and the residual
 diagnostic). Redblue exposes no `openat`/`O_NOFOLLOW`/`fstat(handle)`
 primitives that would replace descriptor anchoring.
+
+Parser lines reject raw LF/CR anywhere in the input before trimming, so
+leading, trailing, or embedded newlines can never be trimmed away or merged
+into a record; CRLF log-file aggregation strips exactly one terminal CR at the
+line-splitting boundary. Request lines reject tab/other whitespace control
+separators and leading, trailing, or repeated spaces, require exactly
+`method SP request-target SP protocol` with a case-sensitive known uppercase
+HTTP method and supported `HTTP/x.y` protocol (protocol-less forms such as
+`GET /only` and extra-token forms such as `GET /a extra HTTP/1.1` are
+rejected; literal spaces are retained only when reconstructing documented
+malformed percent escapes such as `/a% 1b`), and timestamps require an
+explicit numeric timezone offset. Request paths canonicalize repeated
+percent-encoding through eight bounded decode passes, then reject any still
+valid residual `%HH` escape (not only separators or dots) so a deeper nested
+escape cannot be resolved differently by a downstream decoder.
+Referrer-site extraction uses the URL authority only, stripping path, query,
+fragment, and any `user@` userinfo. Aggregation uses hash-indexed membership
+maps for per-group visitor sets (including `group_visit`) and unique lists so
+growing a group to large visitor cardinality is not quadratic.
 
 Aggregation and rendering caps are explicit rather than silent: when the line
 cap (`100000`), unique list cap, or group-key/visitor membership caps are
@@ -210,9 +285,16 @@ never merges distinct raw group keys because aggregation identity is a
 SHA-256 digest of the lossless raw key while the display label is sanitized
 separately. Clean labels are preserved verbatim unless they already match the
 generated-label suffix pattern (detected by full-string suffix length and hex
-validation rather than a broken regex quantifier); when a label is sanitized,
+validation rather than a broken regex quantifier, including already-escaped
+`~<hex>!` outputs and repeated trailing `!`); when a label is sanitized,
 truncated, or escaped, a digest suffix derived from the complete raw input is
-appended, so distinct raw keys and sanitized labels cannot collide. Prometheus
+appended, so distinct raw keys and sanitized labels cannot collide and
+resubmitting an escaped label is re-escaped rather than returned verbatim.
+Raw field identities use a disjoint reserved marker namespace: within-cap
+literals that match a generated marker shape are escaped with a
+literal-domain digest, oversized values use a raw-domain digest, and non-text
+or invalid/zero-cap requests receive deterministic non-empty identities
+instead of collapsing to the empty string. Prometheus
 label escaping reserves an unambiguous namespace: labels that begin with `!`
 are emitted with an extra leading `!` (`!!...`), while overlong labels are
 truncated to `!~<escaped prefix>~<full 64-hex sha256 of the complete raw
@@ -226,10 +308,14 @@ marker instead of silently returning an empty table.
 
 When the file disappears during rotation, a tailer that already consumed lines
 keeps its state, emits `goaccess_tailer_up 0`, warns once, and retries instead of
-exiting; only an initial load with no data is fatal. Because follow mode
-re-reads the log prefix on every refresh, its read ceiling is 16 MB (below the
-50 MB one-shot limit) and each refresh sleeps at least one second and at least
-one second per 4 MB read (capped at 24 hours), bounding sustained re-read
+exiting; only an initial load with no data is fatal. Because core exposes no
+offset-read API, follow mode re-reads the log prefix on every refresh; its read
+ceiling is 16 MB (below the 50 MB one-shot limit), each refresh sleeps at
+least one second and at least one second per 4 MB read (capped at 24 hours),
+`--max-refreshes` defaults to a finite `1000` rounds (an explicit `0` or
+missing value selects that finite default), and `run_follow` enforces a
+cumulative `256,000,000`-byte read budget across rounds (returning
+`code: "work_budget"` when exhausted). Together these bound sustained re-read
 amplification. `--follow` intervals below one second are raised to one second
 even when `--max-refreshes` bounds the loop, so `--interval 0` cannot
 busy-spin. Follow rounds that found no new lines skip checkpoint writes and
@@ -247,19 +333,20 @@ checkpoint offset), or an unreadable/corrupt existing checkpoint fails closed
 with an explicit message requiring `--reset-checkpoint`. Reset atomically
 quarantines the existing regular checkpoint to a unique verified
 `.corrupt-...` sibling and starts fresh. Saves also refuse to overwrite a
-corrupt, unauthenticated, or unreadable checkpoint unless the reset/quarantine
-flag was requested; an arbitrary non-checkpoint binary target selected by the
-operator is still replaced atomically. Display, request-line, and parser text budgets are measured
+corrupt, unauthenticated, unreadable, or arbitrary non-checkpoint file unless
+the explicit `--reset-checkpoint` quarantine flag was requested. Display, request-line, and parser text budgets are measured
 in UTF-8 bytes and sanitization truncates only on complete code-point
 boundaries; absolute-form request targets without a path (for example
 `GET http://example.com?x=1`) retain their query on `/`. Because Redblue exposes
 no `fsync`, `chmod`/mode metadata, native no-follow open, or `renameat`,
 power-loss durability of the final rename depends on the operating system
-writeback policy, new files inherit the validated process umask, existing
-target modes are replaced rather than copied, and a narrow path-based
-leaf-swap/rename race remains around the pinned descriptor checks despite the
-operator-private-directory contract; rollback is best-effort under that same
-residual race.
+writeback policy; new private checkpoint/output files are created `0600` via
+Linux procfs priming and creation fails closed when private mode cannot be
+proven (there is no umask-inherited fallback), existing target modes are
+replaced rather than copied, and a narrow path-based leaf-swap/rename race remains around the
+pinned descriptor checks despite the operator-private-directory contract;
+the single atomic replacement rename has no move-aside backup window, though
+the narrow path-based race remains outside the trusted private directory.
 
 ### Prometheus metrics
 
@@ -296,7 +383,7 @@ static metrics bridge; app-goaccess itself never opens a network socket.
 | `--checkpoint-key-file FILE` | Read the HMAC key from a regular file (trailing newline stripped). |
 | `--reset-checkpoint` | Quarantine an existing corrupt, unauthenticated, or mismatched checkpoint and start a fresh tailer. |
 | `--metrics FILE` | Write Prometheus metrics to `FILE`. |
-| `--max-refreshes N` | Stop `--follow` after `N` rounds (`0` means forever). |
+| `--max-refreshes N` | Stop `--follow` after `N` rounds (default `1000`; `0` selects the finite default). |
 | `--interval N` | Seconds between refreshes (default `1`). |
 | `--page-size N` | TUI rows per page (default `15`). |
 | `--limit N` | Rows per panel in reports and HTML (default `20`). |
@@ -336,7 +423,7 @@ parse are counted as invalid and surfaced as HTML/report warnings.
 | `h` / `?` | toggle help |
 | `c` | clear the status message |
 | `r` / `refresh` | refresh now |
-| `q` / blank line | quit (a blank line is also end-of-input, so Ctrl-D exits) |
+| `q` / blank line | quit (the TUI also treats EOF on `/dev/stdin` such as Ctrl-D as quit) |
 
 ## Tests
 
@@ -355,10 +442,15 @@ checkpoint error counters, keyed HMAC acceptance/rejection, stale-writer and
 lock rejection, monotonic lifetime counters across rebuilds, transient log
 disappearance/reappearance, Prometheus rendering and label escaping, CLI
 option/format validation, metrics file writing, raw-backslash parser parity,
-empty-line amplification bounds, timestamp/sanitizer hardening, UTF-8
-byte-budget boundaries, absolute-form query parsing, vhost/regex-anchor edge
-cases, checkpoint path-contract rejection, follow backoff bounds, real
-checkpoint accounting, and symlink/regular-file identity checks.
+empty-line amplification bounds, timestamp/sanitizer hardening including the
+UTC `1970` negative-offset rollover rejection, UTF-8 byte-budget boundaries,
+absolute-form query parsing, vhost/regex-anchor edge cases, checkpoint
+path-contract rejection, follow backoff bounds and finite default refresh
+budget, real incremental tailer state/offset/holdback/resume/duplicate/
+truncation/checkpoint-continuation tests, per-line oversized-record recovery,
+label and raw-identity spoofing/collision resistance, path swap and symlink
+adversaries, PBKDF2-HMAC-SHA-256 known-answer vectors, large-key periodicity
+and derivation budgets, and large-cardinality group visitor membership.
 
 ## Redblue core limitations
 
@@ -373,15 +465,15 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
 - The tailer re-reads the whole log file each refresh to discover new lines
   (no OS tail/inotify/offset-read API), but it only parses and aggregates the
   new complete lines, so repeated work is bounded by the file I/O.
-- Checkpoint writes use an exclusive temp file plus pinned-descriptor rename
-  and a backup/rollback transaction under a persistent sidecar lock marker,
-  reject process umasks with other-write unmasked (accepting `002` only under
-  the private-directory contract), avoid unbounded `files.copy` mode
-  preservation, reject group/other-writable parent metadata when exposed, and
-  fail closed for shared temporary directories and symlinked paths. The full
-  write transaction (target/temp pinning, random temp/backup naming, staging,
-  verification, commit, and rollback) runs under `try/finally` cleanup so
-  thrown errors close handles and remove verified temporary/backup siblings.
+- Checkpoint writes use an exclusive temp file plus a single direct atomic
+  rename under a persistent sidecar lock marker that is verified and released
+  on any failed save after acquisition, reject process umasks with other-write
+  unmasked (accepting `002` only under the private-directory contract), avoid
+  unbounded `files.copy` mode preservation, reject group/other-writable parent
+  metadata when exposed, and fail closed for shared temporary directories and
+  symlinked paths. The full write transaction (target/temp pinning, random temp
+  naming, staging, verification, and commit) runs under `try/finally` cleanup
+  so thrown errors close handles and remove verified temporary siblings.
   HTML,
    metrics, and checkpoint outputs all pass through the same output path
    contract and protected-path alias allowlist, so outputs reject shared temp
@@ -389,24 +481,42 @@ terminal-size ioctls, or a file-watch/tail API. As a result:
    log or each other; `output_hardening_status()` reports the explicit
    `sandboxed-output-directory` contract (`production_safe: no`,
    `release_blocked: yes`, `race_free: no`, `race_free_under_contract: yes`).
-   Cryptography remains pure-Redblue with capped 4096-iteration PBKDF2,
+   Cryptography remains pure-Redblue with capped 10000-iteration PBKDF2,
    128-bit per-checkpoint salts, HMAC-SHA-256, and a byte-difference
    constant-time compare; core exposes no native PBKDF2/AEAD/HMAC or
-   constant-time primitive, so release stays explicitly blocked. They cannot
-   call `fsync`/`chmod`, inspect mode bits in production, detect
-   world-writable non-temp directories without mode metadata, use no-follow
-   opens or `renameat`; power-loss durability depends on the OS writeback
-   policy, new
-  files inherit the process umask, `/proc/self/fd` is used for descriptor
-  identity checks (failing closed on pin/discovery errors whenever procfs is
-  available) with canonical-path fallback only when procfs is unavailable, and
-  a narrow path-based leaf-swap race remains around those checks. Checkpoints
-  rely on an explicit reduced operator-private-directory threat model and are
-  not safe against hostile or shared directories. Follow mode reads are capped
-  at 16 MB with byte-paced backoff because there is no offset-read API. Stdin lines in
-  `--serve` and TUI commands are capped by line, count, and total-byte budgets;
-  core `input()` has no bounded-length read, so an adversarial physical line is
-  rejected after it is read into memory.
+   constant-time primitive, so release stays explicitly blocked and the
+   checkpoint payload is plaintext inside the owner-only `0600` file. They
+   cannot call `fsync`/`chmod`, inspect directory mode bits in production,
+   detect world-readable/writable non-temp directories without mode metadata,
+   or use no-follow opens/`renameat`; power-loss durability depends on the OS
+   writeback policy. New private files are created `0600` via Linux procfs
+   priming; if that priming is unavailable, private-file creation fails
+   closed with no umask-inherited fallback (the status reports
+   `private_file_fallback: no`, `private_file_fail_closed: yes`,
+   `mode_enforced: yes`, and `mode_metadata_available: no` because numeric
+   mode metadata is not exposed by `path.lstat`).
+   `/proc/self/fd` is used for descriptor identity checks (failing
+   closed on pin/discovery errors whenever procfs is available) with
+   canonical-path fallback only when procfs is unavailable, and a narrow
+   path-based leaf-swap race remains around those checks. Checkpoints rely on
+   an explicit reduced operator-private-directory threat model and are not safe
+   against hostile or shared directories. Follow mode reads are capped at
+   16 MB per refresh with byte-paced backoff plus finite refresh and cumulative
+   byte budgets because there is no offset-read API. Invalid UTF-8 log bytes
+   cannot be skipped by the text-only runtime stream API because it loses the
+   stream position at the first malformed record, so log reads preserve the
+   already-validated prefix, report `dropped_malformed`/`truncated: yes` with
+   the `sanitized-prefix-fallback-at-malformed-record` policy, and stop there;
+   checkpoint/key reads fail closed with `invalid_utf8` (oversized records are
+   skipped per line for logs). Stdin lines in `--serve` and TUI commands are
+   capped by line, count, and total-byte budgets and both paths now read
+   `/dev/stdin` through the same `files.open_lines`/`files.next_line` budgeted
+   reader (with a pre-read metadata guard that rejects redirected regular files
+   larger than the 50 MB stream ceiling before opening them). Core still has no
+   bounded line-reader primitive, so a single adversarial physical line on a
+   pipe is rejected only after core materializes it into memory. `--serve`
+   distinguishes EOF (`nothing`) from blank lines, ignores blank lines instead
+   of treating them as end-of-stream, and only stops at actual Ctrl-D/EOF.
 - The CLI cannot return a non-zero process exit status, so failed runs print
   `Error: ...` and return an `{ok: no, message: ...}` result but still exit 0.
 
