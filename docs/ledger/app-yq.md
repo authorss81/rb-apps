@@ -1,0 +1,10 @@
+# app-yq findings ledger
+
+This file records app-yq-specific `[BLOCKED_BY_CORE]` items and residual
+hardening notes. The shared `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` remains the
+cross-app index.
+
+| ID | Status | Target | Summary | Missing API |
+| --- | --- | --- | --- | --- |
+| YQ-001 | [BLOCKED_BY_CORE] | app-yq / stdlib files | Core exposes no descriptor-bound `openat`/`O_NOFOLLOW`/`fstat`, no descriptor-relative rename/copy/unlink, and no mode/uid metadata from `path.lstat`. App-yq now opens each file/parent handle and recovers its `/proc/self/fd/N` magic path via `path.same_file`, then routes reads, writes, copies, temp creation, backups, and renames through that pinned descriptor path; if procfs descriptor binding is unavailable the operation fails closed. Reads/writes/commits also revalidate lstat/realpath/same_file identity immediately before and after each syscall and fail closed on observable swaps. Adversarial hook-driven rename/symlink-swap tests cover read, backup/commit, and direct-write windows. A swap during the initial path-based open or between the final revalidation and a path syscall remains a core-level TOCTOU window. | `files.openat(dirfd, name, O_NOFOLLOW)` / descriptor `fstat` / `files.renameat` / `path.lstat(path).mode|uid` are unavailable; app-yq uses `/proc/self/fd` descriptor anchoring, path pre/post validation, and a deterministic test race seam. |
+| YQ-002 | [BLOCKED_BY_CORE] | app-yq / stdin streaming | Non-regular stdin streams (`/dev/stdin`, `/dev/fd/0`, pipes/FIFOs, symlink handles) are read only incrementally line-by-line with pre-append character and byte budgets; whole-file `files.read` fallbacks were removed. `files.next_line` still allocates one complete line before returning, so a single attacker-controlled line larger than the budget can allocate before the post-line cap rejects it. | `files.read_chunk(handle, remaining_bytes)` / bounded line-reader API is unavailable; app-yq uses `files.open_lines` + `files.next_line` with running limits. |

@@ -14,6 +14,9 @@ module JqCli
     constant CLI_MAX_INPUT_CHARS to 16777216
     constant CLI_MAX_INPUT_BYTES to 16777216
     constant CLI_MAX_RAW_RECORDS to 1000000
+    constant CLI_MAX_TOTAL_INPUT_CHARS to 33554432
+    constant CLI_MAX_TOTAL_INPUT_BYTES to 33554432
+    constant CLI_MAX_INPUT_FILES to 256
 
     to cli_empty_result()
         give back {ok: yes, output: "", has_output: no, values: [], lines: [], errors: [], status: 0, exit_status: 0, records: [], options: {}, message: ""}
@@ -40,36 +43,68 @@ module JqCli
     end
 
     to cli_default_options()
-        give back {slurp: no, raw_output: no, compact: no, exit_status: no, raw_input: no, null_input: no, help: no, version: no, filter: "", files: [], positionals: [], errors: [], max_input_chars: CLI_MAX_INPUT_CHARS, max_input_bytes: CLI_MAX_INPUT_BYTES, max_raw_records: CLI_MAX_RAW_RECORDS}
+        give back {slurp: no, raw_output: no, compact: no, exit_status: no, raw_input: no, null_input: no, help: no, version: no, filter: "", files: [], positionals: [], errors: [], max_input_chars: CLI_MAX_INPUT_CHARS, max_input_bytes: CLI_MAX_INPUT_BYTES, max_raw_records: CLI_MAX_RAW_RECORDS, max_total_input_chars: CLI_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: CLI_MAX_TOTAL_INPUT_BYTES, max_input_files: CLI_MAX_INPUT_FILES}
+    end
+
+    to cli_safe_limit(csl_value, csl_max)
+        if not is_number(csl_value) then
+            give back csl_max
+        end
+        try
+            if csl_value is not csl_value then
+                give back csl_max
+            end
+            if csl_value < 1 then
+                give back csl_max
+            end
+            if csl_value > csl_max then
+                give back csl_max
+            end
+            set csl_int to math.floor(csl_value)
+            if csl_int is not csl_value then
+                give back csl_max
+            end
+            give back csl_int
+        catch error
+            give back csl_max
+        end
     end
 
     to cli_max_input_chars(cmics_options)
         import jq_cli
-        set cmics_value to cmics_options.max_input_chars
-        if not is_number(cmics_value) then
+        if not is_record(cmics_options) then
             give back CLI_MAX_INPUT_CHARS
         end
-        give back cmics_value
+        set cmics_value to cmics_options.max_input_chars
+        give back jq_cli.cli_safe_limit(cmics_value, CLI_MAX_INPUT_CHARS)
     end
 
     to cli_max_input_bytes(cmibs_options)
         import jq_cli
-        set cmibs_value to cmibs_options.max_input_bytes
-        if not is_number(cmibs_value) then
+        if not is_record(cmibs_options) then
             give back CLI_MAX_INPUT_BYTES
         end
-        give back cmibs_value
+        set cmibs_value to cmibs_options.max_input_bytes
+        give back jq_cli.cli_safe_limit(cmibs_value, CLI_MAX_INPUT_BYTES)
     end
 
     to cli_input_limit_error(cile_text, cile_source, cile_options)
         import jq_cli
         import jq_core
+        set cile_utf8 to jq_core.jq_utf8_error(cile_text, "input")
+        if cile_utf8 is not "" then
+            give back {message: cile_utf8, offset: 0, line: 1, column: 1, source: cile_source, index: 0}
+        end
         set cile_max_chars to jq_cli.cli_max_input_chars(cile_options)
         if length(cile_text) > cile_max_chars then
             give back {message: "input is larger than " + to_text(cile_max_chars) + " characters", offset: 0, line: 1, column: 1, source: cile_source, index: 0}
         end
         set cile_max_bytes to jq_cli.cli_max_input_bytes(cile_options)
-        if jq_core.jq_utf8_byte_length(cile_text) > cile_max_bytes then
+        set cile_bytes to jq_core.jq_utf8_byte_length(cile_text)
+        if cile_bytes < 0 then
+            give back {message: "input is not valid UTF-8", offset: 0, line: 1, column: 1, source: cile_source, index: 0}
+        end
+        if cile_bytes > cile_max_bytes then
             give back {message: "input is larger than " + to_text(cile_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: cile_source, index: 0}
         end
         give back nothing
@@ -203,25 +238,39 @@ module JqCli
         set cit_records to []
         set cit_errors to []
         if cit_options.raw_input is yes then
-            set cit_max_chars to cit_options.max_input_chars
-            if not is_number(cit_max_chars) then
-                set cit_max_chars to CLI_MAX_INPUT_CHARS
-            end
+            set cit_max_chars to jq_cli.cli_safe_limit(cit_options.max_input_chars, CLI_MAX_INPUT_CHARS)
             if length(cit_text) > cit_max_chars then
                 set cit_errors to push(cit_errors, {message: "raw input is larger than " + to_text(cit_max_chars) + " characters", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
                 give back {records: cit_records, errors: cit_errors}
             end
-            set cit_max_records to cit_options.max_raw_records
-            if not is_number(cit_max_records) then
-                set cit_max_records to CLI_MAX_RAW_RECORDS
+            set cit_utf8_error to jq_core.jq_utf8_error(cit_text, "raw input")
+            if cit_utf8_error is not "" then
+                set cit_errors to push(cit_errors, {message: cit_utf8_error, offset: 0, line: 1, column: 1, source: cit_source, index: 0})
+                give back {records: cit_records, errors: cit_errors}
+            end
+            set cit_max_bytes to jq_cli.cli_safe_limit(cit_options.max_input_bytes, CLI_MAX_INPUT_BYTES)
+            set cit_bytes to jq_core.jq_utf8_byte_length(cit_text)
+            if cit_bytes < 0 then
+                set cit_errors to push(cit_errors, {message: "raw input is not valid UTF-8", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
+                give back {records: cit_records, errors: cit_errors}
+            end
+            if cit_bytes > cit_max_bytes then
+                set cit_errors to push(cit_errors, {message: "raw input is larger than " + to_text(cit_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
+                give back {records: cit_records, errors: cit_errors}
+            end
+            set cit_max_records to jq_cli.cli_safe_limit(cit_options.max_raw_records, CLI_MAX_RAW_RECORDS)
+            set cit_newlines to text.count(cit_text, "\n")
+            set cit_records_count to cit_newlines + 1
+            if cit_newlines > 0 and text.ends_with(cit_text, "\n") then
+                set cit_records_count to cit_newlines
+            end
+            if cit_records_count > cit_max_records then
+                set cit_errors to push(cit_errors, {message: "raw input has more than " + to_text(cit_max_records) + " records", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
+                give back {records: cit_records, errors: cit_errors}
             end
             set cit_lines to text.split(cit_text, "\n")
             if text.ends_with(cit_text, "\n") and length(cit_lines) > 0 then
                 set cit_lines to jq_core.jq_drop_last(cit_lines)
-            end
-            if length(cit_lines) > cit_max_records then
-                set cit_errors to push(cit_errors, {message: "raw input has more than " + to_text(cit_max_records) + " records", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
-                give back {records: cit_records, errors: cit_errors}
             end
             set cit_offset to 0
             set cit_index to 0
@@ -251,12 +300,41 @@ module JqCli
 
     to cli_ingest_texts(cits_texts, cits_options)
         import jq_cli
+        import jq_core
         set cits_records to []
         set cits_errors to []
+        set cits_max_chars to CLI_MAX_TOTAL_INPUT_CHARS
+        set cits_max_bytes to CLI_MAX_TOTAL_INPUT_BYTES
+        set cits_max_files to CLI_MAX_INPUT_FILES
+        if is_record(cits_options) then
+            set cits_max_chars to jq_cli.cli_safe_limit(cits_options.max_total_input_chars, CLI_MAX_TOTAL_INPUT_CHARS)
+            set cits_max_bytes to jq_cli.cli_safe_limit(cits_options.max_total_input_bytes, CLI_MAX_TOTAL_INPUT_BYTES)
+            set cits_max_files to jq_cli.cli_safe_limit(cits_options.max_input_files, CLI_MAX_INPUT_FILES)
+        end
+        if length(cits_texts) > cits_max_files then
+            set cits_errors to push(cits_errors, {message: "too many input files: " + to_text(length(cits_texts)) + " exceeds " + to_text(cits_max_files), offset: 0, line: 1, column: 1, source: "<args>", index: 0})
+            give back {records: cits_records, errors: cits_errors}
+        end
+        set cits_total_chars to 0
+        set cits_total_bytes to 0
         for each cits_input in cits_texts
-            set cits_ingested to jq_cli.cli_ingest_text(cits_input.text, cits_input.name, cits_options)
-            set cits_records to chain(cits_records, cits_ingested.records)
-            set cits_errors to chain(cits_errors, cits_ingested.errors)
+            if length(cits_errors) is 0 then
+                set cits_in_chars to length(cits_input.text)
+                set cits_in_bytes to jq_core.jq_text_bytes(cits_input.text)
+                if cits_in_bytes < 0 then
+                    set cits_errors to push(cits_errors, {message: "input is not valid UTF-8", offset: 0, line: 1, column: 1, source: cits_input.name, index: length(cits_errors)})
+                else if cits_total_chars + cits_in_chars > cits_max_chars then
+                    set cits_errors to push(cits_errors, {message: "total input is larger than " + to_text(cits_max_chars) + " characters", offset: 0, line: 1, column: 1, source: cits_input.name, index: length(cits_errors)})
+                else if cits_total_bytes + cits_in_bytes > cits_max_bytes then
+                    set cits_errors to push(cits_errors, {message: "total input is larger than " + to_text(cits_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: cits_input.name, index: length(cits_errors)})
+                else
+                    set cits_total_chars to cits_total_chars + cits_in_chars
+                    set cits_total_bytes to cits_total_bytes + cits_in_bytes
+                    set cits_ingested to jq_cli.cli_ingest_text(cits_input.text, cits_input.name, cits_options)
+                    set cits_records to chain(cits_records, cits_ingested.records)
+                    set cits_errors to chain(cits_errors, cits_ingested.errors)
+                end
+            end
         end
         give back {records: cits_records, errors: cits_errors}
     end
@@ -352,32 +430,81 @@ module JqCli
 
     to cli_collect_inputs(cci_files, cci_stdin, cci_options)
         import jq_cli
+        import jq_core
         set cci_texts to []
         set cci_errors to []
+        set cci_max_chars to CLI_MAX_TOTAL_INPUT_CHARS
+        set cci_max_bytes to CLI_MAX_TOTAL_INPUT_BYTES
+        set cci_max_files to CLI_MAX_INPUT_FILES
+        if is_record(cci_options) then
+            set cci_max_chars to jq_cli.cli_safe_limit(cci_options.max_total_input_chars, CLI_MAX_TOTAL_INPUT_CHARS)
+            set cci_max_bytes to jq_cli.cli_safe_limit(cci_options.max_total_input_bytes, CLI_MAX_TOTAL_INPUT_BYTES)
+            set cci_max_files to jq_cli.cli_safe_limit(cci_options.max_input_files, CLI_MAX_INPUT_FILES)
+        end
+        if length(cci_files) > cci_max_files then
+            set cci_errors to push(cci_errors, {message: "too many input files: " + to_text(length(cci_files)) + " exceeds " + to_text(cci_max_files), offset: 0, line: 1, column: 1, source: "<args>", index: 0})
+            give back {texts: cci_texts, errors: cci_errors}
+        end
+        set cci_total_chars to 0
+        set cci_total_bytes to 0
         if length(cci_files) is 0 then
             set cci_stdin_error to jq_cli.cli_input_limit_error(cci_stdin, "<stdin>", cci_options)
             if cci_stdin_error is not nothing then
                 set cci_stdin_error.index to length(cci_errors)
                 set cci_errors to push(cci_errors, cci_stdin_error)
             else
-                set cci_texts to push(cci_texts, {name: "<stdin>", text: cci_stdin})
+                set cci_in_bytes to jq_core.jq_text_bytes(cci_stdin)
+                if cci_in_bytes < 0 then
+                    set cci_errors to push(cci_errors, {message: "input is not valid UTF-8", offset: 0, line: 1, column: 1, source: "<stdin>", index: 0})
+                else if length(cci_stdin) > cci_max_chars then
+                    set cci_errors to push(cci_errors, {message: "total input is larger than " + to_text(cci_max_chars) + " characters", offset: 0, line: 1, column: 1, source: "<stdin>", index: 0})
+                else if cci_in_bytes > cci_max_bytes then
+                    set cci_errors to push(cci_errors, {message: "total input is larger than " + to_text(cci_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: "<stdin>", index: 0})
+                else
+                    set cci_texts to push(cci_texts, {name: "<stdin>", text: cci_stdin})
+                end
             end
         else
             for each cci_file in cci_files
-                if cci_file is "-" then
-                    set cci_dash_error to jq_cli.cli_input_limit_error(cci_stdin, "<stdin>", cci_options)
-                    if cci_dash_error is not nothing then
-                        set cci_dash_error.index to length(cci_errors)
-                        set cci_errors to push(cci_errors, cci_dash_error)
-                    else
-                        set cci_texts to push(cci_texts, {name: "<stdin>", text: cci_stdin})
+                if length(cci_errors) is 0 then
+                    set cci_name to cci_file
+                    if cci_file is "-" then
+                        set cci_name to "<stdin>"
                     end
-                else
-                    set cci_read to jq_cli.cli_read_file_bounded(cci_file, cci_options)
-                    if cci_read.ok is no then
-                        set cci_errors to push(cci_errors, {message: cci_read.message, offset: 0, line: 1, column: 1, source: cci_file, index: length(cci_errors)})
+                    set cci_text_candidate to ""
+                    set cci_have to no
+                    if cci_file is "-" then
+                        set cci_dash_error to jq_cli.cli_input_limit_error(cci_stdin, "<stdin>", cci_options)
+                        if cci_dash_error is not nothing then
+                            set cci_dash_error.index to length(cci_errors)
+                            set cci_errors to push(cci_errors, cci_dash_error)
+                        else
+                            set cci_text_candidate to cci_stdin
+                            set cci_have to yes
+                        end
                     else
-                        set cci_texts to push(cci_texts, {name: cci_file, text: cci_read.text})
+                        set cci_read to jq_cli.cli_read_file_bounded(cci_file, cci_options)
+                        if cci_read.ok is no then
+                            set cci_errors to push(cci_errors, {message: cci_read.message, offset: 0, line: 1, column: 1, source: cci_file, index: length(cci_errors)})
+                        else
+                            set cci_text_candidate to cci_read.text
+                            set cci_have to yes
+                        end
+                    end
+                    if cci_have is yes then
+                        set cci_in_chars to length(cci_text_candidate)
+                        set cci_in_bytes to jq_core.jq_text_bytes(cci_text_candidate)
+                        if cci_in_bytes < 0 then
+                            set cci_errors to push(cci_errors, {message: "input is not valid UTF-8", offset: 0, line: 1, column: 1, source: cci_name, index: length(cci_errors)})
+                        else if cci_total_chars + cci_in_chars > cci_max_chars then
+                            set cci_errors to push(cci_errors, {message: "total input is larger than " + to_text(cci_max_chars) + " characters", offset: 0, line: 1, column: 1, source: cci_name, index: length(cci_errors)})
+                        else if cci_total_bytes + cci_in_bytes > cci_max_bytes then
+                            set cci_errors to push(cci_errors, {message: "total input is larger than " + to_text(cci_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: cci_name, index: length(cci_errors)})
+                        else
+                            set cci_total_chars to cci_total_chars + cci_in_chars
+                            set cci_total_bytes to cci_total_bytes + cci_in_bytes
+                            set cci_texts to push(cci_texts, {name: cci_name, text: cci_text_candidate})
+                        end
                     end
                 end
             end
@@ -469,10 +596,7 @@ module JqCli
         end
         set crb_result to jq_cli.cli_empty_result()
         set crb_result.options to crb_options
-        set crb_max_bytes to crb_options.max_input_bytes
-        if not is_number(crb_max_bytes) then
-            set crb_max_bytes to CLI_MAX_INPUT_BYTES
-        end
+        set crb_max_bytes to jq_cli.cli_max_input_bytes(crb_options)
         if is_list(crb_raw) and length(crb_raw) > crb_max_bytes then
             set crb_message to "byte input is larger than " + to_text(crb_max_bytes) + " bytes"
             set crb_result.ok to no
@@ -561,6 +685,7 @@ module JqCli
         set crs_parts to []
         set crs_chars_used to 0
         set crs_bytes_used to 0
+        set crs_seen_line to no
         set crs_go to yes
         set crs_failed to ""
         while crs_go is yes
@@ -580,26 +705,35 @@ module JqCli
                 set crs_failed to "cannot read standard input: stream did not return text"
                 set crs_go to no
             else
-                set crs_next_chars to crs_chars_used + length(crs_line) + 1
+                set crs_sep_chars to 0
+                set crs_sep_bytes to 0
+                if crs_seen_line is yes then
+                    set crs_sep_chars to 1
+                    set crs_sep_bytes to 1
+                end
+                set crs_next_chars to crs_chars_used + crs_sep_chars + length(crs_line)
                 if crs_next_chars > crs_max_chars then
                     set crs_failed to "standard input is larger than " + to_text(crs_max_chars) + " characters"
                     set crs_go to no
                 else
-                    set crs_line_bytes to 0
-                    try
-                        set crs_line_bytes to length(bytes.from_text(crs_line))
-                    catch error
-                        set crs_line_bytes to length(crs_line)
-                    end
-                    set crs_next_bytes to crs_bytes_used + crs_line_bytes + 1
-                    if crs_next_bytes > crs_max_bytes then
-                        set crs_failed to "standard input is larger than " + to_text(crs_max_bytes) + " bytes"
+                    set crs_line_bytes to jq_core.jq_text_bytes(crs_line)
+                    if crs_line_bytes < 0 then
+                        set crs_failed to "standard input is not valid UTF-8"
                         set crs_go to no
                     else
-                        set crs_chunk to crs_line + "\n"
-                        set crs_chars_used to crs_next_chars
-                        set crs_bytes_used to crs_next_bytes
-                        set crs_parts to push(crs_parts, crs_chunk)
+                        set crs_next_bytes to crs_bytes_used + crs_sep_bytes + crs_line_bytes
+                        if crs_next_bytes > crs_max_bytes then
+                            set crs_failed to "standard input is larger than " + to_text(crs_max_bytes) + " bytes"
+                            set crs_go to no
+                        else
+                            if crs_seen_line is yes then
+                                set crs_parts to push(crs_parts, "\n")
+                            end
+                            set crs_seen_line to yes
+                            set crs_parts to push(crs_parts, crs_line)
+                            set crs_chars_used to crs_next_chars
+                            set crs_bytes_used to crs_next_bytes
+                        end
                     end
                 end
             end

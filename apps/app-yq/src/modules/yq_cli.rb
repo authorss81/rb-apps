@@ -20,13 +20,38 @@ module YqCli
     constant YC_MAX_INPUT_FILES to 256
     constant YC_MAX_DOCUMENTS to 10000
     constant YC_MAX_VALUES to 100000
+    constant YC_MAX_OUTPUT_BYTES to 33554432
 
     to yc_empty_result()
         give back {ok: yes, output: "", has_output: no, values: [], docs: [], errors: [], status: 0, exit_status: 0, expression: "", mutated: no, inplace: no, files: [], options: {}, message: ""}
     end
 
     to yc_default_options()
-        give back {inplace: no, output_format: "", input_format: "", backup: no, backup_suffix: ".bak", merge: no, overwrite: no, exit_status: no, slurp: no, null_input: no, raw_output: no, compact: no, no_doc_separators: no, strict: yes, atomic: yes, help: no, version: no, expression: "", files: [], positionals: [], errors: [], indent: 2, max_input_chars: YC_MAX_INPUT_CHARS, max_input_bytes: YC_MAX_INPUT_BYTES, max_total_input_chars: YC_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: YC_MAX_TOTAL_INPUT_BYTES, max_input_files: YC_MAX_INPUT_FILES, max_documents: YC_MAX_DOCUMENTS}
+        give back {inplace: no, output_format: "", input_format: "", backup: no, backup_suffix: ".bak", merge: no, overwrite: no, exit_status: no, slurp: no, null_input: no, raw_output: no, compact: no, no_doc_separators: no, strict: yes, atomic: yes, help: no, version: no, expression: "", files: [], positionals: [], errors: [], indent: 2, max_input_chars: YC_MAX_INPUT_CHARS, max_input_bytes: YC_MAX_INPUT_BYTES, max_total_input_chars: YC_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: YC_MAX_TOTAL_INPUT_BYTES, max_input_files: YC_MAX_INPUT_FILES, max_documents: YC_MAX_DOCUMENTS, max_output_bytes: YC_MAX_OUTPUT_BYTES}
+    end
+
+    to yc_safe_limit(ysl_value, ysl_max)
+        if not is_number(ysl_value) then
+            give back ysl_max
+        end
+        try
+            if ysl_value is not ysl_value then
+                give back ysl_max
+            end
+            if ysl_value < 1 then
+                give back ysl_max
+            end
+            if ysl_value > ysl_max then
+                give back ysl_max
+            end
+            set ysl_int to math.floor(ysl_value)
+            if ysl_int is not ysl_value then
+                give back ysl_max
+            end
+            give back ysl_int
+        catch error
+            give back ysl_max
+        end
     end
 
     to yc_norm_format(yf_value)
@@ -98,14 +123,25 @@ module YqCli
 
     to yc_input_limit_message(ilm_text, ilm_source, ilm_options)
         import yq_cli
+        import yq_engine
         import jq_core
-        set ilm_max_chars to ilm_options.max_input_chars
-        if not is_number(ilm_max_chars) then
-            set ilm_max_chars to YC_MAX_INPUT_CHARS
+        set ilm_utf8 to jq_core.jq_utf8_error(ilm_text, "input")
+        if ilm_utf8 is not "" then
+            set ilm_utf8_prefix to "input '" + ilm_source + "'"
+            if ilm_source is "<stdin>" then
+                set ilm_utf8_prefix to "standard input"
+            end
+            give back ilm_utf8_prefix + " is not valid UTF-8"
         end
-        set ilm_max_bytes to ilm_options.max_input_bytes
-        if not is_number(ilm_max_bytes) then
-            set ilm_max_bytes to YC_MAX_INPUT_BYTES
+        set ilm_max_chars to YC_MAX_INPUT_CHARS
+        set ilm_max_bytes to YC_MAX_INPUT_BYTES
+        if is_record(ilm_options) then
+            if yq_engine.ye_has_key(ilm_options, "max_input_chars") then
+                set ilm_max_chars to yq_cli.yc_safe_limit(ilm_options.max_input_chars, YC_MAX_INPUT_CHARS)
+            end
+            if yq_engine.ye_has_key(ilm_options, "max_input_bytes") then
+                set ilm_max_bytes to yq_cli.yc_safe_limit(ilm_options.max_input_bytes, YC_MAX_INPUT_BYTES)
+            end
         end
         set ilm_prefix to "input '" + ilm_source + "'"
         if ilm_source is "<stdin>" then
@@ -114,11 +150,9 @@ module YqCli
         if length(ilm_text) > ilm_max_chars then
             give back ilm_prefix + " is larger than " + to_text(ilm_max_chars) + " characters"
         end
-        set ilm_bytes to 0
-        try
-            set ilm_bytes to jq_core.jq_utf8_byte_length(ilm_text)
-        catch error
-            set ilm_bytes to length(ilm_text)
+        set ilm_bytes to jq_core.jq_utf8_byte_length(ilm_text)
+        if ilm_bytes < 0 then
+            give back ilm_prefix + " is not valid UTF-8"
         end
         if ilm_bytes > ilm_max_bytes then
             give back ilm_prefix + " is larger than " + to_text(ilm_max_bytes) + " bytes"
@@ -132,7 +166,7 @@ module YqCli
         set rfb_max_bytes to YC_MAX_INPUT_BYTES
         if is_record(rfb_options) then
             if is_number(rfb_options.max_input_bytes) then
-                set rfb_max_bytes to rfb_options.max_input_bytes
+                set rfb_max_bytes to yq_cli.yc_safe_limit(rfb_options.max_input_bytes, YC_MAX_INPUT_BYTES)
             end
         end
         set rfb_read to jq_core.jq_read_regular_file_bounded(rfb_path, rfb_max_bytes)
@@ -198,6 +232,7 @@ module YqCli
         set rsh_parts to []
         set rsh_chars_used to 0
         set rsh_bytes_used to 0
+        set rsh_seen_line to no
         set rsh_go to yes
         set rsh_failed to ""
         while rsh_go is yes
@@ -217,26 +252,35 @@ module YqCli
                 set rsh_failed to "cannot read standard input: stream did not return text"
                 set rsh_go to no
             else
-                set rsh_next_chars to rsh_chars_used + length(rsh_line) + 1
+                set rsh_sep_chars to 0
+                set rsh_sep_bytes to 0
+                if rsh_seen_line is yes then
+                    set rsh_sep_chars to 1
+                    set rsh_sep_bytes to 1
+                end
+                set rsh_next_chars to rsh_chars_used + rsh_sep_chars + length(rsh_line)
                 if rsh_next_chars > rsh_max_chars then
                     set rsh_failed to "standard input is larger than " + to_text(rsh_max_chars) + " characters"
                     set rsh_go to no
                 else
-                    set rsh_line_bytes to 0
-                    try
-                        set rsh_line_bytes to length(bytes.from_text(rsh_line))
-                    catch error
-                        set rsh_line_bytes to length(rsh_line)
-                    end
-                    set rsh_next_bytes to rsh_bytes_used + rsh_line_bytes + 1
-                    if rsh_next_bytes > rsh_max_bytes then
-                        set rsh_failed to "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"
+                    set rsh_line_bytes to jq_core.jq_text_bytes(rsh_line)
+                    if rsh_line_bytes < 0 then
+                        set rsh_failed to "standard input is not valid UTF-8"
                         set rsh_go to no
                     else
-                        set rsh_chunk to rsh_line + "\n"
-                        set rsh_chars_used to rsh_next_chars
-                        set rsh_bytes_used to rsh_next_bytes
-                        set rsh_parts to push(rsh_parts, rsh_chunk)
+                        set rsh_next_bytes to rsh_bytes_used + rsh_sep_bytes + rsh_line_bytes
+                        if rsh_next_bytes > rsh_max_bytes then
+                            set rsh_failed to "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"
+                            set rsh_go to no
+                        else
+                            if rsh_seen_line is yes then
+                                set rsh_parts to push(rsh_parts, "\n")
+                            end
+                            set rsh_seen_line to yes
+                            set rsh_parts to push(rsh_parts, rsh_line)
+                            set rsh_chars_used to rsh_next_chars
+                            set rsh_bytes_used to rsh_next_bytes
+                        end
                     end
                 end
             end
@@ -575,13 +619,13 @@ module YqCli
         set f13_max_files to YC_MAX_INPUT_FILES
         if is_record(f13_options) then
             if is_number(f13_options.max_total_input_chars) then
-                set f13_max_total_chars to f13_options.max_total_input_chars
+                set f13_max_total_chars to yq_cli.yc_safe_limit(f13_options.max_total_input_chars, YC_MAX_TOTAL_INPUT_CHARS)
             end
             if is_number(f13_options.max_total_input_bytes) then
-                set f13_max_total_bytes to f13_options.max_total_input_bytes
+                set f13_max_total_bytes to yq_cli.yc_safe_limit(f13_options.max_total_input_bytes, YC_MAX_TOTAL_INPUT_BYTES)
             end
             if is_number(f13_options.max_input_files) then
-                set f13_max_files to f13_options.max_input_files
+                set f13_max_files to yq_cli.yc_safe_limit(f13_options.max_input_files, YC_MAX_INPUT_FILES)
             end
         end
         set f13_total_chars to 0
@@ -671,6 +715,13 @@ module YqCli
     to yc_run_docs(f15_expression, f15_docs, f15_options)
         import yq_cli
         import yq_engine
+        set f15_max_docs to YC_MAX_DOCUMENTS
+        if is_record(f15_options) and is_number(f15_options.max_documents) then
+            set f15_max_docs to yq_cli.yc_safe_limit(f15_options.max_documents, YC_MAX_DOCUMENTS)
+        end
+        if length(f15_docs) > f15_max_docs then
+            give back {ok: no, values: [], errors: [{message: "input stream exceeds " + to_text(f15_max_docs) + " documents", line: 1, column: 1, source: "<input>", index: 0}], mutated: no}
+        end
         set f15_work to f15_docs
         if f15_options.slurp is yes then
             set f15_work to [f15_docs]
@@ -960,6 +1011,57 @@ module YqCli
         give back {ok: yes, pin: tp_pin, message: ""}
     end
 
+    to yc_pinned_read_text(yp_pin)
+        import yq_cli
+        import jq_core
+        if not is_record(yp_pin) or yp_pin.ok is not yes or not is_text(yp_pin.fd_path) then
+            give back {ok: no, text: "", message: "pinned file handle is invalid"}
+        end
+        if not is_number(yp_pin.size) or yp_pin.size < 0 or yp_pin.size > YC_MAX_INPUT_BYTES then
+            give back {ok: no, text: "", message: "file is larger than " + to_text(YC_MAX_INPUT_BYTES) + " bytes"}
+        end
+        set yp_pre_real to jq_core.jq_path_realpath(yp_pin.fd_path)
+        if yp_pre_real is nothing or yp_pre_real is not yp_pin.real then
+            give back {ok: no, text: "", message: "file identity changed before read"}
+        end
+        set yp_pre to jq_core.jq_path_lstat(yp_pre_real)
+        if jq_core.jq_path_regular(yp_pre) is no or not is_number(yp_pre.size) or yp_pre.size < 0 then
+            give back {ok: no, text: "", message: "file is not a regular file"}
+        end
+        if yp_pre.size > YC_MAX_INPUT_BYTES then
+            give back {ok: no, text: "", message: "file is larger than " + to_text(YC_MAX_INPUT_BYTES) + " bytes"}
+        end
+        set yp_pre_size to yp_pre.size
+        set yp_text to nothing
+        try
+            set yp_text to files.read(yp_pin.fd_path)
+        catch error of Error yp_problem
+            give back {ok: no, text: "", message: yp_problem.message}
+        end
+        if not is_text(yp_text) then
+            give back {ok: no, text: "", message: "read did not return text"}
+        end
+        if length(yp_text) > YC_MAX_INPUT_CHARS then
+            give back {ok: no, text: "", message: "file is larger than " + to_text(YC_MAX_INPUT_CHARS) + " characters"}
+        end
+        set yp_bytes to jq_core.jq_text_bytes(yp_text)
+        if yp_bytes < 0 then
+            give back {ok: no, text: "", message: "file is not valid UTF-8"}
+        end
+        if yp_bytes > YC_MAX_INPUT_BYTES then
+            give back {ok: no, text: "", message: "file is larger than " + to_text(YC_MAX_INPUT_BYTES) + " bytes"}
+        end
+        set yp_fd_real to jq_core.jq_path_realpath(yp_pin.fd_path)
+        if yp_fd_real is nothing or yp_fd_real is not yp_pin.real or jq_core.jq_path_same_file(yp_pin.fd_path, yp_pin.real) is no then
+            give back {ok: no, text: "", message: "file identity changed during read"}
+        end
+        set yp_post to jq_core.jq_path_lstat(yp_fd_real)
+        if jq_core.jq_path_regular(yp_post) is no or yp_post.size is not yp_pre_size or yp_bytes is not yp_pre_size then
+            give back {ok: no, text: "", message: "file size or kind changed during read"}
+        end
+        give back {ok: yes, text: yp_text, message: ""}
+    end
+
     to yc_write_inplace(yw_path, yw_original, yw_content, yw_options)
         import yq_cli
         import jq_core
@@ -1007,6 +1109,16 @@ module YqCli
             jq_core.jq_pinned_close(yw_source)
             yq_cli.yc_target_close(yw_target)
             give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write '" + yw_path + "': file identity changed before write"}
+        end
+        set yw_initial_read to yq_cli.yc_pinned_read_text(yw_source)
+        if yw_initial_read.ok is no or yw_initial_read.text is not yw_original then
+            jq_core.jq_pinned_close(yw_source)
+            yq_cli.yc_target_close(yw_target)
+            set yw_stale_msg to "cannot write '" + yw_path + "': file content changed since it was read"
+            if yw_initial_read.ok is no then
+                set yw_stale_msg to yw_stale_msg + " (" + yw_initial_read.message + ")"
+            end
+            give back {ok: no, changed: no, backup_created: no, backup_path: "", message: yw_stale_msg}
         end
         set yw_atomic to yes
         if is_record(yw_options) and yw_options.atomic is no then
@@ -1063,13 +1175,20 @@ module YqCli
                     jq_core.jq_pinned_close(yw_backup_pin)
                     give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "'")
                 end
-                // Copy from the pinned original so backup mode/ownership-friendly
-                // metadata is preserved instead of inheriting the local umask.
+                // Seed the backup's mode from the pinned source, then write the
+                // exact originally-read bytes so a concurrent modification can
+                // never be captured as the backup snapshot.
                 files.copy(yw_source.fd_path, yw_backup_pin.fd_path)
+                files.write(yw_backup_pin.fd_path, yw_original)
                 set yw_backup_stat to jq_core.jq_path_lstat(yw_anchored_backup)
-                if jq_core.jq_path_regular(yw_backup_stat) is no or jq_core.jq_path_same_file(yw_anchored_backup, yw_backup_pin.fd_path) is no or yw_backup_stat.size is not yw_source.size then
+                if jq_core.jq_path_regular(yw_backup_stat) is no or jq_core.jq_path_same_file(yw_anchored_backup, yw_backup_pin.fd_path) is no or yw_backup_stat.size is not jq_core.jq_text_bytes(yw_original) then
                     jq_core.jq_pinned_close(yw_backup_pin)
                     give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "'")
+                end
+                set yw_backup_read to yq_cli.yc_pinned_read_text(yw_backup_pin)
+                if yw_backup_read.ok is no or yw_backup_read.text is not yw_original then
+                    jq_core.jq_pinned_close(yw_backup_pin)
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yes, yw_anchored_backup, no, "cannot create a backup file for '" + yw_path + "': backup content mismatch")
                 end
                 jq_core.jq_pinned_close(yw_backup_pin)
                 set yw_backup_pin to nothing
@@ -1084,6 +1203,18 @@ module YqCli
                     give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target path changed identity before commit")
                 end
                 if is_record(yw_tmp_pin) and (jq_core.jq_path_same_file(yw_tmp_path, yw_tmp_pin.fd_path) is no) then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': temporary file changed identity before commit")
+                end
+                set yw_commit_read to yq_cli.yc_pinned_read_text(yw_source)
+                if yw_commit_read.ok is no or yw_commit_read.text is not yw_original then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': file content changed before commit")
+                end
+                set yw_commit_leaf to jq_core.jq_path_lstat(yw_target.anchored)
+                set yw_commit_orig to jq_core.jq_path_lstat(yw_path)
+                if jq_core.jq_path_regular(yw_commit_leaf) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no or jq_core.jq_path_regular(yw_commit_orig) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target changed identity before commit")
+                end
+                if is_record(yw_tmp_pin) and jq_core.jq_path_same_file(yw_tmp_path, yw_tmp_pin.fd_path) is no then
                     give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': temporary file changed identity before commit")
                 end
                 files.rename(yw_tmp_path, yw_target.anchored)
@@ -1106,6 +1237,15 @@ module YqCli
             else
                 set yw_leaf_pre to jq_core.jq_path_lstat(yw_target.anchored)
                 if jq_core.jq_path_regular(yw_leaf_pre) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target changed identity before write")
+                end
+                set yw_direct_read to yq_cli.yc_pinned_read_text(yw_source)
+                if yw_direct_read.ok is no or yw_direct_read.text is not yw_original then
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': file content changed before write")
+                end
+                set yw_direct_leaf to jq_core.jq_path_lstat(yw_target.anchored)
+                set yw_direct_orig_pre to jq_core.jq_path_lstat(yw_path)
+                if jq_core.jq_path_regular(yw_direct_leaf) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no or jq_core.jq_path_regular(yw_direct_orig_pre) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
                     give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, no, "cannot write '" + yw_path + "': target changed identity before write")
                 end
                 set yw_maybe_mutated to yes
@@ -1288,6 +1428,9 @@ module YqCli
                         // backup path is never deleted here. Backups for files
                         // whose restore fails are retained for manual recovery.
                         set yi_rollback_errors to yq_cli.yc_rollback_committed(yi_done)
+                        if length(yi_rollback_errors) is 0 then
+                            set yi_mutated to no
+                        end
                         set yi_errors to chain(yi_errors, yi_rollback_errors)
                         set yi_w to length(yi_plans)
                     else
@@ -1380,14 +1523,22 @@ module YqCli
         set f20_collected to f20_inputs.inputs
         set f20_input_errors to f20_inputs.errors
         if f20_options.inplace is yes then
-            set f20_inplace to yq_cli.yc_run_inplace(f20_options.expression, f20_collected, f20_options)
-            set f20_inplace.errors to chain(f20_inplace.errors, f20_input_errors)
+            // In-place mode is all-or-nothing: refuse before planning or
+            // touching any file when any input failed collection.
             if length(f20_input_errors) > 0 then
-                set f20_inplace.ok to no
-                set f20_inplace.status to 5
-                set f20_inplace.exit_status to 5
-                set f20_inplace.message to f20_input_errors[0].message
+                set f20_inplace_abort to yq_cli.yc_empty_result()
+                set f20_inplace_abort.options to f20_options
+                set f20_inplace_abort.expression to f20_options.expression
+                set f20_inplace_abort.inplace to yes
+                set f20_inplace_abort.files to f20_options.files
+                set f20_inplace_abort.errors to f20_input_errors
+                set f20_inplace_abort.ok to no
+                set f20_inplace_abort.status to 5
+                set f20_inplace_abort.exit_status to 5
+                set f20_inplace_abort.message to f20_input_errors[0].message
+                give back f20_inplace_abort
             end
+            set f20_inplace to yq_cli.yc_run_inplace(f20_options.expression, f20_collected, f20_options)
             give back f20_inplace
         end
         set f20_docs to []
@@ -1395,7 +1546,7 @@ module YqCli
         set f20_any_mutated to no
         set f20_max_docs to YC_MAX_DOCUMENTS
         if is_number(f20_options.max_documents) then
-            set f20_max_docs to f20_options.max_documents
+            set f20_max_docs to yq_cli.yc_safe_limit(f20_options.max_documents, YC_MAX_DOCUMENTS)
         end
         set f20_i to 0
         set f20_docs_full to no

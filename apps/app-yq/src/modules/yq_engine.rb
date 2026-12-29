@@ -13,11 +13,25 @@ import jq_eval
 import jq_cli
 
 module YqEngine
-    to ye_init_shared_ctx()
-        set yisc_ctx to new channel(1)
-        channel.send(yisc_ctx, {frames: []})
-        give back yisc_ctx
+    to ye_pool_init()
+        set pinit_pool to new channel(24)
+        set pinit_i to 0
+        while pinit_i < 24
+            set pinit_ctx to new channel(1)
+            channel.send(pinit_ctx, {frames: []})
+            channel.send(pinit_pool, pinit_ctx)
+            set pinit_i to pinit_i + 1
+        end
+        give back pinit_pool
     end
+    to ye_pool_acquire()
+        give back channel.receive(YE_CTX_POOL)
+    end
+    to ye_pool_release(prel_ctx)
+        channel.send(YE_CTX_POOL, prel_ctx)
+        give back nothing
+    end
+    constant YE_CTX_POOL to ye_pool_init()
     constant YE_APP_NAME to "app-yq"
     constant YE_APP_VERSION to "0.1.0"
     constant YE_MAX_DEPTH to 128
@@ -35,9 +49,7 @@ module YqEngine
     constant YE_MAX_LIST_SUBTRACT_OPS to 250000
     constant YE_MAX_NUMBER_TEXT to 512
     constant YE_MAX_VALUES to 100000
-    constant YE_SHARED_EVAL_CTX to ye_init_shared_ctx()
-    constant YE_SHARED_MERGE_CTX to ye_init_shared_ctx()
-    constant YE_SHARED_DEL_CTX to ye_init_shared_ctx()
+    constant YE_MAX_OUTPUT_BYTES to 33554432
 
     to ye_char(yc_text, yc_i)
         if not is_text(yc_text) then
@@ -150,33 +162,42 @@ module YqEngine
 
     to ye_ctx_reset(ync_ctx)
         set ync_state to channel.receive(ync_ctx)
-        set ync_state.frames to []
-        channel.send(ync_ctx, ync_state)
+        try
+            set ync_state.frames to []
+        finally
+            channel.send(ync_ctx, ync_state)
+        end
         give back ync_ctx
     end
 
     to ye_push(yf_ctx, yf_frame)
         import yq_engine
         set yf_state to channel.receive(yf_ctx)
-        if length(yf_state.frames) >= YE_MAX_FRAMES then
+        set yf_ok to no
+        try
+            if length(yf_state.frames) < YE_MAX_FRAMES then
+                set yf_state.frames to push(yf_state.frames, yf_frame)
+                set yf_ok to yes
+            end
+        finally
             channel.send(yf_ctx, yf_state)
-            give back no
         end
-        set yf_state.frames to push(yf_state.frames, yf_frame)
-        channel.send(yf_ctx, yf_state)
-        give back yes
+        give back yf_ok
     end
 
     to ye_pop(yf_ctx)
         import yq_engine
         set yp_state to channel.receive(yf_ctx)
-        if length(yp_state.frames) is 0 then
+        set yp_frame to {}
+        try
+            set yp_n to length(yp_state.frames)
+            if yp_n > 0 then
+                set yp_frame to yp_state.frames[yp_n - 1]
+                set yp_state.frames to yq_engine.ye_drop_last(yp_state.frames)
+            end
+        finally
             channel.send(yf_ctx, yp_state)
-            give back {}
         end
-        set yp_frame to yp_state.frames[length(yp_state.frames) - 1]
-        set yp_state.frames to yq_engine.ye_drop_last(yp_state.frames)
-        channel.send(yf_ctx, yp_state)
         give back yp_frame
     end
 
@@ -332,11 +353,13 @@ module YqEngine
         if length(ypt_text) > YE_MAX_INPUT_CHARS then
             give back {ok: no, format: "yaml", docs: [], errors: [{message: "input is larger than " + to_text(YE_MAX_INPUT_CHARS) + " characters", line: 1, column: 1, source: ypt_source, index: 0}], message: "input is larger than " + to_text(YE_MAX_INPUT_CHARS) + " characters"}
         end
-        set ypt_bytes to 0
-        try
-            set ypt_bytes to jq_core.jq_utf8_byte_length(ypt_text)
-        catch error
-            set ypt_bytes to length(ypt_text)
+        set ypt_utf8 to jq_core.jq_utf8_error(ypt_text, "input")
+        if ypt_utf8 is not "" then
+            give back {ok: no, format: "yaml", docs: [], errors: [{message: ypt_utf8, line: 1, column: 1, source: ypt_source, index: 0}], message: ypt_utf8}
+        end
+        set ypt_bytes to jq_core.jq_utf8_byte_length(ypt_text)
+        if ypt_bytes < 0 then
+            give back {ok: no, format: "yaml", docs: [], errors: [{message: "input is not valid UTF-8", line: 1, column: 1, source: ypt_source, index: 0}], message: "input is not valid UTF-8"}
         end
         if ypt_bytes > YE_MAX_INPUT_BYTES then
             give back {ok: no, format: "yaml", docs: [], errors: [{message: "input is larger than " + to_text(YE_MAX_INPUT_BYTES) + " bytes", line: 1, column: 1, source: ypt_source, index: 0}], message: "input is larger than " + to_text(YE_MAX_INPUT_BYTES) + " bytes"}
@@ -825,34 +848,44 @@ module YqEngine
         if is_list(ysn_nodes) is no then
             give back ysn_record
         end
+        set ysn_values to [ysn_value]
+        if is_list(ysn_value) then
+            set ysn_values to ysn_value
+        end
         set ysn_out to []
-        set ysn_matched to 0
         set ysn_index to 0
+        set ysn_last to -1
         for each ysn_node in ysn_nodes
             if is_record(ysn_node) and ysn_node.kind is "elem" and ysn_node.name is ysn_key then
-                if is_list(ysn_value) then
-                    if ysn_index < length(ysn_value) then
-                        set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value[ysn_index]})
-                    else
-                        set ysn_out to push(ysn_out, ysn_node)
-                    end
+                if ysn_index < length(ysn_values) then
+                    set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_values[ysn_index]})
                     set ysn_index to ysn_index + 1
-                else
-                    set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value})
+                    set ysn_last to length(ysn_out) - 1
                 end
-                set ysn_matched to ysn_matched + 1
             else
                 set ysn_out to push(ysn_out, ysn_node)
             end
         end
-        if ysn_matched is 0 then
-            if is_list(ysn_value) then
-                for each ysn_item in ysn_value
-                    set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_item})
-                end
-            else
-                set ysn_out to push(ysn_out, {kind: "elem", name: ysn_key, value: ysn_value})
+        if ysn_index < length(ysn_values) then
+            set ysn_rebuilt to []
+            set ysn_at to 0
+            set ysn_stop to length(ysn_out)
+            if ysn_last >= 0 then
+                set ysn_stop to ysn_last + 1
             end
+            while ysn_at < ysn_stop
+                set ysn_rebuilt to push(ysn_rebuilt, ysn_out[ysn_at])
+                set ysn_at to ysn_at + 1
+            end
+            while ysn_index < length(ysn_values)
+                set ysn_rebuilt to push(ysn_rebuilt, {kind: "elem", name: ysn_key, value: ysn_values[ysn_index]})
+                set ysn_index to ysn_index + 1
+            end
+            while ysn_at < length(ysn_out)
+                set ysn_rebuilt to push(ysn_rebuilt, ysn_out[ysn_at])
+                set ysn_at to ysn_at + 1
+            end
+            set ysn_out to ysn_rebuilt
         end
         set ysn_base to yq_engine.ye_record_without(ysn_record, "+nodes")
         give back yq_engine.ye_set_raw_field(ysn_base, "+nodes", ysn_out)
@@ -1389,9 +1422,14 @@ module YqEngine
         end
         if yc_op is "*" then
             if is_record(yc_left) and is_record(yc_right) then
-                yq_engine.ye_ctx_reset(YE_SHARED_MERGE_CTX)
-                set yc_mval to yq_engine.ye_merge_two(yc_left, yc_right, yes, YE_SHARED_MERGE_CTX)
-                give back {ok: yes, value: yc_mval, message: ""}
+                set yc_mctx to yq_engine.ye_pool_acquire()
+                try
+                    yq_engine.ye_ctx_reset(yc_mctx)
+                    set yc_mval to yq_engine.ye_merge_two(yc_left, yc_right, yes, yc_mctx)
+                    give back {ok: yes, value: yc_mval, message: ""}
+                finally
+                    yq_engine.ye_pool_release(yc_mctx)
+                end
             end
             if is_text(yc_left) and is_number(yc_right) then
                 if math.floor(yc_right) is not yc_right or yc_right < 0 or yc_right > YE_MAX_STRING_REPEAT then
@@ -1631,8 +1669,13 @@ module YqEngine
 
     to ye_del_many(ydm_value, ydm_paths)
         import yq_engine
-        yq_engine.ye_ctx_reset(YE_SHARED_DEL_CTX)
-        give back yq_engine.ye_del_many_ctx(ydm_value, ydm_paths, YE_SHARED_DEL_CTX)
+        set ydm_ctx to yq_engine.ye_pool_acquire()
+        try
+            yq_engine.ye_ctx_reset(ydm_ctx)
+            give back yq_engine.ye_del_many_ctx(ydm_value, ydm_paths, ydm_ctx)
+        finally
+            yq_engine.ye_pool_release(ydm_ctx)
+        end
     end
 
     to ye_del_many_ctx(ydm_value, ydm_paths, ydm_ctx)
@@ -1782,8 +1825,13 @@ module YqEngine
 
     to ye_eval_expression(f34_expression, f34_doc)
         import yq_engine
-        yq_engine.ye_ctx_reset(YE_SHARED_EVAL_CTX)
-        give back yq_engine.ye_eval_expression_ctx(f34_expression, f34_doc, YE_SHARED_EVAL_CTX)
+        set f34_ctx to yq_engine.ye_pool_acquire()
+        try
+            yq_engine.ye_ctx_reset(f34_ctx)
+            give back yq_engine.ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
+        finally
+            yq_engine.ye_pool_release(f34_ctx)
+        end
     end
 
     to ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
@@ -1895,18 +1943,62 @@ module YqEngine
 
     to ye_merge_documents(ym_docs, ym_deep)
         import yq_engine
-        yq_engine.ye_ctx_reset(YE_SHARED_MERGE_CTX)
-        set ym_ctx to YE_SHARED_MERGE_CTX
-        if length(ym_docs) is 0 then
-            give back []
+        set ym_ctx to yq_engine.ye_pool_acquire()
+        try
+            yq_engine.ye_ctx_reset(ym_ctx)
+            if length(ym_docs) is 0 then
+                give back []
+            end
+            set ym_current to ym_docs[0]
+            set ym_i to 1
+            while ym_i < length(ym_docs)
+                set ym_current to yq_engine.ye_merge_two(ym_current, ym_docs[ym_i], ym_deep, ym_ctx)
+                set ym_i to ym_i + 1
+            end
+            give back [ym_current]
+        finally
+            yq_engine.ye_pool_release(ym_ctx)
         end
-        set ym_current to ym_docs[0]
-        set ym_i to 1
-        while ym_i < length(ym_docs)
-            set ym_current to yq_engine.ye_merge_two(ym_current, ym_docs[ym_i], ym_deep, ym_ctx)
-            set ym_i to ym_i + 1
+    end
+
+    to ye_safe_limit(ysl_value, ysl_max)
+        if not is_number(ysl_value) then
+            give back ysl_max
         end
-        give back [ym_current]
+        try
+            if ysl_value is not ysl_value then
+                give back ysl_max
+            end
+            if ysl_value < 1 then
+                give back ysl_max
+            end
+            if ysl_value > ysl_max then
+                give back ysl_max
+            end
+            set ysl_int to math.floor(ysl_value)
+            if ysl_int is not ysl_value then
+                give back ysl_max
+            end
+            give back ysl_int
+        catch error
+            give back ysl_max
+        end
+    end
+
+    to ye_output_limit(yol_options)
+        import yq_engine
+        set yol_limit to YE_MAX_OUTPUT_BYTES
+        if is_record(yol_options) then
+            if yq_engine.ye_has_key(yol_options, "max_output_bytes") then
+                set yol_limit to yq_engine.ye_safe_limit(yol_options.max_output_bytes, YE_MAX_OUTPUT_BYTES)
+            end
+        end
+        give back yol_limit
+    end
+
+    to ye_output_bytes(yob_text)
+        import jq_core
+        give back jq_core.jq_text_bytes(yob_text)
     end
 
     // ---- serialization -----------------------------------------------------
@@ -1924,19 +2016,29 @@ module YqEngine
                 set ys_no_sep to yes
             end
         end
+        set ys_max_bytes to yq_engine.ye_output_limit(ys_options)
         if ys_fmt is "yaml" then
             if ys_no_sep is no then
                 set ys_rendered to yq_yaml.yy_stringify_documents_checked(ys_docs)
                 if ys_rendered.ok is no then
                     give back {ok: no, output: "", message: ys_rendered.message}
                 end
+                if yq_engine.ye_output_bytes(ys_rendered.output) > ys_max_bytes then
+                    give back {ok: no, output: "", message: "output exceeds " + to_text(ys_max_bytes) + " bytes"}
+                end
                 give back {ok: yes, output: ys_rendered.output, message: ""}
             end
             set ys_parts to []
+            set ys_used to 0
             for each ys_doc in ys_docs
                 set ys_doc_rendered to yq_yaml.yy_stringify_checked(ys_doc)
                 if ys_doc_rendered.ok is no then
                     give back {ok: no, output: "", message: ys_doc_rendered.message}
+                end
+                set ys_part_bytes to yq_engine.ye_output_bytes(ys_doc_rendered.output) + 1
+                set ys_used to ys_used + ys_part_bytes
+                if ys_used > ys_max_bytes then
+                    give back {ok: no, output: "", message: "output exceeds " + to_text(ys_max_bytes) + " bytes"}
                 end
                 set ys_parts to push(ys_parts, ys_doc_rendered.output)
             end
@@ -1947,8 +2049,14 @@ module YqEngine
         end
         if ys_fmt is "json" then
             set ys_parts2 to []
+            set ys_used2 to 0
             for each ys_doc2 in ys_docs
-                set ys_parts2 to push(ys_parts2, json.stringify(ys_doc2))
+                set ys_json_part to json.stringify(ys_doc2)
+                set ys_used2 to ys_used2 + yq_engine.ye_output_bytes(ys_json_part) + 1
+                if ys_used2 > ys_max_bytes then
+                    give back {ok: no, output: "", message: "output exceeds " + to_text(ys_max_bytes) + " bytes"}
+                end
+                set ys_parts2 to push(ys_parts2, ys_json_part)
             end
             if length(ys_parts2) is 0 then
                 give back {ok: yes, output: "", message: ""}
@@ -1966,6 +2074,9 @@ module YqEngine
             if ys_xml.ok is no then
                 give back {ok: no, output: "", message: ys_xml.message}
             end
+            if yq_engine.ye_output_bytes(ys_xml.output) > ys_max_bytes then
+                give back {ok: no, output: "", message: "output exceeds " + to_text(ys_max_bytes) + " bytes"}
+            end
             give back {ok: yes, output: ys_xml.output, message: ""}
         end
         give back {ok: no, output: "", message: "unsupported output format '" + ys_fmt + "'"}
@@ -1979,30 +2090,27 @@ module YqEngine
                 set yrv_raw to yes
             end
         end
-        set yrv_docs to []
-        set yrv_i to 0
-        while yrv_i < length(yrv_values)
-            set yrv_value to yrv_values[yrv_i]
-            if yrv_raw is yes and is_text(yrv_value) then
-                set yrv_docs to push(yrv_docs, yrv_value)
-            else
-                set yrv_docs to push(yrv_docs, yrv_value)
-            end
-            set yrv_i to yrv_i + 1
-        end
         if yrv_raw is yes then
+            set yrv_max_bytes to yq_engine.ye_output_limit(yrv_options)
             set yrv_parts to []
+            set yrv_used to 0
             set yrv_j to 0
             while yrv_j < length(yrv_values)
+                set yrv_part to ""
                 if is_text(yrv_values[yrv_j]) then
-                    set yrv_parts to push(yrv_parts, yrv_values[yrv_j])
+                    set yrv_part to yrv_values[yrv_j]
                 else
                     set yrv_one to yq_engine.ye_serialize_docs([yrv_values[yrv_j]], yrv_format, yrv_options)
                     if yrv_one.ok is no then
                         give back yrv_one
                     end
-                    set yrv_parts to push(yrv_parts, yq_engine.ye_trim_right_newlines(yrv_one.output))
+                    set yrv_part to yq_engine.ye_trim_right_newlines(yrv_one.output)
                 end
+                set yrv_used to yrv_used + yq_engine.ye_output_bytes(yrv_part) + 1
+                if yrv_used > yrv_max_bytes then
+                    give back {ok: no, output: "", message: "output exceeds " + to_text(yrv_max_bytes) + " bytes"}
+                end
+                set yrv_parts to push(yrv_parts, yrv_part)
                 set yrv_j to yrv_j + 1
             end
             if length(yrv_parts) is 0 then

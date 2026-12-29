@@ -6,17 +6,30 @@ import jq_core
 // dynamically scoped: a nested call that reuses a name would otherwise
 // overwrite its caller's loop counter.
 module JqFilter
-    to pf_init_shared_ctx()
-        set pisc_ctx to new channel(1)
-        channel.send(pisc_ctx, {frames: []})
-        give back pisc_ctx
+    to pf_pool_init()
+        set pinit_pool to new channel(24)
+        set pinit_i to 0
+        while pinit_i < 24
+            set pinit_ctx to new channel(1)
+            channel.send(pinit_ctx, {frames: []})
+            channel.send(pinit_pool, pinit_ctx)
+            set pinit_i to pinit_i + 1
+        end
+        give back pinit_pool
     end
+    to pf_pool_acquire()
+        give back channel.receive(PF_CTX_POOL)
+    end
+    to pf_pool_release(prel_ctx)
+        channel.send(PF_CTX_POOL, prel_ctx)
+        give back nothing
+    end
+    constant PF_CTX_POOL to pf_pool_init()
     constant FILTER_MAX_CHARS to 65536
     constant FILTER_MAX_TOKENS to 8192
     constant FILTER_MAX_NESTING to 128
     constant FILTER_MAX_FRAMES to 1024
     constant FILTER_MAX_NUMBER_TEXT to 512
-    constant PF_SHARED_CTX to pf_init_shared_ctx()
 
     // ---- jq_core bridges ------------------------------------------------
     //
@@ -301,40 +314,53 @@ module JqFilter
     end
     to pf_ctx_reset(pfc_ctx)
         set pfc_state to channel.receive(pfc_ctx)
-        set pfc_state.frames to []
-        channel.send(pfc_ctx, pfc_state)
+        try
+            set pfc_state.frames to []
+        finally
+            channel.send(pfc_ctx, pfc_state)
+        end
         give back pfc_ctx
     end
     to pf_push(pfp_ctx, pfp_frame)
         import jq_filter
         set pfp_state to channel.receive(pfp_ctx)
-        if length(pfp_state.frames) >= FILTER_MAX_FRAMES then
+        set pfp_ok to no
+        try
+            if length(pfp_state.frames) < FILTER_MAX_FRAMES then
+                set pfp_state.frames to push(pfp_state.frames, pfp_frame)
+                set pfp_ok to yes
+            end
+        finally
             channel.send(pfp_ctx, pfp_state)
-            give back no
         end
-        set pfp_state.frames to push(pfp_state.frames, pfp_frame)
-        channel.send(pfp_ctx, pfp_state)
-        give back yes
+        give back pfp_ok
     end
     to pf_pop(pfp_ctx)
         import jq_filter
         set pfp_state2 to channel.receive(pfp_ctx)
-        set pfp_n to length(pfp_state2.frames)
-        if pfp_n is 0 then
+        set pfp_frame to {}
+        try
+            set pfp_n to length(pfp_state2.frames)
+            if pfp_n > 0 then
+                set pfp_frame to pfp_state2.frames[pfp_n - 1]
+                set pfp_state2.frames to jq_filter.pf_drop_last(pfp_state2.frames)
+            end
+        finally
             channel.send(pfp_ctx, pfp_state2)
-            give back {}
         end
-        set pfp_frame to pfp_state2.frames[pfp_n - 1]
-        set pfp_state2.frames to jq_filter.pf_drop_last(pfp_state2.frames)
-        channel.send(pfp_ctx, pfp_state2)
         give back pfp_frame
     end
 
     // ---- Expression parser ------------------------------------------------
     to jq_parse_filter(pf_text)
         import jq_filter
-        jq_filter.pf_ctx_reset(PF_SHARED_CTX)
-        give back jq_filter.jq_parse_filter_ctx(pf_text, PF_SHARED_CTX)
+        set pf_ctx to jq_filter.pf_pool_acquire()
+        try
+            jq_filter.pf_ctx_reset(pf_ctx)
+            give back jq_filter.jq_parse_filter_ctx(pf_text, pf_ctx)
+        finally
+            jq_filter.pf_pool_release(pf_ctx)
+        end
     end
 
     to jq_parse_filter_ctx(pf_text, pf_ctx)

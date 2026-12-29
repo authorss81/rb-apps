@@ -21,11 +21,13 @@ module YqCtxWorkers
         jq_eval.ev_push(ctx, {tag: tag + "-1", ok: we_first_ok})
         fiber.yield()
         set we_mid_state to jq_eval.ev_ctx_load(ctx)
+        jq_eval.ev_ctx_store(ctx, we_mid_state)
         set we_mid_frame to jq_eval.ev_pop(ctx)
         jq_eval.ev_push(ctx, {tag: we_mid_frame.tag, ok: we_mid_frame.ok, steps: we_mid_state.steps})
         jq_eval.ev_charge(ctx, 3)
         fiber.yield()
         set we_end_state to jq_eval.ev_ctx_load(ctx)
+        jq_eval.ev_ctx_store(ctx, we_end_state)
         set we_end_frame to jq_eval.ev_pop(ctx)
         channel.send(ch, [we_end_frame.ok, we_end_frame.steps, we_end_state.steps, we_end_frame.tag])
     end

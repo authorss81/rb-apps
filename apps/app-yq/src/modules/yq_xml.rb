@@ -7,11 +7,25 @@
 import yq_yaml
 
 module YqXml
-    to xx_init_shared_ctx()
-        set xisc_ctx to new channel(1)
-        channel.send(xisc_ctx, {frames: [], nodes: 0, out_bytes: 0, error: ""})
-        give back xisc_ctx
+    to xx_pool_init()
+        set pinit_pool to new channel(24)
+        set pinit_i to 0
+        while pinit_i < 24
+            set pinit_ctx to new channel(1)
+            channel.send(pinit_ctx, {frames: [], nodes: 0, out_bytes: 0, error: ""})
+            channel.send(pinit_pool, pinit_ctx)
+            set pinit_i to pinit_i + 1
+        end
+        give back pinit_pool
     end
+    to xx_pool_acquire()
+        give back channel.receive(XX_CTX_POOL)
+    end
+    to xx_pool_release(prel_ctx)
+        channel.send(XX_CTX_POOL, prel_ctx)
+        give back nothing
+    end
+    constant XX_CTX_POOL to xx_pool_init()
     constant XX_MAX_DEPTH to 128
     constant XX_MAX_FRAMES to 1024
     constant XX_MAX_ATTRS to 1024
@@ -19,8 +33,8 @@ module YqXml
     constant XX_MAX_NODES to 8192
     constant XX_MAX_TOTAL_NODES to 8192
     constant XX_MAX_OUTPUT_BYTES to 4194304
-    constant XX_SHARED_PARSE_CTX to xx_init_shared_ctx()
-    constant XX_SHARED_SER_CTX to xx_init_shared_ctx()
+    constant XX_MAX_INPUT_CHARS to 16777216
+    constant XX_MAX_INPUT_BYTES to 16777216
     constant XX_MAX_REPEAT_CHARS to 16777216
 
     to xx_char(xc_text, xc_i)
@@ -148,6 +162,7 @@ module YqXml
     end
 
     to xx_control_error(xc_text)
+        import yq_yaml
         if not is_text(xc_text) then
             give back "XML text value must be text"
         end
@@ -216,8 +231,11 @@ module YqXml
                 if xc_code >= 55296 and xc_code <= 57343 then
                     give back "XML input contains an invalid surrogate"
                 end
-                if (xc_code % 65536) is 65534 or (xc_code % 65536) is 65535 then
+                if yq_yaml.yy_is_noncharacter(xc_code) is yes then
                     give back "XML input contains a forbidden noncharacter"
+                end
+                if yq_yaml.yy_is_format_control(xc_code) is yes then
+                    give back "XML input contains a forbidden format or control character"
                 end
                 if xc_code > 1114111 then
                     give back "XML text is not valid UTF-8"
@@ -246,22 +264,23 @@ module YqXml
     end
 
     to xx_valid_codepoint(xvc_code)
+        import yq_yaml
         if xvc_code is 9 or xvc_code is 10 or xvc_code is 13 then
             give back yes
         end
-        if xvc_code < 32 then
+        if xvc_code < 32 or xvc_code is 127 then
             give back no
         end
         if xvc_code >= 55296 and xvc_code <= 57343 then
             give back no
         end
-        if xvc_code >= 65534 and xvc_code <= 65535 then
-            give back no
-        end
-        if (xvc_code % 65536) is 65534 or (xvc_code % 65536) is 65535 then
-            give back no
-        end
         if xvc_code > 1114111 then
+            give back no
+        end
+        if yq_yaml.yy_is_noncharacter(xvc_code) is yes then
+            give back no
+        end
+        if yq_yaml.yy_is_format_control(xvc_code) is yes then
             give back no
         end
         give back yes
@@ -400,79 +419,136 @@ module YqXml
     end
     to xx_ctx_reset(xnc_ctx)
         set xnc_state to channel.receive(xnc_ctx)
-        set xnc_state.frames to []
-        set xnc_state.nodes to 0
-        set xnc_state.out_bytes to 0
-        set xnc_state.error to ""
-        channel.send(xnc_ctx, xnc_state)
+        try
+            set xnc_state.frames to []
+            set xnc_state.nodes to 0
+            set xnc_state.out_bytes to 0
+            set xnc_state.error to ""
+        finally
+            channel.send(xnc_ctx, xnc_state)
+        end
         give back xnc_ctx
     end
     to xx_charge_node(xcn_ctx)
         set xcn_state to channel.receive(xcn_ctx)
-        set xcn_next to xcn_state.nodes + 1
-        if xcn_next > XX_MAX_TOTAL_NODES then
+        set xcn_ok to no
+        try
+            set xcn_next to xcn_state.nodes + 1
+            if xcn_next <= XX_MAX_TOTAL_NODES then
+                set xcn_state.nodes to xcn_next
+                set xcn_ok to yes
+            end
+        finally
             channel.send(xcn_ctx, xcn_state)
-            give back no
         end
-        set xcn_state.nodes to xcn_next
-        channel.send(xcn_ctx, xcn_state)
-        give back yes
+        give back xcn_ok
     end
     to xx_output_charge(xoc_ctx, xoc_amount)
         set xoc_state to channel.receive(xoc_ctx)
-        if xoc_state.error is not "" then
+        set xoc_ok to no
+        try
+            if xoc_state.error is "" then
+                set xoc_next to xoc_state.out_bytes + xoc_amount
+                if xoc_next > XX_MAX_OUTPUT_BYTES then
+                    set xoc_state.error to "XML output exceeds " + to_text(XX_MAX_OUTPUT_BYTES) + " bytes"
+                else
+                    set xoc_state.out_bytes to xoc_next
+                    set xoc_ok to yes
+                end
+            end
+        finally
             channel.send(xoc_ctx, xoc_state)
-            give back no
         end
-        set xoc_next to xoc_state.out_bytes + xoc_amount
-        if xoc_next > XX_MAX_OUTPUT_BYTES then
-            set xoc_state.error to "XML output exceeds " + to_text(XX_MAX_OUTPUT_BYTES) + " bytes"
-            channel.send(xoc_ctx, xoc_state)
-            give back no
-        end
-        set xoc_state.out_bytes to xoc_next
-        channel.send(xoc_ctx, xoc_state)
-        give back yes
+        give back xoc_ok
     end
     to xx_output_error(xoe_ctx)
         set xoe_state to channel.receive(xoe_ctx)
-        set xoe_error to xoe_state.error
-        channel.send(xoe_ctx, xoe_state)
+        set xoe_error to ""
+        try
+            set xoe_error to xoe_state.error
+        finally
+            channel.send(xoe_ctx, xoe_state)
+        end
         give back xoe_error
+    end
+
+    to xx_set_error(xse_ctx, xse_message)
+        set xse_state to channel.receive(xse_ctx)
+        try
+            if xse_state.error is "" then
+                set xse_state.error to xse_message
+            end
+        finally
+            channel.send(xse_ctx, xse_state)
+        end
+        give back xse_message
     end
 
     to xx_push(xp_ctx, xp_frame)
         import yq_xml
         set xp_state to channel.receive(xp_ctx)
-        if length(xp_state.frames) >= XX_MAX_FRAMES then
+        set xp_ok to no
+        try
+            if length(xp_state.frames) < XX_MAX_FRAMES then
+                set xp_state.frames to push(xp_state.frames, xp_frame)
+                set xp_ok to yes
+            end
+        finally
             channel.send(xp_ctx, xp_state)
-            give back no
         end
-        set xp_state.frames to push(xp_state.frames, xp_frame)
-        channel.send(xp_ctx, xp_state)
-        give back yes
+        give back xp_ok
     end
 
     to xx_pop(xp_ctx)
         import yq_xml
         set xpop_state to channel.receive(xp_ctx)
-        if length(xpop_state.frames) is 0 then
+        set xpop_frame to {}
+        try
+            set xpop_n to length(xpop_state.frames)
+            if xpop_n > 0 then
+                set xpop_frame to xpop_state.frames[xpop_n - 1]
+                set xpop_state.frames to yq_xml.xx_drop_last(xpop_state.frames)
+            end
+        finally
             channel.send(xp_ctx, xpop_state)
-            give back {}
         end
-        set xpop_frame to xpop_state.frames[length(xpop_state.frames) - 1]
-        set xpop_state.frames to yq_xml.xx_drop_last(xpop_state.frames)
-        channel.send(xp_ctx, xpop_state)
         give back xpop_frame
     end
 
     to xx_skip_markup(xm_text, xm_i, xm_open, xm_close)
+        import yq_xml
         if xx_starts(xm_text, xm_i, xm_open) is no then
             give back {ok: no, next: xm_i, message: "expected " + xm_open}
         end
-        set xm_end to xx_find_seq(xm_text, xm_i + length(xm_open), xm_close)
+        set xm_start to xm_i + length(xm_open)
+        set xm_end to xx_find_seq(xm_text, xm_start, xm_close)
         if xm_end is nothing then
             give back {ok: no, next: xm_i, message: "unterminated " + xm_open}
+        end
+        if xm_open is "<!--" then
+            set xm_body to text.slice(xm_text, xm_start, xm_end - xm_start)
+            if text.contains(xm_body, "--") then
+                give back {ok: no, next: xm_i, message: "invalid '--' inside XML comment"}
+            end
+            if text.ends_with(xm_body, "-") then
+                give back {ok: no, next: xm_i, message: "XML comment cannot end with '-'"}
+            end
+        else if xm_open is "<?" then
+            set xm_name_res to yq_xml.xx_read_name(xm_text, xm_start)
+            if xm_name_res.ok is no or xm_name_res.name is "" then
+                give back {ok: no, next: xm_i, message: "invalid XML processing instruction target"}
+            end
+            if text.contains(xm_name_res.name, ":") then
+                give back {ok: no, next: xm_i, message: "invalid XML processing instruction target"}
+            end
+            set xm_after to xx_char(xm_text, xm_name_res.next)
+            if xm_name_res.next is not xm_end and xm_after is not " " and xm_after is not "\t" and xm_after is not "\r" and xm_after is not "\n" then
+                give back {ok: no, next: xm_i, message: "invalid XML processing instruction target"}
+            end
+            set xm_target_lower to text.lowercase(xm_name_res.name)
+            if xm_target_lower is "xml" and xm_name_res.name is not "xml" then
+                give back {ok: no, next: xm_i, message: "invalid XML processing instruction target"}
+            end
         end
         give back {ok: yes, next: xm_end + length(xm_close), message: ""}
     end
@@ -547,7 +623,10 @@ module YqXml
         end
         set xe_i to xe_name_res.next
         set xe_attrs to []
+        set xe_attr_seen to collections.defaultdict(no)
         set xe_children to []
+        set xe_child_map to collections.defaultdict(nothing)
+        set xe_child_order to []
         set xe_nodes to []
         set xe_child_total to 0
         set xe_has_text to no
@@ -576,7 +655,8 @@ module YqXml
                     give back xx_error(xe_text, xe_i, "expected an attribute name in <" + xe_name + ">")
                 end
                 set xe_attr_key to "+@" + xe_attr
-                if yq_xml.xx_entries_has(xe_attrs, xe_attr_key) is yes then
+                set xe_attr_entry to collections.get(xe_attr_seen, xe_attr_key)
+                if xe_attr_entry is not nothing and xe_attr_entry.value is yes then
                     give back xx_error(xe_text, xe_i, "duplicate attribute '" + xe_attr + "' in <" + xe_name + ">")
                 end
                 if length(xe_attrs) >= XX_MAX_ATTRS then
@@ -605,6 +685,7 @@ module YqXml
                     give back xx_error(xe_text, xe_i, xe_dec.message)
                 end
                 set xe_attrs to push(xe_attrs, {key: xe_attr_key, value: xe_dec.text})
+                set xe_attr_seen to collections.put(xe_attr_seen, xe_attr_key, yes)
                 set xe_i to xe_val_end + 1
             end
         end
@@ -660,7 +741,7 @@ module YqXml
                 end
                 set xe_i to xe_pi.next
             else if xx_char(xe_text, xe_i) is "<" then
-                if yq_xml.xx_push(xx_ctx, {text: xe_text, i: xe_i, depth: xe_depth, name: xe_name, attrs: xe_attrs, children: xe_children, child_total: xe_child_total, parts: xe_text_parts, closed: xe_closed, start: xe_start, nodes: xe_nodes, has_children: xe_has_children, has_text: xe_has_text}) is no then
+                if yq_xml.xx_push(xx_ctx, {text: xe_text, i: xe_i, depth: xe_depth, name: xe_name, attrs: xe_attrs, attr_seen: xe_attr_seen, children: xe_children, child_map: xe_child_map, child_order: xe_child_order, child_total: xe_child_total, parts: xe_text_parts, closed: xe_closed, start: xe_start, nodes: xe_nodes, has_children: xe_has_children, has_text: xe_has_text}) is no then
                     give back xx_error(xe_text, xe_i, "XML parser frame stack exceeds " + to_text(XX_MAX_FRAMES))
                 end
                 set xe_child to yq_xml.xx_parse_element(xe_text, xe_i, xe_depth + 1, xx_ctx)
@@ -673,7 +754,10 @@ module YqXml
                 set xe_depth to xe_frame.depth
                 set xe_name to xe_frame.name
                 set xe_attrs to xe_frame.attrs
+                set xe_attr_seen to xe_frame.attr_seen
                 set xe_children to xe_frame.children
+                set xe_child_map to xe_frame.child_map
+                set xe_child_order to xe_frame.child_order
                 set xe_child_total to xe_frame.child_total
                 set xe_text_parts to xe_frame.parts
                 set xe_closed to xe_frame.closed
@@ -688,15 +772,16 @@ module YqXml
                     give back xx_error(xe_text, xe_i, "element <" + xe_name + "> exceeds " + to_text(XX_MAX_CHILDREN) + " child elements")
                 end
                 set xe_child_total to xe_child_total + 1
-                set xe_child_idx to yq_xml.xx_entries_index(xe_children, xe_child.name)
-                if xe_child_idx < 0 then
-                    set xe_children to push(xe_children, {key: xe_child.name, value: xe_child.value})
+                set xe_child_seen to collections.get(xe_child_map, xe_child.name)
+                if xe_child_seen.value is nothing then
+                    set xe_child_order to push(xe_child_order, xe_child.name)
+                    set xe_child_map to collections.put(xe_child_map, xe_child.name, xe_child.value)
                 else
-                    set xe_existing to xe_children[xe_child_idx].value
+                    set xe_existing to xe_child_seen.value
                     if is_list(xe_existing) then
-                        set xe_children to yq_xml.xx_entries_put(xe_children, xe_child.name, push(xe_existing, xe_child.value))
+                        set xe_child_map to collections.put(xe_child_map, xe_child.name, push(xe_existing, xe_child.value))
                     else
-                        set xe_children to yq_xml.xx_entries_put(xe_children, xe_child.name, [xe_existing, xe_child.value])
+                        set xe_child_map to collections.put(xe_child_map, xe_child.name, [xe_existing, xe_child.value])
                     end
                 end
                 if yq_xml.xx_charge_node(xx_ctx) is no then
@@ -734,8 +819,9 @@ module YqXml
             give back {ok: yes, value: xe_trimmed, name: xe_name, next: xe_i, message: "", line: 1, column: 1}
         end
         set xe_final to xe_attrs
-        for each xe_centry in xe_children
-            set xe_final to push(xe_final, xe_centry)
+        for each xe_child_name in xe_child_order
+            set xe_child_val_entry to collections.get(xe_child_map, xe_child_name)
+            set xe_final to push(xe_final, {key: xe_child_name, value: xe_child_val_entry.value})
         end
         if xe_trimmed is not "" and xe_has_children is no then
             set xe_final to push(xe_final, {key: "+content", value: xe_trimmed})
@@ -817,14 +903,27 @@ module YqXml
 
     to xx_parse_documents(xpd_text)
         import yq_xml
-        yq_xml.xx_ctx_reset(XX_SHARED_PARSE_CTX)
-        give back yq_xml.xx_parse_documents_ctx(xpd_text, XX_SHARED_PARSE_CTX)
+        set xpd_ctx to yq_xml.xx_pool_acquire()
+        try
+            yq_xml.xx_ctx_reset(xpd_ctx)
+            give back yq_xml.xx_parse_documents_ctx(xpd_text, xpd_ctx)
+        finally
+            yq_xml.xx_pool_release(xpd_ctx)
+        end
     end
 
     to xx_parse_documents_ctx(xpd_text, xx_ctx)
         import yq_xml
         if not is_text(xpd_text) then
             give back {ok: no, docs: [], records: [], errors: [{message: "XML input must be text", line: 1, column: 1}], message: "XML input must be text"}
+        end
+        if length(xpd_text) > XX_MAX_INPUT_CHARS then
+            set xpd_limit_msg to "XML input is larger than " + to_text(XX_MAX_INPUT_CHARS) + " characters"
+            give back {ok: no, docs: [], records: [], errors: [{message: xpd_limit_msg, line: 1, column: 1}], message: xpd_limit_msg}
+        end
+        if yq_xml.xx_text_bytes(xpd_text) > XX_MAX_INPUT_BYTES then
+            set xpd_limit_msg to "XML input is larger than " + to_text(XX_MAX_INPUT_BYTES) + " bytes"
+            give back {ok: no, docs: [], records: [], errors: [{message: xpd_limit_msg, line: 1, column: 1}], message: xpd_limit_msg}
         end
         set xpd_bom to bytes.text([239, 187, 191])
         if text.starts_with(xpd_text, xpd_bom) then
@@ -987,12 +1086,22 @@ module YqXml
     to xx_emit_element(xs_name, xs_value, xs_indent, xs_lines, xx_ctx)
         import yq_xml
         import yq_yaml
+        if yq_xml.xx_output_error(xx_ctx) is not "" then
+            give back xs_lines
+        end
+        if xs_indent > XX_MAX_DEPTH * 2 then
+            yq_xml.xx_set_error(xx_ctx, "XML nesting exceeds " + to_text(XX_MAX_DEPTH))
+            give back xs_lines
+        end
         set xs_pad to yq_xml.xx_repeat(" ", xs_indent)
         if is_list(xs_value) then
             set xs_out to xs_lines
             set xs_i to 0
             while xs_i < length(xs_value)
-                yq_xml.xx_push(xx_ctx, {name: xs_name, value: xs_value, indent: xs_indent, lines: xs_lines, out: xs_out, i: xs_i, pad: xs_pad})
+                if yq_xml.xx_push(xx_ctx, {name: xs_name, value: xs_value, indent: xs_indent, lines: xs_lines, out: xs_out, i: xs_i, pad: xs_pad}) is no then
+                    yq_xml.xx_set_error(xx_ctx, "XML serializer nesting exceeds " + to_text(XX_MAX_FRAMES) + " frames")
+                    give back xs_out
+                end
                 set xs_tmp to yq_xml.xx_emit_element(xs_name, xs_value[xs_i], xs_indent, xs_out, xx_ctx)
                 set xs_frame to yq_xml.xx_pop(xx_ctx)
                 set xs_name to xs_frame.name
@@ -1049,7 +1158,10 @@ module YqXml
             while xs_c < length(xs_children)
                 set xs_child_name to xs_children[xs_c].name
                 set xs_child_value to xs_children[xs_c].value
-                yq_xml.xx_push(xx_ctx, {name: xs_name, value: xs_value, indent: xs_indent, lines: xs_lines, out: xs_out, c: xs_c, pad: xs_pad, children: xs_children, content: xs_content, attrs: xs_attrs})
+                if yq_xml.xx_push(xx_ctx, {name: xs_name, value: xs_value, indent: xs_indent, lines: xs_lines, out: xs_out, c: xs_c, pad: xs_pad, children: xs_children, content: xs_content, attrs: xs_attrs}) is no then
+                    yq_xml.xx_set_error(xx_ctx, "XML serializer nesting exceeds " + to_text(XX_MAX_FRAMES) + " frames")
+                    give back xs_out
+                end
                 set xs_tmp2 to yq_xml.xx_emit_element(xs_child_name, xs_child_value, xs_indent + 2, xs_out, xx_ctx)
                 set xs_frame2 to yq_xml.xx_pop(xx_ctx)
                 set xs_name to xs_frame2.name
@@ -1324,8 +1436,13 @@ module YqXml
 
     to xx_stringify_checked(xs_value)
         import yq_xml
-        yq_xml.xx_ctx_reset(XX_SHARED_SER_CTX)
-        give back yq_xml.xx_stringify_checked_ctx(xs_value, XX_SHARED_SER_CTX)
+        set xs_ctx to yq_xml.xx_pool_acquire()
+        try
+            yq_xml.xx_ctx_reset(xs_ctx)
+            give back yq_xml.xx_stringify_checked_ctx(xs_value, xs_ctx)
+        finally
+            yq_xml.xx_pool_release(xs_ctx)
+        end
     end
 
     to xx_stringify_checked_ctx(xs_value, xx_ctx)
@@ -1346,6 +1463,10 @@ module YqXml
             give back {ok: no, output: "", message: xs_validation}
         end
         set xs_lines to yq_xml.xx_emit_element(xs_root, collections.field(xs_value, xs_root), 0, [], xx_ctx)
+        set xs_emit_error to yq_xml.xx_output_error(xx_ctx)
+        if xs_emit_error is not "" then
+            give back {ok: no, output: "", message: xs_emit_error}
+        end
         set xs_output to text.join(xs_lines, "\n") + "\n"
         if yq_xml.xx_text_bytes(xs_output) > XX_MAX_OUTPUT_BYTES then
             give back {ok: no, output: "", message: "XML output exceeds " + to_text(XX_MAX_OUTPUT_BYTES) + " bytes"}

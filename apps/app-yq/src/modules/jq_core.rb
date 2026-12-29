@@ -139,11 +139,26 @@ module Jq
         end
         give back jtb_bytes
     end
+    to jq_utf8_error(jue_text, jue_label)
+        import jq_core
+        if not is_text(jue_text) then
+            give back jue_label + " must be text"
+        end
+        try
+            set jue_raw to bytes.from_text(jue_text)
+            if not is_list(jue_raw) then
+                give back jue_label + " is not valid UTF-8"
+            end
+        catch error
+            give back jue_label + " is not valid UTF-8"
+        end
+        give back ""
+    end
     to jq_byte_limit_error(jble_text, jble_max, jble_label)
         import jq_core
         set jble_bytes to jq_core.jq_text_bytes(jble_text)
         if jble_bytes < 0 then
-            give back jble_label + " is not valid text"
+            give back jble_label + " is not valid UTF-8"
         end
         if jble_bytes > jble_max then
             give back jble_label + " is larger than " + to_text(jble_max) + " bytes"
@@ -230,7 +245,15 @@ module Jq
         give back jqrl_out
     end
     to jq_codepoint(jqcp_ch)
-        set jqcp_raw to bytes.from_text(jqcp_ch)
+        if not is_text(jqcp_ch) then
+            give back 0
+        end
+        set jqcp_raw to []
+        try
+            set jqcp_raw to bytes.from_text(jqcp_ch)
+        catch error
+            give back 0
+        end
         set jqcp_n to length(jqcp_raw)
         if jqcp_n <= 0 then
             give back 0
@@ -253,8 +276,17 @@ module Jq
     to jq_text_compare(jqtc_l, jqtc_r)
         // UTF-8 byte order matches Unicode scalar-value order, so compare the
         // encoded bytes once instead of slicing and decoding each character.
-        set jqtc_lb to bytes.from_text(jqtc_l)
-        set jqtc_rb to bytes.from_text(jqtc_r)
+        set jqtc_lb to []
+        set jqtc_rb to []
+        try
+            set jqtc_lb to bytes.from_text(jqtc_l)
+            set jqtc_rb to bytes.from_text(jqtc_r)
+        catch error
+            give back 0
+        end
+        if not is_list(jqtc_lb) or not is_list(jqtc_rb) then
+            give back 0
+        end
         set jqtc_li to 0
         set jqtc_ri to 0
         while jqtc_li < length(jqtc_lb) and jqtc_ri < length(jqtc_rb)
@@ -279,13 +311,15 @@ module Jq
         if not is_text(jqul_v) then
             give back 0
         end
-        set jqul_total to 0
-        set jqul_i to 0
-        while jqul_i < length(jqul_v)
-            set jqul_total to jqul_total + length(bytes.from_text(text.slice(jqul_v, jqul_i, 1)))
-            set jqul_i to jqul_i + 1
+        try
+            set jqul_raw to bytes.from_text(jqul_v)
+            if is_list(jqul_raw) then
+                give back length(jqul_raw)
+            end
+        catch error
+            give back -1
         end
-        give back jqul_total
+        give back -1
     end
     to jq_byte_offset(jqbo_v, jqbo_i)
         if not is_text(jqbo_v) then
@@ -297,7 +331,11 @@ module Jq
         if jqbo_i > length(jqbo_v) then
             set jqbo_i to length(jqbo_v)
         end
-        give back jq_utf8_byte_length(text.slice(jqbo_v, 0, jqbo_i))
+        set jqbo_len to jq_utf8_byte_length(text.slice(jqbo_v, 0, jqbo_i))
+        if jqbo_len < 0 then
+            give back 0
+        end
+        give back jqbo_len
     end
     to jq_line_column(jqlc_v, jqlc_i)
         if not is_text(jqlc_v) then
@@ -334,7 +372,13 @@ module Jq
         end
         while jqap_i < jqap_to
             set jqap_ch to text.slice(jqap_text, jqap_i, 1)
-            set jqap_b to jqap_b + length(bytes.from_text(jqap_ch))
+            set jqap_clen to 0
+            try
+                set jqap_clen to length(bytes.from_text(jqap_ch))
+            catch error
+                set jqap_clen to 0
+            end
+            set jqap_b to jqap_b + jqap_clen
             if jqap_ch is "\n" then
                 set jqap_l to jqap_l + 1
                 set jqap_c to 1
@@ -452,6 +496,120 @@ module Jq
         end
         give back jqcp_text
     end
+    to jq_decimal_canon(dc_token)
+        import jq_core
+        if not is_text(dc_token) or dc_token is "" then
+            give back nothing
+        end
+        set dc_n to length(dc_token)
+        set dc_i to 0
+        set dc_neg to no
+        set dc_first to text.slice(dc_token, 0, 1)
+        if dc_first is "-" then
+            set dc_neg to yes
+            set dc_i to 1
+        else if dc_first is "+" then
+            set dc_i to 1
+        end
+        set dc_digits to ""
+        set dc_frac to 0
+        set dc_dot to no
+        set dc_any_digit to no
+        set dc_exp_at to -1
+        while dc_i < dc_n
+            set dc_ch to text.slice(dc_token, dc_i, 1)
+            if dc_ch is "e" or dc_ch is "E" then
+                set dc_exp_at to dc_i + 1
+                break
+            else if dc_ch is "." then
+                if dc_dot is yes then
+                    give back nothing
+                end
+                set dc_dot to yes
+            else if text.index_of("0123456789", dc_ch) is not nothing then
+                set dc_digits to dc_digits + dc_ch
+                set dc_any_digit to yes
+                if dc_dot is yes then
+                    set dc_frac to dc_frac + 1
+                end
+            else
+                give back nothing
+            end
+            set dc_i to dc_i + 1
+        end
+        if dc_any_digit is no then
+            give back nothing
+        end
+        set dc_exp to 0
+        if dc_exp_at >= 0 then
+            if dc_exp_at >= dc_n then
+                give back nothing
+            end
+            set dc_ei to dc_exp_at
+            set dc_es to 1
+            set dc_esign to text.slice(dc_token, dc_ei, 1)
+            if dc_esign is "-" then
+                set dc_es to -1
+                set dc_ei to dc_ei + 1
+            else if dc_esign is "+" then
+                set dc_ei to dc_ei + 1
+            end
+            if dc_ei >= dc_n then
+                give back nothing
+            end
+            while dc_ei < dc_n
+                set dc_ec to text.slice(dc_token, dc_ei, 1)
+                if text.index_of("0123456789", dc_ec) is nothing then
+                    give back nothing
+                end
+                set dc_exp to dc_exp * 10 + to_number(dc_ec)
+                if dc_exp > 100000000 then
+                    give back nothing
+                end
+                set dc_ei to dc_ei + 1
+            end
+            set dc_exp to dc_exp * dc_es
+        end
+        set dc_lead to 0
+        while dc_lead < length(dc_digits)
+            if text.slice(dc_digits, dc_lead, 1) is not "0" then
+                break
+            end
+            set dc_lead to dc_lead + 1
+        end
+        if dc_lead >= length(dc_digits) then
+            give back {sign: "0", digits: "0", exp: 0}
+        end
+        set dc_digits to text.slice(dc_digits, dc_lead, length(dc_digits) - dc_lead)
+        set dc_e to dc_exp - dc_frac
+        while length(dc_digits) > 1
+            if text.slice(dc_digits, length(dc_digits) - 1, 1) is not "0" then
+                break
+            end
+            set dc_digits to text.slice(dc_digits, 0, length(dc_digits) - 1)
+            set dc_e to dc_e + 1
+        end
+        set dc_sign to ""
+        if dc_neg is yes then
+            set dc_sign to "-"
+        end
+        give back {sign: dc_sign, digits: dc_digits, exp: dc_e}
+    end
+    to jq_decimal_same(dcs_a, dcs_b)
+        if not is_record(dcs_a) or not is_record(dcs_b) then
+            give back no
+        end
+        if dcs_a.sign is not dcs_b.sign then
+            give back no
+        end
+        if dcs_a.digits is not dcs_b.digits then
+            give back no
+        end
+        if dcs_a.exp is not dcs_b.exp then
+            give back no
+        end
+        give back yes
+    end
     to jq_number_token_error(jnte_token, jnte_max)
         import jq_core
         if not is_text(jnte_token) or jnte_token is "" then
@@ -469,6 +627,9 @@ module Jq
         if not is_number(jnte_val) then
             give back "number literal is not finite"
         end
+        if jnte_val is not 0 and math.abs(jnte_val) < 2.2250738585072014e-308 then
+            give back "number literal loses precision"
+        end
         set jnte_text to ""
         try
             set jnte_text to to_text(jnte_val)
@@ -483,14 +644,11 @@ module Jq
         set jnte_has_e to no
         set jnte_sig to 0
         set jnte_seen_nonzero to no
-        set jnte_neg to no
         if text.slice(jnte_token, 0, 1) is "-" then
-            set jnte_neg to yes
             set jnte_i to 1
         else if text.slice(jnte_token, 0, 1) is "+" then
             set jnte_i to 1
         end
-        set jnte_digits_start to jnte_i
         while jnte_i < length(jnte_token)
             set jnte_c to text.slice(jnte_token, jnte_i, 1)
             if jnte_c is "." then
@@ -511,31 +669,16 @@ module Jq
         if jnte_sig > 15 then
             give back "number literal loses precision"
         end
-        if jnte_has_dot is no and jnte_has_e is no then
-            set jnte_j to jnte_digits_start
-            set jnte_scan_zeros to yes
-            while jnte_scan_zeros is yes
-                if jnte_j >= length(jnte_token) then
-                    set jnte_scan_zeros to no
-                else if text.slice(jnte_token, jnte_j, 1) is not "0" then
-                    set jnte_scan_zeros to no
-                else
-                    set jnte_j to jnte_j + 1
-                end
-            end
-            set jnte_norm to ""
-            if jnte_j < length(jnte_token) then
-                set jnte_norm to text.slice(jnte_token, jnte_j, length(jnte_token) - jnte_j)
-            end
-            if jnte_norm is "" then
-                set jnte_norm to "0"
-            end
-            if jnte_neg is yes and jnte_norm is not "0" then
-                set jnte_norm to "-" + jnte_norm
-            end
-            if jnte_text is not jnte_norm then
-                give back "number literal loses precision"
-            end
+        set jnte_canon_token to jq_core.jq_decimal_canon(jnte_token)
+        if jnte_canon_token is nothing then
+            give back "invalid number literal"
+        end
+        set jnte_canon_text to jq_core.jq_decimal_canon(jnte_text)
+        if jnte_canon_text is nothing then
+            give back "number literal is out of range"
+        end
+        if jq_core.jq_decimal_same(jnte_canon_token, jnte_canon_text) is no then
+            give back "number literal loses precision"
         end
         give back ""
     end
@@ -844,7 +987,7 @@ module Jq
                 give back {ok: yes, next: jsvb_j + 1, char_next: jsvb_cj + 1, kind: "object", message: ""}
             end
             set jsvb_keys to 0
-            set jsvb_seen_keys to []
+            set jsvb_seen_keys to collections.defaultdict(no)
             while yes
                 if jsvb_keys >= MAX_OBJECT_KEYS then
                     give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "JSON object exceeds " + to_text(MAX_OBJECT_KEYS) + " keys"}
@@ -866,12 +1009,11 @@ module Jq
                 catch error
                     set jsvb_key_value to jsvb_key_raw
                 end
-                for each jsvb_old_key in jsvb_seen_keys
-                    if jsvb_old_key is jsvb_key_value then
-                        give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "duplicate object key '" + to_text(jsvb_key_value) + "'"}
-                    end
+                set jsvb_seen_entry to collections.get(jsvb_seen_keys, jsvb_key_value)
+                if jsvb_seen_entry is not nothing and jsvb_seen_entry.value is yes then
+                    give back {ok: no, next: jsvb_j, char_next: jsvb_cj, message: "duplicate object key '" + to_text(jsvb_key_value) + "'"}
                 end
-                set jsvb_seen_keys to push(jsvb_seen_keys, jsvb_key_value)
+                set jsvb_seen_keys to collections.put(jsvb_seen_keys, jsvb_key_value, yes)
                 set jsvb_keys to jsvb_keys + 1
                 set jsvb_j to jsvb_key.next
                 set jsvb_cj to jsvb_key.char_next
@@ -941,7 +1083,16 @@ module Jq
         if not is_text(jss_text) then
             give back {ok: no, next: jss_index, message: "string input must be text"}
         end
-        set jss_raw to bytes.from_text(jss_text)
+        set jss_utf8 to jq_core.jq_utf8_error(jss_text, "string input")
+        if jss_utf8 is not "" then
+            give back {ok: no, next: jss_index, message: jss_utf8}
+        end
+        set jss_raw to []
+        try
+            set jss_raw to bytes.from_text(jss_text)
+        catch error
+            give back {ok: no, next: jss_index, message: "string input is not valid UTF-8"}
+        end
         set jss_byte to jq_byte_offset(jss_text, jss_index)
         set jss_scan to jq_scan_string_bytes(jss_text, jss_raw, jss_byte, jss_index)
         give back {ok: jss_scan.ok, next: jss_scan.char_next, message: jss_scan.message}
@@ -951,7 +1102,16 @@ module Jq
         if not is_text(jsn_text) then
             give back {ok: no, next: jsn_index, message: "number input must be text"}
         end
-        set jsn_raw to bytes.from_text(jsn_text)
+        set jsn_utf8 to jq_core.jq_utf8_error(jsn_text, "number input")
+        if jsn_utf8 is not "" then
+            give back {ok: no, next: jsn_index, message: jsn_utf8}
+        end
+        set jsn_raw to []
+        try
+            set jsn_raw to bytes.from_text(jsn_text)
+        catch error
+            give back {ok: no, next: jsn_index, message: "number input is not valid UTF-8"}
+        end
         set jsn_byte to jq_byte_offset(jsn_text, jsn_index)
         set jsn_scan to jq_scan_number_bytes(jsn_raw, jsn_byte, jsn_index)
         give back {ok: jsn_scan.ok, next: jsn_scan.char_next, message: jsn_scan.message}
@@ -961,7 +1121,16 @@ module Jq
         if not is_text(jsv_text) then
             give back {ok: no, next: jsv_index, message: "JSON input must be text"}
         end
-        set jsv_raw to bytes.from_text(jsv_text)
+        set jsv_utf8 to jq_core.jq_utf8_error(jsv_text, "JSON input")
+        if jsv_utf8 is not "" then
+            give back {ok: no, next: jsv_index, message: jsv_utf8}
+        end
+        set jsv_raw to []
+        try
+            set jsv_raw to bytes.from_text(jsv_text)
+        catch error
+            give back {ok: no, next: jsv_index, message: "JSON input is not valid UTF-8"}
+        end
         set jsv_byte to jq_byte_offset(jsv_text, jsv_index)
         set jsv_scan to jq_scan_value_bytes(jsv_text, jsv_raw, jsv_byte, jsv_index, jsv_depth)
         if jsv_scan.ok is yes then
@@ -973,6 +1142,10 @@ module Jq
         import jq_core
         if not is_text(jpt_text) then
             give back {ok: no, value: nothing, message: "JSON input must be text", offset: jpt_base, next: 0}
+        end
+        set jpt_utf8 to jq_core.jq_utf8_error(jpt_text, "JSON input")
+        if jpt_utf8 is not "" then
+            give back {ok: no, value: nothing, message: jpt_utf8, offset: jpt_base, next: 0}
         end
         if length(jpt_text) > MAX_VALUE_CHARS then
             give back {ok: no, value: nothing, message: "JSON value is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: jpt_base, next: 0}
@@ -1002,7 +1175,16 @@ module Jq
         if jpv_byte_error is not "" then
             give back {ok: no, value: nothing, message: jpv_byte_error, offset: jpv_base, next: 0}
         end
-        set jpv_raw to bytes.from_text(jpv_text)
+        set jpv_utf8 to jq_core.jq_utf8_error(jpv_text, "JSON input")
+        if jpv_utf8 is not "" then
+            give back {ok: no, value: nothing, message: jpv_utf8, offset: jpv_base, next: 0}
+        end
+        set jpv_raw to []
+        try
+            set jpv_raw to bytes.from_text(jpv_text)
+        catch error
+            give back {ok: no, value: nothing, message: "JSON input is not valid UTF-8", offset: jpv_base, next: 0}
+        end
         set jpv_scan to jq_scan_value_bytes(jpv_text, jpv_raw, 0, 0, 1)
         if jpv_scan.ok is no then
             set jpv_problem to jq_error_at_bytes(jpv_text, jpv_scan.next, jpv_scan.char_next, jpv_scan.message)
@@ -1060,7 +1242,16 @@ module Jq
         if jps_byte_error is not "" then
             give back {ok: no, values: [], records: [], errors: [{message: jps_byte_error, offset: 0, line: 1, column: 1}]}
         end
-        set jps_raw to bytes.from_text(jps_text)
+        set jps_utf8 to jq_core.jq_utf8_error(jps_text, "JSON input")
+        if jps_utf8 is not "" then
+            give back {ok: no, values: [], records: [], errors: [{message: jps_utf8, offset: 0, line: 1, column: 1}]}
+        end
+        set jps_raw to []
+        try
+            set jps_raw to bytes.from_text(jps_text)
+        catch error
+            give back {ok: no, values: [], records: [], errors: [{message: "JSON input is not valid UTF-8", offset: 0, line: 1, column: 1}]}
+        end
         set jps_i to 0
         set jps_byte to 0
         set jps_line to 1
@@ -1166,6 +1357,10 @@ module Jq
             give back {ok: no, values: [], records: [], errors: [{message: "JSON input must be text", offset: 0, line: 1, column: 1}]}
         end
         set jpn_text to jq_core.jq_strip_bom(jpn_text)
+        set jpn_utf8 to jq_core.jq_utf8_error(jpn_text, "JSON input")
+        if jpn_utf8 is not "" then
+            give back {ok: no, values: [], records: [], errors: [{message: jpn_utf8, offset: 0, line: 1, column: 1}]}
+        end
         if length(jpn_text) > MAX_VALUE_CHARS then
             give back {ok: no, values: [], records: [], errors: [{message: "input is larger than " + to_text(MAX_VALUE_CHARS) + " characters", offset: 0, line: 1, column: 1}]}
         end
@@ -1306,6 +1501,60 @@ module Jq
         give back jhp_path
     end
 
+    // Recover the Linux /proc/self/fd/N magic path for an already-open
+    // file/directory handle by matching its inode against the path used to
+    // open it. Operations through the recovered descriptor path stay bound to
+    // that opened inode even if the original leaf or parent is renamed.
+    to jq_handle_fd_path(jhf_handle, jhf_expected)
+        import jq_core
+        if not is_record(jhf_handle) or not is_text(jhf_expected) or jhf_expected is "" then
+            give back {available: no, fd_path: nothing, message: "handle or expected path is invalid"}
+        end
+        set jhf_handle_path to jq_core.jq_handle_path(jhf_handle)
+        if jhf_handle_path is nothing or jhf_handle_path is not jhf_expected then
+            give back {available: no, fd_path: nothing, message: "opened handle path changed"}
+        end
+        set jhf_entries to []
+        set jhf_available to no
+        try
+            set jhf_entries to path.list("/proc/self/fd")
+            set jhf_available to yes
+        catch error
+            set jhf_available to no
+        end
+        if jhf_available is no then
+            give back {available: no, fd_path: nothing, message: "procfs descriptor directory is unavailable"}
+        end
+        set jhf_found to nothing
+        for each jhf_entry in jhf_entries
+            if jhf_found is nothing then
+                set jhf_raw to to_text(jhf_entry)
+                set jhf_digits_ok to jhf_raw is not ""
+                set jhf_di to 0
+                while jhf_di < length(jhf_raw)
+                    if text.contains("0123456789", text.slice(jhf_raw, jhf_di, 1)) is no then
+                        set jhf_digits_ok to no
+                    end
+                    set jhf_di to jhf_di + 1
+                end
+                if jhf_digits_ok is yes then
+                    set jhf_candidate to "/proc/self/fd/" + jhf_raw
+                    try
+                        if path.same_file(jhf_candidate, jhf_expected) is yes then
+                            set jhf_found to jhf_candidate
+                        end
+                    catch error
+                        set jhf_found to jhf_found
+                    end
+                end
+            end
+        end
+        if jhf_found is nothing then
+            give back {available: yes, fd_path: nothing, message: "no descriptor matches opened handle"}
+        end
+        give back {available: yes, fd_path: jhf_found, message: ""}
+    end
+
     to jq_anchor_open(jao_dir)
         import jq_core
         if not is_text(jao_dir) or jao_dir is "" then
@@ -1328,31 +1577,26 @@ module Jq
         if jao_handle is nothing then
             give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot open directory '" + jao_dir + "'"}
         end
-        set jao_handle_path to jq_core.jq_handle_path(jao_handle)
-        if jao_handle_path is nothing then
+        set jao_fd_info to jq_core.jq_handle_fd_path(jao_handle, jao_real)
+        if jao_fd_info.fd_path is nothing then
             try
                 files.close(jao_handle)
             catch close_error
             end
-            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "opened directory handle has no path"}
-        end
-        if is_text(jao_handle_path) and text.contains(jao_handle_path, "/proc/self/fd") then
-            try
-                files.close(jao_handle)
-            catch close_error
+            if jao_fd_info.available is yes then
+                give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot bind directory handle descriptor for '" + jao_dir + "'"}
             end
-            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "descriptor paths are not accepted as directory anchors"}
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "descriptor anchoring unavailable for directory '" + jao_dir + "'"}
         end
-        set jao_linked_real to jq_core.jq_path_realpath(jao_handle_path)
-        set jao_linked_stat to jq_core.jq_path_lstat(jao_handle_path)
-        if jao_linked_real is not jao_real or jq_core.jq_path_same_file(jao_handle_path, jao_real) is no or not is_record(jao_linked_stat) or jao_linked_stat.is_symlink is yes or jao_linked_stat.kind is not "directory" then
+        set jao_linked_real to jq_core.jq_path_realpath(jao_fd_info.fd_path)
+        if jao_linked_real is not jao_real or jq_core.jq_path_same_file(jao_fd_info.fd_path, jao_real) is no then
             try
                 files.close(jao_handle)
             catch close_error
             end
             give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "opened directory handle changed identity for '" + jao_dir + "'"}
         end
-        give back {ok: yes, handle: jao_handle, fd_path: jao_handle_path, dir: jao_real, message: ""}
+        give back {ok: yes, handle: jao_handle, fd_path: jao_fd_info.fd_path, dir: jao_real, message: ""}
     end
 
     to jq_anchor_close(jac_anchor)
@@ -1387,22 +1631,19 @@ module Jq
         if jpo_handle is nothing then
             give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot open file"}
         end
-        set jpo_fd_path to jq_core.jq_handle_path(jpo_handle)
-        if jpo_fd_path is nothing then
+        set jpo_fd_info to jq_core.jq_handle_fd_path(jpo_handle, jpo_anchored)
+        if jpo_fd_info.fd_path is nothing then
             try
                 files.close(jpo_handle)
             catch close_error
             end
-            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "opened file handle has no path"}
-        end
-        if text.contains(jpo_fd_path, "/proc/self/fd") then
-            try
-                files.close(jpo_handle)
-            catch close_error
+            if jpo_fd_info.available is yes then
+                give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot bind file handle descriptor"}
             end
-            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "descriptor paths are not accepted as file handles"}
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "descriptor anchoring unavailable for file handle"}
         end
-        set jpo_stat to jq_core.jq_path_lstat(jpo_fd_path)
+        set jpo_fd_path to jpo_fd_info.fd_path
+        set jpo_stat to jq_core.jq_path_lstat(jpo_anchored)
         if jq_core.jq_path_regular(jpo_stat) is no then
             try
                 files.close(jpo_handle)
@@ -1410,7 +1651,7 @@ module Jq
             end
             give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "opened file handle is not a regular file"}
         end
-        if jq_core.jq_path_realpath(jpo_fd_path) is not jpo_real or jq_core.jq_path_same_file(jpo_fd_path, jpo_real) is no then
+        if jq_core.jq_path_realpath(jpo_fd_path) is not jpo_real or jq_core.jq_path_same_file(jpo_fd_path, jpo_anchored) is no then
             try
                 files.close(jpo_handle)
             catch close_error
@@ -1442,19 +1683,6 @@ module Jq
             end
         end
         give back nothing
-    end
-
-    to jq_text_bytes(jtb_text)
-        if not is_text(jtb_text) then
-            give back 0
-        end
-        set jtb_bytes to 0
-        try
-            set jtb_bytes to length(bytes.from_text(jtb_text))
-        catch error
-            set jtb_bytes to length(jtb_text)
-        end
-        give back jtb_bytes
     end
 
     to jq_read_regular_file_bounded(jrfb_path, jrfb_max_bytes)
@@ -1527,6 +1755,11 @@ module Jq
             jq_core.jq_pinned_close(jrfb_pinned)
             jq_core.jq_anchor_close(jrfb_anchor)
             give back {ok: no, text: "", message: "input '" + jrfb_path + "' is larger than " + to_text(jrfb_max_bytes) + " bytes", too_large: yes}
+        end
+        if jq_core.jq_path_regular(jq_core.jq_path_lstat(jrfb_anchored)) is no or jq_core.jq_path_same_file(jrfb_anchored, jrfb_pinned.fd_path) is no or jq_core.jq_path_regular(jq_core.jq_path_lstat(jrfb_path)) is no or jq_core.jq_path_same_file(jrfb_path, jrfb_anchored) is no then
+            jq_core.jq_pinned_close(jrfb_pinned)
+            jq_core.jq_anchor_close(jrfb_anchor)
+            give back {ok: no, text: "", message: "cannot read '" + jrfb_path + "': file identity changed before read", too_large: no}
         end
         set jrfb_content to nothing
         try
