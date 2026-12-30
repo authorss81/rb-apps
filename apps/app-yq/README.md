@@ -28,8 +28,9 @@ Options: `-i/--inplace`, `-o/--output-format`, `--input-format`, `-j/-y/-x`, `--
 
 ## Notes
 
-- In-place writes copy the original to a temp file in the same directory before rename to preserve file mode where the platform copy does.
-- XML is projected as records (`+@attr` for attributes, `+content` for mixed text); repeated child elements become lists.
+- Security/Unicode policy: YAML and XML reject C0/C1 controls, Unicode format controls (including bidi overrides, zero-width characters, soft hyphen, line/paragraph separators), noncharacters and mid-document UTF-8 BOMs; one leading UTF-8 BOM is accepted and stripped, XML normalizes CRLF/CR to LF, and YAML normalizes CRLF/CR to LF. XML `<!DOCTYPE>`/`<!ENTITY>` declarations and all non-builtin entity references are rejected to prevent XXE and entity-expansion attacks. JSON follows RFC 8259/jq compatibility: a leading BOM is stripped, raw C0 controls in strings are rejected, and bidi/zero-width format controls are preserved as ordinary string content in values and serialized output; this asymmetry is intentional and pinned by tests. Filter nesting is capped at 32 before recursive-descent parsing so hostile `((((...))))` input fails closed before reaching the VM call-depth limit.
+- In-place writes use an exclusive same-directory temp file seeded from the pinned verified source (preserving mode on platforms where `files.copy` does), revalidate identity/content before commit, and roll back transactionally on failure. Redblue has no `fsync`, `chmod`, or mode/uid metadata API, so power-loss durability and mode enforcement are reported honestly by `yc_write_safety_status()` and tracked in `docs/ledger/app-yq.md`.
+- XML is projected as records (`+@attr` for attributes, `+content` for pure text, `+nodes` for order-preserving mixed content); repeated child elements become lists. `+content` cannot be combined with child elements, raw `]]>` outside CDATA is rejected, and XML declarations are accepted only once at the very start of the document.
 - Redblue has no process-exit API; the CLI returns status in its result record and prints diagnostics to stderr.
 
 ## Development

@@ -157,6 +157,17 @@ module YqYaml
         if not is_text(ytve_text) then
             give back "YAML input must be text"
         end
+        // Fast path for plain ASCII text: avoids byte-list allocation and a
+        // per-character interpreter loop on large scalar payloads.
+        if ytve_allow_ws is yes then
+            if regex.is_match(ytve_text, "[^\\x20-\\x7E\\x09\\x0A\\x0D]") is no then
+                give back ""
+            end
+        else
+            if regex.is_match(ytve_text, "[^\\x20-\\x7E]") is no then
+                give back ""
+            end
+        end
         set ytve_raw to nothing
         try
             set ytve_raw to bytes.from_text(ytve_text)
@@ -1040,6 +1051,52 @@ module YqYaml
     end
 
     // ---- flow collections --------------------------------------------------
+    to yy_flow_sequence_overflow(yfso_text, yfso_start)
+        import yq_yaml
+        set yfso_i to yfso_start
+        set yfso_n to length(yfso_text)
+        set yfso_depth to 0
+        set yfso_commas to 0
+        set yfso_quote to ""
+        set yfso_escape to no
+        while yfso_i < yfso_n
+            set yfso_ch to text.slice(yfso_text, yfso_i, 1)
+            if yfso_quote is "\"" then
+                if yfso_escape is yes then
+                    set yfso_escape to no
+                else if yfso_ch is "\\" then
+                    set yfso_escape to yes
+                else if yfso_ch is "\"" then
+                    set yfso_quote to ""
+                end
+            else if yfso_quote is "'" then
+                if yfso_ch is "'" then
+                    if text.slice(yfso_text, yfso_i + 1, 1) is "'" then
+                        set yfso_i to yfso_i + 1
+                    else
+                        set yfso_quote to ""
+                    end
+                end
+            else if yfso_ch is "\"" or yfso_ch is "'" then
+                set yfso_quote to yfso_ch
+            else if yfso_ch is "[" or yfso_ch is "{" then
+                set yfso_depth to yfso_depth + 1
+            else if yfso_ch is "]" or yfso_ch is "}" then
+                set yfso_depth to yfso_depth - 1
+                if yfso_depth <= 0 then
+                    give back no
+                end
+            else if yfso_ch is "," and yfso_depth is 1 then
+                set yfso_commas to yfso_commas + 1
+                if yfso_commas > YY_MAX_ITEMS then
+                    give back yes
+                end
+            end
+            set yfso_i to yfso_i + 1
+        end
+        give back no
+    end
+
     to yy_flow_value(yf_text, yf_i, yf_depth, yy_ctx)
         import yq_yaml
         if yf_depth > YY_MAX_DEPTH then
@@ -1054,6 +1111,11 @@ module YqYaml
         end
         set yf_ch to text.slice(yf_text, yf_i, 1)
         if yf_ch is "[" then
+            if length(yf_text) - yf_i > YY_MAX_ITEMS then
+                if yq_yaml.yy_flow_sequence_overflow(yf_text, yf_i) is yes then
+                    give back {ok: no, value: nothing, next: yf_i, message: "flow sequence exceeds " + to_text(YY_MAX_ITEMS) + " items"}
+                end
+            end
             set yf_items to []
             set yf_i to yq_yaml.yy_skip_flow_space(yf_text, yf_i + 1)
             if text.slice(yf_text, yf_i, 1) is "]" then

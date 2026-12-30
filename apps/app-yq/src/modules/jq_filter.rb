@@ -27,7 +27,7 @@ module JqFilter
     constant PF_CTX_POOL to pf_pool_init()
     constant FILTER_MAX_CHARS to 65536
     constant FILTER_MAX_TOKENS to 8192
-    constant FILTER_MAX_NESTING to 128
+    constant FILTER_MAX_NESTING to 32
     constant FILTER_MAX_FRAMES to 1024
     constant FILTER_MAX_NUMBER_TEXT to 512
 

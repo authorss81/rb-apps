@@ -90,6 +90,14 @@ module JqEval
         end
         give back jq_eval.ev_builtin_charge(evtc_ctx, evtc_count)
     end
+    to ev_key_scan_charge(evks_ctx, evks_count)
+        import jq_eval
+        set evks_n to evks_count
+        if evks_n < 1 then
+            set evks_n to 1
+        end
+        give back jq_eval.ev_builtin_charge(evks_ctx, evks_n)
+    end
     to ev_drop_last(evd_items)
         import jq_eval
         set evd_out to []
@@ -202,6 +210,56 @@ module JqEval
         end
         give back nothing
     end
+    to ev_has_ctx(evhc_record, evhc_key, evhc_ctx)
+        import jq_eval
+        if not is_record(evhc_record) then
+            give back {ok: yes, found: no, message: ""}
+        end
+        set evhc_names to keys(evhc_record)
+        set evhc_charge to jq_eval.ev_key_scan_charge(evhc_ctx, length(evhc_names))
+        if evhc_charge is not "" then
+            give back {ok: no, found: no, message: evhc_charge}
+        end
+        for each evhc_name in evhc_names
+            if evhc_name is evhc_key then
+                give back {ok: yes, found: yes, message: ""}
+            end
+        end
+        give back {ok: yes, found: no, message: ""}
+    end
+    to ev_obj_get_ctx(evogc_record, evogc_key, evogc_ctx)
+        import jq_eval
+        if not is_record(evogc_record) then
+            give back {ok: yes, found: no, value: nothing, message: ""}
+        end
+        set evogc_names to keys(evogc_record)
+        set evogc_charge to jq_eval.ev_key_scan_charge(evogc_ctx, length(evogc_names))
+        if evogc_charge is not "" then
+            give back {ok: no, found: no, value: nothing, message: evogc_charge}
+        end
+        for each evogc_name in evogc_names
+            if evogc_name is evogc_key then
+                give back {ok: yes, found: yes, value: collections.field(evogc_record, evogc_name), message: ""}
+            end
+        end
+        give back {ok: yes, found: no, value: nothing, message: ""}
+    end
+    to ev_obj_values_ctx(evovc_record, evovc_ctx)
+        import jq_eval
+        if not is_record(evovc_record) then
+            give back {ok: no, values: [], message: "object iteration needs an object"}
+        end
+        set evovc_names to keys(evovc_record)
+        set evovc_charge to jq_eval.ev_key_scan_charge(evovc_ctx, length(evovc_names))
+        if evovc_charge is not "" then
+            give back {ok: no, values: [], message: evovc_charge}
+        end
+        set evovc_out to []
+        for each evovc_name in evovc_names
+            set evovc_out to push(evovc_out, collections.field(evovc_record, evovc_name))
+        end
+        give back {ok: yes, values: evovc_out, message: ""}
+    end
     to ev_obj_values(evov_record)
         import jq_eval
         set evov_out to []
@@ -236,6 +294,41 @@ module JqEval
             give back {ok: no, value: evosc_record, message: "object exceeds " + to_text(EV_MAX_OBJECT_KEYS) + " keys"}
         end
         give back {ok: yes, value: jq_eval.ev_obj_set(evosc_record, evosc_key, evosc_value), message: ""}
+    end
+    to ev_obj_set_ctx(evoc_record, evoc_key, evoc_value, evoc_ctx)
+        import jq_eval
+        if not is_record(evoc_record) then
+            give back {ok: no, value: evoc_record, message: "object update needs an object"}
+        end
+        set evoc_names_in to keys(evoc_record)
+        set evoc_charge to jq_eval.ev_key_scan_charge(evoc_ctx, length(evoc_names_in))
+        if evoc_charge is not "" then
+            give back {ok: no, value: evoc_record, message: evoc_charge}
+        end
+        set evoc_names to []
+        set evoc_values to []
+        set evoc_found to no
+        for each evoc_name in evoc_names_in
+            set evoc_names to push(evoc_names, evoc_name)
+            if evoc_name is evoc_key then
+                set evoc_values to push(evoc_values, evoc_value)
+                set evoc_found to yes
+            else
+                set evoc_values to push(evoc_values, collections.field(evoc_record, evoc_name))
+            end
+        end
+        if evoc_found is no then
+            if length(evoc_names) >= EV_MAX_OBJECT_KEYS then
+                give back {ok: no, value: evoc_record, message: "object exceeds " + to_text(EV_MAX_OBJECT_KEYS) + " keys"}
+            end
+            set evoc_names to push(evoc_names, evoc_key)
+            set evoc_values to push(evoc_values, evoc_value)
+        end
+        give back {ok: yes, value: collections.namedtuple(evoc_names, evoc_values), message: ""}
+    end
+    to ev_obj_set_checked_ctx(evosc_record, evosc_key, evosc_value, evosc_ctx)
+        import jq_eval
+        give back jq_eval.ev_obj_set_ctx(evosc_record, evosc_key, evosc_value, evosc_ctx)
     end
     to ev_to_text(evtt_value)
         import jq_eval
@@ -585,6 +678,20 @@ module JqEval
         end
         give back jq_eval.ev_err("cannot index " + jq_eval.ev_type(evfv_base) + " with string '" + evfv_key + "'", evfv_pos)
     end
+    to ev_field_value_ctx(evfvc_base, evfvc_key, evfvc_pos, evfvc_ctx)
+        import jq_eval
+        if evfvc_base is nothing then
+            give back jq_eval.ev_ok([nothing])
+        end
+        if is_record(evfvc_base) then
+            set evfvc_get to jq_eval.ev_obj_get_ctx(evfvc_base, evfvc_key, evfvc_ctx)
+            if evfvc_get.ok is no then
+                give back jq_eval.ev_err(evfvc_get.message, evfvc_pos)
+            end
+            give back jq_eval.ev_ok([evfvc_get.value])
+        end
+        give back jq_eval.ev_err("cannot index " + jq_eval.ev_type(evfvc_base) + " with string '" + evfvc_key + "'", evfvc_pos)
+    end
     to ev_index_value(eviv_base, eviv_index, eviv_pos)
         import jq_eval
         if eviv_base is nothing then
@@ -608,6 +715,34 @@ module JqEval
             give back jq_eval.ev_ok([nothing])
         end
         give back jq_eval.ev_err("cannot index " + jq_eval.ev_type(eviv_base) + " with " + jq_eval.ev_type(eviv_index), eviv_pos)
+    end
+    to ev_index_value_ctx(evivc_base, evivc_index, evivc_pos, evivc_ctx)
+        import jq_eval
+        if evivc_base is nothing then
+            give back jq_eval.ev_ok([nothing])
+        end
+        if is_list(evivc_base) and is_number(evivc_index) then
+            set evivc_at to jq_eval.ev_normalize_index(evivc_index, length(evivc_base))
+            if evivc_at >= 0 and evivc_at < length(evivc_base) then
+                give back jq_eval.ev_ok([evivc_base[evivc_at]])
+            end
+            give back jq_eval.ev_ok([nothing])
+        end
+        if is_record(evivc_base) and is_text(evivc_index) then
+            set evivc_get to jq_eval.ev_obj_get_ctx(evivc_base, evivc_index, evivc_ctx)
+            if evivc_get.ok is no then
+                give back jq_eval.ev_err(evivc_get.message, evivc_pos)
+            end
+            give back jq_eval.ev_ok([evivc_get.value])
+        end
+        if is_text(evivc_base) and is_number(evivc_index) then
+            set evivc_at to jq_eval.ev_normalize_index(evivc_index, length(evivc_base))
+            if evivc_at >= 0 and evivc_at < length(evivc_base) then
+                give back jq_eval.ev_ok([text.slice(evivc_base, evivc_at, 1)])
+            end
+            give back jq_eval.ev_ok([nothing])
+        end
+        give back jq_eval.ev_err("cannot index " + jq_eval.ev_type(evivc_base) + " with " + jq_eval.ev_type(evivc_index), evivc_pos)
     end
     to ev_slice_value(evsv_base, evsv_start, evsv_stop, evsv_pos)
         import jq_eval
@@ -667,6 +802,20 @@ module JqEval
             give back jq_eval.ev_ok(jq_eval.ev_obj_values(evit_base))
         end
         give back jq_eval.ev_err("cannot iterate over " + jq_eval.ev_type(evit_base), evit_pos)
+    end
+    to ev_iterate_value_ctx(evitc_base, evitc_pos, evitc_ctx)
+        import jq_eval
+        if is_list(evitc_base) then
+            give back jq_eval.ev_ok(evitc_base)
+        end
+        if is_record(evitc_base) then
+            set evitc_values to jq_eval.ev_obj_values_ctx(evitc_base, evitc_ctx)
+            if evitc_values.ok is no then
+                give back jq_eval.ev_err(evitc_values.message, evitc_pos)
+            end
+            give back jq_eval.ev_ok(evitc_values.values)
+        end
+        give back jq_eval.ev_err("cannot iterate over " + jq_eval.ev_type(evitc_base), evitc_pos)
     end
     to ev_contains_deep(evcd_container, evcd_wanted)
         import jq_eval
@@ -742,10 +891,18 @@ module JqEval
             set evcd_ki to 0
             while evcd_ki < length(evcd_keys)
                 set evcd_key to evcd_keys[evcd_ki]
-                if jq_eval.ev_has(evcd_container, evcd_key) is no then
+                set evcd_get to jq_eval.ev_obj_get_ctx(evcd_container, evcd_key, evcd_ctx)
+                if evcd_get.ok is no then
+                    give back {ok: no, value: no, message: evcd_get.message}
+                end
+                if evcd_get.found is no then
                     give back {ok: yes, value: no, message: ""}
                 end
-                set evcd_child3 to jq_eval.ev_contains_deep_checked(collections.field(evcd_container, evcd_key), collections.field(evcd_wanted, evcd_key), evcd_ctx, evcd_depth + 1)
+                set evcd_wget to jq_eval.ev_obj_get_ctx(evcd_wanted, evcd_key, evcd_ctx)
+                if evcd_wget.ok is no then
+                    give back {ok: no, value: no, message: evcd_wget.message}
+                end
+                set evcd_child3 to jq_eval.ev_contains_deep_checked(evcd_get.value, evcd_wget.value, evcd_ctx, evcd_depth + 1)
                 if evcd_child3.ok is no then
                     give back evcd_child3
                 end
@@ -811,7 +968,7 @@ module JqEval
             if not is_text(evfe_key) then
                 give back {ok: no, value: nothing, message: "from_entries needs string keys"}
             end
-            set evfe_set to jq_eval.ev_obj_set_checked(evfe_out, evfe_key, evfe_value)
+            set evfe_set to jq_eval.ev_obj_set_checked_ctx(evfe_out, evfe_key, evfe_value, evfe_ctx)
             if evfe_set.ok is no then
                 give back {ok: no, value: nothing, message: evfe_set.message}
             end
@@ -1594,7 +1751,11 @@ module JqEval
         end
         if evbg_name is "has" then
             if is_record(evbg_input) and is_text(evbg_arg) then
-                give back jq_eval.ev_ok([jq_eval.ev_has(evbg_input, evbg_arg)])
+                set evbg_has_res to jq_eval.ev_has_ctx(evbg_input, evbg_arg, evbg_ctx)
+                if evbg_has_res.ok is no then
+                    give back jq_eval.ev_err(evbg_has_res.message, evbg_pos)
+                end
+                give back jq_eval.ev_ok([evbg_has_res.found])
             end
             if is_list(evbg_input) and is_number(evbg_arg) then
                 if math.floor(evbg_arg) is not evbg_arg then
@@ -1798,7 +1959,7 @@ module JqEval
             end
             set evn_out to []
             for each evn_base_value in evn_base_res.values
-                set evn_one to jq_eval.ev_field_value(evn_base_value, evn_node.key, evn_pos)
+                set evn_one to jq_eval.ev_field_value_ctx(evn_base_value, evn_node.key, evn_pos, evn_ctx)
                 if evn_one.ok is no then
                     give back evn_one
                 end
@@ -1833,7 +1994,7 @@ module JqEval
             set evn_out to []
             for each evn_base_value in evn_base_res.values
                 for each evn_index_value in evn_idx_res.values
-                    set evn_one to jq_eval.ev_index_value(evn_base_value, evn_index_value, evn_pos)
+                    set evn_one to jq_eval.ev_index_value_ctx(evn_base_value, evn_index_value, evn_pos, evn_ctx)
                     if evn_one.ok is no then
                         give back evn_one
                     end
@@ -1915,7 +2076,7 @@ module JqEval
             end
             set evn_out to []
             for each evn_base_value in evn_base_res.values
-                set evn_one to jq_eval.ev_iterate_value(evn_base_value, evn_pos)
+                set evn_one to jq_eval.ev_iterate_value_ctx(evn_base_value, evn_pos, evn_ctx)
                 if evn_one.ok is no then
                     give back evn_one
                 end
@@ -2003,7 +2164,7 @@ module JqEval
                             if length(evn_next_objects) >= EV_MAX_OBJECT_VARIANTS then
                                 give back jq_eval.ev_err("object construction produced too many values", evn_pos)
                             end
-                            set evn_set to jq_eval.ev_obj_set_checked(evn_obj, evn_key, evn_value)
+                            set evn_set to jq_eval.ev_obj_set_checked_ctx(evn_obj, evn_key, evn_value, evn_ctx)
                             if evn_set.ok is no then
                                 give back jq_eval.ev_err(evn_set.message, evn_pos)
                             end
@@ -2445,7 +2606,7 @@ module JqEval
                             give back evn_item_res
                         end
                         if length(evn_item_res.values) > 0 then
-                            set evn_map_set to jq_eval.ev_obj_set_checked(evn_out, evn_key, evn_item_res.values[0])
+                            set evn_map_set to jq_eval.ev_obj_set_checked_ctx(evn_out, evn_key, evn_item_res.values[0], evn_ctx)
                             if evn_map_set.ok is no then
                                 give back jq_eval.ev_err(evn_map_set.message, evn_pos)
                             end

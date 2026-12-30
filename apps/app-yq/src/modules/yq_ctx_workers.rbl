@@ -32,6 +32,25 @@ module YqCtxWorkers
         channel.send(ch, [we_end_frame.ok, we_end_frame.steps, we_end_state.steps, we_end_frame.tag])
     end
 
+    to yq_ctx_worker_eval_pool(tag, ch)
+        import jq_eval
+        set wep_ctx to jq_eval.ev_pool_acquire()
+        set wep_ok to no
+        set wep_steps to 0
+        try
+            jq_eval.ev_ctx_reset(wep_ctx)
+            jq_eval.ev_charge(wep_ctx, 5)
+            fiber.yield()
+            set wep_state to jq_eval.ev_ctx_load(wep_ctx)
+            jq_eval.ev_ctx_store(wep_ctx, wep_state)
+            set wep_steps to wep_state.steps
+            set wep_ok to yes
+        finally
+            jq_eval.ev_pool_release(wep_ctx)
+        end
+        channel.send(ch, [tag, wep_ok, wep_steps])
+    end
+
     to yq_ctx_worker_xml(ctx, tag, ch)
         import yq_xml
         yq_xml.xx_push(ctx, {tag: tag + "-1"})

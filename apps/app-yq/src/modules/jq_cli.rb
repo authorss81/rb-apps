@@ -258,28 +258,34 @@ module JqCli
                 set cit_errors to push(cit_errors, {message: "raw input is larger than " + to_text(cit_max_bytes) + " bytes", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
                 give back {records: cit_records, errors: cit_errors}
             end
-            set cit_max_records to jq_cli.cli_safe_limit(cit_options.max_raw_records, CLI_MAX_RAW_RECORDS)
-            set cit_newlines to text.count(cit_text, "\n")
-            set cit_records_count to cit_newlines + 1
-            if cit_newlines > 0 and text.ends_with(cit_text, "\n") then
-                set cit_records_count to cit_newlines
-            end
-            if cit_records_count > cit_max_records then
-                set cit_errors to push(cit_errors, {message: "raw input has more than " + to_text(cit_max_records) + " records", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
-                give back {records: cit_records, errors: cit_errors}
-            end
-            set cit_lines to text.split(cit_text, "\n")
-            if text.ends_with(cit_text, "\n") and length(cit_lines) > 0 then
-                set cit_lines to jq_core.jq_drop_last(cit_lines)
-            end
-            set cit_offset to 0
-            set cit_index to 0
-            while cit_index < length(cit_lines)
-                set cit_line to cit_lines[cit_index]
-                set cit_line_bytes to jq_core.jq_utf8_byte_length(cit_line)
-                set cit_records to push(cit_records, {ok: yes, value: cit_line, index: cit_index, start: cit_offset, finish: cit_offset + cit_line_bytes, line: cit_index + 1, column: 1, message: "", source: cit_source})
-                set cit_offset to cit_offset + cit_line_bytes + 1
-                set cit_index to cit_index + 1
+            // Empty raw input has zero lines (jq -R emits no records), while a
+            // single newline is one empty line. CR/LF are preserved verbatim
+            // because jq -R strips only the terminating '\n'; callers that
+            // want CRLF normalization must do it explicitly.
+            if cit_text is not "" then
+                set cit_max_records to jq_cli.cli_safe_limit(cit_options.max_raw_records, CLI_MAX_RAW_RECORDS)
+                set cit_newlines to text.count(cit_text, "\n")
+                set cit_records_count to cit_newlines + 1
+                if cit_newlines > 0 and text.ends_with(cit_text, "\n") then
+                    set cit_records_count to cit_newlines
+                end
+                if cit_records_count > cit_max_records then
+                    set cit_errors to push(cit_errors, {message: "raw input has more than " + to_text(cit_max_records) + " records", offset: 0, line: 1, column: 1, source: cit_source, index: 0})
+                    give back {records: cit_records, errors: cit_errors}
+                end
+                set cit_lines to text.split(cit_text, "\n")
+                if text.ends_with(cit_text, "\n") and length(cit_lines) > 0 then
+                    set cit_lines to jq_core.jq_drop_last(cit_lines)
+                end
+                set cit_offset to 0
+                set cit_index to 0
+                while cit_index < length(cit_lines)
+                    set cit_line to cit_lines[cit_index]
+                    set cit_line_bytes to jq_core.jq_utf8_byte_length(cit_line)
+                    set cit_records to push(cit_records, {ok: yes, value: cit_line, index: cit_index, start: cit_offset, finish: cit_offset + cit_line_bytes, line: cit_index + 1, column: 1, message: "", source: cit_source})
+                    set cit_offset to cit_offset + cit_line_bytes + 1
+                    set cit_index to cit_index + 1
+                end
             end
         else
             set cit_limit_error to jq_cli.cli_input_limit_error(cit_text, cit_source, cit_options)
@@ -665,7 +671,15 @@ module JqCli
         catch error
             set crs_hpath to ""
         end
-        if crs_hpath is not "" and crs_hpath is not "/dev/stdin" and crs_hpath is not "/dev/fd/0" and crs_hpath is not "/proc/self/fd/0" then
+        if crs_hpath is "/dev/stdin" or crs_hpath is "/dev/fd/0" or crs_hpath is "/proc/self/fd/0" then
+            set crs_real to jq_core.jq_path_realpath(crs_hpath)
+            if is_text(crs_real) and crs_real is not "" then
+                set crs_hpath to crs_real
+            else
+                set crs_hpath to ""
+            end
+        end
+        if crs_hpath is not "" then
             set crs_hstat to jq_core.jq_path_lstat(crs_hpath)
             if is_record(crs_hstat) and crs_hstat.kind is "file" and crs_hstat.is_symlink is no then
                 set crs_file to jq_core.jq_read_regular_file_bounded(crs_hpath, crs_max_bytes)
@@ -682,66 +696,27 @@ module JqCli
                 end
             end
         end
-        set crs_parts to []
-        set crs_chars_used to 0
-        set crs_bytes_used to 0
-        set crs_seen_line to no
-        set crs_go to yes
-        set crs_failed to ""
-        while crs_go is yes
-            set crs_line to nothing
-            set crs_read_error to ""
-            try
-                set crs_line to files.next_line(crs_handle)
-            catch error of Error crs_stream_error
-                set crs_read_error to crs_stream_error.message
+        // Resolve symlinked/aliased handles to their backing regular file so
+        // oversized inputs are rejected from metadata before next_line can
+        // allocate an arbitrarily long physical line.
+        set crs_handle_path to ""
+        try
+            if is_record(crs_handle) and is_text(crs_handle.path) then
+                set crs_handle_path to crs_handle.path
             end
-            if crs_read_error is not "" then
-                set crs_failed to "cannot read standard input: " + crs_read_error
-                set crs_go to no
-            else if crs_line is nothing then
-                set crs_go to no
-            else if not is_text(crs_line) then
-                set crs_failed to "cannot read standard input: stream did not return text"
-                set crs_go to no
-            else
-                set crs_sep_chars to 0
-                set crs_sep_bytes to 0
-                if crs_seen_line is yes then
-                    set crs_sep_chars to 1
-                    set crs_sep_bytes to 1
-                end
-                set crs_next_chars to crs_chars_used + crs_sep_chars + length(crs_line)
-                if crs_next_chars > crs_max_chars then
-                    set crs_failed to "standard input is larger than " + to_text(crs_max_chars) + " characters"
-                    set crs_go to no
-                else
-                    set crs_line_bytes to jq_core.jq_text_bytes(crs_line)
-                    if crs_line_bytes < 0 then
-                        set crs_failed to "standard input is not valid UTF-8"
-                        set crs_go to no
-                    else
-                        set crs_next_bytes to crs_bytes_used + crs_sep_bytes + crs_line_bytes
-                        if crs_next_bytes > crs_max_bytes then
-                            set crs_failed to "standard input is larger than " + to_text(crs_max_bytes) + " bytes"
-                            set crs_go to no
-                        else
-                            if crs_seen_line is yes then
-                                set crs_parts to push(crs_parts, "\n")
-                            end
-                            set crs_seen_line to yes
-                            set crs_parts to push(crs_parts, crs_line)
-                            set crs_chars_used to crs_next_chars
-                            set crs_bytes_used to crs_next_bytes
-                        end
-                    end
+        catch error
+            set crs_handle_path to ""
+        end
+        if crs_handle_path is not "" then
+            set crs_handle_real to jq_core.jq_path_realpath(crs_handle_path)
+            if is_text(crs_handle_real) and crs_handle_real is not "" then
+                set crs_handle_stat to jq_core.jq_path_lstat(crs_handle_real)
+                if is_record(crs_handle_stat) and crs_handle_stat.kind is "file" and crs_handle_stat.is_symlink is no and is_number(crs_handle_stat.size) and crs_handle_stat.size > crs_max_bytes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
                 end
             end
         end
-        if crs_failed is not "" then
-            give back {ok: no, text: "", message: crs_failed}
-        end
-        give back {ok: yes, text: text.join(crs_parts, ""), message: ""}
+        give back jq_core.jq_read_stream_exact_limits(crs_handle, crs_max_chars, crs_max_bytes)
     end
 
     to cli_read_stdin_limits(crsl_max_chars, crsl_max_bytes)

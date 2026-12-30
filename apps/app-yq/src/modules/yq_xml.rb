@@ -36,6 +36,7 @@ module YqXml
     constant XX_MAX_INPUT_CHARS to 16777216
     constant XX_MAX_INPUT_BYTES to 16777216
     constant XX_MAX_REPEAT_CHARS to 16777216
+    constant XX_SCAN_CHUNK to 262144
 
     to xx_char(xc_text, xc_i)
         if not is_text(xc_text) then
@@ -166,82 +167,95 @@ module YqXml
         if not is_text(xc_text) then
             give back "XML text value must be text"
         end
-        set xc_raw to nothing
-        try
-            set xc_raw to bytes.from_text(xc_text)
-        catch error
-            give back "XML text is not valid UTF-8"
+        if regex.is_match(xc_text, "[^\\x20-\\x7E\\x09\\x0A\\x0D]") is no then
+            give back ""
         end
-        if not is_list(xc_raw) then
-            give back "XML text is not valid UTF-8"
-        end
-        set xc_i to 0
-        set xc_n to length(xc_raw)
-        while xc_i < xc_n
-            set xc_b0 to xc_raw[xc_i]
-            if xc_b0 < 128 then
-                if (xc_b0 < 32 and xc_b0 is not 9 and xc_b0 is not 10 and xc_b0 is not 13) or xc_b0 is 127 then
-                    give back "XML input contains a forbidden control character"
-                end
-                set xc_i to xc_i + 1
-            else
-                set xc_need to 0
-                if xc_b0 >= 194 and xc_b0 <= 223 then
-                    set xc_need to 1
-                else if xc_b0 >= 224 and xc_b0 <= 239 then
-                    set xc_need to 2
-                else if xc_b0 >= 240 and xc_b0 <= 244 then
-                    set xc_need to 3
+        set xc_pos to 0
+        set xc_total to length(xc_text)
+        while xc_pos < xc_total
+            set xc_take to xc_total - xc_pos
+            if xc_take > 16384 then
+                set xc_take to 16384
+            end
+            set xc_chunk to text.slice(xc_text, xc_pos, xc_take)
+            set xc_raw to nothing
+            try
+                set xc_raw to bytes.from_text(xc_chunk)
+            catch error
+                give back "XML text is not valid UTF-8"
+            end
+            if not is_list(xc_raw) then
+                give back "XML text is not valid UTF-8"
+            end
+            set xc_i to 0
+            set xc_n to length(xc_raw)
+            while xc_i < xc_n
+                set xc_b0 to xc_raw[xc_i]
+                if xc_b0 < 128 then
+                    if (xc_b0 < 32 and xc_b0 is not 9 and xc_b0 is not 10 and xc_b0 is not 13) or xc_b0 is 127 then
+                        give back "XML input contains a forbidden control character"
+                    end
+                    set xc_i to xc_i + 1
                 else
-                    give back "XML text is not valid UTF-8"
-                end
-                if xc_i + xc_need >= xc_n then
-                    give back "XML text is not valid UTF-8"
-                end
-                set xc_k to 1
-                while xc_k <= xc_need
-                    set xc_cont to xc_raw[xc_i + xc_k]
-                    if xc_cont < 128 or xc_cont > 191 then
+                    set xc_need to 0
+                    if xc_b0 >= 194 and xc_b0 <= 223 then
+                        set xc_need to 1
+                    else if xc_b0 >= 224 and xc_b0 <= 239 then
+                        set xc_need to 2
+                    else if xc_b0 >= 240 and xc_b0 <= 244 then
+                        set xc_need to 3
+                    else
                         give back "XML text is not valid UTF-8"
                     end
-                    set xc_k to xc_k + 1
-                end
-                if xc_need is 1 then
-                    set xc_code to (xc_b0 % 32) * 64 + (xc_raw[xc_i + 1] % 64)
-                else if xc_need is 2 then
-                    if xc_b0 is 224 and xc_raw[xc_i + 1] < 160 then
+                    if xc_i + xc_need >= xc_n then
                         give back "XML text is not valid UTF-8"
                     end
-                    if xc_b0 is 237 and xc_raw[xc_i + 1] >= 160 then
+                    set xc_k to 1
+                    while xc_k <= xc_need
+                        set xc_cont to xc_raw[xc_i + xc_k]
+                        if xc_cont < 128 or xc_cont > 191 then
+                            give back "XML text is not valid UTF-8"
+                        end
+                        set xc_k to xc_k + 1
+                    end
+                    if xc_need is 1 then
+                        set xc_code to (xc_b0 % 32) * 64 + (xc_raw[xc_i + 1] % 64)
+                    else if xc_need is 2 then
+                        if xc_b0 is 224 and xc_raw[xc_i + 1] < 160 then
+                            give back "XML text is not valid UTF-8"
+                        end
+                        if xc_b0 is 237 and xc_raw[xc_i + 1] >= 160 then
+                            give back "XML input contains an invalid surrogate"
+                        end
+                        set xc_code to (xc_b0 % 16) * 4096 + (xc_raw[xc_i + 1] % 64) * 64 + (xc_raw[xc_i + 2] % 64)
+                    else
+                        if xc_b0 is 240 and xc_raw[xc_i + 1] < 144 then
+                            give back "XML text is not valid UTF-8"
+                        end
+                        if xc_b0 is 244 and xc_raw[xc_i + 1] >= 144 then
+                            give back "XML text is not valid UTF-8"
+                        end
+                        set xc_code to (xc_b0 % 8) * 262144 + (xc_raw[xc_i + 1] % 64) * 4096 + (xc_raw[xc_i + 2] % 64) * 64 + (xc_raw[xc_i + 3] % 64)
+                    end
+                    if xc_code < 32 or xc_code is 127 then
+                        give back "XML input contains a forbidden control character"
+                    end
+                    if xc_code >= 55296 and xc_code <= 57343 then
                         give back "XML input contains an invalid surrogate"
                     end
-                    set xc_code to (xc_b0 % 16) * 4096 + (xc_raw[xc_i + 1] % 64) * 64 + (xc_raw[xc_i + 2] % 64)
-                else
-                    if xc_b0 is 240 and xc_raw[xc_i + 1] < 144 then
+                    if yq_yaml.yy_is_noncharacter(xc_code) is yes then
+                        give back "XML input contains a forbidden noncharacter"
+                    end
+                    if yq_yaml.yy_is_format_control(xc_code) is yes then
+                        give back "XML input contains a forbidden format or control character"
+                    end
+                    if xc_code > 1114111 then
                         give back "XML text is not valid UTF-8"
                     end
-                    if xc_b0 is 244 and xc_raw[xc_i + 1] >= 144 then
-                        give back "XML text is not valid UTF-8"
-                    end
-                    set xc_code to (xc_b0 % 8) * 262144 + (xc_raw[xc_i + 1] % 64) * 4096 + (xc_raw[xc_i + 2] % 64) * 64 + (xc_raw[xc_i + 3] % 64)
+                    set xc_i to xc_i + xc_need + 1
                 end
-                if xc_code < 32 or xc_code is 127 then
-                    give back "XML input contains a forbidden control character"
-                end
-                if xc_code >= 55296 and xc_code <= 57343 then
-                    give back "XML input contains an invalid surrogate"
-                end
-                if yq_yaml.yy_is_noncharacter(xc_code) is yes then
-                    give back "XML input contains a forbidden noncharacter"
-                end
-                if yq_yaml.yy_is_format_control(xc_code) is yes then
-                    give back "XML input contains a forbidden format or control character"
-                end
-                if xc_code > 1114111 then
-                    give back "XML text is not valid UTF-8"
-                end
-                set xc_i to xc_i + xc_need + 1
             end
+            set xc_pos to xc_pos + xc_take
         end
         give back ""
     end
@@ -287,28 +301,81 @@ module YqXml
     end
 
     to xx_find_char(xf_text, xf_from, xf_want)
-        set xf_i to xf_from
-        while xf_i < length(xf_text)
-            if xx_char(xf_text, xf_i) is xf_want then
-                give back xf_i
+        if not is_text(xf_text) or not is_text(xf_want) or xf_want is "" then
+            give back nothing
+        end
+        if xf_from < 0 then
+            set xf_from to 0
+        end
+        set xf_n to length(xf_text)
+        if xf_from >= xf_n then
+            give back nothing
+        end
+        set xf_m to length(xf_want)
+        set xf_cap to XX_SCAN_CHUNK
+        if xf_m * 2 > xf_cap then
+            set xf_cap to xf_m * 2
+        end
+        set xf_pos to xf_from
+        while xf_pos < xf_n
+            set xf_len to xf_n - xf_pos
+            if xf_len > xf_cap then
+                set xf_len to xf_cap
             end
-            set xf_i to xf_i + 1
+            set xf_rel to text.index_of(text.slice(xf_text, xf_pos, xf_len), xf_want)
+            if xf_rel is not nothing then
+                give back xf_pos + xf_rel
+            end
+            if xf_pos + xf_len >= xf_n then
+                give back nothing
+            end
+            set xf_step to xf_len - xf_m + 1
+            if xf_step < 1 then
+                set xf_step to 1
+            end
+            set xf_pos to xf_pos + xf_step
         end
         give back nothing
     end
 
     to xx_find_seq(xfs_text, xfs_from, xfs_want)
+        if not is_text(xfs_text) or not is_text(xfs_want) then
+            give back nothing
+        end
+        if xfs_want is "" then
+            give back xfs_from
+        end
         set xfs_i to xfs_from
+        if xfs_i < 0 then
+            set xfs_i to 0
+        end
         set xfs_n to length(xfs_text)
         set xfs_m to length(xfs_want)
         if xfs_m is 0 then
             give back xfs_from
         end
-        while xfs_i + xfs_m <= xfs_n
-            if text.slice(xfs_text, xfs_i, xfs_m) is xfs_want then
-                give back xfs_i
+        set xfs_cap to XX_SCAN_CHUNK
+        if xfs_m * 2 > xfs_cap then
+            set xfs_cap to xfs_m * 2
+        end
+        set xfs_pos to xfs_i
+        while xfs_pos < xfs_n
+            set xfs_len to xfs_n - xfs_pos
+            if xfs_len > xfs_cap then
+                set xfs_len to xfs_cap
             end
-            set xfs_i to xfs_i + 1
+            set xfs_rel to text.index_of(text.slice(xfs_text, xfs_pos, xfs_len), xfs_want)
+            if xfs_rel is not nothing then
+                give back xfs_pos + xfs_rel
+            end
+            if xfs_pos + xfs_len >= xfs_n then
+                give back nothing
+            end
+            set xfs_step to xfs_len - xfs_m + 1
+            if xfs_step < 1 then
+                set xfs_step to 1
+            end
+            set xfs_pos to xfs_pos + xfs_step
         end
         give back nothing
     end
@@ -325,82 +392,166 @@ module YqXml
         import yq_xml
         import yq_yaml
         set xd_parts to []
-        set xd_i to 0
         set xd_n to length(xd_text)
-        while xd_i < xd_n
-            set xd_ch to text.slice(xd_text, xd_i, 1)
-            if xd_ch is "&" then
-                set xd_end to yq_xml.xx_find_char(xd_text, xd_i + 1, ";")
-                if xd_end is nothing then
-                    give back {ok: no, text: "", next: xd_i, message: "unterminated XML entity"}
-                end
-                set xd_entity to text.slice(xd_text, xd_i + 1, xd_end - xd_i - 1)
-                if xd_entity is "amp" then
-                    set xd_parts to push(xd_parts, "&")
-                else if xd_entity is "lt" then
-                    set xd_parts to push(xd_parts, "<")
-                else if xd_entity is "gt" then
-                    set xd_parts to push(xd_parts, ">")
-                else if xd_entity is "quot" then
-                    set xd_parts to push(xd_parts, "\"")
-                else if xd_entity is "apos" then
-                    set xd_parts to push(xd_parts, "'")
-                else if text.starts_with(xd_entity, "#x") is yes or text.starts_with(xd_entity, "#X") is yes then
-                    if length(xd_entity) <= 2 or length(xd_entity) > 10 then
-                        give back {ok: no, text: "", next: xd_i, message: "invalid numeric XML entity &" + xd_entity + ";"}
-                    end
-                    set xd_code to 0
-                    set xd_ok to yes
-                    set xd_k to 2
-                    while xd_k < length(xd_entity)
-                        set xd_digit to yq_xml.xx_hex_digit(text.slice(xd_entity, xd_k, 1))
-                        if xd_digit < 0 then
-                            set xd_ok to no
-                        else if xd_code > 111411 then
-                            set xd_ok to no
-                        else
-                            set xd_code to xd_code * 16 + xd_digit
-                        end
-                        set xd_k to xd_k + 1
-                    end
-                    if xd_ok is no or yq_xml.xx_valid_codepoint(xd_code) is no then
-                        give back {ok: no, text: "", next: xd_i, message: "invalid numeric XML entity &" + xd_entity + ";"}
-                    end
-                    set xd_parts to push(xd_parts, yq_yaml.yy_utf8_text(xd_code))
-                else if text.starts_with(xd_entity, "#") is yes then
-                    if length(xd_entity) <= 1 or length(xd_entity) > 9 then
-                        give back {ok: no, text: "", next: xd_i, message: "invalid numeric XML entity &" + xd_entity + ";"}
-                    end
-                    set xd_code to 0
-                    set xd_ok to yes
-                    set xd_k to 1
-                    while xd_k < length(xd_entity)
-                        set xd_chd to text.slice(xd_entity, xd_k, 1)
-                        if text.index_of("0123456789", xd_chd) is nothing then
-                            set xd_ok to no
-                        else if xd_code > 111411 then
-                            set xd_ok to no
-                        else
-                            set xd_code to xd_code * 10 + to_number(xd_chd)
-                        end
-                        set xd_k to xd_k + 1
-                    end
-                    if xd_ok is no or yq_xml.xx_valid_codepoint(xd_code) is no then
-                        give back {ok: no, text: "", next: xd_i, message: "invalid numeric XML entity &" + xd_entity + ";"}
-                    end
-                    set xd_parts to push(xd_parts, yq_yaml.yy_utf8_text(xd_code))
-                else
-                    give back {ok: no, text: "", next: xd_i, message: "unknown XML entity &" + xd_entity + ";"}
-                end
-                set xd_i to xd_end + 1
-            else
-                set xd_parts to push(xd_parts, xd_ch)
-                set xd_i to xd_i + 1
-            end
+        set xd_out_chars to 0
+        if xd_n is 0 then
+            give back {ok: yes, text: "", next: 0, message: ""}
         end
-        give back {ok: yes, text: text.join(xd_parts, ""), next: xd_i, message: ""}
+        set xd_amp_count to text.count(xd_text, "&")
+        if xd_amp_count is 0 then
+            if xd_n > XX_MAX_INPUT_CHARS then
+                give back {ok: no, text: "", next: 0, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
+            end
+            give back {ok: yes, text: xd_text, next: xd_n, message: ""}
+        end
+        // Fast path for homogeneous builtin-entity streams: replace natively
+        // instead of walking one segment per entity in the interpreter.
+        set xd_fast_src to ""
+        set xd_fast_dst to ""
+        if xd_amp_count is text.count(xd_text, "&amp;") then
+            set xd_fast_src to "&amp;"
+            set xd_fast_dst to "&"
+        else if xd_amp_count is text.count(xd_text, "&lt;") then
+            set xd_fast_src to "&lt;"
+            set xd_fast_dst to "<"
+        else if xd_amp_count is text.count(xd_text, "&gt;") then
+            set xd_fast_src to "&gt;"
+            set xd_fast_dst to ">"
+        else if xd_amp_count is text.count(xd_text, "&quot;") then
+            set xd_fast_src to "&quot;"
+            set xd_fast_dst to "\""
+        else if xd_amp_count is text.count(xd_text, "&apos;") then
+            set xd_fast_src to "&apos;"
+            set xd_fast_dst to "'"
+        end
+        if xd_fast_src is not "" then
+            set xd_fast_out to text.replace(xd_text, xd_fast_src, xd_fast_dst)
+            if length(xd_fast_out) > XX_MAX_INPUT_CHARS then
+                give back {ok: no, text: "", next: 0, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
+            end
+            give back {ok: yes, text: xd_fast_out, next: xd_n, message: ""}
+        end
+        // Split once on '&' so entity scanning stays O(n) instead of copying
+        // the entire input string for every entity occurrence.
+        set xd_segments to text.split(xd_text, "&")
+        set xd_seg_count to length(xd_segments)
+        set xd_si to 0
+        while xd_si < xd_seg_count
+            set xd_seg to xd_segments[xd_si]
+            if xd_si is 0 then
+                if xd_seg is not "" then
+                    set xd_next_out to xd_out_chars + length(xd_seg)
+                    if xd_next_out > XX_MAX_INPUT_CHARS then
+                        give back {ok: no, text: "", next: 0, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
+                    end
+                    set xd_out_chars to xd_next_out
+                    set xd_parts to push(xd_parts, xd_seg)
+                end
+            else
+                set xd_piece to ""
+                set xd_rest to ""
+                if xd_seg is "amp;" then
+                    set xd_piece to "&"
+                else if xd_seg is "lt;" then
+                    set xd_piece to "<"
+                else if xd_seg is "gt;" then
+                    set xd_piece to ">"
+                else if xd_seg is "quot;" then
+                    set xd_piece to "\""
+                else if xd_seg is "apos;" then
+                    set xd_piece to "'"
+                else
+                    set xd_semi to text.index_of(xd_seg, ";")
+                    if xd_semi is nothing then
+                        give back {ok: no, text: "", next: xd_si, message: "unterminated XML entity"}
+                    end
+                    set xd_entity to text.slice(xd_seg, 0, xd_semi)
+                    if xd_entity is "amp" then
+                        set xd_piece to "&"
+                    else if xd_entity is "lt" then
+                        set xd_piece to "<"
+                    else if xd_entity is "gt" then
+                        set xd_piece to ">"
+                    else if xd_entity is "quot" then
+                        set xd_piece to "\""
+                    else if xd_entity is "apos" then
+                        set xd_piece to "'"
+                    else if text.starts_with(xd_entity, "#x") is yes or text.starts_with(xd_entity, "#X") is yes then
+                        if length(xd_entity) <= 2 or length(xd_entity) > 10 then
+                            give back {ok: no, text: "", next: xd_si, message: "invalid numeric XML entity &" + xd_entity + ";"}
+                        end
+                        set xd_code to 0
+                        set xd_ok to yes
+                        set xd_k to 2
+                        while xd_k < length(xd_entity)
+                            set xd_digit to yq_xml.xx_hex_digit(text.slice(xd_entity, xd_k, 1))
+                            if xd_digit < 0 then
+                                set xd_ok to no
+                            else if xd_code > 111411 then
+                                set xd_ok to no
+                            else
+                                set xd_code to xd_code * 16 + xd_digit
+                            end
+                            set xd_k to xd_k + 1
+                        end
+                        if xd_ok is no or yq_xml.xx_valid_codepoint(xd_code) is no then
+                            give back {ok: no, text: "", next: xd_si, message: "invalid numeric XML entity &" + xd_entity + ";"}
+                        end
+                        set xd_piece to yq_yaml.yy_utf8_text(xd_code)
+                    else if text.starts_with(xd_entity, "#") is yes then
+                        if length(xd_entity) <= 1 or length(xd_entity) > 9 then
+                            give back {ok: no, text: "", next: xd_si, message: "invalid numeric XML entity &" + xd_entity + ";"}
+                        end
+                        set xd_code to 0
+                        set xd_ok to yes
+                        set xd_k to 1
+                        while xd_k < length(xd_entity)
+                            set xd_chd to text.slice(xd_entity, xd_k, 1)
+                            if text.index_of("0123456789", xd_chd) is nothing then
+                                set xd_ok to no
+                            else if xd_code > 111411 then
+                                set xd_ok to no
+                            else
+                                set xd_code to xd_code * 10 + to_number(xd_chd)
+                            end
+                            set xd_k to xd_k + 1
+                        end
+                        if xd_ok is no or yq_xml.xx_valid_codepoint(xd_code) is no then
+                            give back {ok: no, text: "", next: xd_si, message: "invalid numeric XML entity &" + xd_entity + ";"}
+                        end
+                        set xd_piece to yq_yaml.yy_utf8_text(xd_code)
+                    else
+                        give back {ok: no, text: "", next: xd_si, message: "unknown XML entity &" + xd_entity + ";"}
+                    end
+                    if xd_semi + 1 < length(xd_seg) then
+                        set xd_rest to text.slice(xd_seg, xd_semi + 1, length(xd_seg) - xd_semi - 1)
+                    end
+                end
+                set xd_next_out to xd_out_chars + length(xd_piece)
+                if xd_next_out > XX_MAX_INPUT_CHARS then
+                    give back {ok: no, text: "", next: xd_si, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
+                end
+                set xd_out_chars to xd_next_out
+                set xd_parts to push(xd_parts, xd_piece)
+                if xd_rest is not "" then
+                    set xd_next_out to xd_out_chars + length(xd_rest)
+                    if xd_next_out > XX_MAX_INPUT_CHARS then
+                        give back {ok: no, text: "", next: xd_si, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
+                    end
+                    set xd_out_chars to xd_next_out
+                    set xd_parts to push(xd_parts, xd_rest)
+                end
+            end
+            set xd_si to xd_si + 1
+        end
+        if length(xd_parts) is 0 then
+            give back {ok: yes, text: "", next: xd_n, message: ""}
+        end
+        if length(xd_parts) is 1 then
+            give back {ok: yes, text: xd_parts[0], next: xd_n, message: ""}
+        end
+        give back {ok: yes, text: text.join(xd_parts, ""), next: xd_n, message: ""}
     end
-
     to xx_drop_last(xdl_items)
         import yq_xml
         set xdl_out to []
@@ -553,6 +704,17 @@ module YqXml
         give back {ok: yes, next: xm_end + length(xm_close), message: ""}
     end
 
+    to xx_pi_name_is_xml(xpn_text, xpn_i)
+        import yq_xml
+        if yq_xml.xx_starts(xpn_text, xpn_i, "<?") is no then
+            give back no
+        end
+        set xpn_name_res to yq_xml.xx_read_name(xpn_text, xpn_i + 2)
+        if xpn_name_res.ok is no or xpn_name_res.name is "" then
+            give back no
+        end
+        give back text.lowercase(xpn_name_res.name) is "xml"
+    end
 
     to xx_entries_index(xoe_entries, xoe_key)
         set xoe_i to 0
@@ -634,6 +796,7 @@ module YqXml
         set xe_self to no
         set xe_go to yes
         while xe_go is yes
+            set xe_space_from to xe_i
             set xe_i to yq_xml.xx_skip_space(xe_text, xe_i)
             set xe_ch to xx_char(xe_text, xe_i)
             if xe_ch is "/" then
@@ -649,6 +812,9 @@ module YqXml
             else if xe_ch is "" then
                 give back xx_error(xe_text, xe_i, "unterminated start tag <" + xe_name + ">")
             else
+                if xe_i is xe_space_from then
+                    give back xx_error(xe_text, xe_i, "expected whitespace before attribute in <" + xe_name + ">")
+                end
                 set xe_attr_res to yq_xml.xx_read_name(xe_text, xe_i)
                 set xe_attr to xe_attr_res.name
                 if xe_attr is "" or xe_attr_res.ok is no then
@@ -739,6 +905,9 @@ module YqXml
                 if xe_pi.ok is no then
                     give back xx_error(xe_text, xe_i, xe_pi.message)
                 end
+                if yq_xml.xx_pi_name_is_xml(xe_text, xe_i) is yes then
+                    give back xx_error(xe_text, xe_i, "XML declaration is not allowed inside element content")
+                end
                 set xe_i to xe_pi.next
             else if xx_char(xe_text, xe_i) is "<" then
                 if yq_xml.xx_push(xx_ctx, {text: xe_text, i: xe_i, depth: xe_depth, name: xe_name, attrs: xe_attrs, attr_seen: xe_attr_seen, children: xe_children, child_map: xe_child_map, child_order: xe_child_order, child_total: xe_child_total, parts: xe_text_parts, closed: xe_closed, start: xe_start, nodes: xe_nodes, has_children: xe_has_children, has_text: xe_has_text}) is no then
@@ -796,6 +965,9 @@ module YqXml
                     set xe_text_end to length(xe_text)
                 end
                 set xe_raw_text to text.slice(xe_text, xe_i, xe_text_end - xe_i)
+                if text.contains(xe_raw_text, "]]>") then
+                    give back xx_error(xe_text, xe_i, "']]>' is not allowed in character data")
+                end
                 set xe_dec_text to yq_xml.xx_decode_entities(xe_raw_text, xe_i)
                 if xe_dec_text.ok is no then
                     give back xx_error(xe_text, xe_i, xe_dec_text.message)
@@ -811,20 +983,23 @@ module YqXml
                 set xe_i to xe_text_end
             end
         end
-        set xe_trimmed to yq_yaml.yy_trim(text.join(xe_text_parts, ""))
+        // Preserve element character data verbatim, including mixed-content
+        // separating spaces and whitespace-only content, so parse/serialize
+        // round-trips remain lossless.
+        set xe_content to text.join(xe_text_parts, "")
         if length(xe_attrs) is 0 and xe_has_children is no then
-            if xe_trimmed is "" then
+            if xe_content is "" then
                 give back {ok: yes, value: "", name: xe_name, next: xe_i, message: "", line: 1, column: 1}
             end
-            give back {ok: yes, value: xe_trimmed, name: xe_name, next: xe_i, message: "", line: 1, column: 1}
+            give back {ok: yes, value: xe_content, name: xe_name, next: xe_i, message: "", line: 1, column: 1}
         end
         set xe_final to xe_attrs
         for each xe_child_name in xe_child_order
             set xe_child_val_entry to collections.get(xe_child_map, xe_child_name)
             set xe_final to push(xe_final, {key: xe_child_name, value: xe_child_val_entry.value})
         end
-        if xe_trimmed is not "" and xe_has_children is no then
-            set xe_final to push(xe_final, {key: "+content", value: xe_trimmed})
+        if xe_content is not "" and xe_has_children is no then
+            set xe_final to push(xe_final, {key: "+content", value: xe_content})
         end
         if xe_has_children is yes and xe_has_text is yes then
             set xe_final to push(xe_final, {key: "+nodes", value: xe_nodes})
@@ -936,6 +1111,14 @@ module YqXml
         set xpd_normal to text.replace(xpd_text, "\r\n", "\n")
         set xpd_normal to text.replace(xpd_normal, "\r", "\n")
         set xpd_i to 0
+        set xpd_decl_seen to no
+        if yq_xml.xx_starts(xpd_normal, 0, "<?") is yes and yq_xml.xx_pi_name_is_xml(xpd_normal, 0) is yes then
+            set xpd_first_pi to yq_xml.xx_skip_markup(xpd_normal, 0, "<?", "?>")
+            if xpd_first_pi.ok is yes then
+                set xpd_i to xpd_first_pi.next
+                set xpd_decl_seen to yes
+            end
+        end
         set xpd_go to yes
         while xpd_go is yes
             set xpd_i to yq_xml.xx_skip_space(xpd_normal, xpd_i)
@@ -943,6 +1126,10 @@ module YqXml
                 set xpd_pi to yq_xml.xx_skip_markup(xpd_normal, xpd_i, "<?", "?>")
                 if xpd_pi.ok is no then
                     set xpd_err to yq_xml.xx_error(xpd_normal, xpd_i, xpd_pi.message)
+                    give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
+                end
+                if yq_xml.xx_pi_name_is_xml(xpd_normal, xpd_i) is yes then
+                    set xpd_err to yq_xml.xx_error(xpd_normal, xpd_i, "XML declaration is only allowed once at the start of the document")
                     give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
                 end
                 set xpd_i to xpd_pi.next
@@ -954,12 +1141,13 @@ module YqXml
                 end
                 set xpd_i to xpd_comment.next
             else if yq_xml.xx_starts(xpd_normal, xpd_i, "<!DOCTYPE") is yes or yq_xml.xx_starts(xpd_normal, xpd_i, "<!doctype") is yes then
-                set xpd_doctype to yq_xml.xx_skip_doctype(xpd_normal, xpd_i + 9)
-                if xpd_doctype.ok is no then
-                    set xpd_err to yq_xml.xx_error(xpd_normal, xpd_i, xpd_doctype.message)
-                    give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
-                end
-                set xpd_i to xpd_doctype.next
+                // Reject DTD/DOCTYPE unconditionally: internal entities enable
+                // billion-laughs expansion and external entities enable XXE.
+                set xpd_err to yq_xml.xx_error(xpd_normal, xpd_i, "XML DOCTYPE declarations are not supported (entity expansion disabled)")
+                give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
+            else if yq_xml.xx_starts(xpd_normal, xpd_i, "<!ENTITY") is yes or yq_xml.xx_starts(xpd_normal, xpd_i, "<!entity") is yes then
+                set xpd_err to yq_xml.xx_error(xpd_normal, xpd_i, "XML entity declarations are not supported")
+                give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
             else
                 set xpd_go to no
             end
@@ -986,6 +1174,10 @@ module YqXml
                 set xpd_tail_pi to yq_xml.xx_skip_markup(xpd_normal, xpd_tail, "<?", "?>")
                 if xpd_tail_pi.ok is no then
                     set xpd_err to yq_xml.xx_error(xpd_normal, xpd_tail, xpd_tail_pi.message)
+                    give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
+                end
+                if yq_xml.xx_pi_name_is_xml(xpd_normal, xpd_tail) is yes then
+                    set xpd_err to yq_xml.xx_error(xpd_normal, xpd_tail, "XML declaration is only allowed once at the start of the document")
                     give back {ok: no, docs: [], records: [], errors: [{message: xpd_err.message, line: xpd_err.line, column: xpd_err.column}], message: xpd_err.message}
                 end
                 set xpd_tail to xpd_tail_pi.next
@@ -1052,13 +1244,26 @@ module YqXml
         if not is_text(xtb_text) then
             give back 0
         end
-        set xtb_n to 0
-        try
-            set xtb_n to length(bytes.from_text(xtb_text))
-        catch error
-            set xtb_n to length(xtb_text)
+        if regex.is_match(xtb_text, "[^\\x00-\\x7F]") is no then
+            give back length(xtb_text)
         end
-        give back xtb_n
+        set xtb_total to 0
+        set xtb_len to length(xtb_text)
+        set xtb_i to 0
+        while xtb_i < xtb_len
+            set xtb_take to xtb_len - xtb_i
+            if xtb_take > 16384 then
+                set xtb_take to 16384
+            end
+            set xtb_chunk to text.slice(xtb_text, xtb_i, xtb_take)
+            try
+                set xtb_total to xtb_total + length(bytes.from_text(xtb_chunk))
+            catch error
+                set xtb_total to xtb_total + xtb_take
+            end
+            set xtb_i to xtb_i + xtb_take
+        end
+        give back xtb_total
     end
 
     to xx_repeat(xr_text, xr_n)
@@ -1368,6 +1573,9 @@ module YqXml
             end
             if xv_has_nodes is yes and xv_has_content is yes then
                 give back "XML element <" + to_text(xv_name) + "> cannot combine +nodes with +content"
+            end
+            if xv_has_content is yes and xv_child_count > 0 then
+                give back "XML element <" + to_text(xv_name) + "> cannot combine +content with child elements"
             end
             for each xv_key in keys(xv_value)
                 set xv_child to collections.field(xv_value, xv_key)

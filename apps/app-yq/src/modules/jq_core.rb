@@ -639,36 +639,11 @@ module Jq
         if length(jnte_text) > jnte_max then
             give back "number literal is too long"
         end
-        set jnte_i to 0
-        set jnte_has_dot to no
-        set jnte_has_e to no
-        set jnte_sig to 0
-        set jnte_seen_nonzero to no
-        if text.slice(jnte_token, 0, 1) is "-" then
-            set jnte_i to 1
-        else if text.slice(jnte_token, 0, 1) is "+" then
-            set jnte_i to 1
-        end
-        while jnte_i < length(jnte_token)
-            set jnte_c to text.slice(jnte_token, jnte_i, 1)
-            if jnte_c is "." then
-                set jnte_has_dot to yes
-            else if jnte_c is "e" or jnte_c is "E" then
-                set jnte_has_e to yes
-                break
-            else if text.contains("0123456789", jnte_c) then
-                if jnte_c is not "0" then
-                    set jnte_seen_nonzero to yes
-                end
-                if jnte_seen_nonzero then
-                    set jnte_sig to jnte_sig + 1
-                end
-            end
-            set jnte_i to jnte_i + 1
-        end
-        if jnte_sig > 15 then
-            give back "number literal loses precision"
-        end
+        // Exactness is decided by decimal canonical equality below, not by a
+        // fixed significant-digit count. That accepts exact safe integers
+        // such as 1000000000000000 and doubles whose shortest round-trip text
+        // has 16 or 17 digits, while still rejecting tokens that to_number
+        // silently rounds (for example 9007199254740993).
         set jnte_canon_token to jq_core.jq_decimal_canon(jnte_token)
         if jnte_canon_token is nothing then
             give back "invalid number literal"
@@ -1683,6 +1658,58 @@ module Jq
             end
         end
         give back nothing
+    end
+
+    to jq_read_stream_exact_limits(jrs_handle, jrs_max_chars, jrs_max_bytes)
+        import jq_core
+        if not is_record(jrs_handle) then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        set jrs_path to nothing
+        try
+            if is_text(jrs_handle.path) and jrs_handle.path is not "" then
+                set jrs_path to jrs_handle.path
+            end
+        catch error
+            set jrs_path to nothing
+        end
+        if jrs_path is nothing then
+            give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
+        end
+        if not is_number(jrs_max_chars) or not is_number(jrs_max_bytes) then
+            give back {ok: no, text: "", message: "cannot read standard input: invalid stream limit"}
+        end
+        // Non-regular streams have no trusted metadata size, but a regular
+        // backing path (for example a symlinked handle) can still be rejected
+        // from metadata before the exact raw read allocates it.
+        set jrs_pre to jq_core.jq_path_lstat(jrs_path)
+        if is_record(jrs_pre) and jrs_pre.kind is "file" and jrs_pre.is_symlink is no and is_number(jrs_pre.size) and jrs_pre.size > jrs_max_bytes then
+            give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+        end
+        // Read the stream as exact text instead of rejoining newline-stripped
+        // lines, so piped YAML block scalars and trailing newlines round-trip
+        // byte-for-byte. Core exposes no bounded streaming reader yet, so the
+        // full text is checked against the hard character/byte caps after read.
+        set jrs_text to nothing
+        try
+            set jrs_text to files.read(jrs_path)
+        catch error of Error jrs_problem
+            give back {ok: no, text: "", message: "cannot read standard input: " + jrs_problem.message}
+        end
+        if not is_text(jrs_text) then
+            give back {ok: no, text: "", message: "cannot read standard input: stream did not return text"}
+        end
+        if length(jrs_text) > jrs_max_chars then
+            give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_chars) + " characters"}
+        end
+        set jrs_bytes to jq_core.jq_text_bytes(jrs_text)
+        if jrs_bytes < 0 then
+            give back {ok: no, text: "", message: "standard input is not valid UTF-8"}
+        end
+        if jrs_bytes > jrs_max_bytes then
+            give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+        end
+        give back {ok: yes, text: jrs_text, message: ""}
     end
 
     to jq_read_regular_file_bounded(jrfb_path, jrfb_max_bytes)

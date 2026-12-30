@@ -30,6 +30,14 @@ module YqCli
         give back {inplace: no, output_format: "", input_format: "", backup: no, backup_suffix: ".bak", merge: no, overwrite: no, exit_status: no, slurp: no, null_input: no, raw_output: no, compact: no, no_doc_separators: no, strict: yes, atomic: yes, help: no, version: no, expression: "", files: [], positionals: [], errors: [], indent: 2, max_input_chars: YC_MAX_INPUT_CHARS, max_input_bytes: YC_MAX_INPUT_BYTES, max_total_input_chars: YC_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: YC_MAX_TOTAL_INPUT_BYTES, max_input_files: YC_MAX_INPUT_FILES, max_documents: YC_MAX_DOCUMENTS, max_output_bytes: YC_MAX_OUTPUT_BYTES}
     end
 
+    to yc_write_safety_status()
+        // Honest capability report for in-place writes. Redblue exposes no
+        // fsync/fdatasync, chmod, or lstat mode/uid metadata, so durability
+        // depends on OS writeback and mode preservation relies on files.copy
+        // from the pinned verified source into the exclusive temp file.
+        give back {ok: yes, atomic_temp_rename: yes, unique_exclusive_temp: yes, symlink_and_nonregular_rejected: yes, stale_content_revalidation: yes, backup_transactional_rollback: yes, mode_seeded_by_copy: yes, fsync_available: no, chmod_available: no, mode_metadata_available: no, durable_to_power_loss: no, residual_toctou_window: yes, core_blockers: ["no fsync/fdatasync", "no chmod or lstat mode/uid metadata", "no descriptor-relative renameat/openat"], message: ""}
+    end
+
     to yc_safe_limit(ysl_value, ysl_max)
         if not is_number(ysl_value) then
             give back ysl_max
@@ -191,8 +199,19 @@ module YqCli
         catch error
             set stp_path to ""
         end
-        if stp_path is "" or stp_path is "/dev/stdin" or stp_path is "/dev/fd/0" or stp_path is "/proc/self/fd/0" then
+        if stp_path is "" then
             give back ""
+        end
+        if stp_path is "/dev/stdin" or stp_path is "/dev/fd/0" or stp_path is "/proc/self/fd/0" then
+            // A redirected regular file remains exact and stat-bounded even
+            // though the handle was opened through the stdin alias. Pipes and
+            // FIFOs cannot be resolved to a regular path and use the line
+            // fallback below.
+            set stp_real to jq_core.jq_path_realpath(stp_path)
+            if not is_text(stp_real) or stp_real is "" then
+                give back ""
+            end
+            set stp_path to stp_real
         end
         set stp_stat to jq_core.jq_path_lstat(stp_path)
         if is_record(stp_stat) and stp_stat.kind is "file" and stp_stat.is_symlink is no then
@@ -229,66 +248,27 @@ module YqCli
                 give back {ok: yes, text: rsh_file.text, message: ""}
             end
         end
-        set rsh_parts to []
-        set rsh_chars_used to 0
-        set rsh_bytes_used to 0
-        set rsh_seen_line to no
-        set rsh_go to yes
-        set rsh_failed to ""
-        while rsh_go is yes
-            set rsh_line to nothing
-            set rsh_read_error to ""
-            try
-                set rsh_line to files.next_line(rsh_handle)
-            catch error of Error rsh_stream_error
-                set rsh_read_error to rsh_stream_error.message
+        // Even when the handle path is a symlink or was opened through a
+        // non-canonical alias, resolve its regular-file target and reject an
+        // oversized backing file from metadata before next_line allocates.
+        set rsh_handle_path to ""
+        try
+            if is_record(rsh_handle) and is_text(rsh_handle.path) then
+                set rsh_handle_path to rsh_handle.path
             end
-            if rsh_read_error is not "" then
-                set rsh_failed to "cannot read standard input: " + rsh_read_error
-                set rsh_go to no
-            else if rsh_line is nothing then
-                set rsh_go to no
-            else if not is_text(rsh_line) then
-                set rsh_failed to "cannot read standard input: stream did not return text"
-                set rsh_go to no
-            else
-                set rsh_sep_chars to 0
-                set rsh_sep_bytes to 0
-                if rsh_seen_line is yes then
-                    set rsh_sep_chars to 1
-                    set rsh_sep_bytes to 1
-                end
-                set rsh_next_chars to rsh_chars_used + rsh_sep_chars + length(rsh_line)
-                if rsh_next_chars > rsh_max_chars then
-                    set rsh_failed to "standard input is larger than " + to_text(rsh_max_chars) + " characters"
-                    set rsh_go to no
-                else
-                    set rsh_line_bytes to jq_core.jq_text_bytes(rsh_line)
-                    if rsh_line_bytes < 0 then
-                        set rsh_failed to "standard input is not valid UTF-8"
-                        set rsh_go to no
-                    else
-                        set rsh_next_bytes to rsh_bytes_used + rsh_sep_bytes + rsh_line_bytes
-                        if rsh_next_bytes > rsh_max_bytes then
-                            set rsh_failed to "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"
-                            set rsh_go to no
-                        else
-                            if rsh_seen_line is yes then
-                                set rsh_parts to push(rsh_parts, "\n")
-                            end
-                            set rsh_seen_line to yes
-                            set rsh_parts to push(rsh_parts, rsh_line)
-                            set rsh_chars_used to rsh_next_chars
-                            set rsh_bytes_used to rsh_next_bytes
-                        end
-                    end
+        catch error
+            set rsh_handle_path to ""
+        end
+        if rsh_handle_path is not "" then
+            set rsh_handle_real to jq_core.jq_path_realpath(rsh_handle_path)
+            if is_text(rsh_handle_real) and rsh_handle_real is not "" then
+                set rsh_handle_stat to jq_core.jq_path_lstat(rsh_handle_real)
+                if is_record(rsh_handle_stat) and rsh_handle_stat.kind is "file" and rsh_handle_stat.is_symlink is no and is_number(rsh_handle_stat.size) and rsh_handle_stat.size > rsh_max_bytes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(rsh_max_bytes) + " bytes"}
                 end
             end
         end
-        if rsh_failed is not "" then
-            give back {ok: no, text: "", message: rsh_failed}
-        end
-        give back {ok: yes, text: text.join(rsh_parts, ""), message: ""}
+        give back jq_core.jq_read_stream_exact_limits(rsh_handle, rsh_max_chars, rsh_max_bytes)
     end
 
     to yc_read_stdin_limits(rsl_max_chars, rsl_max_bytes)
@@ -784,13 +764,19 @@ module YqCli
 
     to yc_backup_path_collides(bpc_backup, bpc_inputs)
         import yq_cli
+        import jq_core
         for each bpc_input in bpc_inputs
             if is_record(bpc_input) then
                 if is_text(bpc_input.name) and bpc_input.name is not "<stdin>" then
                     if bpc_input.name is bpc_backup then
                         give back yes
                     end
-                    if files.exists(bpc_backup) and files.exists(bpc_input.name) then
+                    // Use lstat-backed records rather than exists() so a
+                    // dangling symlink or special file at the backup path is
+                    // still treated as an occupied collision slot.
+                    set bpc_backup_stat to jq_core.jq_path_lstat(bpc_backup)
+                    set bpc_input_stat to jq_core.jq_path_lstat(bpc_input.name)
+                    if is_record(bpc_backup_stat) and is_record(bpc_input_stat) then
                         set bpc_same to no
                         try
                             if path.same_file(bpc_backup, bpc_input.name) is yes then
@@ -915,12 +901,27 @@ module YqCli
 
     to yc_write_restore(wr_target, wr_original)
         import yq_cli
+        give back yq_cli.yc_write_restore_checked(wr_target, wr_original, nothing)
+    end
+
+    to yc_write_restore_checked(wr_target, wr_original, wr_expected_pin)
+        import yq_cli
         import jq_core
         if not is_record(wr_target) or wr_target.ok is not yes then
             give back no
         end
         if not is_text(wr_target.anchored) or wr_target.anchored is "" then
             give back no
+        end
+        set wr_has_expected to no
+        if is_record(wr_expected_pin) then
+            try
+                if is_text(wr_expected_pin.fd_path) and wr_expected_pin.fd_path is not "" then
+                    set wr_has_expected to yes
+                end
+            catch error
+                set wr_has_expected to no
+            end
         end
         set wr_pin to jq_core.jq_pinned_open(wr_target.anchored)
         if wr_pin.ok is no then
@@ -930,11 +931,23 @@ module YqCli
         try
             set wr_valid to no
             if jq_core.jq_path_regular(jq_core.jq_path_lstat(wr_target.anchored)) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_pin.fd_path) is yes then
-                set wr_valid to yes
+                if wr_has_expected is no then
+                    set wr_valid to yes
+                else if jq_core.jq_path_same_file(wr_pin.fd_path, wr_expected_pin.fd_path) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_expected_pin.fd_path) is yes then
+                    set wr_valid to yes
+                end
             end
             if wr_valid is yes then
                 files.write(wr_pin.fd_path, wr_original)
+                set wr_after_ok to no
                 if jq_core.jq_path_regular(jq_core.jq_path_lstat(wr_target.anchored)) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_pin.fd_path) is yes then
+                    if wr_has_expected is no then
+                        set wr_after_ok to yes
+                    else if jq_core.jq_path_same_file(wr_pin.fd_path, wr_expected_pin.fd_path) is yes and jq_core.jq_path_same_file(wr_target.anchored, wr_expected_pin.fd_path) is yes then
+                        set wr_after_ok to yes
+                    end
+                end
+                if wr_after_ok is yes then
                     set wr_ok to yes
                 end
             end
@@ -1064,9 +1077,19 @@ module YqCli
 
     to yc_write_inplace(yw_path, yw_original, yw_content, yw_options)
         import yq_cli
+        give back yq_cli.yc_write_inplace_ex(yw_path, yw_original, yw_content, yw_options, no)
+    end
+
+    to yc_write_inplace_tracked(yw_path, yw_original, yw_content, yw_options)
+        import yq_cli
+        give back yq_cli.yc_write_inplace_ex(yw_path, yw_original, yw_content, yw_options, yes)
+    end
+
+    to yc_write_inplace_ex(yw_path, yw_original, yw_content, yw_options, yw_track_identity)
+        import yq_cli
         import jq_core
         if yw_content is yw_original then
-            give back {ok: yes, changed: no, backup_created: no, backup_path: "", message: ""}
+            give back {ok: yes, changed: no, backup_created: no, backup_path: "", identity_pin: nothing, identity_fd_path: "", message: ""}
         end
         if is_text(yw_path) is no or yw_path is "" then
             give back {ok: no, changed: no, backup_created: no, backup_path: "", message: "cannot write an unnamed file"}
@@ -1220,19 +1243,17 @@ module YqCli
                 files.rename(yw_tmp_path, yw_target.anchored)
                 set yw_tmp_path to ""
                 set yw_committed to yes
-                if is_record(yw_tmp_pin) then
-                    jq_core.jq_pinned_close(yw_tmp_pin)
-                    set yw_tmp_pin to nothing
-                end
+                // Keep the committed inode pinned until the batch outcome is
+                // known; rollback verifies this identity before restoring.
                 set yw_done_stat to jq_core.jq_path_lstat(yw_target.anchored)
                 set yw_done_orig to jq_core.jq_path_lstat(yw_path)
                 if jq_core.jq_path_regular(yw_done_stat) is no or jq_core.jq_path_regular(yw_done_orig) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
-                    set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+                    set yw_restore_ok to yq_cli.yc_write_restore_checked(yw_target, yw_original, yw_tmp_pin)
                     set yw_commit_msg to "cannot write '" + yw_path + "': target changed identity during commit"
                     if yw_restore_ok is no then
                         set yw_commit_msg to yw_commit_msg + " (restore failed)"
                     end
-                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", nothing, yw_backup_created, yw_anchored_backup, yw_restore_ok is no, yw_commit_msg)
+                    give back yq_cli.yc_write_abort_ex(yw_target, yw_source, "", yw_tmp_pin, yw_backup_created, yw_anchored_backup, yw_restore_ok is no, yw_commit_msg)
                 end
             else
                 set yw_leaf_pre to jq_core.jq_path_lstat(yw_target.anchored)
@@ -1253,7 +1274,7 @@ module YqCli
                 set yw_direct_stat to jq_core.jq_path_lstat(yw_target.anchored)
                 set yw_direct_orig to jq_core.jq_path_lstat(yw_path)
                 if jq_core.jq_path_regular(yw_direct_stat) is no or jq_core.jq_path_regular(yw_direct_orig) is no or jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is no or jq_core.jq_path_same_file(yw_path, yw_target.anchored) is no then
-                    set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+                    set yw_restore_ok to yq_cli.yc_write_restore_checked(yw_target, yw_original, yw_source)
                     set yw_direct_msg to "cannot write '" + yw_path + "': target changed identity during write"
                     if yw_restore_ok is no then
                         set yw_direct_msg to yw_direct_msg + " (restore failed)"
@@ -1269,7 +1290,7 @@ module YqCli
             set yw_keep_backup to no
             set yw_restore_ok to no
             if yw_committed is yes then
-                set yw_restore_ok to yq_cli.yc_write_restore(yw_target, yw_original)
+                set yw_restore_ok to yq_cli.yc_write_restore_checked(yw_target, yw_original, yw_tmp_pin)
             else if yw_maybe_mutated is yes and yw_atomic is no then
                 try
                     if jq_core.jq_path_regular(jq_core.jq_path_lstat(yw_target.anchored)) is yes and jq_core.jq_path_same_file(yw_target.anchored, yw_source.fd_path) is yes then
@@ -1293,24 +1314,74 @@ module YqCli
             end
             give back yq_cli.yc_write_abort_ex(yw_target, yw_source, yw_tmp_path, yw_tmp_pin, yw_backup_created, yw_anchored_backup, yw_keep_backup, yw_catch_msg)
         end
+        set yw_identity_pin to nothing
+        set yw_identity_fd to ""
+        if yw_track_identity is yes then
+            if is_record(yw_tmp_pin) then
+                set yw_identity_pin to yw_tmp_pin
+                set yw_identity_fd to yw_tmp_pin.fd_path
+                set yw_tmp_pin to nothing
+            else if is_record(yw_source) then
+                set yw_identity_pin to yw_source
+                set yw_identity_fd to yw_source.fd_path
+                set yw_source to nothing
+            end
+        end
         if is_record(yw_tmp_pin) then
             jq_core.jq_pinned_close(yw_tmp_pin)
         end
-        jq_core.jq_pinned_close(yw_source)
+        if is_record(yw_source) then
+            jq_core.jq_pinned_close(yw_source)
+        end
         yq_cli.yc_target_close(yw_target)
-        give back {ok: yes, changed: yes, backup_created: yw_backup_created, backup_path: yw_backup, message: ""}
+        give back {ok: yes, changed: yes, backup_created: yw_backup_created, backup_path: yw_backup, identity_pin: yw_identity_pin, identity_fd_path: yw_identity_fd, message: ""}
+    end
+
+    to yc_write_identity_release(identity_pin)
+        import jq_core
+        if is_record(identity_pin) then
+            jq_core.jq_pinned_close(identity_pin)
+        end
+        give back nothing
     end
 
     to yc_rollback_committed(rc_done)
         import yq_cli
+        import jq_core
         set rc_errors to []
         for each rc_old in rc_done
             set rc_restore_ok to no
-            set rc_target to yq_cli.yc_target_open(rc_old.name)
-            if rc_target.ok is yes then
-                set rc_restore_ok to yq_cli.yc_write_restore(rc_target, rc_old.original)
-                yq_cli.yc_target_close(rc_target)
+            set rc_identity to nothing
+            try
+                if is_record(rc_old.identity_pin) then
+                    set rc_identity to rc_old.identity_pin
+                end
+            catch error
+                set rc_identity to nothing
             end
+            set rc_identity_fd to ""
+            if is_record(rc_identity) then
+                try
+                    if is_text(rc_identity.fd_path) then
+                        set rc_identity_fd to rc_identity.fd_path
+                    end
+                catch error
+                    set rc_identity_fd to ""
+                end
+            end
+            // Restore only when the path still names the exact inode pinned at
+            // commit. A swapped replacement is left untouched and the backup
+            // is preserved for manual recovery.
+            if rc_identity_fd is not "" then
+                set rc_target to yq_cli.yc_target_open(rc_old.name)
+                if rc_target.ok is yes then
+                    if jq_core.jq_path_same_file(rc_target.anchored, rc_identity_fd) is yes then
+                        set rc_restore_ok to yq_cli.yc_write_restore_checked(rc_target, rc_old.original, rc_identity)
+                    end
+                    yq_cli.yc_target_close(rc_target)
+                end
+            end
+            yq_cli.yc_write_identity_release(rc_identity)
             if rc_restore_ok is yes then
                 if rc_old.backup_created is yes and rc_old.backup_path is not "" then
                     set rc_bak_target to yq_cli.yc_target_open(rc_old.backup_path)
@@ -1357,17 +1428,35 @@ module YqCli
                 if yi_run.ok is no then
                     set yi_errors to chain(yi_errors, yi_run.errors)
                 else
-                    set yi_render to yq_cli.yc_render(yi_run.values, yi_format, yi_options)
-                    if yi_render.ok is no then
-                        set yi_errors to chain(yi_errors, yi_render.errors)
-                    else
-                        set yi_content to yi_render.output
-                        if yi_content is not "" then
+                    set yi_usable to yes
+                    if length(yi_run.values) is 0 then
+                        set yi_errors to push(yi_errors, {message: "query produced no values for '" + to_text(yi_input.name) + "'; refusing in-place rewrite", line: 1, column: 1, source: to_text(yi_input.name), index: length(yi_errors)})
+                        set yi_usable to no
+                    else if yq_engine.ye_is_pure_path(yi_expression) is yes then
+                        set yi_all_nothing to yes
+                        for each yi_v in yi_run.values
+                            if yi_v is not nothing then
+                                set yi_all_nothing to no
+                            end
+                        end
+                        if yi_all_nothing is yes then
+                            set yi_errors to push(yi_errors, {message: "missing path: " + yi_expression + " in '" + to_text(yi_input.name) + "'", line: 1, column: 1, source: to_text(yi_input.name), index: length(yi_errors)})
+                            set yi_usable to no
+                        end
+                    end
+                    if yi_usable is yes then
+                        set yi_render to yq_cli.yc_render(yi_run.values, yi_format, yi_options)
+                        if yi_render.ok is no then
+                            set yi_errors to chain(yi_errors, yi_render.errors)
+                        else if yi_render.output is "" then
+                            set yi_errors to push(yi_errors, {message: "query produced empty output for '" + to_text(yi_input.name) + "'; refusing in-place rewrite", line: 1, column: 1, source: to_text(yi_input.name), index: length(yi_errors)})
+                        else
+                            set yi_content to yi_render.output
                             if text.ends_with(yi_content, "\n") is no then
                                 set yi_content to yi_content + "\n"
                             end
+                            set yi_plans to push(yi_plans, {name: yi_input.name, original: yi_input.text, content: yi_content})
                         end
-                        set yi_plans to push(yi_plans, {name: yi_input.name, original: yi_input.text, content: yi_content})
                     end
                 end
             end
@@ -1419,7 +1508,7 @@ module YqCli
             while yi_w < length(yi_plans)
                 set yi_plan2 to yi_plans[yi_w]
                 if yi_plan2.content is not yi_plan2.original then
-                    set yi_write to yq_cli.yc_write_inplace(yi_plan2.name, yi_plan2.original, yi_plan2.content, yi_options)
+                    set yi_write to yq_cli.yc_write_inplace_tracked(yi_plan2.name, yi_plan2.original, yi_plan2.content, yi_options)
                     if yi_write.ok is no then
                         set yi_errors to push(yi_errors, {message: yi_write.message, line: 1, column: 1, source: yi_plan2.name, index: length(yi_errors)})
                         // Roll back every file already committed in this batch.
@@ -1436,13 +1525,16 @@ module YqCli
                     else
                         if yi_write.changed is yes then
                             set yi_mutated to yes
-                            set yi_done to push(yi_done, {name: yi_plan2.name, original: yi_plan2.original, backup_created: yi_write.backup_created, backup_path: yi_write.backup_path})
+                            set yi_done to push(yi_done, {name: yi_plan2.name, original: yi_plan2.original, backup_created: yi_write.backup_created, backup_path: yi_write.backup_path, identity_pin: yi_write.identity_pin, identity_fd_path: yi_write.identity_fd_path})
                         end
                         set yi_w to yi_w + 1
                     end
                 else
                     set yi_w to yi_w + 1
                 end
+            end
+            for each yi_finished in yi_done
+                yq_cli.yc_write_identity_release(yi_finished.identity_pin)
             end
         end
         set yi_result.errors to yi_errors
