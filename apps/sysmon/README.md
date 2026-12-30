@@ -88,9 +88,13 @@ path) start the same implementation. Both entry files are self-contained
 bundles of `src/modules/sysmon_core.rb` with no bare module import, so an
 earlier module search path cannot shadow the core and execute arbitrary code.
 Regenerate them with `rb bundle` after editing the module, removing the
-trailing `import sysmon_core` line. The mirrored test suite pins both bundled
-entry points byte-for-byte against `src/modules/sysmon_core.rb`, so any drift
-fails `rb test` and the delta verification gate.
+trailing `import sysmon_core` line. The main test suite and the mirrored
+resilience suite both pin both bundled entry points byte-for-byte against
+`src/modules/sysmon_core.rb` and require every `.rbl` test to have a
+byte-identical `.rb` mirror, so any drift fails `rb test` and the delta
+verification gate. Each test file also runs a no-import preflight that verifies
+`modules` and `tests/modules` are symlinks to `src/modules` before other tests
+import the module.
 
 `--once` prints one snapshot. `--json` prints the same snapshot as JSON.
 `--format=json` is an alias for `--json`; `--format=text` forces one-shot text
@@ -99,7 +103,9 @@ sets the seconds between samples (fractions are allowed).
 `--history FILE` (or `--checkpoint FILE`) persists rolling samples and the
 process baseline. `--persist` uses `.sysmon.ckpt`; `--no-history` disables
 persistence; `--reset-history` discards the saved file and its backup first;
-`--repair` restores the checkpoint from `FILE.bak` when the primary is invalid.
+`--repair` restores the checkpoint from `FILE.bak` when the primary is invalid;
+it requires the acquired single-instance lock and is rejected when combined
+with `--no-lock`.
 `--filter=PATTERN` (or `-F`) keeps processes whose name, command, or PID matches
 case-insensitively; `--exclude=PATTERN` (or `-x`) hides matching processes and
 composes with the include filter; `--state=S,R` (or `-S`) keeps the listed
@@ -134,7 +140,8 @@ Before replacing an existing checkpoint the previous good copy is written to
 capacity bounds, finite/integer sample and baseline records, configuration, and
 chronological sample order are validated.
 Oversized checkpoint lines and trailing data after the checkpoint line are
-rejected. A leading UTF-8 BOM and CRLF line endings are normalized before the
+rejected; authenticated checkpoint bodies are also bounded-depth scanned before
+JSON parsing so deeply nested frames fail closed. A leading UTF-8 BOM and CRLF line endings are normalized before the
 keyed integrity tag is verified, so portable/edited copies load cleanly. A corrupt,
 tampered, or structurally invalid primary is renamed to a uniquely named
 `FILE.corrupt.<epoch>` file; if a valid backup exists it is restored, and if

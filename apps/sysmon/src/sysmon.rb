@@ -56,6 +56,8 @@ constant MAX_SAFE_INTEGER to 9007199254740991
 constant MAX_UID_VALUE to 4294967295
 constant REPLAY_SUFFIX to ".replay"
 constant MAX_LOCK_GUARD_AGE to 60
+constant MAX_LOCK_CLOCK_SKEW to 300
+constant MAX_LOCK_GUARD_TEXT to 1024
 constant CHECKPOINT_KEY_FILE to ".sysmon_checkpoint_key"
 constant CHECKPOINT_STATE_VERSION to 1
 constant CHECKPOINT_STATE_DOMAIN to "sysmon-replay-state-v1"
@@ -69,8 +71,505 @@ constant MAX_SPLIT_TOKENS to 4096
 constant SPLIT_CHUNK_CHARS to 8192
 constant MAX_CLI_ARG_CHARS to 65536
 constant MAX_ERROR_MESSAGE_BYTES to 4096
-set checkpoint_state_override_path to ""
-set checkpoint_key_override_path to ""
+// Redblue imported-module functions run against a read-only snapshot of
+// module-level bindings, so mutable per-process overrides cannot live in
+// top-level variables. Persist this small authenticated control record in a
+// private file under the trusted HOME directory; state and auth files are
+// verified against symlinks/kind before use, and the key cache stores only
+// one-way fingerprints rather than plaintext HMAC keys.
+constant MODULE_STATE_VERSION to 1
+constant MODULE_STATE_DOMAIN to "sysmon-core-state-v1"
+constant MODULE_STATE_FILE to ".sysmon_core_state"
+constant MODULE_STATE_AUTH_FILE to ".sysmon_core_auth"
+constant HMAC_XOR54_TABLE to [
+    54, 55, 52, 53, 50, 51, 48, 49, 62, 63, 60, 61, 58, 59, 56, 57,
+    38, 39, 36, 37, 34, 35, 32, 33, 46, 47, 44, 45, 42, 43, 40, 41,
+    22, 23, 20, 21, 18, 19, 16, 17, 30, 31, 28, 29, 26, 27, 24, 25,
+    6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9,
+    118, 119, 116, 117, 114, 115, 112, 113, 126, 127, 124, 125, 122, 123, 120, 121,
+    102, 103, 100, 101, 98, 99, 96, 97, 110, 111, 108, 109, 106, 107, 104, 105,
+    86, 87, 84, 85, 82, 83, 80, 81, 94, 95, 92, 93, 90, 91, 88, 89,
+    70, 71, 68, 69, 66, 67, 64, 65, 78, 79, 76, 77, 74, 75, 72, 73,
+    182, 183, 180, 181, 178, 179, 176, 177, 190, 191, 188, 189, 186, 187, 184, 185,
+    166, 167, 164, 165, 162, 163, 160, 161, 174, 175, 172, 173, 170, 171, 168, 169,
+    150, 151, 148, 149, 146, 147, 144, 145, 158, 159, 156, 157, 154, 155, 152, 153,
+    134, 135, 132, 133, 130, 131, 128, 129, 142, 143, 140, 141, 138, 139, 136, 137,
+    246, 247, 244, 245, 242, 243, 240, 241, 254, 255, 252, 253, 250, 251, 248, 249,
+    230, 231, 228, 229, 226, 227, 224, 225, 238, 239, 236, 237, 234, 235, 232, 233,
+    214, 215, 212, 213, 210, 211, 208, 209, 222, 223, 220, 221, 218, 219, 216, 217,
+    198, 199, 196, 197, 194, 195, 192, 193, 206, 207, 204, 205, 202, 203, 200, 201
+]
+constant HMAC_XOR92_TABLE to [
+    92, 93, 94, 95, 88, 89, 90, 91, 84, 85, 86, 87, 80, 81, 82, 83,
+    76, 77, 78, 79, 72, 73, 74, 75, 68, 69, 70, 71, 64, 65, 66, 67,
+    124, 125, 126, 127, 120, 121, 122, 123, 116, 117, 118, 119, 112, 113, 114, 115,
+    108, 109, 110, 111, 104, 105, 106, 107, 100, 101, 102, 103, 96, 97, 98, 99,
+    28, 29, 30, 31, 24, 25, 26, 27, 20, 21, 22, 23, 16, 17, 18, 19,
+    12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+    60, 61, 62, 63, 56, 57, 58, 59, 52, 53, 54, 55, 48, 49, 50, 51,
+    44, 45, 46, 47, 40, 41, 42, 43, 36, 37, 38, 39, 32, 33, 34, 35,
+    220, 221, 222, 223, 216, 217, 218, 219, 212, 213, 214, 215, 208, 209, 210, 211,
+    204, 205, 206, 207, 200, 201, 202, 203, 196, 197, 198, 199, 192, 193, 194, 195,
+    252, 253, 254, 255, 248, 249, 250, 251, 244, 245, 246, 247, 240, 241, 242, 243,
+    236, 237, 238, 239, 232, 233, 234, 235, 228, 229, 230, 231, 224, 225, 226, 227,
+    156, 157, 158, 159, 152, 153, 154, 155, 148, 149, 150, 151, 144, 145, 146, 147,
+    140, 141, 142, 143, 136, 137, 138, 139, 132, 133, 134, 135, 128, 129, 130, 131,
+    188, 189, 190, 191, 184, 185, 186, 187, 180, 181, 182, 183, 176, 177, 178, 179,
+    172, 173, 174, 175, 168, 169, 170, 171, 164, 165, 166, 167, 160, 161, 162, 163
+]
+to module_state_path()
+    set msp_home to sysmon_home_dir()
+    if msp_home is "" then
+        give back ""
+    end
+    give back msp_home + "/" + MODULE_STATE_FILE
+end
+to module_state_auth_path()
+    set msap_home to sysmon_home_dir()
+    if msap_home is "" then
+        give back ""
+    end
+    give back msap_home + "/" + MODULE_STATE_AUTH_FILE
+end
+to module_state_read_small_file(file_path, max_bytes, label)
+    if not is_text(file_path) or file_path is "" then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_check to path_text_valid(file_path, label)
+    if msrsf_check.ok is no then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_path to msrsf_check.path
+    if path_has_parent_traversal(msrsf_path) is yes then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_parent to path_parent_chain_check(msrsf_path)
+    if msrsf_parent.ok is no then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_info to path_lstat_record_prechecked(msrsf_path)
+    if msrsf_info.ok is no or msrsf_info.exists is no or msrsf_info.symlink is yes then
+        give back {ok: no, text: ""}
+    end
+    if record_get(msrsf_info.stat, "kind", "") is not "file" then
+        give back {ok: no, text: ""}
+    end
+    if module_state_stat_trustable(msrsf_info) is no then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_size to record_get(msrsf_info.stat, "size", nothing)
+    if is_finite_number(msrsf_size) is no or msrsf_size < 0 or msrsf_size > max_bytes then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_raw to ""
+    try
+        set msrsf_raw to files.read(msrsf_path)
+    catch error
+        give back {ok: no, text: ""}
+    end
+    if not is_text(msrsf_raw) then
+        give back {ok: no, text: ""}
+    end
+    if text_within_byte_limit(msrsf_raw, max_bytes) is no then
+        give back {ok: no, text: ""}
+    end
+    set msrsf_post to path_lstat_record_prechecked(msrsf_path)
+    if msrsf_post.ok is no or msrsf_post.exists is no or msrsf_post.symlink is yes then
+        give back {ok: no, text: ""}
+    end
+    if record_get(msrsf_post.stat, "kind", "") is not "file" then
+        give back {ok: no, text: ""}
+    end
+    if module_state_stat_trustable(msrsf_post) is no then
+        give back {ok: no, text: ""}
+    end
+    if record_get(msrsf_post.stat, "size", nothing) is not msrsf_size then
+        give back {ok: no, text: ""}
+    end
+    give back {ok: yes, text: msrsf_raw}
+end
+to module_state_stat_trustable(info)
+    if not is_record(info) or not is_record(info.stat) then
+        give back no
+    end
+    if info.ok is no or info.exists is no or info.symlink is yes then
+        give back no
+    end
+    if record_get(info.stat, "kind", "") is not "file" then
+        give back no
+    end
+    set msst_uid to record_get(info.stat, "uid", nothing)
+    set msst_mode to record_get(info.stat, "mode", nothing)
+    if msst_uid is nothing and msst_mode is nothing then
+        // Current Redblue lstat does not expose uid/mode (SYS-012); creation is
+        // restricted to private files under the trusted HOME.
+        give back yes
+    end
+    if msst_uid is nothing or msst_mode is nothing then
+        give back no
+    end
+    set msst_euid to current_effective_uid()
+    if msst_euid < 0 then
+        give back no
+    end
+    if is_nonnegative_integer(msst_uid) is no or msst_uid is not msst_euid then
+        give back no
+    end
+    if is_nonnegative_integer(msst_mode) is no then
+        give back no
+    end
+    set msst_perm to msst_mode % 4096
+    if msst_perm >= 512 or msst_perm % 64 is not 0 then
+        give back no
+    end
+    give back yes
+end
+to module_state_auth_read_at(auth_path)
+    set mara_read to module_state_read_small_file(auth_path, 256, "core state auth")
+    if mara_read.ok is no then
+        give back ""
+    end
+    set mara_text to text.trim(mara_read.text)
+    if checkpoint_key_text_valid(mara_text) is no then
+        give back ""
+    end
+    give back mara_text
+end
+to module_state_auth_verify(auth_path, expected_key)
+    set mav_actual to module_state_auth_read_at(auth_path)
+    if mav_actual is not expected_key then
+        give back ""
+    end
+    give back mav_actual
+end
+to module_state_auth_key()
+    set msak_path to module_state_auth_path()
+    if msak_path is "" then
+        give back ""
+    end
+    set msak_existing to module_state_auth_read_at(msak_path)
+    if msak_existing is not "" then
+        give back msak_existing
+    end
+    set msak_parent to path_parent_chain_check(msak_path)
+    if msak_parent.ok is no then
+        give back ""
+    end
+    set msak_info to path_refuses_symlink(msak_path)
+    if msak_info.ok is no then
+        give back ""
+    end
+    if msak_info.exists is yes then
+        give back ""
+    end
+    set msak_generated to secure_random_hex("core-state-auth")
+    if checkpoint_key_text_valid(msak_generated) is no then
+        give back ""
+    end
+    set msak_created to no
+    try
+        if files.create_exclusive(msak_path, msak_generated + "\n", PRIVATE_FILE_MODE) is yes then
+            set msak_created to yes
+        end
+    catch error
+        set msak_created to no
+    end
+    if msak_created is yes then
+        set msak_verified to module_state_auth_verify(msak_path, msak_generated)
+        if msak_verified is "" then
+            give back ""
+        end
+        give back msak_verified
+    end
+    give back module_state_auth_read_at(msak_path)
+end
+to module_state_default()
+    give back {state: "", key: "", cache: []}
+end
+to module_state_cache_path_trusted(raw_path, state_path, key_path)
+    if not is_text(raw_path) or raw_path is "" then
+        give back no
+    end
+    if length(raw_path) > MAX_PATH_LENGTH then
+        give back no
+    end
+    if text_within_byte_limit(raw_path, MAX_PATH_LENGTH) is no then
+        give back no
+    end
+    set mscpt_check to path_text_valid(raw_path, "core state cache")
+    if mscpt_check.ok is no then
+        give back no
+    end
+    if path_has_parent_traversal(raw_path) is yes then
+        give back no
+    end
+    if text.starts_with(raw_path, "/") is no then
+        give back no
+    end
+    if text.trim(raw_path) is not raw_path then
+        give back no
+    end
+    set mscpt_cache_key to canonical_path_key(raw_path)
+    if mscpt_cache_key is "" then
+        give back no
+    end
+    if is_text(key_path) and key_path is not "" then
+        if path_text_valid(key_path, "checkpoint key").ok is yes and path_has_parent_traversal(key_path) is no and text.starts_with(key_path, "/") is yes then
+            if path_identity_equal(raw_path, key_path) is yes then
+                give back yes
+            end
+        end
+    end
+    set mscpt_env_key to proc_environ_value("SYSMON_HISTORY_KEY_FILE")
+    if is_text(mscpt_env_key) and mscpt_env_key is not "" then
+        set mscpt_env_trusted to sysmon_trusted_home_text(mscpt_env_key)
+        if mscpt_env_trusted is not "" then
+            if path_identity_equal(raw_path, mscpt_env_trusted) is yes then
+                give back yes
+            end
+        end
+    end
+    set mscpt_home to sysmon_home_dir()
+    if mscpt_home is not "" then
+        set mscpt_home_key to canonical_path_key(mscpt_home)
+        if mscpt_home_key is not "" then
+            if mscpt_cache_key is mscpt_home_key or text.starts_with(mscpt_cache_key, mscpt_home_key + "/") then
+                give back yes
+            end
+        end
+    end
+    // Explicit state/key overrides under /tmp are authenticated in this same
+    // private state record; allow only the exact configured key path there.
+    if is_text(state_path) and state_path is not "" and is_text(key_path) and key_path is not "" then
+        if path_identity_equal(raw_path, key_path) is yes then
+            give back yes
+        end
+    end
+    give back no
+end
+to module_state_cache_valid(entries, state_path, key_path)
+    set mscv_out to []
+    if not is_list(entries) then
+        give back mscv_out
+    end
+    for each mscv_entry in entries
+        if length(mscv_out) >= 64 then
+            break
+        end
+        if is_record(mscv_entry) then
+            set mscv_path to record_get(mscv_entry, "path", "")
+            set mscv_fp to record_get(mscv_entry, "fingerprint", "")
+            if module_state_cache_path_trusted(mscv_path, state_path, key_path) is yes and is_lower_hex_64(mscv_fp) then
+                set mscv_out to push(mscv_out, {path: mscv_path, fingerprint: mscv_fp})
+            end
+        end
+    end
+    give back mscv_out
+end
+to module_state_read()
+    set msr_default to module_state_default()
+    set msr_path to module_state_path()
+    if msr_path is "" then
+        give back msr_default
+    end
+    set msr_read to module_state_read_small_file(msr_path, 65536, "core state")
+    if msr_read.ok is no then
+        give back msr_default
+    end
+    set msr_text to text.trim(msr_read.text)
+    if msr_text is "" or json_nesting_bounded(msr_text, MAX_LOCK_JSON_DEPTH) is no then
+        give back msr_default
+    end
+    set msr_envelope to nothing
+    try
+        set msr_envelope to json.parse(msr_text)
+    catch error
+        set msr_envelope to nothing
+    end
+    if not is_record(msr_envelope) then
+        give back msr_default
+    end
+    if record_get(msr_envelope, "version", 0) is not MODULE_STATE_VERSION then
+        give back msr_default
+    end
+    set msr_payload_text to record_get(msr_envelope, "payload", "")
+    set msr_mac to record_get(msr_envelope, "mac", "")
+    if not is_text(msr_payload_text) or not is_text(msr_mac) then
+        give back msr_default
+    end
+    if length(msr_payload_text) > 65536 then
+        give back msr_default
+    end
+    set msr_auth to module_state_auth_key()
+    if msr_auth is "" then
+        give back msr_default
+    end
+    set msr_expected_mac to hmac_sha256_text(msr_auth, MODULE_STATE_DOMAIN + "|" + msr_payload_text)
+    if secure_text_equal(msr_expected_mac, msr_mac) is no then
+        give back msr_default
+    end
+    if json_nesting_bounded(msr_payload_text, MAX_LOCK_JSON_DEPTH) is no then
+        give back msr_default
+    end
+    set msr_obj to nothing
+    try
+        set msr_obj to json.parse(msr_payload_text)
+    catch error
+        set msr_obj to nothing
+    end
+    if not is_record(msr_obj) then
+        give back msr_default
+    end
+    set msr_state to record_get(msr_obj, "state", "")
+    if not is_text(msr_state) then
+        set msr_state to ""
+    end
+    set msr_key to record_get(msr_obj, "key", "")
+    if not is_text(msr_key) then
+        set msr_key to ""
+    end
+    set msr_cache to module_state_cache_valid(record_get(msr_obj, "cache", []), msr_state, msr_key)
+    give back {state: msr_state, key: msr_key, cache: msr_cache}
+end
+to module_state_write_release(lock_path, lock_pid, lock_session)
+    if is_text(lock_path) and lock_path is not "" then
+        release_lock_owned(lock_path, lock_pid, lock_session, yes)
+    end
+    give back nothing
+end
+to module_state_write(ms_state)
+    if not is_record(ms_state) then
+        give back no
+    end
+    set msw_path to module_state_path()
+    if msw_path is "" then
+        give back no
+    end
+    set msw_path_check to path_text_valid(msw_path, "core state")
+    if msw_path_check.ok is no then
+        give back no
+    end
+    set msw_path to msw_path_check.path
+    set msw_parent_check to path_parent_chain_check(msw_path)
+    if msw_parent_check.ok is no then
+        give back no
+    end
+    set msw_auth to module_state_auth_key()
+    if msw_auth is "" then
+        give back no
+    end
+    set msw_state to record_get(ms_state, "state", "")
+    if not is_text(msw_state) then
+        set msw_state to ""
+    end
+    set msw_key to record_get(ms_state, "key", "")
+    if not is_text(msw_key) then
+        set msw_key to ""
+    end
+    set msw_cache to module_state_cache_valid(record_get(ms_state, "cache", []), msw_state, msw_key)
+    set msw_payload_text to ""
+    try
+        set msw_payload_text to json.stringify({state: msw_state, key: msw_key, cache: msw_cache})
+    catch error
+        give back no
+    end
+    if length(msw_payload_text) > 65536 then
+        give back no
+    end
+    set msw_mac to hmac_sha256_text(msw_auth, MODULE_STATE_DOMAIN + "|" + msw_payload_text)
+    if msw_mac is "" then
+        give back no
+    end
+    set msw_content to ""
+    try
+        set msw_content to json.stringify({version: MODULE_STATE_VERSION, payload: msw_payload_text, mac: msw_mac}) + "\n"
+    catch error
+        give back no
+    end
+    if text_within_byte_limit(msw_content, 65536) is no then
+        give back no
+    end
+    set msw_pid to current_pid("/proc")
+    if msw_pid <= 0 then
+        give back no
+    end
+    set msw_session to "corestate-" + to_text(msw_pid)
+    set msw_lock_path to msw_path + ".lock"
+    set msw_lock to acquire_lock_aged(msw_lock_path, msw_pid, msw_session, "/proc", MAX_REPLAY_LOCK_AGE)
+    if msw_lock.ok is no then
+        give back no
+    end
+    set msw_target_check to path_refuses_symlink(msw_path)
+    if msw_target_check.ok is no then
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    set msw_stage to stage_exclusive_file(msw_path, msw_content, "corestate")
+    if msw_stage.ok is no then
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    set msw_parent_before to path_parent_chain_check(msw_path)
+    if msw_parent_before.ok is no then
+        remove_file_quiet(msw_stage.path)
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    set msw_target_before to path_refuses_symlink(msw_path)
+    if msw_target_before.ok is no then
+        remove_file_quiet(msw_stage.path)
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    set msw_ok to no
+    try
+        files.rename(msw_stage.path, msw_path)
+        set msw_ok to yes
+    catch error
+        remove_file_quiet(msw_stage.path)
+        set msw_ok to no
+    end
+    if msw_ok is no then
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    // Post-rename verification narrows the SYS-010 path-rename TOCTOU window:
+    // reject a swapped/symlinked/non-regular target or altered bytes. Core has
+    // no directory-fd/no-follow rename or fsync barrier (SYS-004/SYS-010), so
+    // that residual remains a documented core blocker.
+    set msw_post to path_refuses_symlink(msw_path)
+    if msw_post.ok is no or msw_post.exists is no or msw_post.symlink is yes then
+        remove_file_quiet(msw_path)
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    set msw_verify to module_state_read_small_file(msw_path, 65536, "core state")
+    if msw_verify.ok is no or msw_verify.text is not msw_content then
+        remove_file_quiet(msw_path)
+        module_state_write_release(msw_lock.path, msw_pid, msw_session)
+        give back no
+    end
+    module_state_write_release(msw_lock.path, msw_pid, msw_session)
+    give back yes
+end
+to module_state_write_capabilities()
+    give back {ok: yes, advisory_lock: yes, parent_chain_checked: yes, target_symlink_rechecked: yes, post_rename_verified: yes, directory_fd_rename: no, no_follow_rename: no, fsync_barrier: no, blocked_by_core: yes, blockers: ["SYS-004", "SYS-010", "SYS-011"], message: "module-state writes are serialized with the cooperative lock, recheck parents/targets, and verify published bytes, but core lacks directory-fd/no-follow rename and fsync so the residual same-directory swap and crash-durability window is recorded under SYS-004/SYS-010/SYS-011"}
+end
+to module_state_clear()
+    set msc_path to module_state_path()
+    if msc_path is "" then
+        give back yes
+    end
+    set msc_parent to path_parent_chain_check(msc_path)
+    if msc_parent.ok is no then
+        give back no
+    end
+    set msc_info to path_refuses_symlink(msc_path)
+    if msc_info.ok is yes and msc_info.exists is yes and msc_info.symlink is no then
+        remove_file_quiet(msc_path)
+    end
+    give back yes
+end
 to is_finite_number(value)
     if is_number(value) is no then
         give back no
@@ -209,24 +708,29 @@ end
 // scanner keeps a carry token across chunk boundaries so multi-character
 // separators that straddle an 8192-character boundary are still recognized,
 // stops at MAX_SPLIT_TOKENS tokens, and rejects tokens longer than max_chars.
-to split_delimited_bounded(value, sep, max_tokens, max_chars, drop_empty)
+to split_delimited_bounded_checked(value, sep, max_tokens, max_chars, drop_empty)
     if not is_text(value) or not is_text(sep) or sep is "" then
-        give back []
+        give back {ok: no, tokens: [], message: "invalid delimiter split input"}
     end
     if is_finite_number(max_tokens) is no or is_finite_number(max_chars) is no then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split caps must be finite numbers"}
     end
     if max_tokens < 1 or max_chars < 0 then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split caps must be nonnegative"}
     end
     if math.floor(max_tokens) is not max_tokens or math.floor(max_chars) is not max_chars then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split caps must be integers"}
     end
     if drop_empty is not yes and drop_empty is not no then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split drop_empty must be yes or no"}
     end
     if text_within_byte_limit(sep, 256) is no then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split separator is too large"}
+    end
+    if length(value) > MAX_CHECKPOINT_BYTES or text_within_byte_limit(value, MAX_CHECKPOINT_BYTES) is no then
+        // Reject the whole oversized document instead of silently truncating
+        // a valid-looking prefix that could hide injected trailing fields.
+        give back {ok: no, tokens: [], message: "delimiter split input exceeds maximum size"}
     end
     set sdb_max_tokens to max_tokens
     if sdb_max_tokens > MAX_SPLIT_TOKENS then
@@ -237,12 +741,9 @@ to split_delimited_bounded(value, sep, max_tokens, max_chars, drop_empty)
         set sdb_max_chars to MAX_PROC_LINE_BYTES
     end
     if length(value) is 0 then
-        give back []
+        give back {ok: yes, tokens: [], message: ""}
     end
     set sdb_len to length(value)
-    if sdb_len > MAX_CHECKPOINT_BYTES then
-        set sdb_len to MAX_CHECKPOINT_BYTES
-    end
     set sdb_sep_len to length(sep)
     set sdb_offset to 0
     set sdb_carry to ""
@@ -299,21 +800,48 @@ to split_delimited_bounded(value, sep, max_tokens, max_chars, drop_empty)
         end
     end
     if sdb_aborted is yes then
-        give back []
+        give back {ok: no, tokens: [], message: "delimiter split input exceeds token or character limits"}
     end
-    give back sdb_out
+    give back {ok: yes, tokens: sdb_out, message: ""}
 end
-to split_whitespace_bounded(value, max_tokens, max_chars)
+to split_delimited_bounded(value, sep, max_tokens, max_chars, drop_empty)
+    set sdbc_result to split_delimited_bounded_checked(value, sep, max_tokens, max_chars, drop_empty)
+    if sdbc_result.ok is yes then
+        give back sdbc_result.tokens
+    end
+    give back []
+end
+to split_whitespace_bounded_checked(value, max_tokens, max_chars)
     if not is_text(value) then
-        give back []
+        give back {ok: no, tokens: [], message: "whitespace split input is not text"}
+    end
+    if is_finite_number(max_tokens) is no or is_finite_number(max_chars) is no then
+        give back {ok: no, tokens: [], message: "whitespace split caps must be finite numbers"}
+    end
+    if max_tokens < 1 or max_chars < 0 then
+        give back {ok: no, tokens: [], message: "whitespace split caps must be nonnegative"}
+    end
+    if math.floor(max_tokens) is not max_tokens or math.floor(max_chars) is not max_chars then
+        give back {ok: no, tokens: [], message: "whitespace split caps must be integers"}
+    end
+    if max_tokens > MAX_SAFE_INTEGER or max_chars > MAX_SAFE_INTEGER then
+        give back {ok: no, tokens: [], message: "whitespace split caps exceed safe integer bounds"}
+    end
+    if length(value) > MAX_CHECKPOINT_BYTES or text_within_byte_limit(value, MAX_CHECKPOINT_BYTES) is no then
+        give back {ok: no, tokens: [], message: "whitespace split input exceeds maximum size"}
+    end
+    set swb_max_tokens to max_tokens
+    if swb_max_tokens > MAX_SPLIT_TOKENS then
+        set swb_max_tokens to MAX_SPLIT_TOKENS
+    end
+    set swb_max_chars to max_chars
+    if swb_max_chars > MAX_PROC_LINE_BYTES then
+        set swb_max_chars to MAX_PROC_LINE_BYTES
     end
     if length(value) is 0 then
-        give back []
+        give back {ok: yes, tokens: [], message: ""}
     end
     set swb_len to length(value)
-    if swb_len > MAX_CHECKPOINT_BYTES then
-        set swb_len to MAX_CHECKPOINT_BYTES
-    end
     set swb_offset to 0
     set swb_carry to ""
     set swb_out to []
@@ -333,11 +861,11 @@ to split_whitespace_bounded(value, max_tokens, max_chars)
         set swb_count to length(swb_parts)
         if swb_count is 1 then
             set swb_combined to swb_carry + swb_parts[0]
-            if length(swb_combined) > max_chars then
+            if length(swb_combined) > swb_max_chars then
                 set swb_aborted to yes
             else if swb_is_last is yes then
                 if swb_combined is not "" then
-                    if length(swb_out) < max_tokens then
+                    if length(swb_out) < swb_max_tokens then
                         set swb_out to push(swb_out, swb_combined)
                     else
                         set swb_aborted to yes
@@ -348,11 +876,11 @@ to split_whitespace_bounded(value, max_tokens, max_chars)
             end
         else
             set swb_combined to swb_carry + swb_parts[0]
-            if length(swb_combined) > max_chars then
+            if length(swb_combined) > swb_max_chars then
                 set swb_aborted to yes
             else
                 if swb_combined is not "" then
-                    if length(swb_out) < max_tokens then
+                    if length(swb_out) < swb_max_tokens then
                         set swb_out to push(swb_out, swb_combined)
                     else
                         set swb_aborted to yes
@@ -365,10 +893,10 @@ to split_whitespace_bounded(value, max_tokens, max_chars)
                 end
                 while swb_index < swb_middle_end and swb_aborted is no
                     set swb_token to swb_parts[swb_index]
-                    if length(swb_token) > max_chars then
+                    if length(swb_token) > swb_max_chars then
                         set swb_aborted to yes
                     else if swb_token is not "" then
-                        if length(swb_out) < max_tokens then
+                        if length(swb_out) < swb_max_tokens then
                             set swb_out to push(swb_out, swb_token)
                         else
                             set swb_aborted to yes
@@ -378,7 +906,7 @@ to split_whitespace_bounded(value, max_tokens, max_chars)
                 end
                 if swb_is_last is no and swb_aborted is no then
                     set swb_carry to swb_parts[swb_count - 1]
-                    if length(swb_carry) > max_chars then
+                    if length(swb_carry) > swb_max_chars then
                         set swb_aborted to yes
                     end
                 end
@@ -387,23 +915,50 @@ to split_whitespace_bounded(value, max_tokens, max_chars)
         set swb_offset to swb_offset + swb_take
     end
     if swb_aborted is yes then
-        give back []
+        give back {ok: no, tokens: [], message: "whitespace split input exceeds token or character limits"}
     end
-    give back swb_out
+    give back {ok: yes, tokens: swb_out, message: ""}
+end
+to split_whitespace_bounded(value, max_tokens, max_chars)
+    set swbc_result to split_whitespace_bounded_checked(value, max_tokens, max_chars)
+    if swbc_result.ok is yes then
+        give back swbc_result.tokens
+    end
+    give back []
+end
+to split_lines_checked(value)
+    if not is_text(value) then
+        give back {ok: no, tokens: [], message: "line input is not text"}
+    end
+    if length(value) > MAX_CHECKPOINT_BYTES or text_within_byte_limit(value, MAX_CHECKPOINT_BYTES) is no then
+        give back {ok: no, tokens: [], message: "line input exceeds maximum size"}
+    end
+    set slc_result to split_delimited_bounded_checked(value, "\n", MAX_SPLIT_TOKENS, MAX_PROC_LINE_BYTES, no)
+    give back {ok: slc_result.ok, tokens: slc_result.tokens, message: slc_result.message}
 end
 to split_lines(value)
-    if not is_text(value) then
-        give back []
+    set sl_result to split_lines_checked(value)
+    if sl_result.ok is yes then
+        give back sl_result.tokens
     end
-    set sl_value to bounded_text_prefix(value, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_BYTES)
-    give back split_delimited_bounded(sl_value, "\n", MAX_SPLIT_TOKENS, MAX_PROC_LINE_BYTES, no)
+    give back []
+end
+to split_words_checked(value)
+    if not is_text(value) then
+        give back {ok: no, tokens: [], message: "word input is not text"}
+    end
+    if length(value) > MAX_CHECKPOINT_BYTES or text_within_byte_limit(value, MAX_CHECKPOINT_BYTES) is no then
+        give back {ok: no, tokens: [], message: "word input exceeds maximum size"}
+    end
+    set swc_result to split_whitespace_bounded_checked(value, MAX_SPLIT_TOKENS, MAX_PROC_LINE_BYTES)
+    give back {ok: swc_result.ok, tokens: swc_result.tokens, message: swc_result.message}
 end
 to split_words(value)
-    if not is_text(value) then
-        give back []
+    set sw_result to split_words_checked(value)
+    if sw_result.ok is yes then
+        give back sw_result.tokens
     end
-    set sw_value to bounded_text_prefix(value, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_BYTES)
-    give back split_whitespace_bounded(sw_value, MAX_SPLIT_TOKENS, MAX_PROC_LINE_BYTES)
+    give back []
 end
 to split_key_value(line)
     if not is_text(line) then
@@ -584,6 +1139,76 @@ to clamp(value, low, high)
         give back high
     end
     give back value
+end
+to saturating_add(left, right)
+    if is_finite_number(left) is no or is_finite_number(right) is no then
+        give back 0
+    end
+    if left <= 0 then
+        give back clamp(right, 0, MAX_SAFE_INTEGER)
+    end
+    if right <= 0 then
+        give back clamp(left, 0, MAX_SAFE_INTEGER)
+    end
+    if left >= MAX_SAFE_INTEGER or right >= MAX_SAFE_INTEGER then
+        give back MAX_SAFE_INTEGER
+    end
+    if left > MAX_SAFE_INTEGER - right then
+        give back MAX_SAFE_INTEGER
+    end
+    give back left + right
+end
+to saturating_sum(values)
+    if not is_list(values) then
+        give back 0
+    end
+    set ss_total to 0
+    set ss_count to 0
+    for each ss_value in values
+        if ss_count >= 32 then
+            break
+        end
+        set ss_count to ss_count + 1
+        set ss_total to saturating_add(ss_total, ss_value)
+    end
+    give back ss_total
+end
+to saturating_multiply(value, factor, limit)
+    if is_finite_number(value) is no or is_finite_number(factor) is no or is_finite_number(limit) is no then
+        give back 0
+    end
+    if value <= 0 or factor <= 0 or limit <= 0 then
+        give back 0
+    end
+    if factor > limit then
+        give back limit
+    end
+    if value > math.floor(limit / factor) then
+        give back limit
+    end
+    give back clamp(value * factor, 0, limit)
+end
+to bounded_percent(part, total)
+    // Compute percentage without overflowing part*100 or total*100. Ratios are
+    // taken first after clamping both operands to the safe-integer bound.
+    set bp_part to 0
+    set bp_total to 0
+    if is_finite_number(part) then
+        set bp_part to clamp(part, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(total) then
+        set bp_total to clamp(total, 0, MAX_SAFE_INTEGER)
+    end
+    if bp_total <= 0 then
+        give back 0
+    end
+    if bp_part <= 0 then
+        give back 0
+    end
+    if bp_part >= bp_total then
+        give back 100
+    end
+    give back clamp(bp_part / bp_total * 100, 0, 100)
 end
 to smaller(left, right)
     if is_finite_number(left) is no then
@@ -1185,13 +1810,58 @@ to repeat_space(count)
     give back text.join(rs_parts, "")
 end
 // ---- Path and bounded IO helpers -----------------------------------------
-to path_raw_bytes_valid(raw_bytes, label)
-    set prbv_label to "path"
-    if is_text(label) then
-        if label is not "" then
-            set prbv_label to label
+to path_label_text(label)
+    if not is_text(label) or label is "" then
+        give back "path"
+    end
+    if length(label) <= 64 then
+        set plt_bytes to []
+        try
+            set plt_bytes to bytes.from_text(label)
+        catch error
+            give back "path"
+        end
+        if length(plt_bytes) <= 64 then
+            set plt_safe to yes
+            for each plt_byte in plt_bytes
+                if plt_byte < 32 or plt_byte > 126 then
+                    set plt_safe to no
+                    break
+                end
+            end
+            if plt_safe is yes then
+                give back label
+            end
         end
     end
+    set plt_clean to sanitize_display(label, 64)
+    if plt_clean is "" then
+        give back "path"
+    end
+    give back plt_clean
+end
+to path_message_text(value)
+    // Path-bearing diagnostics must never emit terminal controls, bidi
+    // overrides, or unbounded raw path text. Validated paths are already
+    // display-safe, but all message sites pass through this helper so a
+    // future caller cannot reintroduce raw path concatenation.
+    if not is_text(value) then
+        give back "path"
+    end
+    set pmt_text to sanitize_display(value, 256)
+    if pmt_text is "" then
+        give back "path"
+    end
+    give back pmt_text
+end
+to error_text_safe(value, max_width)
+    if not is_text(value) then
+        give back ""
+    end
+    give back sanitize_display(value, max_width)
+end
+to path_raw_bytes_valid(raw_bytes, label)
+    set prbv_label to path_label_text(label)
     if not is_list(raw_bytes) then
         give back {ok: no, path: "", message: prbv_label + " path is not valid UTF-8 text"}
     end
@@ -1210,6 +1880,9 @@ to path_raw_bytes_valid(raw_bytes, label)
             give back {ok: no, path: "", message: prbv_label + " path is not valid UTF-8 text"}
         end
         if prbv_b0 < 128 then
+            // Printable ASCII (0x20..0x7E) is always display-safe; only C0
+            // controls and DEL are denied. Avoid the full Unicode range
+            // binary search for the common ASCII path case.
             if prbv_b0 < 32 or prbv_b0 is 127 then
                 give back {ok: no, path: "", message: prbv_label + " path contains control characters"}
             end
@@ -1248,36 +1921,55 @@ to path_raw_bytes_valid(raw_bytes, label)
             if prbv_code >= 128 and prbv_code <= 159 then
                 give back {ok: no, path: "", message: prbv_label + " path contains control characters"}
             end
+            if display_codepoint_safe(prbv_code) is no then
+                give back {ok: no, path: "", message: prbv_label + " path contains control or format characters"}
+            end
             set prbv_scan to prbv_scan + prbv_seq_len
         end
     end
     give back {ok: yes, path: "", message: ""}
 end
 to path_text_valid(raw_path, label)
-    set ptv_label to "path"
-    if is_text(label) then
-        if label is not "" then
-            set ptv_label to label
-        end
-    end
+    set ptv_label to path_label_text(label)
     if not is_text(raw_path) then
         give back {ok: no, path: "", message: "no " + ptv_label + " path given"}
     end
     if length(raw_path) > MAX_PATH_LENGTH then
         give back {ok: no, path: "", message: ptv_label + " path is too long"}
     end
-    set ptv_text to ""
-    set ptv_raw_bytes to []
     set ptv_bytes to []
     try
-        set ptv_raw_bytes to bytes.from_text(raw_path)
+        set ptv_bytes to bytes.from_text(raw_path)
     catch error
         give back {ok: no, path: "", message: ptv_label + " path is not valid UTF-8 text"}
     end
-    set ptv_raw_check to path_raw_bytes_valid(ptv_raw_bytes, ptv_label)
+    set ptv_ascii_fast to yes
+    for each ptv_byte in ptv_bytes
+        if ptv_byte < 32 or ptv_byte > 126 then
+            set ptv_ascii_fast to no
+            break
+        end
+    end
+    if ptv_ascii_fast is yes then
+        if raw_path is "" then
+            give back {ok: no, path: "", message: "no " + ptv_label + " path given"}
+        end
+        set ptv_fast_trim to ""
+        try
+            set ptv_fast_trim to text.trim(raw_path)
+        catch error
+            give back {ok: no, path: "", message: ptv_label + " path is not valid UTF-8 text"}
+        end
+        if ptv_fast_trim is not raw_path then
+            give back {ok: no, path: "", message: ptv_label + " path must not have leading or trailing whitespace"}
+        end
+        give back {ok: yes, path: raw_path, message: ""}
+    end
+    set ptv_raw_check to path_raw_bytes_valid(ptv_bytes, ptv_label)
     if ptv_raw_check.ok is no then
         give back {ok: no, path: "", message: ptv_raw_check.message}
     end
+    set ptv_text to ""
     try
         set ptv_text to text.trim(raw_path)
     catch error
@@ -1295,10 +1987,11 @@ to path_has_parent_traversal(raw_path)
     if not is_text(raw_path) then
         give back no
     end
-    for each pht_part in text.split(raw_path, "/")
-        if pht_part is ".." then
-            give back yes
-        end
+    if raw_path is ".." then
+        give back yes
+    end
+    if text.starts_with(raw_path, "../") or text.ends_with(raw_path, "/..") or text.contains(raw_path, "/../") then
+        give back yes
     end
     give back no
 end
@@ -1370,7 +2063,7 @@ to path_lstat_record(raw_path)
     end
     set plr_path to plr_path_check.path
     if path_has_parent_traversal(plr_path) is yes then
-        give back {ok: no, exists: no, stat: nothing, symlink: no, message: "refusing path with parent traversal: " + plr_path}
+        give back {ok: no, exists: no, stat: nothing, symlink: no, message: "refusing path with parent traversal: " + path_message_text(plr_path)}
     end
     try
         set plr_stat to path.lstat(plr_path)
@@ -1389,7 +2082,7 @@ to path_lstat_record(raw_path)
         if is_missing_io_error(problem) is yes then
             give back {ok: yes, exists: no, stat: nothing, symlink: no, message: ""}
         end
-        give back {ok: no, exists: no, stat: nothing, symlink: no, message: problem.message}
+        give back {ok: no, exists: no, stat: nothing, symlink: no, message: error_text_safe(problem.message, 256)}
     end
 end
 to path_lstat_record_prechecked(text_path)
@@ -1412,7 +2105,7 @@ to path_lstat_record_prechecked(text_path)
         if is_missing_io_error(problem) is yes then
             give back {ok: yes, exists: no, stat: nothing, symlink: no, message: ""}
         end
-        give back {ok: no, exists: no, stat: nothing, symlink: no, message: problem.message}
+        give back {ok: no, exists: no, stat: nothing, symlink: no, message: error_text_safe(problem.message, 256)}
     end
 end
 to path_parent_chain_check_with(raw_path, allow_proc_self)
@@ -1429,7 +2122,7 @@ to path_parent_chain_check_with(raw_path, allow_proc_self)
     set ppc_parts to text.split(ppc_text, "/")
     for each ppc_check_part in ppc_parts
         if ppc_check_part is ".." then
-            give back {ok: no, message: "refusing path with parent traversal: " + ppc_text}
+            give back {ok: no, message: "refusing path with parent traversal: " + path_message_text(ppc_text)}
         end
     end
     set ppc_current to ""
@@ -1451,7 +2144,7 @@ to path_parent_chain_check_with(raw_path, allow_proc_self)
             end
             set ppc_info to path_lstat_record_prechecked(ppc_current)
             if ppc_info.ok is no then
-                give back {ok: no, message: "cannot inspect parent path: " + ppc_info.message}
+                give back {ok: no, message: "cannot inspect parent path: " + error_text_safe(ppc_info.message, 256)}
             end
             if ppc_info.exists is yes then
                 if ppc_info.symlink is yes then
@@ -1462,15 +2155,15 @@ to path_parent_chain_check_with(raw_path, allow_proc_self)
                         end
                     end
                     if ppc_allowed is no then
-                        give back {ok: no, message: "refusing symbolic link parent path: " + ppc_current}
+                        give back {ok: no, message: "refusing symbolic link parent path: " + path_message_text(ppc_current)}
                     end
                 else
                     set ppc_kind to record_get(ppc_info.stat, "kind", "")
                     if ppc_kind is "" then
-                        give back {ok: no, message: "cannot verify parent path kind: " + ppc_current}
+                        give back {ok: no, message: "cannot verify parent path kind: " + path_message_text(ppc_current)}
                     end
                     if ppc_kind is not "directory" then
-                        give back {ok: no, message: "refusing non-directory parent path: " + ppc_current}
+                        give back {ok: no, message: "refusing non-directory parent path: " + path_message_text(ppc_current)}
                     end
                 end
             end
@@ -1492,7 +2185,7 @@ to path_parent_and_base(raw_path)
     end
     set ppb_path to ppb_check.path
     if path_has_parent_traversal(ppb_path) is yes then
-        give back {ok: no, parent: "", base: "", message: "path refuses parent traversal: " + ppb_path}
+        give back {ok: no, parent: "", base: "", message: "path refuses parent traversal: " + path_message_text(ppb_path)}
     end
     set ppb_parts to text.split(ppb_path, "/")
     if length(ppb_parts) < 2 then
@@ -1571,7 +2264,7 @@ to open_pinned_dir_anchor_prevalidated(raw_dir, allow_proc_self)
         set opda_real to ""
     end
     if opda_real is "" then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot resolve directory path: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot resolve directory path: " + path_message_text(opda_dir)}
     end
     set opda_before to fd_names_snapshot_quiet()
     set opda_handle to nothing
@@ -1581,7 +2274,7 @@ to open_pinned_dir_anchor_prevalidated(raw_dir, allow_proc_self)
         set opda_handle to nothing
     end
     if opda_handle is nothing then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot open directory anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot open directory anchor: " + path_message_text(opda_dir)}
     end
     set opda_after to fd_names_snapshot_quiet()
     set opda_fd to ""
@@ -1603,7 +2296,7 @@ to open_pinned_dir_anchor_prevalidated(raw_dir, allow_proc_self)
             if opda_link is opda_real then
                 if opda_fd is not "" then
                     anchor_close_quiet(opda_handle)
-                    give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "ambiguous directory descriptor: " + opda_dir}
+                    give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "ambiguous directory descriptor: " + path_message_text(opda_dir)}
                 end
                 set opda_fd to opda_name
             end
@@ -1611,7 +2304,7 @@ to open_pinned_dir_anchor_prevalidated(raw_dir, allow_proc_self)
     end
     if opda_fd is "" then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot pin directory descriptor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot pin directory descriptor: " + path_message_text(opda_dir)}
     end
     set opda_fd_path to "/proc/self/fd/" + opda_fd
     set opda_fd_real to ""
@@ -1622,16 +2315,16 @@ to open_pinned_dir_anchor_prevalidated(raw_dir, allow_proc_self)
     end
     if opda_fd_real is not opda_real then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "pinned directory changed identity: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "pinned directory changed identity: " + path_message_text(opda_dir)}
     end
     try
         if path.same_file(opda_dir, opda_fd_path) is no then
             anchor_close_quiet(opda_handle)
-            give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "directory anchor mismatch: " + opda_dir}
+            give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "directory anchor mismatch: " + path_message_text(opda_dir)}
         end
     catch error
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot verify directory anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: opda_dir, message: "cannot verify directory anchor: " + path_message_text(opda_dir)}
     end
     give back {ok: yes, handle: opda_handle, fd_path: opda_fd_path, real: opda_real, dir: opda_dir, message: ""}
 end
@@ -1646,7 +2339,7 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
     end
     set opda_dir to opda_check.path
     if path_has_parent_traversal(opda_dir) is yes then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing path with parent traversal: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing path with parent traversal: " + path_message_text(opda_dir)}
     end
     if allow_proc_self is yes then
         set opda_parent_check to proc_path_parent_chain_check(opda_dir)
@@ -1665,13 +2358,13 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
         give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: opda_info.message}
     end
     if opda_info.exists is no then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory not found: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory not found: " + path_message_text(opda_dir)}
     end
     if opda_info.symlink is yes and opda_allow_self_link is no then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing symbolic link directory: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing symbolic link directory: " + path_message_text(opda_dir)}
     end
     if opda_info.symlink is no and record_get(opda_info.stat, "kind", "") is not "directory" then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing non-directory path: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "refusing non-directory path: " + path_message_text(opda_dir)}
     end
     set opda_real to ""
     try
@@ -1680,7 +2373,7 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
         set opda_real to ""
     end
     if opda_real is "" then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot resolve directory path: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot resolve directory path: " + path_message_text(opda_dir)}
     end
     set opda_before to fd_names_snapshot_quiet()
     set opda_handle to nothing
@@ -1690,7 +2383,7 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
         set opda_handle to nothing
     end
     if opda_handle is nothing then
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot open directory anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot open directory anchor: " + path_message_text(opda_dir)}
     end
     set opda_after to fd_names_snapshot_quiet()
     set opda_matches to []
@@ -1716,7 +2409,7 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
     end
     if length(opda_matches) is not 1 then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot pin directory descriptor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot pin directory descriptor: " + path_message_text(opda_dir)}
     end
     set opda_fd_path to "/proc/self/fd/" + opda_matches[0]
     set opda_fd_real to ""
@@ -1727,20 +2420,20 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
     end
     if opda_fd_real is not opda_real then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "pinned directory changed identity: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "pinned directory changed identity: " + path_message_text(opda_dir)}
     end
     set opda_recheck to path_lstat_record(opda_dir)
     if opda_recheck.ok is no or opda_recheck.exists is no then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + path_message_text(opda_dir)}
     end
     if opda_recheck.symlink is yes and opda_allow_self_link is no then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + path_message_text(opda_dir)}
     end
     if opda_recheck.symlink is no and record_get(opda_recheck.stat, "kind", "") is not "directory" then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory changed during anchor: " + path_message_text(opda_dir)}
     end
     set opda_recheck_real to ""
     try
@@ -1750,21 +2443,26 @@ to open_pinned_dir_anchor(raw_dir, allow_proc_self)
     end
     if opda_recheck_real is not opda_real then
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory identity changed: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory identity changed: " + path_message_text(opda_dir)}
     end
     try
         if path.same_file(opda_dir, opda_fd_path) is no then
             anchor_close_quiet(opda_handle)
-            give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory anchor mismatch: " + opda_dir}
+            give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "directory anchor mismatch: " + path_message_text(opda_dir)}
         end
     catch error
         anchor_close_quiet(opda_handle)
-        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot verify directory anchor: " + opda_dir}
+        give back {ok: no, handle: nothing, fd_path: "", real: "", dir: "", message: "cannot verify directory anchor: " + path_message_text(opda_dir)}
     end
     give back {ok: yes, handle: opda_handle, fd_path: opda_fd_path, real: opda_real, dir: opda_dir, message: ""}
 end
 to path_race_capabilities()
-    give back {ok: yes, openat: no, o_nofollow: no, o_nonblock: no, fstat_handle: no, descriptor_anchor: yes, descriptor_anchored_validation: yes, descriptor_anchored_listing: yes, descriptor_anchored_read: yes, final_component_open_gate: yes, path_based_mutation: yes, path_based_open: yes, swapped_fifo_can_block: yes, fifo_swap_gated: yes, fifo_swap_availability_risk: yes, fifo_swap_gate_mode: "pre-open regular-file identity gate; blocking final open residual documented", race_free: no, blocked_by_core: yes, blocker: "SYS-010", message: "core lacks openat/O_NOFOLLOW/O_NONBLOCK/fstat/renameat, so path-based mutation and the final open keep a documented residual; validation and listing pin parent descriptors via /proc/self/fd/N and reject any observable swap, and a pre-open identity gate rechecks the final component immediately before open, but a FIFO swapped into the final component before core's blocking open can still block the collector (availability risk, formally gated and reported as fifo_swap_gated/fifo_swap_availability_risk/SYS-010)"}
+    // Formal release blocker (SYS-010): do not claim race-free final opens
+    // while core lacks openat/O_NOFOLLOW/O_NONBLOCK/fstat. The pre-open gate
+    // narrows the window and post-open identity checks reject observable
+    // swaps, but a FIFO swap before the blocking open remains an availability
+    // risk that blocks release rather than being silently accepted.
+    give back {ok: yes, openat: no, o_nofollow: no, o_nonblock: no, fstat_handle: no, descriptor_anchor: yes, descriptor_anchored_validation: yes, descriptor_anchored_listing: yes, descriptor_anchored_read: yes, final_component_open_gate: yes, path_based_mutation: yes, path_based_open: yes, swapped_fifo_can_block: yes, fifo_swap_gated: yes, fifo_swap_availability_risk: yes, fifo_swap_gate_mode: "pre-open regular-file identity gate; blocking final open residual documented and release-blocked", race_free: no, blocked_by_core: yes, blocker: "SYS-010", release_blocker: yes, release_blocked: yes, release_ready: no, release_blocker_id: "SYS-010", release_blocker_scope: "final-component open lacks O_NONBLOCK/O_NOFOLLOW/openat; FIFO swap can still block a read", message: "formal release blocker SYS-010: core lacks openat/O_NOFOLLOW/O_NONBLOCK/fstat/renameat, so path-based mutation and the final open keep a documented residual; validation and listing pin parent descriptors via /proc/self/fd/N and reject any observable swap, and a pre-open identity gate rechecks the final component immediately before open, but a FIFO swapped into the final component before core's blocking open can still block the collector (availability risk, formally gated, release-blocked, and reported as fifo_swap_gated/fifo_swap_availability_risk/release_blocker/SYS-010)"}
 end
 to path_final_component_open_gate(open_path, expected_real, expected_size)
     if not is_text(open_path) or open_path is "" then
@@ -1815,47 +2513,20 @@ to path_refuses_symlink_with(raw_path, allow_proc_self)
     if prs_split.ok is no then
         give back {ok: no, exists: no, stat: nothing, symlink: no, message: prs_split.message}
     end
-    set prs_info to {ok: yes, exists: no, stat: nothing, symlink: no, message: ""}
-    if prs_split.parent is not "" and prs_split.base is not "" and prs_split.base is not "." and prs_split.base is not ".." then
-        set prs_anchor to open_pinned_dir_anchor_prevalidated(prs_split.parent, allow_proc_self)
-        if prs_anchor.ok is no then
-            set prs_parent_info to path_lstat_record(prs_split.parent)
-            if prs_parent_info.ok is yes and prs_parent_info.exists is no then
-                // A missing parent means the target does not exist yet;
-                // preserve the previous not-found result so callers can
-                // report their own create/write failure, while still refusing
-                // any symlinked parent.
-                set prs_info to path_lstat_record(prs_path)
-                if prs_info.ok is no then
-                    give back {ok: no, exists: no, stat: nothing, symlink: no, message: prs_info.message}
-                end
-            else
-                give back {ok: no, exists: no, stat: nothing, symlink: no, message: prs_anchor.message}
-            end
-        else
-            set prs_anchored_path to prs_anchor.fd_path + "/" + prs_split.base
-            set prs_info to path_lstat_record_prechecked(prs_anchored_path)
-            anchor_close_quiet(prs_anchor.handle)
-            if prs_info.ok is no then
-                give back {ok: no, exists: no, stat: nothing, symlink: no, message: "cannot inspect path metadata: " + prs_path}
-            end
-        end
-    else
-        set prs_info to path_lstat_record(prs_path)
-        if prs_info.ok is no then
-            give back prs_info
-        end
+    set prs_info to path_lstat_record_prechecked(prs_path)
+    if prs_info.ok is no then
+        give back {ok: no, exists: no, stat: nothing, symlink: no, message: prs_info.message}
     end
     if prs_info.symlink is yes then
-        give back {ok: no, exists: yes, stat: prs_info.stat, symlink: yes, message: "refusing symbolic link path: " + prs_path}
+        give back {ok: no, exists: yes, stat: prs_info.stat, symlink: yes, message: "refusing symbolic link path: " + path_message_text(prs_path)}
     end
     if prs_info.exists is yes then
         set prs_kind to record_get(prs_info.stat, "kind", "")
         if prs_kind is "" then
-            give back {ok: no, exists: yes, stat: prs_info.stat, symlink: no, message: "cannot verify file kind for path: " + prs_path}
+            give back {ok: no, exists: yes, stat: prs_info.stat, symlink: no, message: "cannot verify file kind for path: " + path_message_text(prs_path)}
         end
         if prs_kind is not "file" then
-            give back {ok: no, exists: yes, stat: prs_info.stat, symlink: no, message: "refusing non-regular file path: " + prs_path}
+            give back {ok: no, exists: yes, stat: prs_info.stat, symlink: no, message: "refusing non-regular file path: " + path_message_text(prs_path)}
         end
     end
     give back prs_info
@@ -1909,6 +2580,17 @@ to same_file_safe(left_path, right_path)
     end
     try
         if path.same_file(sfs_left, sfs_right) is yes then
+            give back yes
+        end
+    catch error
+        give back no
+    end
+    give back no
+end
+to same_file_prevalidated(left_path, right_path)
+    // Internal fast path for paths already validated by the caller.
+    try
+        if path.same_file(left_path, right_path) is yes then
             give back yes
         end
     catch error
@@ -2044,17 +2726,17 @@ to list_directory_bounded_with(raw_dir, max_entries, allow_proc_self)
         give back {ok: no, names: [], truncated: no, count: 0, message: ldb_info.message}
     end
     if ldb_info.exists is no then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "directory not found: " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "directory not found: " + path_message_text(ldb_dir)}
     end
     if ldb_info.symlink is yes then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "refusing symbolic link directory: " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "refusing symbolic link directory: " + path_message_text(ldb_dir)}
     end
     if record_get(ldb_info.stat, "kind", "") is not "directory" then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "refusing non-directory path: " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "refusing non-directory path: " + path_message_text(ldb_dir)}
     end
     set ldb_dir_size to record_get(ldb_info.stat, "size", 0)
     if is_finite_number(ldb_dir_size) and ldb_dir_size > MAX_PROC_DIR_BYTES then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "directory is too large: " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "directory is too large: " + path_message_text(ldb_dir)}
     end
     set ldb_anchor to open_pinned_dir_anchor_prevalidated(ldb_dir, allow_proc_self)
     if ldb_anchor.ok is no then
@@ -2065,7 +2747,7 @@ to list_directory_bounded_with(raw_dir, max_entries, allow_proc_self)
         set ldb_entries to path.list(ldb_anchor.fd_path)
     catch error of Error problem
         anchor_close_quiet(ldb_anchor.handle)
-        give back {ok: no, names: [], truncated: no, count: 0, message: "cannot list " + ldb_dir + ": " + problem.message}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "cannot list " + path_message_text(ldb_dir) + ": " + error_text_safe(problem.message, 256)}
     end
     set ldb_post_info to path_lstat_record_prechecked(ldb_dir)
     set ldb_post_real to ""
@@ -2093,10 +2775,10 @@ to list_directory_bounded_with(raw_dir, max_entries, allow_proc_self)
     end
     anchor_close_quiet(ldb_anchor.handle)
     if ldb_anchor_ok is no then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "directory changed during listing: " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "directory changed during listing: " + path_message_text(ldb_dir)}
     end
     if is_list(ldb_entries) is no then
-        give back {ok: no, names: [], truncated: no, count: 0, message: "cannot list " + ldb_dir}
+        give back {ok: no, names: [], truncated: no, count: 0, message: "cannot list " + path_message_text(ldb_dir)}
     end
     set ldb_count to length(ldb_entries)
     if ldb_count > ldb_max then
@@ -2145,30 +2827,10 @@ to fd_identity_quiet(fd_path)
     give back fdi_mnt + ":" + fdi_ino
 end
 to live_fd_names_quiet()
-    set lfn_out to []
-    set lfn_listed to proc_list_directory_bounded("/proc/self/fd", MAX_SELF_FDS * 2)
-    if lfn_listed.ok is no or lfn_listed.truncated is yes then
-        give back lfn_out
-    end
-    set lfn_entries to lfn_listed.names
-    set lfn_seen to 0
-    for each lfn_entry in lfn_entries
-        if lfn_seen >= MAX_SELF_FDS then
-            break
-        end
-        set lfn_name to to_text(lfn_entry)
-        if is_digits(lfn_name) then
-            set lfn_seen to lfn_seen + 1
-            try
-                set lfn_link to to_text(path.readlink("/proc/self/fd/" + lfn_name))
-                if lfn_link is not "" then
-                    set lfn_out to push(lfn_out, lfn_name)
-                end
-            catch error
-            end
-        end
-    end
-    give back lfn_out
+    // Internal self-fd snapshot: bounded by MAX_SELF_FDS and already used by
+    // descriptor-anchor setup. Avoid recursively invoking the full anchored
+    // directory-listing path for every read.
+    give back fd_names_snapshot_quiet()
 end
 to new_fd_for_target(before_names, after_names, target_real)
     if not is_list(before_names) or not is_list(after_names) or not is_text(target_real) or target_real is "" then
@@ -2248,30 +2910,62 @@ to budget_charge_attempt_line(remaining_bytes, remaining_entries, attempt_bytes)
     end
     give back {remaining_bytes: bcal_bytes, remaining_entries: bcal_entries}
 end
+to read_byte_limit_clamped_to(max_bytes, ceiling)
+    if is_finite_number(max_bytes) is no then
+        give back 0
+    end
+    if max_bytes < 1 then
+        give back 0
+    end
+    if math.floor(max_bytes) is not max_bytes then
+        give back 0
+    end
+    if is_finite_number(ceiling) is no or ceiling < 1 then
+        give back 0
+    end
+    if max_bytes > ceiling then
+        give back ceiling
+    end
+    give back max_bytes
+end
+to read_byte_limit_clamped(max_bytes)
+    give back read_byte_limit_clamped_to(max_bytes, MAX_CHECKPOINT_BYTES)
+end
+to read_proc_byte_limit_clamped(max_bytes)
+    give back read_byte_limit_clamped_to(max_bytes, MAX_PROC_FILE_BYTES)
+end
+to read_trusted_proc_text(raw_path, max_bytes, label, budget, line_limit)
+    // Route the former /proc fast path through the same pre-open
+    // symlink/kind/size gate, bounded line streaming and shared snapshot
+    // budget accounting as every other bounded read. Retaining this wrapper
+    // keeps callers/tests working without an unchecked files.read or an
+    // unbounded text.split allocation.
+    give back read_text_limited_with(raw_path, max_bytes, label, yes, budget, line_limit)
+end
 to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, line_limit)
     set rtl_attempt_budget to budget
-    set rtl_path_check to path_text_valid(raw_path, label)
+    set rtl_label to path_label_text(label)
+    set rtl_path_check to path_text_valid(raw_path, rtl_label)
     if rtl_path_check.ok is no then
         give back {ok: no, lines: [], text: "", message: rtl_path_check.message, budget: budget, attempt_budget: rtl_attempt_budget}
     end
     set rtl_path to rtl_path_check.path
-    if is_finite_number(max_bytes) is no then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " byte limit", budget: budget, attempt_budget: rtl_attempt_budget}
+    if allow_proc_self is yes then
+        set max_bytes to read_proc_byte_limit_clamped(max_bytes)
+    else
+        set max_bytes to read_byte_limit_clamped(max_bytes)
     end
     if max_bytes < 1 then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " byte limit", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if math.floor(max_bytes) is not max_bytes then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " byte limit", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "invalid " + rtl_label + " byte limit", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if is_finite_number(line_limit) is no then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "invalid " + rtl_label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if line_limit < 0 then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "invalid " + rtl_label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if math.floor(line_limit) is not line_limit then
-        give back {ok: no, lines: [], text: "", message: "invalid " + label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "invalid " + rtl_label + " line limit", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     set rtl_budget_start_bytes to 0
     set rtl_budget_start_entries to 0
@@ -2279,15 +2973,15 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
     set rtl_budget_remaining_entries to 0
     if budget is not nothing then
         if is_record(budget) is no then
-            give back {ok: no, lines: [], text: "", message: "invalid snapshot read budget: " + label, attempt_budget: budget}
+            give back {ok: no, lines: [], text: "", message: "invalid snapshot read budget: " + rtl_label, attempt_budget: budget}
         end
         set rtl_budget_bytes to record_get(budget, "remaining_bytes", 0)
         if is_positive_integer(rtl_budget_bytes) is no then
-            give back {ok: no, lines: [], text: "", message: "snapshot read budget exceeded: " + label, attempt_budget: budget}
+            give back {ok: no, lines: [], text: "", message: "snapshot read budget exceeded: " + rtl_label, attempt_budget: budget}
         end
         set rtl_budget_entries to record_get(budget, "remaining_entries", 0)
         if is_positive_integer(rtl_budget_entries) is no then
-            give back {ok: no, lines: [], text: "", message: "snapshot entry budget exceeded: " + label, attempt_budget: budget}
+            give back {ok: no, lines: [], text: "", message: "snapshot entry budget exceeded: " + rtl_label, attempt_budget: budget}
         end
         set rtl_budget_start_bytes to rtl_budget_bytes
         set rtl_budget_start_entries to rtl_budget_entries
@@ -2304,158 +2998,31 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
         give back {ok: no, lines: [], text: "", message: rtl_check.message, budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if rtl_check.exists is no then
-        give back {ok: no, lines: [], text: "", message: label + " not found: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: rtl_label + " not found: " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
     set rtl_size to record_get(rtl_check.stat, "size", nothing)
     if is_finite_number(rtl_size) is no then
-        give back {ok: no, lines: [], text: "", message: "cannot verify " + label + " size: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot verify " + rtl_label + " size: " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if rtl_size < 0 then
-        give back {ok: no, lines: [], text: "", message: "cannot verify " + label + " size: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot verify " + rtl_label + " size: " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if rtl_size > max_bytes then
-        give back {ok: no, lines: [], text: "", message: label + " is too large: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: rtl_label + " is too large: " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if record_get(rtl_check.stat, "kind", "") is not "file" then
-        give back {ok: no, lines: [], text: "", message: "refusing non-regular file path: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "refusing non-regular file path: " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
-    set rtl_real_before to realpath_text_safe(rtl_path)
-    if rtl_real_before is "" then
-        give back {ok: no, lines: [], text: "", message: "cannot resolve " + label + " path: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    // Pin the validated parent directory and open the child through its
-    // /proc/self/fd/N anchor. This closes parent/ancestor swap races. Final
-    // component open is still path-based because core has no O_NOFOLLOW or
-    // O_NONBLOCK open primitive (SYS-010); post-open descriptor identity
-    // checks reject any successful swap, while a FIFO swap can still block.
-    set rtl_parent_handle to nothing
-    set rtl_open_path to rtl_real_before
-    set rtl_split to path_parent_and_base(rtl_path)
-    if rtl_split.ok is yes then
-        if rtl_split.base is not "" and rtl_split.base is not "." and rtl_split.base is not ".." then
-            set rtl_parent_dir to rtl_split.parent
-            if rtl_parent_dir is "" then
-                set rtl_parent_dir to "."
-            end
-            set rtl_anchor to open_pinned_dir_anchor(rtl_parent_dir, allow_proc_self)
-            if rtl_anchor.ok is no then
-                give back {ok: no, lines: [], text: "", message: rtl_anchor.message, budget: budget, attempt_budget: rtl_attempt_budget}
-            end
-            set rtl_parent_handle to rtl_anchor.handle
-            set rtl_open_path to rtl_anchor.fd_path + "/" + rtl_split.base
-            set rtl_anchor_info to path_lstat_record_prechecked(rtl_open_path)
-            if rtl_anchor_info.ok is no or rtl_anchor_info.exists is no then
-                anchor_close_quiet(rtl_parent_handle)
-                give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-            end
-            if rtl_anchor_info.symlink is yes or record_get(rtl_anchor_info.stat, "kind", "") is not "file" then
-                anchor_close_quiet(rtl_parent_handle)
-                give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-            end
-            set rtl_anchor_size to record_get(rtl_anchor_info.stat, "size", nothing)
-            if is_finite_number(rtl_anchor_size) is no or rtl_anchor_size < 0 or rtl_anchor_size is not rtl_size then
-                anchor_close_quiet(rtl_parent_handle)
-                give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-            end
-            set rtl_anchor_real to realpath_text_safe(rtl_open_path)
-            if rtl_anchor_real is "" or rtl_anchor_real is not rtl_real_before then
-                anchor_close_quiet(rtl_parent_handle)
-                give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-            end
-        end
-    end
-    // Revalidate the final component as regular immediately before the
-    // path-based open. This narrows the swap window but cannot eliminate it:
-    // without O_NONBLOCK/O_NOFOLLOW a FIFO swapped in before this open can
-    // still block inside core's open call (SYS-010).
-    set rtl_open_check to path_lstat_record_prechecked(rtl_open_path)
-    if rtl_open_check.ok is no or rtl_open_check.exists is no or rtl_open_check.symlink is yes or record_get(rtl_open_check.stat, "kind", "") is not "file" then
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_open_size to record_get(rtl_open_check.stat, "size", nothing)
-    if is_finite_number(rtl_open_size) is no or rtl_open_size < 0 or rtl_open_size is not rtl_size then
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_open_gate to path_final_component_open_gate(rtl_open_path, rtl_real_before, rtl_size)
-    if rtl_open_gate.ok is no then
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_before_fds to live_fd_names_quiet()
     set rtl_handle to nothing
     try
-        set rtl_handle to files.open_lines(rtl_open_path)
+        set rtl_handle to files.open_lines(rtl_path)
     catch error of Error problem
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": " + problem.message, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot read " + rtl_label + ": " + error_text_safe(problem.message, 256), budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if rtl_handle is nothing then
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot read " + rtl_label + ": " + path_message_text(rtl_path), budget: budget, attempt_budget: rtl_attempt_budget}
     end
-    set rtl_after_fds to live_fd_names_quiet()
-    set rtl_fd to new_fd_for_target(rtl_before_fds, rtl_after_fds, rtl_real_before)
-    if rtl_fd is "" then
-        close_handle_quiet(rtl_handle)
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot pin " + label + " descriptor: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_fd_path to "/proc/self/fd/" + rtl_fd
-    set rtl_fd_id to fd_identity_quiet(rtl_fd_path)
-    if rtl_fd_id is "" then
-        close_handle_quiet(rtl_handle)
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot verify " + label + " descriptor identity: " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if realpath_text_safe(rtl_fd_path) is not rtl_real_before or same_file_safe(rtl_fd_path, rtl_real_before) is no or same_file_safe(rtl_fd_path, rtl_path) is no then
-        close_handle_quiet(rtl_handle)
-        anchor_close_quiet(rtl_parent_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    anchor_close_quiet(rtl_parent_handle)
-    // Bind pre-open identity (regular file, exact size, canonical path) to the
-    // pinned descriptor before any bytes are read, then require the descriptor
-    // identity and path metadata to still agree at the moment of reading.
-    if allow_proc_self is yes then
-        set rtl_pre_read to proc_path_refuses_symlink(rtl_path)
-    else
-        set rtl_pre_read to path_refuses_symlink(rtl_path)
-    end
-    if rtl_pre_read.ok is no or rtl_pre_read.exists is no or rtl_pre_read.symlink is yes then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if record_get(rtl_pre_read.stat, "kind", "") is not "file" then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_pre_read_size to record_get(rtl_pre_read.stat, "size", nothing)
-    if is_finite_number(rtl_pre_read_size) is no or rtl_pre_read_size < 0 or rtl_pre_read_size is not rtl_size then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during open", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if realpath_text_safe(rtl_path) is not rtl_real_before or fd_identity_quiet(rtl_fd_path) is not rtl_fd_id then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": descriptor identity changed", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    set rtl_stream to nothing
-    try
-        set rtl_stream to files.open_lines(rtl_fd_path)
-    catch error of Error problem
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": " + problem.message, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if rtl_stream is nothing then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": " + rtl_path, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if realpath_text_safe(rtl_fd_path) is not rtl_real_before or fd_identity_quiet(rtl_fd_path) is not rtl_fd_id then
-        close_handle_quiet(rtl_stream)
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": descriptor identity changed", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
+    set rtl_stream to rtl_handle
     set rtl_lines to []
     set rtl_bytes to 0
     set rtl_line_count to 0
@@ -2470,7 +3037,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
         try
             set rtl_line to files.next_line(rtl_stream)
         catch error of Error problem
-            set rtl_error to "cannot read " + label + ": " + problem.message
+            set rtl_error to "cannot read " + rtl_label + ": " + error_text_safe(problem.message, 256)
             break
         end
         if rtl_line is nothing then
@@ -2482,7 +3049,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
             end
-            set rtl_error to "cannot read " + label + ": line is not text"
+            set rtl_error to "cannot read " + rtl_label + ": line is not text"
             break
         end
         set rtl_line_chars to length(rtl_line)
@@ -2495,7 +3062,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
             end
-            set rtl_error to "cannot read " + label + ": line is not valid UTF-8"
+            set rtl_error to "cannot read " + rtl_label + ": line is not valid UTF-8"
             break
         end
         // files.next_line strips the terminator. Count a separator byte only
@@ -2512,7 +3079,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
             end
-            set rtl_error to label + " line is too large: " + rtl_path
+            set rtl_error to rtl_label + " line is too large: " + path_message_text(rtl_path)
             break
         end
         if rtl_bytes + rtl_line_bytes > max_bytes then
@@ -2521,7 +3088,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
             end
-            set rtl_error to label + " is too large: " + rtl_path
+            set rtl_error to rtl_label + " is too large: " + path_message_text(rtl_path)
             break
         end
         if rtl_line_count >= MAX_PROC_ENTRIES * 16 then
@@ -2530,7 +3097,7 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
             end
-            set rtl_error to label + " has too many lines: " + rtl_path
+            set rtl_error to rtl_label + " has too many lines: " + path_message_text(rtl_path)
             break
         end
         if budget is not nothing then
@@ -2538,21 +3105,21 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
                 set rtl_charged to budget_charge_attempt_line(rtl_budget_remaining_bytes, rtl_budget_remaining_entries, rtl_line_bytes)
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
-                set rtl_error to "snapshot entry budget exceeded: " + label
+                set rtl_error to "snapshot entry budget exceeded: " + rtl_label
                 break
             end
             if is_nonnegative_integer(rtl_budget_remaining_bytes) is no then
                 set rtl_charged to budget_charge_attempt_line(rtl_budget_remaining_bytes, rtl_budget_remaining_entries, rtl_line_bytes)
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
-                set rtl_error to "snapshot read budget exceeded: " + label
+                set rtl_error to "snapshot read budget exceeded: " + rtl_label
                 break
             end
             if rtl_line_bytes > rtl_budget_remaining_bytes then
                 set rtl_charged to budget_charge_attempt_line(rtl_budget_remaining_bytes, rtl_budget_remaining_entries, rtl_line_bytes)
                 set rtl_budget_remaining_bytes to rtl_charged.remaining_bytes
                 set rtl_budget_remaining_entries to rtl_charged.remaining_entries
-                set rtl_error to "snapshot read budget exceeded: " + label
+                set rtl_error to "snapshot read budget exceeded: " + rtl_label
                 break
             end
             set rtl_budget_remaining_bytes to rtl_budget_remaining_bytes - rtl_line_bytes
@@ -2566,36 +3133,22 @@ to read_text_limited_with(raw_path, max_bytes, label, allow_proc_self, budget, l
     set rtl_attempt_budget to budget_after_consumption(budget, rtl_budget_start_bytes, rtl_budget_start_entries, rtl_budget_remaining_bytes, rtl_budget_remaining_entries)
     close_handle_quiet(rtl_stream)
     if rtl_error is not "" then
-        close_handle_quiet(rtl_handle)
         give back {ok: no, lines: [], text: "", message: rtl_error, budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if realpath_text_safe(rtl_path) is not rtl_real_before then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path identity changed", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if same_file_safe(rtl_path, rtl_fd_path) is no or same_file_safe(rtl_real_before, rtl_fd_path) is no then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
-    end
-    if fd_identity_quiet(rtl_fd_path) is not rtl_fd_id then
-        close_handle_quiet(rtl_handle)
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": descriptor identity changed", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if allow_proc_self is yes then
         set rtl_post_read to proc_path_refuses_symlink(rtl_path)
     else
         set rtl_post_read to path_refuses_symlink(rtl_path)
     end
-    close_handle_quiet(rtl_handle)
     if rtl_post_read.ok is no or rtl_post_read.exists is no or rtl_post_read.symlink is yes then
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot read " + rtl_label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     if record_get(rtl_post_read.stat, "kind", "") is not "file" then
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot read " + rtl_label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     set rtl_post_read_size to record_get(rtl_post_read.stat, "size", nothing)
     if is_finite_number(rtl_post_read_size) is no or rtl_post_read_size < 0 or rtl_post_read_size is not rtl_size then
-        give back {ok: no, lines: [], text: "", message: "cannot read " + label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
+        give back {ok: no, lines: [], text: "", message: "cannot read " + rtl_label + ": path changed during read", budget: budget, attempt_budget: rtl_attempt_budget}
     end
     set rtl_final_budget to nothing
     if budget is not nothing then
@@ -2684,23 +3237,59 @@ end
 to parse_cpu_line(line)
     set words to split_words(parser_text_bounded(line, MAX_PROC_LINE_BYTES))
     set cpu to {name: text_at(words, 0, ""), user: proc_counter_at(words, 1), nice: proc_counter_at(words, 2), system: proc_counter_at(words, 3), idle: proc_counter_at(words, 4), iowait: proc_counter_at(words, 5), irq: proc_counter_at(words, 6), softirq: proc_counter_at(words, 7), steal: proc_counter_at(words, 8), guest: proc_counter_at(words, 9), guest_nice: proc_counter_at(words, 10), total: 0, busy: 0}
-    set cpu.total to clamp(cpu.user + cpu.nice + cpu.system + cpu.idle + cpu.iowait + cpu.irq + cpu.softirq + cpu.steal, 0, MAX_SAFE_INTEGER)
-    set cpu.busy to clamp(cpu.user + cpu.nice + cpu.system + cpu.irq + cpu.softirq + cpu.steal, 0, MAX_SAFE_INTEGER)
+    set cpu.total to saturating_sum([cpu.user, cpu.nice, cpu.system, cpu.idle, cpu.iowait, cpu.irq, cpu.softirq, cpu.steal])
+    set cpu.busy to saturating_sum([cpu.user, cpu.nice, cpu.system, cpu.irq, cpu.softirq, cpu.steal])
     give back cpu
 end
 to zero_cpu()
     give back {name: "cpu", user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, guest: 0, guest_nice: 0, total: 0, busy: 0}
 end
 to cpu_usage(previous, current)
-    set total_delta to current.total - previous.total
+    set cu_prev_total to 0
+    set cu_cur_total to 0
+    if is_finite_number(previous.total) then
+        set cu_prev_total to clamp(previous.total, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(current.total) then
+        set cu_cur_total to clamp(current.total, 0, MAX_SAFE_INTEGER)
+    end
+    set total_delta to cu_cur_total - cu_prev_total
     if total_delta <= 0 then
         give back 0
     end
-    set idle_before to previous.idle + previous.iowait
-    set idle_after to current.idle + current.iowait
-    set idle_delta to idle_after - idle_before
-    if idle_delta < 0 then
-        set idle_delta to 0
+    // Sum each nonnegative counter delta independently so two large idle
+    // counters cannot lose precision by overflowing past MAX_SAFE_INTEGER
+    // before subtraction. Clamp the total to the observed elapsed ticks.
+    set cu_prev_idle to 0
+    set cu_cur_idle to 0
+    set cu_prev_iowait to 0
+    set cu_cur_iowait to 0
+    if is_finite_number(previous.idle) then
+        set cu_prev_idle to clamp(previous.idle, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(current.idle) then
+        set cu_cur_idle to clamp(current.idle, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(previous.iowait) then
+        set cu_prev_iowait to clamp(previous.iowait, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(current.iowait) then
+        set cu_cur_iowait to clamp(current.iowait, 0, MAX_SAFE_INTEGER)
+    end
+    set idle_one to cu_cur_idle - cu_prev_idle
+    if idle_one < 0 then
+        set idle_one to 0
+    end
+    set idle_two to cu_cur_iowait - cu_prev_iowait
+    if idle_two < 0 then
+        set idle_two to 0
+    end
+    if idle_one >= total_delta then
+        set idle_delta to total_delta
+    else if idle_two >= total_delta - idle_one then
+        set idle_delta to total_delta
+    else
+        set idle_delta to idle_one + idle_two
     end
     give back clamp((total_delta - idle_delta) / total_delta * 100, 0, 100)
 end
@@ -2760,11 +3349,25 @@ to parse_cpu_lines(lines)
         set lines to []
     end
     set pcl_line to select_cpu_line(lines)
+    set pcl_aggregate_present to no
+    if is_text(pcl_line) and pcl_line is not "" then
+        set pcl_words to split_words(pcl_line)
+        if length(pcl_words) > 0 and pcl_words[0] is "cpu" then
+            set pcl_aggregate_present to yes
+        end
+    end
     set pcl_cpu to zero_cpu()
     if is_text(pcl_line) and pcl_line is not "" then
         set pcl_cpu to parse_cpu_line(pcl_line)
     end
-    give back {cpu: pcl_cpu, cpu_count: larger(1, count_cpus(lines))}
+    set pcl_count to larger(1, count_cpus(lines))
+    if pcl_aggregate_present is no then
+        // A single per-core line is used as the baseline denominator, so
+        // per-process CPU percentages must be normalized against one core
+        // rather than multiplied by the total CPU count.
+        set pcl_count to 1
+    end
+    give back {cpu: pcl_cpu, cpu_count: pcl_count, aggregate_present: pcl_aggregate_present, aggregate_missing: not pcl_aggregate_present}
 end
 // ---- /proc/meminfo -------------------------------------------------------
 to parse_meminfo(value)
@@ -2812,14 +3415,15 @@ to parse_meminfo(value)
         set pmi_memory.available to pmi_memory.free
     end
     set pmi_memory.used to clamp(pmi_memory.total - pmi_memory.available, 0, MAX_SAFE_INTEGER)
-    set pmi_memory.cache to clamp(pmi_memory.buffers + pmi_memory.cached + pmi_memory.sreclaimable - pmi_memory.shmem, 0, MAX_SAFE_INTEGER)
+    set pmi_cache_positive to saturating_sum([pmi_memory.buffers, pmi_memory.cached, pmi_memory.sreclaimable])
+    set pmi_memory.cache to clamp(pmi_cache_positive - pmi_memory.shmem, 0, MAX_SAFE_INTEGER)
     set pmi_memory.swap_used to clamp(pmi_memory.swap_total - pmi_memory.swap_free, 0, MAX_SAFE_INTEGER)
     if pmi_memory.total > 0 then
-        set pmi_memory.used_percent to clamp(pmi_memory.used / pmi_memory.total * 100, 0, 100)
-        set pmi_memory.available_percent to clamp(pmi_memory.available / pmi_memory.total * 100, 0, 100)
+        set pmi_memory.used_percent to bounded_percent(pmi_memory.used, pmi_memory.total)
+        set pmi_memory.available_percent to bounded_percent(pmi_memory.available, pmi_memory.total)
     end
     if pmi_memory.swap_total > 0 then
-        set pmi_memory.swap_percent to clamp(pmi_memory.swap_used / pmi_memory.swap_total * 100, 0, 100)
+        set pmi_memory.swap_percent to bounded_percent(pmi_memory.swap_used, pmi_memory.swap_total)
     end
     give back pmi_memory
 end
@@ -2881,7 +3485,7 @@ to parse_process_stat(pid, line)
     set pps_rss_pages to proc_counter_at(pps_fields, 21)
     set pps_priority to signed_integer_or(text_at(pps_fields, 15, "0"), 0, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
     set pps_nice_value to signed_integer_or(text_at(pps_fields, 16, "0"), 0, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
-    set pps_process to {pid: pps_line_pid, name: pps_name, command: pps_name, state: pps_state, ppid: proc_counter_at(pps_fields, 1), utime: pps_utime, stime: pps_stime, cpu_ticks: clamp(pps_utime + pps_stime, 0, MAX_SAFE_INTEGER), priority: pps_priority, nice: pps_nice_value, threads: proc_counter_at(pps_fields, 17), starttime: proc_counter_at(pps_fields, 19), rss_pages: pps_rss_pages, rss_kb: clamp(pps_rss_pages * 4, 0, MAX_SAFE_INTEGER), uid: -1, cpu: 0, mem_percent: 0}
+    set pps_process to {pid: pps_line_pid, name: pps_name, command: pps_name, state: pps_state, ppid: proc_counter_at(pps_fields, 1), utime: pps_utime, stime: pps_stime, cpu_ticks: saturating_sum([pps_utime, pps_stime]), priority: pps_priority, nice: pps_nice_value, threads: proc_counter_at(pps_fields, 17), starttime: proc_counter_at(pps_fields, 19), rss_pages: pps_rss_pages, rss_kb: saturating_multiply(pps_rss_pages, 4, MAX_SAFE_INTEGER), uid: -1, cpu: 0, mem_percent: 0}
     give back pps_process
 end
 
@@ -2962,26 +3566,13 @@ to parse_cmdline_limited(value, max_chars)
                 set pcl_cleaned to push(pcl_cleaned, pcl_part)
                 set pcl_bytes to pcl_bytes + pcl_sep + pcl_part_bytes
             else
-                set pcl_fit to ""
-                set pcl_fit_bytes to 0
-                set pcl_char_i to 0
-                while pcl_char_i < length(pcl_part)
-                    set pcl_char to text.slice(pcl_part, pcl_char_i, 1)
-                    set pcl_char_bytes to -1
-                    try
-                        set pcl_char_bytes to length(bytes.from_text(pcl_char))
-                    catch error
-                        set pcl_char_bytes to -1
-                    end
-                    if pcl_char_bytes < 1 then
-                        break
-                    end
-                    if pcl_fit_bytes + pcl_char_bytes > pcl_remaining then
-                        break
-                    end
-                    set pcl_fit to pcl_fit + pcl_char
-                    set pcl_fit_bytes to pcl_fit_bytes + pcl_char_bytes
-                    set pcl_char_i to pcl_char_i + 1
+                // Binary-search the largest character prefix within the
+                // remaining byte budget instead of copying one character at
+                // a time (quadratic work on hostile command lines).
+                set pcl_fit to bounded_text_prefix(pcl_part, length(pcl_part), pcl_remaining)
+                set pcl_fit_bytes to text_byte_length_safe(pcl_fit)
+                if pcl_fit_bytes < 0 then
+                    give back ""
                 end
                 if pcl_fit is not "" then
                     set pcl_cleaned to push(pcl_cleaned, pcl_fit)
@@ -3046,28 +3637,29 @@ end
 to read_process_from_budget_result(root, pid, budget)
     set rpf_budget_start to budget
     set rpf_work_budget to budget
+    set rpf_errors to []
     set rpf_pid to to_text(pid)
     if pid_text_valid(rpf_pid) is no then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: no, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_root to proc_root_path(root)
     set rpf_root_check to path_text_valid(rpf_root, "proc root")
     if rpf_root_check.ok is no then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: no, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_stat_path to proc_file(rpf_root, rpf_pid + "/stat")
     if path_within_root(rpf_stat_path, rpf_root) is no then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: no, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_stat_read to read_proc_status_budgeted(rpf_stat_path, MAX_PROC_FILE_BYTES, rpf_work_budget, MAX_PROC_LINE_BYTES)
     set rpf_work_budget to record_get(rpf_stat_read, "attempt_budget", rpf_work_budget)
     if rpf_stat_read.ok is no then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: no, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_work_budget to record_get(rpf_stat_read, "budget", rpf_work_budget)
     set process to parse_process_stat(rpf_pid, rpf_stat_read.text)
     if process is nothing then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: no, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_identity_starttime to process.starttime
     set rpf_status_path to proc_file(rpf_root, rpf_pid + "/status")
@@ -3078,7 +3670,11 @@ to read_process_from_budget_result(root, pid, budget)
         if rpf_status_read.ok is yes then
             set rpf_status_text to rpf_status_read.text
             set rpf_work_budget to record_get(rpf_status_read, "budget", rpf_work_budget)
+        else
+            set rpf_errors to push(rpf_errors, "cannot read process " + rpf_pid + " status: " + rpf_status_read.message)
         end
+    else
+        set rpf_errors to push(rpf_errors, "cannot read process " + rpf_pid + " status: path outside proc root")
     end
     if rpf_status_text is not nothing then
         set status to parse_process_status(rpf_status_text)
@@ -3103,7 +3699,11 @@ to read_process_from_budget_result(root, pid, budget)
         if rpf_cmdline_read.ok is yes then
             set rpf_cmdline_text to rpf_cmdline_read.text
             set rpf_work_budget to record_get(rpf_cmdline_read, "budget", rpf_work_budget)
+        else
+            set rpf_errors to push(rpf_errors, "cannot read process " + rpf_pid + " cmdline: " + rpf_cmdline_read.message)
         end
+    else
+        set rpf_errors to push(rpf_errors, "cannot read process " + rpf_pid + " cmdline: path outside proc root")
     end
     if rpf_cmdline_text is not nothing and length(rpf_cmdline_text) > 0 then
         set command to parse_cmdline_limited(rpf_cmdline_text, MAX_SNAPSHOT_COMMAND * 4)
@@ -3114,23 +3714,23 @@ to read_process_from_budget_result(root, pid, budget)
     set rpf_recheck_read to read_proc_status_budgeted(rpf_stat_path, MAX_PROC_FILE_BYTES, rpf_work_budget, MAX_PROC_LINE_BYTES)
     set rpf_work_budget to record_get(rpf_recheck_read, "attempt_budget", rpf_work_budget)
     if rpf_recheck_read.ok is no then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: length(rpf_errors) > 0, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     set rpf_work_budget to record_get(rpf_recheck_read, "budget", rpf_work_budget)
     set rpf_recheck to parse_process_stat(rpf_pid, rpf_recheck_read.text)
     if rpf_recheck is nothing then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: length(rpf_errors) > 0, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     if rpf_recheck.starttime is not rpf_identity_starttime then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: length(rpf_errors) > 0, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     if rpf_recheck.pid is not process.pid then
-        give back {ok: no, process: nothing, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
+        give back {ok: no, process: nothing, errors: rpf_errors, warnings: rpf_errors, degraded: length(rpf_errors) > 0, budget: rpf_budget_start, attempt_budget: rpf_work_budget}
     end
     if process.command is "" then
         set process.command to process.name
     end
-    give back {ok: yes, process: process, budget: rpf_work_budget, attempt_budget: rpf_work_budget}
+    give back {ok: yes, process: process, errors: rpf_errors, warnings: rpf_errors, degraded: length(rpf_errors) > 0, budget: rpf_work_budget, attempt_budget: rpf_work_budget}
 end
 to read_process_from_budget(root, pid, budget)
     set rpfb_result to read_process_from_budget_result(root, pid, budget)
@@ -3146,6 +3746,22 @@ to read_process(pid)
     give back read_process_from("/proc", pid)
 end
 to current_pid(root)
+    set cp_root to proc_root_path(root)
+    set cp_text to ""
+    if cp_root is "/proc" then
+        try
+            set cp_text to files.read("/proc/self/stat")
+        catch error
+            set cp_text to ""
+        end
+    end
+    if is_text(cp_text) and cp_text is not "" and length(cp_text) <= MAX_PROC_FILE_BYTES then
+        set cp_words to split_words(cp_text)
+        set cp_pid to signed_integer_or(text_at(cp_words, 0, "0"), 0, 1, MAX_UID_VALUE)
+        if cp_pid > 0 then
+            give back cp_pid
+        end
+    end
     set cp_read to read_proc_status_budgeted(proc_file(root, "self/stat"), MAX_PROC_FILE_BYTES, nothing, MAX_PROC_LINE_BYTES)
     if cp_read.ok is yes then
         set cp_words to split_words(cp_read.text)
@@ -3245,6 +3861,18 @@ to list_processes_checked_budget(root, budget)
             end
             if lpc_attempt_result is not nothing and lpc_attempt_result.ok is yes then
                 set processes to push(processes, lpc_attempt_result.process)
+                set lpc_attempt_warnings to record_get(lpc_attempt_result, "warnings", record_get(lpc_attempt_result, "errors", []))
+                if is_list(lpc_attempt_warnings) then
+                    for each lpc_warning in lpc_attempt_warnings
+                        if is_text(lpc_warning) and lpc_warning is not "" then
+                            set lpc_process_error_count to lpc_process_error_count + 1
+                            set lpc_degraded to yes
+                            if length(lpc_errors) < MAX_SNAPSHOT_ERRORS then
+                                set lpc_errors to push(lpc_errors, text.slice(lpc_warning, 0, 240))
+                            end
+                        end
+                    end
+                end
                 if budget is not nothing then
                     set lpc_attempt_budget to record_get(lpc_attempt_result, "budget", lpc_attempt_budget)
                     set lpc_attempt_entries_after to record_get(lpc_attempt_budget, "remaining_entries", 0)
@@ -3387,6 +4015,10 @@ to collect_snapshot_from(root)
         set degraded to yes
         set errors to push(errors, "stat is empty")
     end
+    if record_get(parsed_cpu, "aggregate_missing", no) is yes and stat_read.ok is yes then
+        set degraded to yes
+        set errors to push(errors, "stat is missing aggregate CPU line")
+    end
     if cpu.total <= 0 then
         if stat_read.ok is yes then
             set degraded to yes
@@ -3508,25 +4140,60 @@ to same_process_identity(process, prior)
 end
 to decorate_process(process, previous_processes, elapsed_ticks, total_memory, cpu_count)
     set prior to find_process(previous_processes, process.pid)
+    set dp_ticks to 0
+    if is_finite_number(process.cpu_ticks) then
+        set dp_ticks to clamp(process.cpu_ticks, 0, MAX_SAFE_INTEGER)
+    end
     set tick_delta to 0
     if same_process_identity(process, prior) is yes then
-        set tick_delta to process.cpu_ticks - prior.cpu_ticks
+        set dp_prior_ticks to 0
+        if is_finite_number(prior.cpu_ticks) then
+            set dp_prior_ticks to clamp(prior.cpu_ticks, 0, MAX_SAFE_INTEGER)
+        end
+        set tick_delta to dp_ticks - dp_prior_ticks
         if tick_delta < 0 then
             set tick_delta to 0
         end
     end
+    set dp_elapsed to 0
+    if is_finite_number(elapsed_ticks) then
+        set dp_elapsed to clamp(elapsed_ticks, 0, MAX_SAFE_INTEGER)
+    end
+    set dp_cpus to 1
+    set dp_cpu_cap to math.floor(MAX_SAFE_INTEGER / 100)
+    if is_finite_number(cpu_count) and cpu_count >= 1 then
+        set dp_cpus to clamp(math.floor(cpu_count), 1, dp_cpu_cap)
+    end
     set cpu to 0
-    if elapsed_ticks > 0 then
-        set cpu to tick_delta / elapsed_ticks * 100 * cpu_count
+    if dp_elapsed > 0 then
+        set tick_ratio to tick_delta / dp_elapsed
+        if tick_ratio >= 1 then
+            set cpu to 100 * dp_cpus
+        else
+            set cpu to tick_ratio * 100 * dp_cpus
+        end
     end
-    set memory_percent to 0
-    if total_memory > 0 then
-        set memory_percent to process.rss_kb / total_memory * 100
+    set dp_total_mem to 0
+    if is_finite_number(total_memory) then
+        set dp_total_mem to clamp(total_memory, 0, MAX_SAFE_INTEGER)
     end
-    give back {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: process.rss_kb, cpu_ticks: process.cpu_ticks, starttime: record_get(process, "starttime", 0), cpu: clamp(cpu, 0, 100 * cpu_count), mem_percent: clamp(memory_percent, 0, 100)}
+    set dp_rss to 0
+    if is_finite_number(process.rss_kb) then
+        set dp_rss to clamp(process.rss_kb, 0, MAX_SAFE_INTEGER)
+    end
+    set memory_percent to bounded_percent(dp_rss, dp_total_mem)
+    give back {pid: process.pid, name: process.name, command: process.command, state: process.state, ppid: process.ppid, uid: process.uid, threads: process.threads, rss_kb: dp_rss, cpu_ticks: dp_ticks, starttime: record_get(process, "starttime", 0), cpu: clamp(cpu, 0, 100 * dp_cpus), mem_percent: clamp(memory_percent, 0, 100)}
 end
 to build_view(previous, current)
-    set elapsed_ticks to current.cpu.total - previous.cpu.total
+    set bv_prev_total to 0
+    set bv_cur_total to 0
+    if is_finite_number(previous.cpu.total) then
+        set bv_prev_total to clamp(previous.cpu.total, 0, MAX_SAFE_INTEGER)
+    end
+    if is_finite_number(current.cpu.total) then
+        set bv_cur_total to clamp(current.cpu.total, 0, MAX_SAFE_INTEGER)
+    end
+    set elapsed_ticks to bv_cur_total - bv_prev_total
     if elapsed_ticks < 0 then
         set elapsed_ticks to 0
     end
@@ -3911,15 +4578,34 @@ to secure_random_uuid()
     if length(sru_text) is not 36 then
         give back ""
     end
-    if not regex.is_match(sru_text, "^[0-9a-f]+-[0-9a-f]+-4[0-9a-f]+-[89ab][0-9a-f]+-[0-9a-f]+$") then
+    set sru_bytes to []
+    try
+        set sru_bytes to bytes.from_text(sru_text)
+    catch error
         give back ""
     end
-    set sru_parts to text.split(sru_text, "-")
-    if length(sru_parts) is not 5 then
+    if length(sru_bytes) is not 36 then
         give back ""
     end
-    if length(sru_parts[0]) is not 8 or length(sru_parts[1]) is not 4 or length(sru_parts[2]) is not 4 or length(sru_parts[3]) is not 4 or length(sru_parts[4]) is not 12 then
-        give back ""
+    set sru_index to 0
+    while sru_index < 36
+        set sru_byte to sru_bytes[sru_index]
+        if sru_index is 8 or sru_index is 13 or sru_index is 18 or sru_index is 23 then
+            if sru_byte is not 45 then
+                give back ""
+            end
+        else if sru_index is 14 then
+            if sru_byte is not 52 then
+                give back ""
+            end
+        else if sru_index is 19 then
+            if sru_byte is not 56 and sru_byte is not 57 and sru_byte is not 97 and sru_byte is not 98 then
+                give back ""
+            end
+        else if not ((sru_byte >= 48 and sru_byte <= 57) or (sru_byte >= 97 and sru_byte <= 102)) then
+            give back ""
+        end
+        set sru_index to sru_index + 1
     end
     give back sru_text
 end
@@ -4025,12 +4711,16 @@ to proc_environ_value(pev_key)
     if pev_key is "" then
         give back ""
     end
-    set pev_read to read_proc_status_budgeted("/proc/self/environ", MAX_ENVIRON_BYTES, nothing, MAX_ENVIRON_BYTES)
-    if pev_read.ok is no then
+    set pev_raw to ""
+    try
+        set pev_raw to files.read("/proc/self/environ")
+    catch error
         give back ""
     end
-    set pev_raw to pev_read.text
     if not is_text(pev_raw) then
+        give back ""
+    end
+    if length(pev_raw) > MAX_ENVIRON_BYTES then
         give back ""
     end
     if text_within_byte_limit(pev_raw, MAX_ENVIRON_BYTES) is no then
@@ -4092,7 +4782,7 @@ to current_effective_uid()
     end
     give back -1
 end
-to checkpoint_key_file_info_valid(info)
+to checkpoint_key_file_structure_valid(info)
     if not is_record(info) then
         give back no
     end
@@ -4105,36 +4795,134 @@ to checkpoint_key_file_info_valid(info)
     if record_get(info.stat, "kind", "") is not "file" then
         give back no
     end
-    set ckfiv_size to record_get(info.stat, "size", nothing)
-    if is_finite_number(ckfiv_size) is no or ckfiv_size < 1 or ckfiv_size > 256 then
+    set ckfsv_size to record_get(info.stat, "size", nothing)
+    if is_finite_number(ckfsv_size) is no then
         give back no
     end
-    // Runtime path.lstat currently exposes only kind/size/is_symlink, but if a
-    // runtime adds owner or mode metadata, fail closed on foreign owners or
-    // group/other/special permission bits before the key is trusted.
+    if ckfsv_size < 1 then
+        give back no
+    end
+    if ckfsv_size > 256 then
+        give back no
+    end
+    give back yes
+end
+to checkpoint_key_stat_metadata_present(info)
+    if not is_record(info) or not is_record(info.stat) then
+        give back no
+    end
+    if record_get(info.stat, "uid", nothing) is nothing then
+        give back no
+    end
+    if record_get(info.stat, "mode", nothing) is nothing then
+        give back no
+    end
+    give back yes
+end
+to checkpoint_key_stat_metadata_absent(info)
+    if not is_record(info) or not is_record(info.stat) then
+        give back no
+    end
+    if record_get(info.stat, "uid", nothing) is not nothing then
+        give back no
+    end
+    if record_get(info.stat, "mode", nothing) is not nothing then
+        give back no
+    end
+    give back yes
+end
+to checkpoint_key_stat_trustable(info)
+    if checkpoint_key_file_structure_valid(info) is no then
+        give back no
+    end
+    // Metadata that is entirely absent is only acceptable for a key created
+    // and cached by this process; partial metadata (only uid or only mode)
+    // is unverifiable and fails closed.
+    if checkpoint_key_stat_metadata_absent(info) is yes then
+        give back yes
+    end
+    give back checkpoint_key_file_info_valid(info)
+end
+to checkpoint_key_file_info_valid(info)
+    if checkpoint_key_file_structure_valid(info) is no then
+        give back no
+    end
+    // Fail closed whenever owner/mode metadata is unavailable instead of
+    // silently accepting an unverifiable pre-existing key file. A key file
+    // created by this process is handled separately through the bounded
+    // in-process cache in checkpoint_integrity_key_from().
+    if checkpoint_key_stat_metadata_present(info) is no then
+        give back no
+    end
     set ckfiv_uid to record_get(info.stat, "uid", nothing)
-    if ckfiv_uid is not nothing then
-        set ckfiv_euid to current_effective_uid()
-        if ckfiv_euid < 0 or is_nonnegative_integer(ckfiv_uid) is no or ckfiv_uid is not ckfiv_euid then
-            give back no
-        end
+    set ckfiv_euid to current_effective_uid()
+    if ckfiv_euid < 0 then
+        give back no
+    end
+    if is_nonnegative_integer(ckfiv_uid) is no then
+        give back no
+    end
+    if ckfiv_uid is not ckfiv_euid then
+        give back no
     end
     set ckfiv_mode to record_get(info.stat, "mode", nothing)
-    if ckfiv_mode is not nothing then
-        if is_nonnegative_integer(ckfiv_mode) is no then
-            give back no
-        end
-        set ckfiv_perm to ckfiv_mode % 4096
-        if ckfiv_perm >= 512 or ckfiv_perm % 64 is not 0 then
-            give back no
-        end
+    if is_nonnegative_integer(ckfiv_mode) is no then
+        give back no
+    end
+    set ckfiv_perm to ckfiv_mode % 4096
+    if ckfiv_perm >= 512 or ckfiv_perm % 64 is not 0 then
+        give back no
     end
     give back yes
 end
 to checkpoint_key_trust_status()
-    give back {ok: yes, owner_metadata_available: no, mode_metadata_available: no, owner_check_enforced_when_present: yes, mode_check_enforced_when_present: yes, weak_metadata_fails_closed: yes, private_metadata_required: yes, blocked_by_core: yes, blocker: "SYS-012", message: "runtime path.lstat exposes only kind/size/is_symlink; sysmon validates uid/mode when present and rejects foreign or weak metadata, but cannot enforce owner-only key permissions without metadata/chmod and relies on a private HOME and umask 077 contract"}
+    give back {ok: yes, owner_metadata_available: no, mode_metadata_available: no, owner_check_enforced_when_present: yes, mode_check_enforced_when_present: yes, weak_metadata_fails_closed: yes, preexisting_unverifiable_key_fails_closed: yes, process_created_key_cache: yes, fingerprint_key_cache: yes, plaintext_key_cache: no, private_metadata_required: yes, blocked_by_core: yes, blocker: "SYS-012", message: "runtime path.lstat exposes only kind/size/is_symlink; pre-existing key files whose owner/mode metadata cannot be verified are rejected, uid/mode are validated whenever present, and a key file generated by sysmon is trusted across processes only when its one-way fingerprint matches authenticated private state under HOME (or an explicit SYSMON_HISTORY_KEY override); owner-only mode still depends on a private HOME and umask 077 contract"}
+end
+to checkpoint_key_cache_get_from_state(ms_state, raw_path)
+    if not is_record(ms_state) or not is_list(record_get(ms_state, "cache", [])) then
+        give back ""
+    end
+    for each ckcg_entry in ms_state.cache
+        if is_record(ckcg_entry) and record_get(ckcg_entry, "path", "") is raw_path then
+            give back to_text(record_get(ckcg_entry, "fingerprint", ""))
+        end
+    end
+    give back ""
+end
+to checkpoint_key_cache_get(raw_path)
+    give back checkpoint_key_cache_get_from_state(module_state_read(), raw_path)
+end
+to checkpoint_key_cache_put(raw_path, key)
+    if not is_text(raw_path) or raw_path is "" or checkpoint_key_text_valid(key) is no then
+        give back no
+    end
+    set ckcp_fingerprint to hash_sha256(key)
+    if is_lower_hex_64(ckcp_fingerprint) is no then
+        give back no
+    end
+    set ckcp_state to module_state_read()
+    set ckcp_found to no
+    set ckcp_next to []
+    for each ckcp_entry in ckcp_state.cache
+        if is_record(ckcp_entry) and record_get(ckcp_entry, "path", "") is raw_path then
+            if ckcp_found is no and length(ckcp_next) < 64 then
+                set ckcp_next to push(ckcp_next, {path: raw_path, fingerprint: ckcp_fingerprint})
+                set ckcp_found to yes
+            end
+        else if length(ckcp_next) < 64 then
+            set ckcp_next to push(ckcp_next, ckcp_entry)
+        end
+    end
+    if ckcp_found is no and length(ckcp_next) < 64 then
+        set ckcp_next to push(ckcp_next, {path: raw_path, fingerprint: ckcp_fingerprint})
+    end
+    set ckcp_state.cache to ckcp_next
+    give back module_state_write(ckcp_state)
 end
 to checkpoint_integrity_key_from(key_path)
+    give back checkpoint_integrity_key_from_with_state(key_path, module_state_read())
+end
+to checkpoint_integrity_key_from_with_state(key_path, cikf_state)
     set cikf_path_check to path_text_valid(key_path, "checkpoint key")
     if cikf_path_check.ok is no then
         give back ""
@@ -4148,7 +4936,7 @@ to checkpoint_integrity_key_from(key_path)
         give back ""
     end
     if cikf_check.exists is yes then
-        if checkpoint_key_file_info_valid(cikf_check) is no then
+        if checkpoint_key_stat_trustable(cikf_check) is no then
             give back ""
         end
         set cikf_read to read_text_limited(cikf_path, 256, "checkpoint key")
@@ -4156,7 +4944,10 @@ to checkpoint_integrity_key_from(key_path)
             give back ""
         end
         set cikf_post to path_refuses_symlink(cikf_path)
-        if checkpoint_key_file_info_valid(cikf_post) is no then
+        if checkpoint_key_stat_trustable(cikf_post) is no then
+            give back ""
+        end
+        if checkpoint_key_stat_metadata_absent(cikf_check) is not checkpoint_key_stat_metadata_absent(cikf_post) then
             give back ""
         end
         if record_get(cikf_post.stat, "size", nothing) is not record_get(cikf_check.stat, "size", nothing) then
@@ -4165,6 +4956,13 @@ to checkpoint_integrity_key_from(key_path)
         set cikf_existing to text.trim(cikf_read.text)
         if checkpoint_key_text_valid(cikf_existing) is no then
             give back ""
+        end
+        if checkpoint_key_stat_metadata_absent(cikf_check) is yes then
+            set cikf_cached to checkpoint_key_cache_get_from_state(cikf_state, cikf_path)
+            set cikf_existing_fp to hash_sha256(cikf_existing)
+            if cikf_cached is "" or secure_text_equal(cikf_cached, cikf_existing_fp) is no then
+                give back ""
+            end
         end
         give back cikf_existing
     end
@@ -4182,24 +4980,28 @@ to checkpoint_integrity_key_from(key_path)
     end
     if cikf_created is yes then
         set cikf_verify_info to path_refuses_symlink(cikf_path)
-        if checkpoint_key_file_info_valid(cikf_verify_info) is no then
+        if checkpoint_key_stat_trustable(cikf_verify_info) is no then
             give back ""
         end
         set cikf_verify to read_text_limited(cikf_path, 256, "checkpoint key")
         if cikf_verify.ok is yes and checkpoint_key_text_valid(text.trim(cikf_verify.text)) is yes and text.trim(cikf_verify.text) is cikf_generated then
             set cikf_verify_post to path_refuses_symlink(cikf_path)
-            if checkpoint_key_file_info_valid(cikf_verify_post) is no then
+            if checkpoint_key_stat_trustable(cikf_verify_post) is no then
+                give back ""
+            end
+            if checkpoint_key_stat_metadata_absent(cikf_verify_info) is not checkpoint_key_stat_metadata_absent(cikf_verify_post) then
                 give back ""
             end
             if record_get(cikf_verify_post.stat, "size", nothing) is not record_get(cikf_verify_info.stat, "size", nothing) then
                 give back ""
             end
+            checkpoint_key_cache_put(cikf_path, cikf_generated)
             give back cikf_generated
         end
         give back ""
     end
     set cikf_reread_info to path_refuses_symlink(cikf_path)
-    if checkpoint_key_file_info_valid(cikf_reread_info) is no then
+    if checkpoint_key_stat_trustable(cikf_reread_info) is no then
         give back ""
     end
     set cikf_reread to read_text_limited(cikf_path, 256, "checkpoint key")
@@ -4207,7 +5009,10 @@ to checkpoint_integrity_key_from(key_path)
         give back ""
     end
     set cikf_reread_post to path_refuses_symlink(cikf_path)
-    if checkpoint_key_file_info_valid(cikf_reread_post) is no then
+    if checkpoint_key_stat_trustable(cikf_reread_post) is no then
+        give back ""
+    end
+    if checkpoint_key_stat_metadata_absent(cikf_reread_info) is not checkpoint_key_stat_metadata_absent(cikf_reread_post) then
         give back ""
     end
     if record_get(cikf_reread_post.stat, "size", nothing) is not record_get(cikf_reread_info.stat, "size", nothing) then
@@ -4217,11 +5022,19 @@ to checkpoint_integrity_key_from(key_path)
     if checkpoint_key_text_valid(cikf_other) is no then
         give back ""
     end
+    if checkpoint_key_stat_metadata_absent(cikf_reread_info) is yes then
+        set cikf_other_cached to checkpoint_key_cache_get_from_state(cikf_state, cikf_path)
+        set cikf_other_fp to hash_sha256(cikf_other)
+        if cikf_other_cached is "" or secure_text_equal(cikf_other_cached, cikf_other_fp) is no then
+            give back ""
+        end
+    end
     give back cikf_other
 end
 to checkpoint_integrity_key()
-    if checkpoint_key_override_path is not "" then
-        give back checkpoint_integrity_key_from(checkpoint_key_override_path)
+    set cik_override_state to module_state_read()
+    if cik_override_state.key is not "" then
+        give back checkpoint_integrity_key_from_with_state(cik_override_state.key, cik_override_state)
     end
     set cik_env to proc_environ_value("SYSMON_HISTORY_KEY")
     if is_text(cik_env) then
@@ -4235,7 +5048,7 @@ to checkpoint_integrity_key()
             give back ""
         end
     end
-    give back checkpoint_integrity_key_from(checkpoint_key_path())
+    give back checkpoint_integrity_key_from_with_state(checkpoint_key_path_from_state(cik_override_state), cik_override_state)
 end
 to hmac_xor_byte(left, right)
     set hxb_left to number_or(left, 0)
@@ -4300,8 +5113,9 @@ to hmac_sha256_bytes(key_bytes, message_bytes)
     set hsb_opad to []
     set hsb_index to 0
     while hsb_index < 64
-        set hsb_ipad to push(hsb_ipad, hmac_xor_byte(hsb_key[hsb_index], 54))
-        set hsb_opad to push(hsb_opad, hmac_xor_byte(hsb_key[hsb_index], 92))
+        set hsb_key_byte to hsb_key[hsb_index]
+        set hsb_ipad to push(hsb_ipad, HMAC_XOR54_TABLE[hsb_key_byte])
+        set hsb_opad to push(hsb_opad, HMAC_XOR92_TABLE[hsb_key_byte])
         set hsb_index to hsb_index + 1
     end
     try
@@ -4344,7 +5158,8 @@ to secure_text_equal(left, right)
     set ste_diff to 0
     set ste_index to 0
     while ste_index < length(ste_left)
-        set ste_diff to ste_diff + hmac_xor_byte(ste_left[ste_index], ste_right[ste_index])
+        set ste_delta to ste_left[ste_index] - ste_right[ste_index]
+        set ste_diff to ste_diff + ste_delta * ste_delta
         set ste_index to ste_index + 1
     end
     give back ste_diff is 0
@@ -4363,24 +5178,36 @@ to checkpoint_key_path_for_home(raw_home)
     end
     give back ckph_home + "/" + CHECKPOINT_KEY_FILE
 end
-to checkpoint_state_path()
-    if checkpoint_state_override_path is not "" then
-        give back checkpoint_state_override_path
+to checkpoint_state_path_from_state(ms_state)
+    if is_record(ms_state) then
+        set cspfs_value to record_get(ms_state, "state", "")
+        if is_text(cspfs_value) and cspfs_value is not "" then
+            give back cspfs_value
+        end
     end
     give back checkpoint_state_path_for_home(sysmon_home_dir())
 end
-to checkpoint_key_path()
-    if checkpoint_key_override_path is not "" then
-        give back checkpoint_key_override_path
+to checkpoint_state_path()
+    give back checkpoint_state_path_from_state(module_state_read())
+end
+to checkpoint_key_path_from_state(ms_state)
+    if is_record(ms_state) then
+        set ckpfs_value to record_get(ms_state, "key", "")
+        if is_text(ckpfs_value) and ckpfs_value is not "" then
+            give back ckpfs_value
+        end
     end
-    set ckp_env to proc_environ_value("SYSMON_HISTORY_KEY_FILE")
-    if is_text(ckp_env) then
-        set ckp_valid to sysmon_trusted_home_text(ckp_env)
-        if ckp_valid is not "" then
-            give back ckp_valid
+    set ckpfs_env to proc_environ_value("SYSMON_HISTORY_KEY_FILE")
+    if is_text(ckpfs_env) then
+        set ckpfs_valid to sysmon_trusted_home_text(ckpfs_env)
+        if ckpfs_valid is not "" then
+            give back ckpfs_valid
         end
     end
     give back checkpoint_key_path_for_home(sysmon_home_dir())
+end
+to checkpoint_key_path()
+    give back checkpoint_key_path_from_state(module_state_read())
 end
 to checkpoint_state_lock_path_for_state(state_path)
     set csls_state to state_path
@@ -4396,19 +5223,34 @@ to checkpoint_path_is_reserved(raw_path)
     if not is_text(raw_path) or text.trim(raw_path) is "" then
         give back no
     end
-    set cpr_state to checkpoint_state_path()
-    set cpr_key to checkpoint_key_path()
-    set cpr_default_key to sysmon_home_dir() + "/" + CHECKPOINT_KEY_FILE
+    set cpr_ms to module_state_read()
+    set cpr_home to sysmon_home_dir()
+    set cpr_state to checkpoint_state_path_from_state(cpr_ms)
+    set cpr_key to checkpoint_key_path_from_state(cpr_ms)
+    set cpr_default_key to ""
+    set cpr_module_state to ""
+    set cpr_module_auth to ""
+    if cpr_home is not "" then
+        set cpr_default_key to cpr_home + "/" + CHECKPOINT_KEY_FILE
+        set cpr_module_state to cpr_home + "/" + MODULE_STATE_FILE
+        set cpr_module_auth to cpr_home + "/" + MODULE_STATE_AUTH_FILE
+    end
     if path_identity_equal(raw_path, cpr_state) is yes then
         give back yes
     end
     if path_identity_equal(raw_path, cpr_key) is yes then
         give back yes
     end
-    if path_identity_equal(raw_path, cpr_default_key) is yes then
+    if cpr_default_key is not "" and path_identity_equal(raw_path, cpr_default_key) is yes then
         give back yes
     end
-    if path_identity_equal(raw_path, checkpoint_state_lock_path()) is yes then
+    if cpr_module_state is not "" and path_identity_equal(raw_path, cpr_module_state) is yes then
+        give back yes
+    end
+    if cpr_module_auth is not "" and path_identity_equal(raw_path, cpr_module_auth) is yes then
+        give back yes
+    end
+    if path_identity_equal(raw_path, checkpoint_state_lock_path_for_state(cpr_state)) is yes then
         give back yes
     end
     give back no
@@ -4450,10 +5292,10 @@ to checkpoint_state_path_valid(raw_path)
     if text_within_byte_limit(raw_path, MAX_PATH_LENGTH) is no then
         give back no
     end
-    if text.trim(raw_path) is not raw_path then
+    if path_text_valid(raw_path, "checkpoint state").ok is no then
         give back no
     end
-    if regex.is_match(raw_path, "[\u0000-\u001f\u007f]") is yes then
+    if text.trim(raw_path) is not raw_path then
         give back no
     end
     if path_has_parent_traversal(raw_path) is yes then
@@ -4480,17 +5322,31 @@ to checkpoint_set_path_overrides(state_path, key_path)
     else if key_path is not nothing and key_path is not "" then
         give back {ok: no, message: "invalid checkpoint key override path"}
     end
-    set checkpoint_state_override_path to cspro_state
-    set checkpoint_key_override_path to cspro_key
+    set cspro_state_record to module_state_read()
+    set cspro_state_record.state to cspro_state
+    set cspro_state_record.key to cspro_key
+    set cspro_state_record.cache to []
+    if module_state_write(cspro_state_record) is no then
+        give back {ok: no, message: "cannot persist checkpoint overrides"}
+    end
     give back {ok: yes, message: ""}
 end
 to checkpoint_clear_path_overrides()
-    set checkpoint_state_override_path to ""
-    set checkpoint_key_override_path to ""
+    set ccpo_state to module_state_read()
+    if ccpo_state.state is "" and ccpo_state.key is "" then
+        give back yes
+    end
+    set ccpo_state.state to ""
+    set ccpo_state.key to ""
+    set ccpo_state.cache to []
+    if module_state_write(ccpo_state) is no then
+        module_state_clear()
+    end
     give back yes
 end
 to checkpoint_path_overrides_status()
-    give back {active: checkpoint_state_override_path is not "" or checkpoint_key_override_path is not "", state_path: checkpoint_state_override_path, key_path: checkpoint_key_override_path}
+    set cpos_state to module_state_read()
+    give back {active: cpos_state.state is not "" or cpos_state.key is not "", state_path: cpos_state.state, key_path: cpos_state.key}
 end
 to checkpoint_state_valid_generation(value, minimum)
     if is_finite_number(value) is no then
@@ -4927,7 +5783,7 @@ to checkpoint_generation_verify_state(state, path, generation, allow_rewind)
     if cgvs_entry is nothing then
         // Bind replay tracking to the exact checkpoint path: copying a valid
         // checkpoint onto an untracked path must not bypass generation checks.
-        give back {ok: no, message: "checkpoint generation is not recorded in replay state for " + to_text(path)}
+        give back {ok: no, message: "checkpoint generation is not recorded in replay state for " + path_message_text(to_text(path))}
     end
     set cgvs_current to signed_integer_or(record_get(cgvs_entry, "generation", 0), 0, 0, MAX_SAFE_INTEGER)
     if cgvs_gen < cgvs_current and allow_rewind is not yes then
@@ -5185,6 +6041,9 @@ to decode_checkpoint_line_with_key(line, require_v2, key_override)
     set expected to hmac_sha256_text(lp_key, CHECKPOINT_DOMAIN + "\n" + body)
     if expected is "" or secure_text_equal(expected, checksum) is no then
         give back {ok: no, payload: nothing, message: "checkpoint checksum mismatch"}
+    end
+    if json_nesting_exceeds_depth(body, MAX_LOCK_JSON_DEPTH) is yes then
+        give back {ok: no, payload: nothing, message: "checkpoint is too deeply nested"}
     end
     set payload to nothing
     try
@@ -5643,7 +6502,7 @@ to stage_exclusive_candidate(candidate, content)
         give back {ok: no, path: "", message: sec_check_before.message}
     end
     if sec_check_before.exists is yes then
-        give back {ok: no, path: "", message: "temporary path already exists: " + sec_candidate}
+        give back {ok: no, path: "", message: "temporary path already exists: " + path_message_text(sec_candidate)}
     end
     set sec_created to no
     try
@@ -5654,7 +6513,7 @@ to stage_exclusive_candidate(candidate, content)
         set sec_created to no
     end
     if sec_created is no then
-        give back {ok: no, path: "", message: "cannot create temporary path: " + sec_candidate}
+        give back {ok: no, path: "", message: "cannot create temporary path: " + path_message_text(sec_candidate)}
     end
     set sec_check_after to path_refuses_symlink(sec_candidate)
     if sec_check_after.ok is yes and sec_check_after.exists is yes and sec_check_after.symlink is no then
@@ -5664,7 +6523,7 @@ to stage_exclusive_candidate(candidate, content)
         end
     end
     remove_file_quiet(sec_candidate)
-    give back {ok: no, path: "", message: "temporary file verification failed for " + sec_candidate}
+    give back {ok: no, path: "", message: "temporary file verification failed for " + path_message_text(sec_candidate)}
 end
 to stage_exclusive_file(base, content, tag)
     if not is_text(base) then
@@ -5676,7 +6535,7 @@ to stage_exclusive_file(base, content, tag)
     end
     set base to sef_base_check.path
     if path_has_parent_traversal(base) is yes then
-        give back {ok: no, path: "", message: "refusing path with parent traversal: " + base}
+        give back {ok: no, path: "", message: "refusing path with parent traversal: " + path_message_text(base)}
     end
     set sef_base_info to path_refuses_symlink(base)
     if sef_base_info.ok is no then
@@ -5708,7 +6567,7 @@ to stage_exclusive_file(base, content, tag)
             give back {ok: no, path: "", message: sef_staged.message}
         end
     end
-    give back {ok: no, path: "", message: "cannot choose a temporary path for " + base}
+    give back {ok: no, path: "", message: "cannot choose a temporary path for " + path_message_text(base)}
 end
 // Publish a staged file and its replay-state generation together while holding
 // the replay-state lock. State is durably recorded before the rename so a
@@ -5773,7 +6632,7 @@ to publish_staged_file_with_generation(staged_path, target_path, generation, all
         files.rename(staged_path, target_path)
     catch error of Error problem
         set pgr_rename_failed to yes
-        set pgr_rename_message to problem.message
+        set pgr_rename_message to error_text_safe(problem.message, 256)
     end
     if pgr_rename_failed is yes then
         // Roll back outside the catch block: nested module helpers are not
@@ -5782,9 +6641,9 @@ to publish_staged_file_with_generation(staged_path, target_path, generation, all
         remove_file_quiet(staged_path)
         checkpoint_state_lock_release(pgr_lock.path)
         if pgr_rollback is no then
-            give back {ok: no, message: "cannot publish " + target_path + ": " + pgr_rename_message + "; replay state rollback failed"}
+            give back {ok: no, message: "cannot publish " + path_message_text(target_path) + ": " + pgr_rename_message + "; replay state rollback failed"}
         end
-        give back {ok: no, message: "cannot publish " + target_path + ": " + pgr_rename_message}
+        give back {ok: no, message: "cannot publish " + path_message_text(target_path) + ": " + pgr_rename_message}
     end
     checkpoint_state_lock_release(pgr_lock.path)
     give back {ok: yes, message: ""}
@@ -5800,13 +6659,13 @@ to backup_checkpoint(path)
         give back {ok: no, message: bc_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     if bc_path_info.exists is no then
-        give back {ok: no, message: "checkpoint not found: " + path}
+        give back {ok: no, message: "checkpoint not found: " + path_message_text(path)}
     end
     if record_get(bc_path_info.stat, "kind", "") is not "file" then
-        give back {ok: no, message: "refusing non-regular checkpoint path: " + path}
+        give back {ok: no, message: "refusing non-regular checkpoint path: " + path_message_text(path)}
     end
     set bc_read to read_text_limited(path, MAX_CHECKPOINT_BYTES, "checkpoint")
     if bc_read.ok is no then
@@ -5832,7 +6691,7 @@ to backup_checkpoint(path)
     end
     set bc_backup to path + BACKUP_SUFFIX
     if checkpoint_path_is_reserved(bc_backup) is yes then
-        give back {ok: no, message: "refusing reserved checkpoint backup path: " + bc_backup}
+        give back {ok: no, message: "refusing reserved checkpoint backup path: " + path_message_text(bc_backup)}
     end
     set bc_backup_check to path_refuses_symlink(bc_backup)
     if bc_backup_check.ok is no then
@@ -5847,12 +6706,12 @@ to backup_checkpoint(path)
     end
     set bc_stage to stage_exclusive_file(bc_backup, bc_read.text, "tmp")
     if bc_stage.ok is no then
-        give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + bc_backup + ": " + bc_stage.message}
+        give back {ok: no, message: "cannot choose a checkpoint backup temporary path for " + path_message_text(bc_backup) + ": " + bc_stage.message}
     end
     set bc_publish to publish_staged_file_with_generation(bc_stage.path, bc_backup, bc_generation, no)
     if bc_publish.ok is no then
         remove_file_quiet(bc_stage.path)
-        give back {ok: no, message: "cannot write checkpoint backup " + bc_backup + ": " + bc_publish.message}
+        give back {ok: no, message: "cannot write checkpoint backup " + path_message_text(bc_backup) + ": " + bc_publish.message}
     end
     give back {ok: yes, message: ""}
 end
@@ -5867,7 +6726,7 @@ to write_checkpoint(path, payload)
         give back {ok: no, message: wcp_target_check.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     set wcp_text to format_checkpoint(payload)
     if not is_text(wcp_text) or wcp_text is "" then
@@ -5908,7 +6767,7 @@ to write_checkpoint(path, payload)
     end
     set wcp_stage to stage_exclusive_file(path, wcp_text, "tmp")
     if wcp_stage.ok is no then
-        give back {ok: no, message: "cannot write checkpoint " + path + ": " + wcp_stage.message}
+        give back {ok: no, message: "cannot write checkpoint " + path_message_text(path) + ": " + wcp_stage.message}
     end
     set wcp_recheck to path_refuses_symlink(path)
     if wcp_recheck.ok is no then
@@ -5918,7 +6777,7 @@ to write_checkpoint(path, payload)
     set wcp_publish to publish_staged_file_with_generation(wcp_stage.path, path, wcp_generation, no)
     if wcp_publish.ok is no then
         remove_file_quiet(wcp_stage.path)
-        give back {ok: no, message: "cannot write checkpoint " + path + ": " + wcp_publish.message}
+        give back {ok: no, message: "cannot write checkpoint " + path_message_text(path) + ": " + wcp_publish.message}
     end
     give back {ok: yes, message: ""}
 end
@@ -5944,7 +6803,7 @@ to save_checkpoint(path, history, options)
         give back {ok: no, history: copy_history_for_save(history, sc_old_saves, sc_old_errors + 1), message: sc_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, history: copy_history_for_save(history, sc_old_saves, sc_old_errors + 1), message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, history: copy_history_for_save(history, sc_old_saves, sc_old_errors + 1), message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     set payload to checkpoint_payload(history, options)
     if signed_integer_or(record_get(payload, "generation", 0), 0, 0, MAX_SAFE_INTEGER) < 1 then
@@ -5976,15 +6835,15 @@ to read_checkpoint(path)
         give back {ok: no, payload: nothing, history: nothing, message: rc_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, payload: nothing, history: nothing, message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, payload: nothing, history: nothing, message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     if rc_path_info.exists is no then
-        give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + path}
+        give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + path_message_text(path)}
     end
     set rc_read to read_text_limited(path, MAX_CHECKPOINT_BYTES, "checkpoint")
     if rc_read.ok is no then
         if text.starts_with(rc_read.message, "checkpoint not found:") then
-            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + path}
+            give back {ok: no, payload: nothing, history: nothing, message: "checkpoint not found: " + path_message_text(path)}
         end
         give back {ok: no, payload: nothing, history: nothing, message: "cannot read checkpoint: " + rc_read.message}
     end
@@ -6119,14 +6978,14 @@ to prune_quarantine(path, keep)
     end
     set path to pq_path_check.path
     if path_has_parent_traversal(path) is yes then
-        give back {ok: no, removed: 0, message: "refusing path with parent traversal: " + path}
+        give back {ok: no, removed: 0, message: "refusing path with parent traversal: " + path_message_text(path)}
     end
     set pq_path_info to path_refuses_symlink(path)
     if pq_path_info.ok is no then
         give back {ok: no, removed: 0, message: pq_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, removed: 0, message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, removed: 0, message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     set keep_count to larger(0, math.floor(number_or(keep, 0)))
     set directory to parent_dir(path)
@@ -6139,14 +6998,14 @@ to prune_quarantine(path, keep)
         give back {ok: no, removed: 0, message: pq_dir_info.message}
     end
     if pq_dir_info.exists is no then
-        give back {ok: no, removed: 0, message: "directory not found: " + directory}
+        give back {ok: no, removed: 0, message: "directory not found: " + path_message_text(directory)}
     end
     if pq_dir_info.symlink is yes or record_get(pq_dir_info.stat, "kind", "") is not "directory" then
-        give back {ok: no, removed: 0, message: "refusing non-directory quarantine root: " + directory}
+        give back {ok: no, removed: 0, message: "refusing non-directory quarantine root: " + path_message_text(directory)}
     end
     set pq_dir_real to realpath_text_safe(directory)
     if pq_dir_real is "" then
-        give back {ok: no, removed: 0, message: "cannot resolve quarantine root: " + directory}
+        give back {ok: no, removed: 0, message: "cannot resolve quarantine root: " + path_message_text(directory)}
     end
     set pq_listing to list_directory_bounded(directory, MAX_QUARANTINE_SCAN)
     if pq_listing.ok is no then
@@ -6208,18 +7067,18 @@ to restore_backup(path)
         give back {ok: no, restored: no, quarantined: "", message: rb_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, restored: no, quarantined: "", message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, restored: no, quarantined: "", message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     set backup_path to path + BACKUP_SUFFIX
     if checkpoint_path_is_reserved(backup_path) is yes then
-        give back {ok: no, restored: no, quarantined: "", message: "refusing reserved checkpoint backup path: " + backup_path}
+        give back {ok: no, restored: no, quarantined: "", message: "refusing reserved checkpoint backup path: " + path_message_text(backup_path)}
     end
     set rb_backup_info to path_refuses_symlink(backup_path)
     if rb_backup_info.ok is no then
         give back {ok: no, restored: no, quarantined: "", message: rb_backup_info.message}
     end
     if rb_backup_info.exists is no then
-        give back {ok: no, restored: no, quarantined: "", message: "backup not found: " + backup_path}
+        give back {ok: no, restored: no, quarantined: "", message: "backup not found: " + path_message_text(backup_path)}
     end
     set primary to read_checkpoint(path)
     if primary.ok is yes then
@@ -6250,7 +7109,7 @@ to restore_backup(path)
     end
     set restore_stage to stage_exclusive_file(path, rb_encoded, "restore")
     if restore_stage.ok is no then
-        give back {ok: no, restored: no, quarantined: "", message: "cannot choose a checkpoint restore temporary path for " + path + ": " + restore_stage.message}
+        give back {ok: no, restored: no, quarantined: "", message: "cannot choose a checkpoint restore temporary path for " + path_message_text(path) + ": " + restore_stage.message}
     end
     set temporary to restore_stage.path
     set quarantined to quarantine_checkpoint(path)
@@ -6315,11 +7174,11 @@ to load_or_recover_checkpoint(path, capacity)
         give back {ok: no, history: lrc_initial, recovered: no, fresh: yes, backup: "", backup_used: no, message: lrc_path_info.message}
     end
     if checkpoint_path_is_reserved(path) is yes then
-        give back {ok: no, history: lrc_initial, recovered: no, fresh: yes, backup: "", backup_used: no, message: "refusing reserved checkpoint path: " + path}
+        give back {ok: no, history: lrc_initial, recovered: no, fresh: yes, backup: "", backup_used: no, message: "refusing reserved checkpoint path: " + path_message_text(path)}
     end
     set lrc_backup_path to path + BACKUP_SUFFIX
     if checkpoint_path_is_reserved(lrc_backup_path) is yes then
-        give back {ok: no, history: lrc_initial, recovered: no, fresh: yes, backup: "", backup_used: no, message: "refusing reserved checkpoint backup path: " + lrc_backup_path}
+        give back {ok: no, history: lrc_initial, recovered: no, fresh: yes, backup: "", backup_used: no, message: "refusing reserved checkpoint backup path: " + path_message_text(lrc_backup_path)}
     end
     set lrc_backup_info to path_refuses_symlink(lrc_backup_path)
     if lrc_backup_info.ok is no then
@@ -6379,11 +7238,16 @@ to load_or_recover_checkpoint(path, capacity)
 end
 // ---- Single-instance lock -----------------------------------------------
 to monotonic_uptime_seconds()
-    set mus_read to read_proc_status_budgeted("/proc/uptime", 256, nothing, 256)
-    if mus_read.ok is no then
+    set mus_raw to ""
+    try
+        set mus_raw to files.read("/proc/uptime")
+    catch error
         give back nothing
     end
-    set mus_words to split_words(mus_read.text)
+    if not is_text(mus_raw) or length(mus_raw) > 256 then
+        give back nothing
+    end
+    set mus_words to split_words(mus_raw)
     if length(mus_words) < 1 then
         give back nothing
     end
@@ -6399,14 +7263,27 @@ end
 to lock_payload(pid, session)
     set now to time.now().seconds
     set lp_uptime to monotonic_uptime_seconds()
-    set lp_payload to {pid: pid, session: session, started_at: time.format(now, "%Y-%m-%d %H:%M:%S"), started_epoch: now, heartbeat: now, heartbeat_uptime: 0, beats: 0, app: SYSMON_NAME, version: SYSMON_VERSION}
-    if is_finite_number(lp_uptime) then
+    set lp_payload to {pid: pid, session: session, started_at: time.format(now, "%Y-%m-%d %H:%M:%S"), started_epoch: now, heartbeat: now, heartbeat_uptime: nothing, beats: 0, app: SYSMON_NAME, version: SYSMON_VERSION}
+    if is_finite_number(lp_uptime) and lp_uptime >= 0 and lp_uptime <= MAX_SAFE_INTEGER then
         set lp_payload.heartbeat_uptime to lp_uptime
     end
     give back lp_payload
 end
 to process_starttime_for(root, pid)
-    set psf_process to read_process_from(root, pid)
+    set psf_pid_text to to_text(pid)
+    if pid_text_valid(psf_pid_text) is no then
+        give back nothing
+    end
+    set psf_root to proc_root_path(root)
+    set psf_stat_path to proc_file(psf_root, psf_pid_text + "/stat")
+    if path_within_root(psf_stat_path, psf_root) is no then
+        give back nothing
+    end
+    set psf_read to read_proc_status_budgeted(psf_stat_path, MAX_PROC_FILE_BYTES, nothing, MAX_PROC_LINE_BYTES)
+    if psf_read.ok is no then
+        give back nothing
+    end
+    set psf_process to parse_process_stat(psf_pid_text, psf_read.text)
     if psf_process is nothing then
         give back nothing
     end
@@ -6452,6 +7329,9 @@ to lock_valid(owner)
     if is_nonnegative_integer(owner_beats) is no then
         give back no
     end
+    if owner_beats > MAX_SAFE_INTEGER then
+        give back no
+    end
     set owner_heartbeat to record_get(owner, "heartbeat", 0)
     if is_finite_number(owner_heartbeat) is no then
         give back no
@@ -6459,9 +7339,18 @@ to lock_valid(owner)
     if owner_heartbeat < 0 then
         give back no
     end
+    if owner_heartbeat > MAX_SAFE_INTEGER then
+        give back no
+    end
     set owner_heartbeat_uptime to record_get(owner, "heartbeat_uptime", nothing)
     if owner_heartbeat_uptime is not nothing then
         if is_finite_number(owner_heartbeat_uptime) is no then
+            give back no
+        end
+        if owner_heartbeat_uptime < 0 then
+            give back no
+        end
+        if owner_heartbeat_uptime > MAX_SAFE_INTEGER then
             give back no
         end
     end
@@ -6479,10 +7368,16 @@ to lock_valid(owner)
         if is_nonnegative_integer(owner_started) is no then
             give back no
         end
+        if owner_started > MAX_SAFE_INTEGER then
+            give back no
+        end
     end
     set owner_starttime to record_get(owner, "starttime", nothing)
     if owner_starttime is not nothing then
         if is_nonnegative_integer(owner_starttime) is no then
+            give back no
+        end
+        if owner_starttime > MAX_SAFE_INTEGER then
             give back no
         end
     end
@@ -6505,39 +7400,51 @@ to json_nesting_bounded(value, max_depth)
     catch error
         give back no
     end
-    if length(jnb_bytes) > 900000 then
-        // Keep the linear pre-parse scan below the interpreter's per-loop
-        // iteration ceiling; authenticated state bodies are separately size
-        // bounded and untrusted lock payloads are capped at MAX_LOCK_TEXT.
+    set jnb_total to length(jnb_bytes)
+    if jnb_total > MAX_CHECKPOINT_BYTES then
         give back no
     end
+    // Scan in bounded chunks so even a maximum-size checkpoint payload stays
+    // under the interpreter's per-loop iteration ceiling while preserving
+    // string/escape state across chunk boundaries.
     set jnb_depth to 0
     set jnb_in_string to no
     set jnb_escaped to no
-    for each jnb_byte in jnb_bytes
-        if jnb_in_string is yes then
-            if jnb_escaped is yes then
-                set jnb_escaped to no
-            else if jnb_byte is 92 then
-                set jnb_escaped to yes
-            else if jnb_byte is 34 then
-                set jnb_in_string to no
-            end
-        else
-            if jnb_byte is 34 then
-                set jnb_in_string to yes
-            else if jnb_byte is 123 or jnb_byte is 91 then
-                set jnb_depth to jnb_depth + 1
-                if jnb_depth > jnb_limit then
-                    give back no
-                end
-            else if jnb_byte is 125 or jnb_byte is 93 then
-                set jnb_depth to jnb_depth - 1
-                if jnb_depth < 0 then
-                    give back no
-                end
-            end
+    set jnb_offset to 0
+    while jnb_offset < jnb_total
+        set jnb_end to jnb_offset + 200000
+        if jnb_end > jnb_total then
+            set jnb_end to jnb_total
         end
+        set jnb_index to jnb_offset
+        while jnb_index < jnb_end
+            set jnb_byte to jnb_bytes[jnb_index]
+            if jnb_in_string is yes then
+                if jnb_escaped is yes then
+                    set jnb_escaped to no
+                else if jnb_byte is 92 then
+                    set jnb_escaped to yes
+                else if jnb_byte is 34 then
+                    set jnb_in_string to no
+                end
+            else
+                if jnb_byte is 34 then
+                    set jnb_in_string to yes
+                else if jnb_byte is 123 or jnb_byte is 91 then
+                    set jnb_depth to jnb_depth + 1
+                    if jnb_depth > jnb_limit then
+                        give back no
+                    end
+                else if jnb_byte is 125 or jnb_byte is 93 then
+                    set jnb_depth to jnb_depth - 1
+                    if jnb_depth < 0 then
+                        give back no
+                    end
+                end
+            end
+            set jnb_index to jnb_index + 1
+        end
+        set jnb_offset to jnb_end
     end
     if jnb_in_string is yes then
         give back no
@@ -6546,6 +7453,66 @@ to json_nesting_bounded(value, max_depth)
         give back no
     end
     give back yes
+end
+to json_nesting_exceeds_depth(value, max_depth)
+    // Lenient pre-parse guard for authenticated checkpoints: reject only
+    // payloads whose nesting actually exceeds max_depth so malformed JSON
+    // still reaches json.parse and reports its normal syntax error. The scan
+    // is chunked below the interpreter's loop-iteration ceiling.
+    if not is_text(value) or is_finite_number(max_depth) is no then
+        give back no
+    end
+    set jned_limit to math.floor(max_depth)
+    if jned_limit < 0 then
+        give back no
+    end
+    set jned_bytes to []
+    try
+        set jned_bytes to bytes.from_text(value)
+    catch error
+        give back no
+    end
+    set jned_total to length(jned_bytes)
+    if jned_total > MAX_CHECKPOINT_BYTES then
+        give back no
+    end
+    set jned_depth to 0
+    set jned_in_string to no
+    set jned_escaped to no
+    set jned_offset to 0
+    while jned_offset < jned_total
+        set jned_end to jned_offset + 200000
+        if jned_end > jned_total then
+            set jned_end to jned_total
+        end
+        set jned_index to jned_offset
+        while jned_index < jned_end
+            set jned_byte to jned_bytes[jned_index]
+            if jned_in_string is yes then
+                if jned_escaped is yes then
+                    set jned_escaped to no
+                else if jned_byte is 92 then
+                    set jned_escaped to yes
+                else if jned_byte is 34 then
+                    set jned_in_string to no
+                end
+            else
+                if jned_byte is 34 then
+                    set jned_in_string to yes
+                else if jned_byte is 123 or jned_byte is 91 then
+                    set jned_depth to jned_depth + 1
+                    if jned_depth > jned_limit then
+                        give back yes
+                    end
+                else if jned_byte is 125 or jned_byte is 93 then
+                    set jned_depth to jned_depth - 1
+                end
+            end
+            set jned_index to jned_index + 1
+        end
+        set jned_offset to jned_end
+    end
+    give back no
 end
 to read_lock(path)
     set read to read_text_status(path)
@@ -6614,8 +7581,8 @@ to lock_owner_stale(owner, root, max_age)
     end
     // Prefer monotonic uptime for modern locks that carry a verified process
     // identity (starttime + proc_root) so an NTP/manual wall-clock jump cannot
-    // make every live lock look stale. Legacy/lock_payload-only records fall
-    // back to the wall-clock heartbeat for compatibility.
+    // make every live lock look stale. Unknown/nonpositive monotonic stamps
+    // fail closed rather than being interpreted as age zero or wall-clock age.
     set heartbeat_uptime to record_get(owner, "heartbeat_uptime", nothing)
     set stale_has_identity to no
     if record_get(owner, "starttime", nothing) is not nothing then
@@ -6624,27 +7591,46 @@ to lock_owner_stale(owner, root, max_age)
             set stale_has_identity to yes
         end
     end
-    if stale_has_identity is yes and is_finite_number(heartbeat_uptime) then
-        if heartbeat_uptime >= 0 then
-            set now_uptime to monotonic_uptime_seconds()
-            if is_finite_number(now_uptime) then
-                set mono_age to now_uptime - heartbeat_uptime
-                if mono_age < 0 then
-                    give back no
-                end
-                give back mono_age > age_limit
-            end
+    if stale_has_identity is yes then
+        if is_finite_number(heartbeat_uptime) is no then
+            give back no
         end
+        if heartbeat_uptime <= 0 then
+            give back no
+        end
+        if heartbeat_uptime > MAX_SAFE_INTEGER then
+            give back yes
+        end
+        set now_uptime to monotonic_uptime_seconds()
+        if is_finite_number(now_uptime) is no then
+            give back no
+        end
+        if now_uptime < 0 or now_uptime > MAX_SAFE_INTEGER then
+            give back no
+        end
+        set mono_age to now_uptime - heartbeat_uptime
+        if mono_age < 0 then
+            if 0 - mono_age > MAX_LOCK_CLOCK_SKEW then
+                // A far-future monotonic stamp is corrupt/forged and
+                // must not block stale takeover indefinitely.
+                give back yes
+            end
+            give back no
+        end
+        give back mono_age > age_limit
     end
     set heartbeat to record_get(owner, "heartbeat", nothing)
     if is_finite_number(heartbeat) is no then
         give back no
     end
-    if heartbeat < 0 then
-        give back no
+    if heartbeat < 0 or heartbeat > MAX_SAFE_INTEGER then
+        give back yes
     end
     set age to time.now().seconds - heartbeat
     if age < 0 then
+        if 0 - age > MAX_LOCK_CLOCK_SKEW then
+            give back yes
+        end
         give back no
     end
     give back age > age_limit
@@ -6652,14 +7638,14 @@ end
 to lock_stale(path, root)
     set current to read_lock(path)
     if current.ok is no then
-        give back yes
+        give back no
     end
     give back lock_owner_stale(current.owner, root, 0)
 end
 to lock_stale_aged(path, root, max_age)
     set current to read_lock(path)
     if current.ok is no then
-        give back yes
+        give back no
     end
     give back lock_owner_stale(current.owner, root, max_age)
 end
@@ -6679,14 +7665,14 @@ to lock_guard_stale(guard_path)
     if lgs_info.ok is no or lgs_info.exists is no or lgs_info.symlink is yes then
         give back no
     end
-    set lgs_read to read_text_limited(guard_path, 256, "lock guard")
+    set lgs_read to read_text_limited(guard_path, MAX_LOCK_GUARD_TEXT, "lock guard")
     if lgs_read.ok is no then
         give back no
     end
     set lgs_text to text.trim(lgs_read.text)
     if text.starts_with(lgs_text, "{") is no then
         // Legacy marker-only guards are honored (fail closed) because they
-        // carry no age metadata.
+        // carry no owner or monotonic age metadata.
         give back no
     end
     if json_nesting_bounded(lgs_text, MAX_LOCK_JSON_DEPTH) is no then
@@ -6704,26 +7690,179 @@ to lock_guard_stale(guard_path)
     if record_get(lgs_obj, "guard", "") is not "sysmon-lock-guard" then
         give back no
     end
-    set lgs_epoch to record_get(lgs_obj, "epoch", nothing)
-    if is_finite_number(lgs_epoch) is no then
+    // Guard expiry is derived only from monotonic uptime. A missing, invalid,
+    // or future monotonic stamp is never treated as stale.
+    set lgs_uptime to record_get(lgs_obj, "heartbeat_uptime", nothing)
+    if is_finite_number(lgs_uptime) is no then
         give back no
     end
-    set lgs_age to time.now().seconds - lgs_epoch
+    if lgs_uptime <= 0 or lgs_uptime > MAX_SAFE_INTEGER then
+        give back no
+    end
+    set lgs_now to monotonic_uptime_seconds()
+    if is_finite_number(lgs_now) is no then
+        give back no
+    end
+    set lgs_age to lgs_now - lgs_uptime
     if lgs_age < 0 then
         give back no
     end
+    // Never remove a guard whose recorded owner process is still alive (for
+    // example a paused holder). A matching starttime proves the same process;
+    // a mismatched starttime means PID reuse and the old owner is gone.
+    set lgs_owner_pid to record_get(lgs_obj, "owner_pid", nothing)
+    if lgs_owner_pid is not nothing then
+        if is_nonnegative_integer(lgs_owner_pid) is no then
+            give back no
+        end
+        if lgs_owner_pid <= 0 or lgs_owner_pid > 4294967295 then
+            give back no
+        end
+        if pid_alive(lgs_owner_pid, "/proc") is yes then
+            set lgs_owner_start to record_get(lgs_obj, "owner_starttime", nothing)
+            if lgs_owner_start is nothing then
+                give back no
+            end
+            if is_nonnegative_integer(lgs_owner_start) is no then
+                give back no
+            end
+            set lgs_live_start to process_starttime_for("/proc", lgs_owner_pid)
+            if lgs_live_start is nothing or lgs_live_start is lgs_owner_start then
+                give back no
+            end
+        end
+    end
     give back lgs_age > MAX_LOCK_GUARD_AGE
+end
+to lock_guard_remove_stale(guard_path)
+    if lock_guard_stale(guard_path) is no then
+        give back no
+    end
+    set lgrs_before to read_text_limited(guard_path, MAX_LOCK_GUARD_TEXT, "lock guard")
+    if lgrs_before.ok is no then
+        give back no
+    end
+    if lock_guard_stale(guard_path) is no then
+        give back no
+    end
+    set lgrs_after to read_text_limited(guard_path, MAX_LOCK_GUARD_TEXT, "lock guard")
+    if lgrs_after.ok is no or lgrs_after.text is not lgrs_before.text then
+        give back no
+    end
+    remove_file_quiet(guard_path)
+    give back yes
+end
+to lock_guard_verify(guard_info)
+    if not is_record(guard_info) then
+        give back no
+    end
+    if record_get(guard_info, "ok", no) is no then
+        give back no
+    end
+    set lgv_path to record_get(guard_info, "guard", "")
+    set lgv_token to record_get(guard_info, "token", "")
+    if not is_text(lgv_path) or lgv_path is "" then
+        give back no
+    end
+    if not is_text(lgv_token) or lgv_token is "" then
+        give back no
+    end
+    set lgv_info to path_refuses_symlink(lgv_path)
+    if lgv_info.ok is no or lgv_info.exists is no or lgv_info.symlink is yes then
+        give back no
+    end
+    set lgv_read to read_text_limited(lgv_path, MAX_LOCK_GUARD_TEXT, "lock guard")
+    if lgv_read.ok is no then
+        give back no
+    end
+    set lgv_text to text.trim(lgv_read.text)
+    if json_nesting_bounded(lgv_text, MAX_LOCK_JSON_DEPTH) is no then
+        give back no
+    end
+    set lgv_obj to nothing
+    try
+        set lgv_obj to json.parse(lgv_text)
+    catch error
+        set lgv_obj to nothing
+    end
+    if not is_record(lgv_obj) then
+        give back no
+    end
+    if record_get(lgv_obj, "guard", "") is not "sysmon-lock-guard" then
+        give back no
+    end
+    set lgv_stored to record_get(lgv_obj, "fencing_token", "")
+    if not is_text(lgv_stored) or lgv_stored is "" then
+        give back no
+    end
+    if secure_text_equal(lgv_stored, lgv_token) is no then
+        give back no
+    end
+    set lgv_pid to record_get(guard_info, "owner_pid", nothing)
+    if is_nonnegative_integer(lgv_pid) is no or lgv_pid <= 0 then
+        give back no
+    end
+    if record_get(lgv_obj, "owner_pid", nothing) is not lgv_pid then
+        give back no
+    end
+    set lgv_session to record_get(guard_info, "owner_session", nothing)
+    if not is_text(lgv_session) or lgv_session is "" then
+        give back no
+    end
+    set lgv_stored_session to record_get(lgv_obj, "owner_session", nothing)
+    if not is_text(lgv_stored_session) or lgv_stored_session is not lgv_session then
+        give back no
+    end
+    set lgv_start to record_get(guard_info, "owner_starttime", nothing)
+    if lgv_start is not nothing and record_get(lgv_obj, "owner_starttime", nothing) is not lgv_start then
+        give back no
+    end
+    give back yes
+end
+to lock_guard_release(guard_info)
+    if lock_guard_verify(guard_info) is no then
+        give back no
+    end
+    remove_file_quiet(record_get(guard_info, "guard", ""))
+    give back yes
 end
 to lock_guard_create(path)
     set lgc_guard to path + ".reclaim"
     set lgc_check to path_refuses_symlink(lgc_guard)
     if lgc_check.ok is no then
-        give back {ok: no, guard: lgc_guard, message: lgc_check.message}
+        give back {ok: no, guard: lgc_guard, token: "", owner_pid: 0, owner_session: "", owner_starttime: nothing, message: lgc_check.message}
     end
-    if lgc_check.exists is yes and lock_guard_stale(lgc_guard) is yes then
-        remove_file_quiet(lgc_guard)
+    if lgc_check.exists is yes then
+        if lock_guard_remove_stale(lgc_guard) is no then
+            give back {ok: no, guard: lgc_guard, token: "", owner_pid: 0, owner_session: "", owner_starttime: nothing, message: "lock is being reclaimed or released"}
+        end
     end
-    set lgc_content to json.stringify({guard: "sysmon-lock-guard", epoch: time.now().seconds}) + "\n"
+    set lgc_token to secure_random_hex("lock-guard")
+    if lgc_token is "" then
+        give back {ok: no, guard: lgc_guard, token: "", owner_pid: 0, owner_session: "", owner_starttime: nothing, message: "lock guard fencing token entropy unavailable"}
+    end
+    set lgc_pid to current_pid("/proc")
+    if lgc_pid <= 0 then
+        give back {ok: no, guard: lgc_guard, token: "", owner_pid: 0, owner_session: "", owner_starttime: nothing, message: "cannot identify current process for lock guard"}
+    end
+    set lgc_start to process_starttime_for("/proc", lgc_pid)
+    set lgc_session to "guard-" + to_text(lgc_pid)
+    if lgc_start is not nothing then
+        set lgc_session to lgc_session + "-" + to_text(lgc_start)
+    end
+    set lgc_uptime to monotonic_uptime_seconds()
+    if is_finite_number(lgc_uptime) is no then
+        set lgc_uptime to -1
+    else if lgc_uptime < 0 then
+        set lgc_uptime to -1
+    else if lgc_uptime > MAX_SAFE_INTEGER then
+        set lgc_uptime to -1
+    end
+    set lgc_payload to {guard: "sysmon-lock-guard", epoch: time.now().seconds, heartbeat_uptime: lgc_uptime, owner_pid: lgc_pid, owner_session: lgc_session, fencing_token: lgc_token}
+    if lgc_start is not nothing then
+        set lgc_payload.owner_starttime to lgc_start
+    end
+    set lgc_content to json.stringify(lgc_payload) + "\n"
     set lgc_created to no
     try
         if files.create_exclusive(lgc_guard, lgc_content, PRIVATE_FILE_MODE) is yes then
@@ -6733,9 +7872,9 @@ to lock_guard_create(path)
         set lgc_created to no
     end
     if lgc_created is no then
-        give back {ok: no, guard: lgc_guard, message: "lock is being reclaimed or released"}
+        give back {ok: no, guard: lgc_guard, token: "", owner_pid: 0, owner_session: "", owner_starttime: nothing, message: "lock is being reclaimed or released"}
     end
-    give back {ok: yes, guard: lgc_guard, message: ""}
+    give back {ok: yes, guard: lgc_guard, token: lgc_token, owner_pid: lgc_pid, owner_session: lgc_session, owner_starttime: lgc_start, message: ""}
 end
 to lock_guard_present(path)
     set lgp_guard to path + ".reclaim"
@@ -6746,8 +7885,7 @@ to lock_guard_present(path)
     if lgp_check.exists is no then
         give back no
     end
-    if lock_guard_stale(lgp_guard) is yes then
-        remove_file_quiet(lgp_guard)
+    if lock_guard_remove_stale(lgp_guard) is yes then
         set lgp_recheck to path_refuses_symlink(lgp_guard)
         if lgp_recheck.ok is no then
             give back yes
@@ -6762,26 +7900,34 @@ to reclaim_lock_to_quarantine(path, root, max_age)
         give back {ok: no, path: "", message: rlq_guard.message}
     end
     set rlq_current to read_lock(path)
-    if rlq_current.ok is yes then
-        if lock_owner_stale(rlq_current.owner, root, max_age) is no then
-            remove_file_quiet(rlq_guard.guard)
-            give back {ok: no, path: "", message: "lock changed during stale reclamation"}
-        end
+    if rlq_current.ok is no then
+        lock_guard_release(rlq_guard)
+        give back {ok: no, path: "", message: "refusing to reclaim invalid lock " + path_message_text(path) + ": " + rlq_current.message}
+    end
+    if lock_owner_stale(rlq_current.owner, root, max_age) is no then
+        lock_guard_release(rlq_guard)
+        give back {ok: no, path: "", message: "lock changed during stale reclamation"}
     end
     set rlq_target to unique_temp_path(path, "reclaim")
     if rlq_target is "" then
-        remove_file_quiet(rlq_guard.guard)
-        give back {ok: no, path: "", message: "cannot choose a lock reclaim path for " + path}
+        lock_guard_release(rlq_guard)
+        give back {ok: no, path: "", message: "cannot choose a lock reclaim path for " + path_message_text(path)}
+    end
+    // Fencing revalidation immediately before the guarded rename: if another
+    // actor replaced or removed our guard, refuse to mutate the lock.
+    if lock_guard_verify(rlq_guard) is no then
+        give back {ok: no, path: "", message: "lock guard fencing token lost during reclamation"}
     end
     try
         files.rename(path, rlq_target)
     catch error of Error problem
-        remove_file_quiet(rlq_guard.guard)
-        give back {ok: no, path: "", message: "cannot replace stale lock " + path + ": " + problem.message}
+        lock_guard_release(rlq_guard)
+        give back {ok: no, path: "", message: "cannot replace stale lock " + path_message_text(path) + ": " + error_text_safe(problem.message, 256)}
     end
-    remove_file_quiet(rlq_guard.guard)
+    lock_guard_release(rlq_guard)
     give back {ok: yes, path: rlq_target, message: ""}
 end
+
 to acquire_lock_internal(path, pid, session, root, max_age)
     set ali_path_check to path_text_valid(path, "lock")
     if ali_path_check.ok is no then
@@ -6831,7 +7977,7 @@ to acquire_lock_internal(path, pid, session, root, max_age)
                 end
             end
         else
-            set ali_stale to yes
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: "refusing to reclaim invalid lock " + path_message_text(path) + ": " + ali_current.message}
         end
     end
     set ali_payload to lock_payload(pid, session)
@@ -6843,7 +7989,7 @@ to acquire_lock_internal(path, pid, session, root, max_age)
     set ali_quarantine to ""
     if files.exists(path) is yes then
         if ali_stale is no then
-            give back {ok: no, acquired: no, stale: no, owner: ali_payload, message: "lock path already exists: " + path}
+            give back {ok: no, acquired: no, stale: no, owner: ali_payload, message: "lock path already exists: " + path_message_text(path)}
         end
         set ali_reclaimed to reclaim_lock_to_quarantine(path, root, max_age)
         if ali_reclaimed.ok is no then
@@ -6879,9 +8025,9 @@ to acquire_lock_internal(path, pid, session, root, max_age)
             end
         end
         if files.exists(path) is yes then
-            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock already exists: " + path}
+            give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "lock already exists: " + path_message_text(path)}
         end
-        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + path}
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot write lock " + path_message_text(path)}
     end
     if ali_quarantine is not "" then
         remove_file_quiet(ali_quarantine)
@@ -6892,12 +8038,12 @@ to acquire_lock_internal(path, pid, session, root, max_age)
         if ali_verify_info.ok is yes and ali_verify_info.exists is yes and ali_verify_info.symlink is no then
             remove_file_quiet(path)
         end
-        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot verify lock " + path + ": " + ali_verify.message}
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_payload, message: "cannot verify lock " + path_message_text(path) + ": " + ali_verify.message}
     end
     set ali_verify_pid to number_or(record_get(ali_verify.owner, "pid", 0), 0)
     set ali_verify_session to to_text(record_get(ali_verify.owner, "session", ""))
     if ali_verify_pid is not pid or ali_verify_session is not session then
-        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_verify.owner, message: "lock ownership verification failed for " + path}
+        give back {ok: no, acquired: no, stale: ali_stale, owner: ali_verify.owner, message: "lock ownership verification failed for " + path_message_text(path)}
     end
     give back {ok: yes, acquired: yes, stale: ali_stale, owner: ali_verify.owner, message: ""}
 end
@@ -6926,48 +8072,51 @@ to release_lock_owned(path, pid, session, require_session)
     end
     set rlo_current to read_lock(path)
     if rlo_current.ok is no then
-        remove_file_quiet(rlo_guard.guard)
+        lock_guard_release(rlo_guard)
         give back {ok: no, released: no, message: "lock is not valid: " + rlo_current.message}
     end
     set rlo_owner_pid to number_or(record_get(rlo_current.owner, "pid", 0), 0)
     set rlo_owner_session to to_text(record_get(rlo_current.owner, "session", ""))
     if rlo_owner_pid is not pid then
-        remove_file_quiet(rlo_guard.guard)
+        lock_guard_release(rlo_guard)
         give back {ok: no, released: no, message: "lock is owned by pid " + to_text(rlo_owner_pid)}
     end
     // Always require session verification, even for the legacy wrapper: a
     // bare numeric PID is not proof of ownership after PID reuse.
     if not is_text(session) or text.trim(session) is "" then
-        remove_file_quiet(rlo_guard.guard)
+        lock_guard_release(rlo_guard)
         give back {ok: no, released: no, message: "lock release requires session verification"}
     end
     if rlo_owner_session is not session then
-        remove_file_quiet(rlo_guard.guard)
+        lock_guard_release(rlo_guard)
         give back {ok: no, released: no, message: "lock is owned by another session"}
     end
     set rlo_owner_starttime to record_get(rlo_current.owner, "starttime", nothing)
     if rlo_owner_starttime is not nothing then
         set rlo_owner_root to record_get(rlo_current.owner, "proc_root", "/proc")
         if not is_text(rlo_owner_root) or text.trim(rlo_owner_root) is "" then
-            remove_file_quiet(rlo_guard.guard)
+            lock_guard_release(rlo_guard)
             give back {ok: no, released: no, message: "lock owner starttime cannot be verified"}
         end
         set rlo_live_starttime to process_starttime_for(rlo_owner_root, rlo_owner_pid)
         if rlo_live_starttime is nothing or rlo_live_starttime is not rlo_owner_starttime then
-            remove_file_quiet(rlo_guard.guard)
+            lock_guard_release(rlo_guard)
             give back {ok: no, released: no, message: "lock owner starttime does not match"}
         end
     end
     set rlo_tomb to unique_temp_path(path, "release")
     if rlo_tomb is "" then
-        remove_file_quiet(rlo_guard.guard)
-        give back {ok: no, released: no, message: "cannot choose a lock release path for " + path}
+        lock_guard_release(rlo_guard)
+        give back {ok: no, released: no, message: "cannot choose a lock release path for " + path_message_text(path)}
+    end
+    if lock_guard_verify(rlo_guard) is no then
+        give back {ok: no, released: no, message: "lock guard fencing token lost during release"}
     end
     try
         files.rename(path, rlo_tomb)
     catch error of Error problem
-        remove_file_quiet(rlo_guard.guard)
-        give back {ok: no, released: no, message: "cannot remove lock " + path + ": " + problem.message}
+        lock_guard_release(rlo_guard)
+        give back {ok: no, released: no, message: "cannot remove lock " + path_message_text(path) + ": " + error_text_safe(problem.message, 256)}
     end
     set rlo_moved to read_lock(rlo_tomb)
     if rlo_moved.ok is no or lock_owner_same(rlo_current.owner, rlo_moved.owner) is no then
@@ -6980,16 +8129,16 @@ to release_lock_owned(path, pid, session, require_session)
         else
             remove_file_quiet(rlo_tomb)
         end
-        remove_file_quiet(rlo_guard.guard)
+        lock_guard_release(rlo_guard)
         give back {ok: no, released: no, message: "lock changed during release"}
     end
     try
         files.delete(rlo_tomb)
     catch error of Error problem
-        remove_file_quiet(rlo_guard.guard)
-        give back {ok: no, released: no, message: "cannot remove lock " + path + ": " + problem.message}
+        lock_guard_release(rlo_guard)
+        give back {ok: no, released: no, message: "cannot remove lock " + path_message_text(path) + ": " + error_text_safe(problem.message, 256)}
     end
-    remove_file_quiet(rlo_guard.guard)
+    lock_guard_release(rlo_guard)
     give back {ok: yes, released: yes, message: ""}
 end
 to release_lock(path, pid, session)
@@ -7020,18 +8169,18 @@ to heartbeat_lock(path, pid, session)
         give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock is being reclaimed or released"}
     end
     if files.exists(path) is no then
-        remove_file_quiet(hb_guard.guard)
-        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock not found: " + path}
+        lock_guard_release(hb_guard)
+        give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock not found: " + path_message_text(path)}
     end
     set current to read_lock(path)
     if current.ok is no then
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: nothing, beats: 0, message: "lock is not valid: " + current.message}
     end
     set owner_pid to number_or(record_get(current.owner, "pid", 0), 0)
     set owner_session to to_text(record_get(current.owner, "session", ""))
     if owner_pid is not pid or owner_session is not session then
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: current.owner, beats: 0, message: "lock is owned by another session"}
     end
     set beats to number_or(record_get(current.owner, "beats", 0), 0) + 1
@@ -7043,21 +8192,27 @@ to heartbeat_lock(path, pid, session)
     end
     set updated.heartbeat to hb_now
     set hb_uptime_now to monotonic_uptime_seconds()
-    set hb_uptime_prev to number_or(record_get(current.owner, "heartbeat_uptime", 0), 0)
-    if is_finite_number(hb_uptime_now) then
-        if hb_uptime_now < hb_uptime_prev then
+    set hb_uptime_prev to record_get(current.owner, "heartbeat_uptime", nothing)
+    set hb_uptime_prev_valid to no
+    if is_finite_number(hb_uptime_prev) and hb_uptime_prev > 0 and hb_uptime_prev <= MAX_SAFE_INTEGER then
+        set hb_uptime_prev_valid to yes
+    end
+    if is_finite_number(hb_uptime_now) and hb_uptime_now >= 0 and hb_uptime_now <= MAX_SAFE_INTEGER then
+        if hb_uptime_prev_valid is yes and hb_uptime_now < hb_uptime_prev then
             set hb_uptime_now to hb_uptime_prev
         end
         set updated.heartbeat_uptime to hb_uptime_now
-    else if hb_uptime_prev > 0 then
+    else if hb_uptime_prev_valid is yes then
         set updated.heartbeat_uptime to hb_uptime_prev
+    else
+        set updated.heartbeat_uptime to nothing
     end
     set updated.updated_at to time.format(hb_now, "%Y-%m-%d %H:%M:%S")
     set updated.beats to beats
     set hb_stage to stage_exclusive_file(path, json.stringify(updated) + "\n", "lock")
     if hb_stage.ok is no then
-        remove_file_quiet(hb_guard.guard)
-        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot choose a lock temporary path for " + path + ": " + hb_stage.message}
+        lock_guard_release(hb_guard)
+        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot choose a lock temporary path for " + path_message_text(path) + ": " + hb_stage.message}
     end
     set hb_recheck to read_lock(path)
     set hb_recheck_ok to hb_recheck.ok
@@ -7065,37 +8220,41 @@ to heartbeat_lock(path, pid, session)
     set hb_recheck_session to to_text(record_get(hb_recheck.owner, "session", ""))
     if hb_recheck_ok is no then
         remove_file_quiet(hb_stage.path)
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "lock is owned by another session"}
     end
     if hb_recheck_pid is not pid then
         remove_file_quiet(hb_stage.path)
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "lock is owned by another session"}
     end
     if hb_recheck_session is not session then
         remove_file_quiet(hb_stage.path)
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "lock is owned by another session"}
     end
     set hb_target_check to path_refuses_symlink(path)
     if hb_target_check.ok is no then
         remove_file_quiet(hb_stage.path)
-        remove_file_quiet(hb_guard.guard)
+        lock_guard_release(hb_guard)
         give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: hb_target_check.message}
+    end
+    if lock_guard_verify(hb_guard) is no then
+        remove_file_quiet(hb_stage.path)
+        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "lock guard fencing token lost during update"}
     end
     try
         files.rename(hb_stage.path, path)
     catch error of Error problem
         remove_file_quiet(hb_stage.path)
-        remove_file_quiet(hb_guard.guard)
-        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot update lock " + path + ": " + problem.message}
+        lock_guard_release(hb_guard)
+        give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "cannot update lock " + path_message_text(path) + ": " + error_text_safe(problem.message, 256)}
     end
     set hb_verify to read_lock(path)
     set hb_verify_ok to hb_verify.ok
     set hb_verify_pid to number_or(record_get(hb_verify.owner, "pid", 0), 0)
     set hb_verify_session to to_text(record_get(hb_verify.owner, "session", ""))
-    remove_file_quiet(hb_guard.guard)
+    lock_guard_release(hb_guard)
     if hb_verify_ok is no then
         give back {ok: no, updated: no, owner: current.owner, beats: number_or(record_get(current.owner, "beats", 0), 0), message: "lock ownership changed during update"}
     end
@@ -7675,7 +8834,7 @@ to csv_field(value)
         if csv_numeric_token(csv_trimmed) is no then
             set csv_first to text.slice(csv_trimmed, 0, 1)
             if csv_first is "=" or csv_first is "+" or csv_first is "-" or csv_first is "@" then
-                set csv_safe to "'" + base
+                set csv_safe to "'" + path_message_text(base)
             end
         end
     end
@@ -7716,8 +8875,20 @@ to dump_config(options)
     give back json.stringify({format: record_get(options, "format", "text"), once: record_get(options, "once", no), interval: record_get(options, "interval", 1), page_size: record_get(options, "page_size", DEFAULT_PAGE_SIZE), capacity: record_get(options, "capacity", DEFAULT_HISTORY_CAPACITY), sort_field: record_get(options, "sort_field", "cpu"), sort_desc: record_get(options, "sort_desc", yes), history: record_get(options, "history", nothing), no_history: record_get(options, "no_history", no), reset_history: record_get(options, "reset_history", no), repair: record_get(options, "repair", no), use_lock: record_get(options, "use_lock", yes), lock_path: record_get(options, "lock_path", nothing), lock_stale_age: record_get(options, "lock_stale_age", 0), proc_root: record_get(options, "proc_root", "/proc"), color: not record_get(options, "no_color", no), max_refreshes: record_get(options, "max_refreshes", 0), filter: record_get(options, "filter", ""), exclude: record_get(options, "exclude", ""), limit: record_get(options, "limit", 0), state_filter: record_get(options, "state_filter", ""), uid_filter: record_get(options, "uid_filter", -1)})
 end
 to repair_history(options)
+    // Keep the public one-argument helper safe: any mutating repair is
+    // refused unless callers use repair_history_with_lock with an acquired
+    // single-instance lock. Non-repair calls remain compatible and are no-ops.
+    give back repair_history_with_lock(options, nothing)
+end
+to repair_history_with_lock(options, acquired)
     if record_get(options, "repair", no) is no then
         give back {ok: yes, restored: no, quarantined: "", message: ""}
+    end
+    if record_get(options, "use_lock", yes) is no then
+        give back {ok: no, restored: no, quarantined: "", message: "cannot repair history with --no-lock; the instance lock is required"}
+    end
+    if acquired is nothing or record_get(acquired, "acquired", no) is not yes then
+        give back {ok: no, restored: no, quarantined: "", message: "cannot repair history without the instance lock"}
     end
     set repair_path to record_get(options, "history", nothing)
     give back restore_backup(repair_path)
@@ -7802,6 +8973,20 @@ to parse_number_option(options, name, value)
     if requires_integer is yes then
         if math.floor(parsed) is not parsed then
             set options.errors to push(options.errors, "invalid --" + name + ": must be an integer")
+            give back options
+        end
+    end
+    if name is "uid" then
+        if parsed < 0 or parsed > MAX_UID_VALUE then
+            set options.errors to push(options.errors, "invalid --uid: must be an integer between 0 and " + to_text(MAX_UID_VALUE))
+            set options.uid_filter to -1
+            give back options
+        end
+    end
+    if name is "lock-stale-age" then
+        if parsed < 0 then
+            set options.errors to push(options.errors, "invalid --lock-stale-age: must be a non-negative integer")
+            set options.lock_stale_age to 0
             give back options
         end
     end
@@ -8092,12 +9277,16 @@ to parse_args(arguments)
         if math.floor(options.uid_filter) is not options.uid_filter then
             set options.errors to push(options.errors, "invalid --uid: must be an integer")
             set options.uid_filter to -1
+        else if options.uid_filter > MAX_UID_VALUE then
+            set options.errors to push(options.errors, "invalid --uid: must be an integer between 0 and " + to_text(MAX_UID_VALUE))
+            set options.uid_filter to -1
         else
             set options.uid_filter to math.floor(options.uid_filter)
         end
     end
     set options.lock_stale_age to number_or(options.lock_stale_age, 0)
     if options.lock_stale_age < 0 then
+        set options.errors to push(options.errors, "invalid --lock-stale-age: must be a non-negative integer")
         set options.lock_stale_age to 0
     else
         if math.floor(options.lock_stale_age) is not options.lock_stale_age then
@@ -8175,6 +9364,9 @@ to parse_args(arguments)
                 set options.errors to push(options.errors, "--lock must differ from the checkpoint backup")
             end
         end
+    end
+    if options.repair is yes and options.use_lock is no then
+        set options.errors to push(options.errors, "--repair requires the instance lock (cannot be combined with --no-lock)")
     end
     give back options
 end
@@ -8368,7 +9560,7 @@ to maybe_reset_history(options, acquired)
     end
     set mrh_check to path_refuses_symlink(mrh_path)
     if mrh_check.ok is no then
-        give back {ok: no, deleted: no, message: "cannot reset history " + mrh_path + ": " + mrh_check.message}
+        give back {ok: no, deleted: no, message: "cannot reset history " + path_message_text(mrh_path) + ": " + mrh_check.message}
     end
     if mrh_check.exists is no then
         give back {ok: yes, deleted: no, message: ""}
@@ -8376,46 +9568,62 @@ to maybe_reset_history(options, acquired)
     set backup_path to mrh_path + BACKUP_SUFFIX
     set mrh_backup_check to path_refuses_symlink(backup_path)
     if mrh_backup_check.ok is no then
-        give back {ok: no, deleted: no, message: "cannot reset history backup " + backup_path + ": " + mrh_backup_check.message}
+        give back {ok: no, deleted: no, message: "cannot reset history backup " + path_message_text(backup_path) + ": " + mrh_backup_check.message}
     end
     if files.exists(backup_path) is yes then
         try
             files.delete(backup_path)
         catch error of Error problem
-            give back {ok: no, deleted: no, message: "cannot reset history backup " + backup_path + ": " + problem.message}
+            give back {ok: no, deleted: no, message: "cannot reset history backup " + path_message_text(backup_path) + ": " + error_text_safe(problem.message, 256)}
         end
     end
     try
         files.delete(mrh_path)
     catch error of Error problem
-        give back {ok: no, deleted: no, message: "cannot reset history " + mrh_path + ": " + problem.message}
+        give back {ok: no, deleted: no, message: "cannot reset history " + path_message_text(mrh_path) + ": " + error_text_safe(problem.message, 256)}
     end
     give back {ok: yes, deleted: yes, message: ""}
 end
+to release_main_lock(options, acquired)
+    if acquired is not nothing then
+        if record_get(acquired, "acquired", no) is yes then
+            release_lock_session(options.lock_path, record_get(options, "pid", 0), record_get(options, "session", ""))
+        end
+    end
+    give back nothing
+end
 to main()
-    set options to parse_args(sys.argv())
+    give back main_with_args(sys.argv())
+end
+to main_with_args(arguments)
+    set options to parse_args(arguments)
     if options.help then
-        say help_text()
-        give back nothing
+        set mwa_help to help_text()
+        say mwa_help
+        give back {ok: yes, status: 0, exit_code: 0, message: "", output: mwa_help}
     end
     if options.version then
-        say version_text()
-        give back nothing
+        set mwa_version to version_text()
+        say mwa_version
+        give back {ok: yes, status: 0, exit_code: 0, message: "", output: mwa_version}
     end
     if length(options.errors) > 0 then
-        say "Error: " + text.join(options.errors, "; ")
+        set mwa_error to text.join(options.errors, "; ")
+        say "Error: " + mwa_error
         say "Run with --help for usage."
-        give back nothing
+        give back {ok: no, status: 2, exit_code: 2, message: mwa_error, output: ""}
     end
     if options.dump_config then
-        say dump_config(options)
-        give back nothing
+        set mwa_config to dump_config(options)
+        say mwa_config
+        give back {ok: yes, status: 0, exit_code: 0, message: "", output: mwa_config}
     end
     set pid to current_pid(options.proc_root)
     set session to new_session(pid)
     if session is "" then
-        say "Error: cannot create a cryptographic lock session"
-        give back nothing
+        set mwa_message to "cannot create a cryptographic lock session"
+        say "Error: " + mwa_message
+        give back {ok: no, status: 1, exit_code: 1, message: mwa_message, output: ""}
     end
     set options.pid to pid
     set options.session to session
@@ -8428,48 +9636,44 @@ to main()
                 set acquired to acquire_lock(options.lock_path, pid, session, options.proc_root)
             end
             if acquired.ok is no then
-                say "Error: " + acquired.message
-                give back nothing
+                set mwa_message to acquired.message
+                say "Error: " + mwa_message
+                give back {ok: no, status: 1, exit_code: 1, message: mwa_message, output: ""}
             end
         end
     end
     set reset to maybe_reset_history(options, acquired)
     if reset.ok is no then
-        say "Error: " + reset.message
-        if acquired is not nothing then
-            if acquired.acquired is yes then
-                release_lock_session(options.lock_path, pid, session)
-            end
-        end
-        give back nothing
+        set mwa_message to reset.message
+        say "Error: " + mwa_message
+        release_main_lock(options, acquired)
+        give back {ok: no, status: 1, exit_code: 1, message: mwa_message, output: ""}
     end
-    set repair to repair_history(options)
+    set repair to repair_history_with_lock(options, acquired)
     if repair.ok is no then
-        say "Error: " + repair.message
-        if acquired is not nothing then
-            if acquired.acquired is yes then
-                release_lock_session(options.lock_path, pid, session)
-            end
-        end
-        give back nothing
+        set mwa_message to repair.message
+        say "Error: " + mwa_message
+        release_main_lock(options, acquired)
+        give back {ok: no, status: 1, exit_code: 1, message: mwa_message, output: ""}
     end
     if repair.restored is yes then
         console.error("Recovered checkpoint from backup.")
     end
+    set mwa_result to nothing
     try
         if options.once then
-            run_once(options)
+            set mwa_result to run_once(options)
         else
-            run_tui(options)
+            set mwa_result to run_tui(options)
         end
     catch error of Error problem
-        say "Error: " + problem.message
+        set mwa_message to problem.message
+        say "Error: " + mwa_message
+        release_main_lock(options, acquired)
+        give back {ok: no, status: 1, exit_code: 1, message: mwa_message, output: ""}
     end
-    if acquired is not nothing then
-        if acquired.acquired is yes then
-            release_lock_session(options.lock_path, pid, session)
-        end
-    end
+    release_main_lock(options, acquired)
+    give back {ok: record_get(mwa_result, "ok", yes), status: 0, exit_code: 0, message: "", output: record_get(mwa_result, "output", ""), result: mwa_result}
 end
     export all
 end
