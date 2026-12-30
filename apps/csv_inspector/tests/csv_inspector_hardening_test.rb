@@ -1,5 +1,6 @@
 test "hardening: delimiter detection and explicit delimiter parsing"
     import CsvInspector
+    import uuid
     set semicolon to CsvInspector.parse_with_options("name;age;city\nAlice;30;Paris\nBob;25;London\n", {delimiter: "auto"})
     expect semicolon.delimiter to be ";"
     expect semicolon.headers to be ["name", "age", "city"]
@@ -15,6 +16,7 @@ end
 
 test "hardening: quoted delimiters escaped quotes and embedded newlines"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse_with_options("a;b\n\"x;y\";\"q\"\"z\"\n", {delimiter: ";"})
     expect table.rows[0][0] to be "x;y"
     expect table.rows[0][1] to be "q\"z"
@@ -25,6 +27,7 @@ end
 
 test "hardening: no-header mode generates column names and pads rows"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse_with_options("1,2\n3\n", {has_header: no})
     expect table.headers to be ["column_1", "column_2"]
     expect table.rows[0] to be ["1", "2"]
@@ -36,6 +39,7 @@ end
 
 test "hardening: lenient mode reports ragged rows and strict mode rejects them"
     import CsvInspector
+    import uuid
     set lenient to CsvInspector.parse_with_options("a,b\n1\n2,3,4\n", {})
     expect lenient.ok to be yes
     expect lenient.delimiter to be ","
@@ -53,6 +57,7 @@ end
 
 test "hardening: parser accepts CRLF lone CR BOM and trailing delimiters"
     import CsvInspector
+    import uuid
     set crlf to CsvInspector.parse_with_options("a,b,\r\n1,2,\r\n", {})
     expect crlf.headers to be ["a", "b", "column_3"]
     expect crlf.rows[0] to be ["1", "2", ""]
@@ -65,6 +70,7 @@ end
 
 test "hardening: parser rejects non-text and invalid delimiter cleanly"
     import CsvInspector
+    import uuid
     set bad to CsvInspector.parse_with_options(42, {})
     expect bad.ok to be no
     expect contains(bad.message, "not text") to be yes
@@ -75,6 +81,7 @@ end
 
 test "hardening: numeric statistics handle signs exponents leading zeros and non-finite text"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("v\n+5\n1e3\n030\n-2.5\n.5\nNaN\nInfinity\n")
     set summary to CsvInspector.stats_for_column(table, "v")
     expect summary.count to be 7
@@ -91,6 +98,7 @@ end
 
 test "hardening: median and variance cover single and even samples"
     import CsvInspector
+    import uuid
     set single to CsvInspector.stats_for_column(CsvInspector.parse("v\n7\n"), "v")
     expect single.median to be 7
     expect single.variance to be 0
@@ -107,6 +115,7 @@ end
 
 test "hardening: unknown filter operators match nothing and text filters are case insensitive"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("name,city\nAlice,Paris\nBob,London\nCara,\n")
     expect length(CsvInspector.filter_rows(table, "name", "totally unknown", "Alice").rows) to be 0
     expect length(CsvInspector.filter_rows(table, "city", "empty", "").rows) to be 1
@@ -117,6 +126,7 @@ end
 
 test "hardening: transforms compose unique offset limit and column selection"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a,b\nx,1\nx,2\ny,3\nz,4\n")
     set unique to CsvInspector.unique_rows(table, "a")
     expect length(unique.rows) to be 3
@@ -134,6 +144,7 @@ end
 
 test "hardening: csv output quotes special values and round trips"
     import CsvInspector
+    import uuid
     set table to {headers: ["a", "b"], rows: [["x,y", "q\"z"], ["line1\nline2", ""]]}
     set rendered to CsvInspector.render_csv(table)
     expect contains(rendered, "\"x,y\"") to be yes
@@ -146,6 +157,7 @@ end
 
 test "hardening: json output includes headers rows count and optional stats"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a,b\n1,2\n3,4\n")
     set plain to json.parse(CsvInspector.render_output(table, {output: "json"}))
     expect plain.headers to be ["a", "b"]
@@ -159,6 +171,7 @@ end
 
 test "hardening: text rendering clamps widths and strips control characters"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a\n\"x\ty\"\n")
     expect CsvInspector.render_with_width(table, 2) to be "a  \n---\nx y"
     set long to CsvInspector.parse("long\nabcdefghij\n")
@@ -186,6 +199,7 @@ end
 
 test "hardening: inspect_text honors delimiter and output options"
     import CsvInspector
+    import uuid
     set rendered to CsvInspector.inspect_text("a;b\n1;2\n", {delimiter: ";"})
     expect contains(rendered, "1") to be yes
     expect contains(rendered, "2") to be yes
@@ -196,17 +210,19 @@ end
 
 test "hardening: snapshots save load and preserve the table"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_snapshot.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_snapshot_" + suffix + ".json"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_snapshot") then
+        if starts_with(name, "csv_inspector_hardening_snapshot_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
     set table to CsvInspector.parse("name,age\nAlice,30\nBob,25\n")
-    set saved to CsvInspector.save_snapshot(path, table, {source: "people.csv", delimiter: ",", has_header: yes, saved_options: {}})
+    set saved to CsvInspector.save_snapshot_unkeyed(path, table, {source: "people.csv", delimiter: ",", has_header: yes, saved_options: {}})
     expect saved.ok to be yes
     expect files.exists(path) to be yes
-    set loaded to CsvInspector.load_snapshot(path)
+    set loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded.ok to be yes
     expect loaded.table.headers to be ["name", "age"]
     expect loaded.table.rows[0] to be ["Alice", "30"]
@@ -217,27 +233,29 @@ end
 
 test "hardening: snapshot backup recovers a corrupt main file and quarantines it"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_snapshot_recover.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_snapshot_recover_" + suffix + ".json"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_snapshot_recover") then
+        if starts_with(name, "csv_inspector_hardening_snapshot_recover_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
     set first to CsvInspector.parse("a,b\n1,2\n")
     set second to CsvInspector.parse("a,b\n3,4\n")
-    expect CsvInspector.save_snapshot(path, first, {}).ok to be yes
-    expect CsvInspector.save_snapshot(path, second, {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, first, {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, second, {}).ok to be yes
     expect files.exists(path + ".bak") to be yes
     set corrupt to "0000000000000000000000000000000000000000000000000000000000000000 {\"version\": 1, \"app\": \"csv_inspector\", \"table\": {\"headers\": [\"a\", \"b\"], \"rows\": [[\"9\", \"9\"]]}}\n"
     files.write(path, corrupt)
-    set loaded to CsvInspector.load_or_recover_snapshot(path)
+    set loaded to CsvInspector.load_or_recover_snapshot_unkeyed(path)
     expect loaded.ok to be yes
     expect loaded.recovered to be yes
     expect loaded.backup_used to be yes
     expect loaded.table.rows[0] to be ["1", "2"]
     expect files.exists(path) to be no
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_snapshot_recover") then
+        if starts_with(name, "csv_inspector_hardening_snapshot_recover_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
@@ -245,41 +263,46 @@ end
 
 test "hardening: snapshots reject checksums versions shapes and trailing data"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_snapshot_bad.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_snapshot_bad_" + suffix + ".json"
     if files.exists(path) then
         files.delete(path)
     end
     files.write(path, "deadbeef {\"version\": 1}\n")
-    set mismatch to CsvInspector.load_snapshot(path)
+    set mismatch to CsvInspector.load_snapshot_unkeyed(path)
     expect mismatch.ok to be no
     expect contains(mismatch.message, "checksum") to be yes
     set version_payload to {version: 999, app: "csv_inspector", table: {headers: [], rows: []}}
-    files.write(path, CsvInspector.format_snapshot(version_payload))
-    set wrong_version to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(version_payload))
+    set wrong_version to CsvInspector.load_snapshot_unkeyed(path)
     expect wrong_version.ok to be no
     expect contains(wrong_version.message, "valid") to be yes
     set good to {version: 1, app: "csv_inspector", table: {headers: ["a"], rows: [["1"]]}}
-    files.write(path, CsvInspector.format_snapshot(good) + "trailing\n")
-    set trailing to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(good) + "trailing\n")
+    set trailing to CsvInspector.load_snapshot_unkeyed(path)
     expect trailing.ok to be no
     expect contains(trailing.message, "trailing") to be yes
     files.delete(path)
-    set missing to CsvInspector.load_or_recover_snapshot("tests/csv_inspector_hardening_missing.json")
+    set missing to CsvInspector.load_or_recover_snapshot_unkeyed("tests/csv_inspector_hardening_missing_" + suffix + ".json")
     expect missing.ok to be no
     expect missing.fresh to be yes
 end
 
 test "hardening: snapshot save reports a write failure instead of crashing"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a\n1\n")
-    set saved to CsvInspector.save_snapshot("tests/no-such-directory/value.json", table, {})
+    set saved to CsvInspector.save_snapshot_unkeyed("tests/no-such-directory/value.json", table, {})
     expect saved.ok to be no
     expect contains(saved.message, "cannot write snapshot") to be yes
 end
 
 test "hardening: cooperative locks block a live owner and reclaim stale owners"
     import CsvInspector
-    set lock_path to "tests/csv_inspector_hardening.lock"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set lock_path to "tests/csv_inspector_hardening_" + suffix + ".lock"
     if files.exists(lock_path) then
         files.delete(lock_path)
     end
@@ -313,6 +336,7 @@ end
 
 test "hardening: parse arguments supports equals forms and load without a path"
     import CsvInspector
+    import uuid
     set parsed to CsvInspector.parse_arguments(["data.csv", "--delimiter=;", "--no-header", "--output=json", "--unique", "city", "--offset=2", "--strict", "--save", "state.json", "--lock", "state.lock", "--no-lock", "--count", "--errors"])
     expect parsed.error is nothing to be yes
     expect parsed.options.delimiter to be ";"
@@ -336,6 +360,7 @@ end
 
 test "hardening: parse arguments validates new options"
     import CsvInspector
+    import uuid
     expect CsvInspector.parse_arguments(["x.csv", "--delimiter", "long"]).error to be "Invalid delimiter: long"
     expect CsvInspector.parse_arguments(["x.csv", "--output", "xml"]).error to be "Invalid output: xml (expected text, json or csv)"
     expect CsvInspector.parse_arguments(["x.csv", "--save"]).error to be "--save needs a file."
@@ -356,11 +381,13 @@ end
 
 test "hardening: run_cli handles files snapshots counters errors and failures"
     import CsvInspector
-    set csv_path to "tests/csv_inspector_hardening_run.csv"
-    set snapshot_path to "tests/csv_inspector_hardening_run.snapshot"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set csv_path to "tests/csv_inspector_hardening_run_" + suffix + ".csv"
+    set snapshot_path to "tests/csv_inspector_hardening_run_" + suffix + ".snapshot"
     set lock_path to snapshot_path + ".lock"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_run") then
+        if starts_with(name, "csv_inspector_hardening_run_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
@@ -368,15 +395,15 @@ test "hardening: run_cli handles files snapshots counters errors and failures"
     set counted to CsvInspector.run_cli([csv_path, "--count"])
     expect counted.ok to be yes
     expect counted.output to be "2"
-    set saved to CsvInspector.run_cli([csv_path, "--save", snapshot_path, "--count"])
+    set saved to CsvInspector.run_cli(["--allow-unkeyed-snapshot", csv_path, "--save", snapshot_path, "--count"])
     expect saved.ok to be yes
     expect saved.output to be "2"
     expect files.exists(snapshot_path) to be yes
     expect files.exists(lock_path) to be no
-    set loaded to CsvInspector.run_cli(["--load", snapshot_path, "--count"])
+    set loaded to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", snapshot_path, "--count"])
     expect loaded.ok to be yes
     expect loaded.output to be "2"
-    set missing to CsvInspector.run_cli(["tests/csv_inspector_hardening_absent.csv"])
+    set missing to CsvInspector.run_cli(["tests/csv_inspector_hardening_absent_" + suffix + ".csv"])
     expect missing.ok to be no
     expect missing.output to be ""
     expect CsvInspector.run_cli([]).ok to be no
@@ -390,7 +417,7 @@ test "hardening: run_cli handles files snapshots counters errors and failures"
     set strict to CsvInspector.run_cli([csv_path, "--strict"])
     expect strict.ok to be no
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_run") then
+        if starts_with(name, "csv_inspector_hardening_run_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
@@ -398,6 +425,7 @@ end
 
 test "hardening: structured outputs remove terminal controls and bidi overrides"
     import CsvInspector
+    import uuid
     set esc to "\u001B"
     set bell to "\u0007"
     set bidi to "\u202E"
@@ -428,6 +456,7 @@ end
 
 test "hardening: sanitizer drops all declared unsafe unicode controls"
     import CsvInspector
+    import uuid
     import bytes
     set tag_start to bytes.text([243, 160, 128, 128])
     set tag_end to bytes.text([243, 160, 129, 191])
@@ -451,6 +480,7 @@ end
 
 test "hardening: csv formula neutralization covers unicode prefix bypasses"
     import CsvInspector
+    import uuid
     set table to {headers: ["h"], rows: [["\u200B=cmd"], ["\u00A0+1"], ["\u3000@x"], ["\u2060-1"], ["\uFEFF=1"], ["\t=1"], ["safe"]]}
     set rendered to CsvInspector.render_csv(table)
     expect contains(rendered, "'=cmd") to be yes
@@ -470,6 +500,7 @@ end
 
 test "hardening: strict parser rejects malformed quote forms"
     import CsvInspector
+    import uuid
     set unclosed to CsvInspector.parse_with_options("a,b\n\"1,2\n", {strict: yes})
     expect unclosed.ok to be no
     expect contains(unclosed.message, "unclosed") to be yes
@@ -496,6 +527,7 @@ end
 
 test "hardening: delimiter validation rejects quote controls empty and multibyte"
     import CsvInspector
+    import uuid
     for each bad_delim in ["\"", "\u0000", "\u0001", "\n", "\r", "é", "", "  ", "ab"]
         set parsed to CsvInspector.parse_arguments(["x.csv", "--delimiter", bad_delim])
         expect parsed.error is nothing to be no
@@ -511,6 +543,7 @@ end
 
 test "hardening: option equals normalization preserves operands and values"
     import CsvInspector
+    import uuid
     set dashed to CsvInspector.parse_arguments(["--", "--weird=file.csv"])
     expect dashed.error is nothing to be yes
     expect dashed.path to be "--weird=file.csv"
@@ -533,6 +566,7 @@ end
 
 test "hardening: cli numeric values are validated and widths clamped"
     import CsvInspector
+    import uuid
     expect CsvInspector.parse_arguments(["x.csv", "--limit", "abc"]).error to be "--limit must be a number."
     expect CsvInspector.parse_arguments(["x.csv", "--limit", "NaN"]).error to be "--limit must be a number."
     expect CsvInspector.parse_arguments(["x.csv", "--limit", "Infinity"]).error to be "--limit must be a number."
@@ -551,6 +585,7 @@ end
 
 test "hardening: parse options honor skip_blank and report_ragged"
     import CsvInspector
+    import uuid
     set skipped to CsvInspector.parse_with_options("a,b\n\n1,2\n", {})
     expect length(skipped.rows) to be 1
     expect skipped.rows[0] to be ["1", "2"]
@@ -568,6 +603,7 @@ end
 
 test "hardening: mixed numeric and text sorting is deterministic and transitive"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("v\n9\n10\n5x\n")
     set sorted to CsvInspector.sort_rows(table, "v", no)
     expect CsvInspector.column_values(sorted, "v") to be ["9", "10", "5x"]
@@ -580,6 +616,7 @@ end
 
 test "hardening: integers above two to the fifty-third compare exactly"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("v\n9007199254740993\n9007199254740992\n9007199254740994\n")
     set exact_filter to CsvInspector.filter_rows(table, "v", "equals", "9007199254740993")
     expect length(exact_filter.rows) to be 1
@@ -597,6 +634,7 @@ end
 
 test "hardening: malformed API filters fail closed while malformed non-filter options stay safe"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a\n1\n2\n")
     set bad_filters to [
         [{column: "a"}],
@@ -622,8 +660,10 @@ end
 
 test "hardening: bounded reader rejects links directories oversize and invalid text"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     import bytes
-    set path to "tests/csv_inspector_hardening_bounded.bin"
+    set path to "tests/csv_inspector_hardening_bounded_" + suffix + ".bin"
     if files.exists(path) then
         files.delete(path)
     end
@@ -633,7 +673,7 @@ test "hardening: bounded reader rejects links directories oversize and invalid t
     set directory to CsvInspector.read_text_bounded("tests/fixtures", 100)
     expect directory.ok to be no
     expect contains(directory.message, "not a regular file") to be yes
-    set missing to CsvInspector.read_text_bounded("tests/csv_inspector_hardening_bounded_absent", 100)
+    set missing to CsvInspector.read_text_bounded("tests/csv_inspector_hardening_bounded_absent_" + suffix, 100)
     expect missing.ok to be no
     expect contains(missing.message, "file not found") to be yes
     files.write(path, "0123456789")
@@ -651,6 +691,7 @@ end
 
 test "hardening: non-finite numeric values are excluded from stats and JSON"
     import CsvInspector
+    import uuid
     set nan to nothing
     set inf to nothing
     try
@@ -690,27 +731,29 @@ end
 
 test "hardening: snapshot backup cannot overwrite input or load file"
     import CsvInspector
-    set input_path to "tests/csv_inspector_hardening_alias.csv"
-    set backup_input to "tests/csv_inspector_hardening_alias_snapshot.json.bak"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set input_path to "tests/csv_inspector_hardening_alias_" + suffix + ".csv"
+    set backup_input to "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json.bak"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_alias") then
+        if starts_with(name, "csv_inspector_hardening_alias_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
     files.write(backup_input, "a\n1\n")
-    set parsed to CsvInspector.parse_arguments([backup_input, "--save", "tests/csv_inspector_hardening_alias_snapshot.json"])
+    set parsed to CsvInspector.parse_arguments([backup_input, "--save", "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json"])
     expect parsed.error is not nothing to be yes
     expect contains(parsed.error, "input") to be yes
-    set cli to CsvInspector.run_cli([backup_input, "--save", "tests/csv_inspector_hardening_alias_snapshot.json", "--count"])
+    set cli to CsvInspector.run_cli(["--allow-unkeyed-snapshot", backup_input, "--save", "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json", "--count"])
     expect cli.ok to be no
     expect files.read(backup_input) to be "a\n1\n"
-    expect files.exists("tests/csv_inspector_hardening_alias_snapshot.json") to be no
-    set load_alias to CsvInspector.parse_arguments(["--load", backup_input, "--save", "tests/csv_inspector_hardening_alias_snapshot.json"])
+    expect files.exists("tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json") to be no
+    set load_alias to CsvInspector.parse_arguments(["--load", backup_input, "--save", "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json"])
     expect load_alias.error is not nothing to be yes
-    set lock_alias to CsvInspector.parse_arguments(["tests/csv_inspector_hardening_alias.csv", "--save", "tests/csv_inspector_hardening_alias_snapshot.json", "--lock", "tests/csv_inspector_hardening_alias_snapshot.json.bak"])
+    set lock_alias to CsvInspector.parse_arguments(["tests/csv_inspector_hardening_alias_" + suffix + ".csv", "--save", "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json", "--lock", "tests/csv_inspector_hardening_alias_" + suffix + "_snapshot.json.bak"])
     expect lock_alias.error is not nothing to be yes
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_alias") then
+        if starts_with(name, "csv_inspector_hardening_alias_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
@@ -718,28 +761,30 @@ end
 
 test "hardening: invalid snapshot offset and limit are rejected while optional values round trip"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_neg_options.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_neg_options_" + suffix + ".json"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_neg_options") then
+        if starts_with(name, "csv_inspector_hardening_neg_options_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
     set table to CsvInspector.parse("a\n1\n")
-    set rejected_limit to CsvInspector.save_snapshot(path, table, {saved_options: {limit: -2}})
+    set rejected_limit to CsvInspector.save_snapshot_unkeyed(path, table, {saved_options: {limit: -2}})
     expect rejected_limit.ok to be no
     expect contains(rejected_limit.message, "invalid snapshot limit option") to be yes
     expect files.exists(path) to be no
-    set rejected_offset to CsvInspector.save_snapshot(path, table, {saved_options: {offset: -3}})
+    set rejected_offset to CsvInspector.save_snapshot_unkeyed(path, table, {saved_options: {offset: -3}})
     expect rejected_offset.ok to be no
     expect contains(rejected_offset.message, "invalid snapshot offset option") to be yes
     expect files.exists(path) to be no
-    set rejected_fraction to CsvInspector.save_snapshot(path, table, {saved_options: {limit: 1.5}})
+    set rejected_fraction to CsvInspector.save_snapshot_unkeyed(path, table, {saved_options: {limit: 1.5}})
     expect rejected_fraction.ok to be no
     expect contains(rejected_fraction.message, "invalid snapshot limit option") to be yes
     expect files.exists(path) to be no
-    set saved to CsvInspector.save_snapshot(path, table, {saved_options: {max_width: -4, lock_timeout: -1, lock_poll: -2, unknown: yes}})
+    set saved to CsvInspector.save_snapshot_unkeyed(path, table, {saved_options: {max_width: -4, lock_timeout: -1, lock_poll: -2, unknown: yes}})
     expect saved.ok to be yes
-    set loaded to CsvInspector.load_snapshot(path)
+    set loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded.ok to be yes
     expect loaded.payload.options.max_width to be 24
     expect loaded.payload.options.lock_timeout to be 0
@@ -749,13 +794,15 @@ end
 
 test "hardening: oversize snapshot is rejected before backup rotation"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_oversize.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_oversize_" + suffix + ".json"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_oversize") then
+        if starts_with(name, "csv_inspector_hardening_oversize_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
     set before to files.read(path)
     set big to "x"
     set i to 0
@@ -765,7 +812,7 @@ test "hardening: oversize snapshot is rejected before backup rotation"
     end
     set big to big + "x"
     set oversized to {headers: ["a"], rows: [[big]]}
-    set saved to CsvInspector.save_snapshot(path, oversized, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path, oversized, {})
     expect saved.ok to be no
     expect contains(saved.message, "size limit") to be yes
     expect files.read(path) to be before
@@ -775,6 +822,7 @@ end
 
 test "hardening: row flood input is rejected before full expansion"
     import CsvInspector
+    import uuid
     set flood to "\n"
     set i to 0
     while i < 20
@@ -788,6 +836,7 @@ end
 
 test "hardening: formula neutralization covers full unicode whitespace and format set"
     import CsvInspector
+    import uuid
     set chars to ["\u202F", "\u180E", "\u2007", "\u2065", "\u00AD", "\u0085"]
     for each ch in chars
         set table to {headers: ["h"], rows: [[ch + "=1"]]}
@@ -800,6 +849,7 @@ end
 
 test "hardening: too many filters is rejected and filter work is bounded"
     import CsvInspector
+    import uuid
     set args to ["x.csv"]
     set i to 0
     while i < 1001
@@ -818,7 +868,9 @@ end
 
 test "hardening: cli results expose nonzero exit codes for failures"
     import CsvInspector
-    set missing to CsvInspector.run_cli(["--load", "tests/csv_inspector_hardening_missing_exit.json", "--no-recover"])
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set missing to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", "tests/csv_inspector_hardening_missing_exit_" + suffix + ".json", "--no-recover"])
     expect missing.ok to be no
     expect missing.exit_code to be 1
     set version to CsvInspector.run_cli(["--version"])
@@ -828,6 +880,7 @@ end
 
 test "hardening: malformed quote flood is rejected by the parse error budget"
     import CsvInspector
+    import uuid
     set flood to "\"x\"x"
     set i to 0
     while i < 17
@@ -841,15 +894,17 @@ end
 
 test "hardening: qualified bounded reads reject symlinks and non-regular files"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set symlink_path to "tests/fixtures/symlink-temp/state.json.tmp"
     set read to CsvInspector.read_text_bounded(symlink_path, 1024)
     expect read.ok to be no
     expect contains(read.message, "symbolic link") to be yes
-    set snapshot_read to CsvInspector.read_snapshot_file(symlink_path)
+    set snapshot_read to CsvInspector.read_snapshot_file_unkeyed(symlink_path)
     expect snapshot_read.ok to be no
     set lock_read to CsvInspector.read_lock(symlink_path)
     expect lock_read.ok to be no
-    set okay_path to "tests/csv_inspector_hardening_bounded.txt"
+    set okay_path to "tests/csv_inspector_hardening_bounded_" + suffix + ".txt"
     files.write(okay_path, "alpha\nbeta\n")
     set okay to CsvInspector.read_text_bounded(okay_path, 1024)
     expect okay.ok to be yes
@@ -862,7 +917,9 @@ end
 
 test "hardening: lock contention keeps the first live owner while waiting"
     import CsvInspector
-    set lock_path to "tests/csv_inspector_hardening_wait.lock"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set lock_path to "tests/csv_inspector_hardening_wait_" + suffix + ".lock"
     if files.exists(lock_path) then
         files.delete(lock_path)
     end
@@ -887,11 +944,13 @@ end
 
 test "hardening: cli rejects negative limit and offset before snapshot save"
     import CsvInspector
-    set input_path to "tests/csv_inspector_hardening_neg_cli.csv"
-    set snapshot_path to "tests/csv_inspector_hardening_neg_cli.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set input_path to "tests/csv_inspector_hardening_neg_cli_" + suffix + ".csv"
+    set snapshot_path to "tests/csv_inspector_hardening_neg_cli_" + suffix + ".json"
     files.write(input_path, "a\n1\n2\n")
     for each option in ["--limit", "--offset"]
-        set result to CsvInspector.run_cli([input_path, option, "-1", "--save", snapshot_path])
+        set result to CsvInspector.run_cli(["--allow-unkeyed-snapshot", input_path, option, "-1", "--save", snapshot_path])
         expect result.ok to be no
         expect contains(result.message, "negative") to be yes
         expect files.exists(snapshot_path) to be no
@@ -901,7 +960,9 @@ end
 
 test "hardening: snapshot rejects rows wider than the column limit before writing"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_wide.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_wide_" + suffix + ".json"
     if files.exists(path) then
         files.delete(path)
     end
@@ -911,7 +972,7 @@ test "hardening: snapshot rejects rows wider than the column limit before writin
         append("wide", "x")
         set i to i + 1
     end
-    set saved to CsvInspector.save_snapshot(path, {headers: ["a"], rows: [wide]}, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path, {headers: ["a"], rows: [wide]}, {})
     expect saved.ok to be no
     expect contains(saved.message, "size limit") to be yes
     expect files.exists(path) to be no
@@ -919,6 +980,7 @@ end
 
 test "hardening: formula neutralization covers cited unicode prefix gaps"
     import CsvInspector
+    import uuid
     import bytes
     set tag to bytes.text([243, 160, 128, 128])
     set prefixes to ["\u061C", "\u034F", "\u180B", "\u180C", "\u180D", "\u180F", tag]
@@ -935,6 +997,7 @@ end
 
 test "hardening: leading blank records do not displace the header"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse_with_options("\n\na,b\n1,2\n", {})
     expect table.ok to be yes
     expect table.headers to be ["a", "b"]
@@ -946,6 +1009,7 @@ end
 
 test "hardening: quoted newlines are not mistaken for record floods"
     import CsvInspector
+    import uuid
     set newlines to "\n"
     set i to 0
     while i < 20
@@ -967,7 +1031,8 @@ end
 
 test "hardening: snapshot and lock JSON depth is bounded before parsing"
     import CsvInspector
-    set prefix to "csv_inspector_hardening_deep"
+    import uuid
+    set prefix to "csv_inspector_hardening_deep_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -985,12 +1050,12 @@ test "hardening: snapshot and lock JSON depth is bounded before parsing"
         set i to i + 1
     end
     set line to hash_sha256(deep) + " " + deep
-    set parsed_line to CsvInspector.parse_snapshot_line(line)
+    set parsed_line to CsvInspector.parse_snapshot_line_unkeyed(line)
     expect parsed_line.ok to be no
     expect contains(parsed_line.message, "structure limits") to be yes
     set path to "tests/" + prefix + ".json"
     files.write(path, line + "\n")
-    set loaded to CsvInspector.load_snapshot(path)
+    set loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded.ok to be no
     expect contains(loaded.message, "structure limits") to be yes
     expect CsvInspector.looks_like_snapshot(path) to be no
@@ -1008,19 +1073,21 @@ end
 
 test "hardening: snapshot and lock diagnostics escape terminal controls in paths"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set esc to "\u001B"
     set bidi to "\u202E"
-    set evil to "tests/csv_inspector_hardening_" + esc + bidi + "_missing.json"
-    set read to CsvInspector.read_snapshot_file(evil)
+    set evil to "tests/csv_inspector_hardening_" + suffix + "_" + esc + bidi + "_missing.json"
+    set read to CsvInspector.read_snapshot_file_unkeyed(evil)
     expect read.ok to be no
     expect contains(read.message, "snapshot not found") to be yes
     expect contains(read.message, esc) to be no
     expect contains(read.message, bidi) to be no
-    set recovered to CsvInspector.load_or_recover_snapshot(evil)
+    set recovered to CsvInspector.load_or_recover_snapshot_unkeyed(evil)
     expect recovered.ok to be no
     expect contains(recovered.message, esc) to be no
     expect contains(recovered.message, bidi) to be no
-    set saved to CsvInspector.save_snapshot("tests/no-such-dir-" + esc + bidi + "/x.json", CsvInspector.parse("a\n1\n"), {})
+    set saved to CsvInspector.save_snapshot_unkeyed("tests/no-such-dir-" + esc + bidi + "/x.json", CsvInspector.parse("a\n1\n"), {})
     expect saved.ok to be no
     expect contains(saved.message, esc) to be no
     expect contains(saved.message, bidi) to be no
@@ -1028,7 +1095,7 @@ test "hardening: snapshot and lock diagnostics escape terminal controls in paths
     expect bounded.ok to be no
     expect contains(bounded.message, esc) to be no
     expect contains(bounded.message, bidi) to be no
-    set lock_path to "tests/csv_inspector_hardening_" + esc + bidi + ".lock"
+    set lock_path to "tests/csv_inspector_hardening_" + suffix + "_" + esc + bidi + ".lock"
     if files.exists(lock_path) then
         files.delete(lock_path)
     end
@@ -1047,6 +1114,7 @@ end
 
 test "hardening: extreme exponents compare and sort without saturation"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("v\n1e1000000000\n1e999999999\n10e999999999\n-1e1000000000\n0.1e-999999999\n1e-1000000000\n")
     expect length(CsvInspector.filter_rows(table, "v", "equals", "1e1000000000").rows) to be 2
     expect length(CsvInspector.filter_rows(table, "v", "equals", "1e-1000000000").rows) to be 2
@@ -1059,6 +1127,7 @@ end
 
 test "hardening: large integer statistics use exact decimal arithmetic"
     import CsvInspector
+    import uuid
     set pair to CsvInspector.parse("v\n9007199254740992\n9007199254740994\n")
     set stats to CsvInspector.stats_for_column(pair, "v")
     expect to_text(stats.sum) to be "18014398509481986"
@@ -1077,6 +1146,7 @@ end
 
 test "hardening: parser cell budget rejects total and ragged expansion floods"
     import CsvInspector
+    import uuid
     set headers to []
     set i to 0
     while i < 10000
@@ -1113,6 +1183,7 @@ end
 
 test "hardening: stats sort render and width work is bounded"
     import CsvInspector
+    import uuid
     set headers to []
     set i to 0
     while i < 129
@@ -1154,7 +1225,9 @@ end
 
 test "hardening: filter work overflow fails closed"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_filter_work.csv"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_filter_work_" + suffix + ".csv"
     if files.exists(path) then
         files.delete(path)
     end
@@ -1185,6 +1258,7 @@ end
 
 test "hardening: json sanitization recurses through nested cell structures"
     import CsvInspector
+    import uuid
     set bidi to "\u202E"
     set bom to "\uFEFF"
     set cell to {label: "a" + bidi + "b", items: ["c" + bom + "d", {inner: "e" + bidi}], flag: yes, empty: nothing}
@@ -1211,14 +1285,16 @@ end
 
 test "hardening: snapshot save rejects invalid metadata and options before touching files"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_bad_meta.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_bad_meta_" + suffix + ".json"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_bad_meta") then
+        if starts_with(name, "csv_inspector_hardening_bad_meta_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
     set before to files.read(path)
     set before_backup to files.read(path + ".bak")
     set bad_metas to [
@@ -1231,14 +1307,14 @@ test "hardening: snapshot save rejects invalid metadata and options before touch
         {saved_options: {columns: [1]}}
     ]
     for each bad_meta in bad_metas
-        set saved to CsvInspector.save_snapshot(path, CsvInspector.parse("a\n3\n"), bad_meta)
+        set saved to CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n3\n"), bad_meta)
         expect saved.ok to be no
         expect contains(saved.message, "cannot write snapshot") to be yes
         expect files.read(path) to be before
         expect files.read(path + ".bak") to be before_backup
     end
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_hardening_bad_meta") then
+        if starts_with(name, "csv_inspector_hardening_bad_meta_" + suffix) then
             files.delete(path.join("tests", name))
         end
     end
@@ -1246,7 +1322,9 @@ end
 
 test "hardening: snapshot validation rejects non-positive lock_poll and invalid delimiters"
     import CsvInspector
-    set path to "tests/csv_inspector_hardening_bad_payload.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path to "tests/csv_inspector_hardening_bad_payload_" + suffix + ".json"
     if files.exists(path) then
         files.delete(path)
     end
@@ -1258,18 +1336,19 @@ test "hardening: snapshot validation rejects non-positive lock_poll and invalid 
         {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table, delimiter: "long"}
     ]
     for each bad_payload in bad_payloads
-        files.write(path, CsvInspector.format_snapshot(bad_payload))
-        set loaded to CsvInspector.load_snapshot(path)
+        files.write(path, CsvInspector.format_snapshot_unkeyed(bad_payload))
+        set loaded to CsvInspector.load_snapshot_unkeyed(path)
         expect loaded.ok to be no
         expect contains(loaded.message, "valid") to be yes
     end
-    files.write(path, CsvInspector.format_snapshot(base))
-    expect CsvInspector.load_snapshot(path).ok to be yes
+    files.write(path, CsvInspector.format_snapshot_unkeyed(base))
+    expect CsvInspector.load_snapshot_unkeyed(path).ok to be yes
     files.delete(path)
 end
 
 test "hardening: transform helpers preserve parse errors and metadata"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse_with_options("a,b\n\"unclosed,2\n", {strict: yes})
     expect table.ok to be no
     expect contains(table.message, "malformed") to be yes
@@ -1305,6 +1384,7 @@ end
 
 test "hardening: exact statistics preserve close values above 1e150"
     import CsvInspector
+    import uuid
     set large to "1"
     set i to 0
     while i < 200

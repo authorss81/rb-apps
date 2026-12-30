@@ -1,0 +1,205 @@
+test "final review: unicode zero-width table is sorted and binary search covers every boundary"
+    import CsvInspector
+    set ranges to CsvInspector.unicode_zero_width_ranges()
+    expect length(ranges) > 350 to be yes
+    set previous_end to -1
+    for each range in ranges
+        expect is_list(range) to be yes
+        expect length(range) >= 2 to be yes
+        expect range[0] <= range[1] to be yes
+        expect range[0] > previous_end to be yes
+        set midpoint to math.floor((range[0] + range[1]) / 2)
+        expect CsvInspector.code_in_sorted_ranges(range[0], ranges) to be yes
+        expect CsvInspector.code_in_sorted_ranges(range[1], ranges) to be yes
+        expect CsvInspector.code_in_sorted_ranges(midpoint, ranges) to be yes
+        set previous_end to range[1]
+    end
+    set ordered_pairs to [
+        [173, 173], [768, 879], [1155, 1161], [4447, 4607],
+        [65024, 65039], [65440, 65440], [917504, 917535],
+        [917536, 917631], [917760, 917999], [127995, 127999]
+    ]
+    for each pair in ordered_pairs
+        expect CsvInspector.code_in_sorted_ranges(pair[0], ranges) to be yes
+        expect CsvInspector.code_in_sorted_ranges(pair[1], ranges) to be yes
+        expect CsvInspector.code_in_sorted_ranges(math.floor((pair[0] + pair[1]) / 2), ranges) to be yes
+    end
+end
+
+test "final review: sanitizer formula and width agree on every zero-width range in all outputs"
+    import CsvInspector
+    import bytes
+    set ranges to CsvInspector.unicode_zero_width_ranges()
+    for each range in ranges
+        set cp to range[0]
+        set encoded to []
+        if cp < 128 then
+            append("encoded", cp)
+        else if cp < 2048 then
+            append("encoded", 192 + math.floor(cp / 64))
+            append("encoded", 128 + cp - math.floor(cp / 64) * 64)
+        else if cp < 65536 then
+            set r1 to math.floor(cp / 4096)
+            set rem1 to cp - r1 * 4096
+            set r2 to math.floor(rem1 / 64)
+            set r3 to rem1 - r2 * 64
+            append("encoded", 224 + r1)
+            append("encoded", 128 + r2)
+            append("encoded", 128 + r3)
+        else
+            set r1 to math.floor(cp / 262144)
+            set rem1 to cp - r1 * 262144
+            set r2 to math.floor(rem1 / 4096)
+            set rem2 to rem1 - r2 * 4096
+            set r3 to math.floor(rem2 / 64)
+            set r4 to rem2 - r3 * 64
+            append("encoded", 240 + r1)
+            append("encoded", 128 + r2)
+            append("encoded", 128 + r3)
+            append("encoded", 128 + r4)
+        end
+        set ch to bytes.text(encoded)
+        expect CsvInspector.char_codepoint(ch) to be cp
+        expect CsvInspector.char_display_width(ch) to be 0
+        expect CsvInspector.is_formula_ignorable(ch) to be yes
+        expect CsvInspector.sanitize_control_text("x" + ch + "y") to be "xy"
+        expect CsvInspector.sanitize_structured_text("x" + ch + "y") to be "xy"
+        expect CsvInspector.csv_safe_cell(ch + "=1") to be "'" + ch + "=1"
+        set table to {headers: ["h"], rows: [[ch + "=1"]]}
+        set rendered_csv to CsvInspector.render_csv(table)
+        expect contains(rendered_csv, ch) to be no
+        expect contains(rendered_csv, "'=1") to be yes
+        set rendered_json to CsvInspector.render_output(table, {output: "json"})
+        expect contains(rendered_json, ch) to be no
+        expect contains(rendered_json, "=1") to be yes
+        set rendered_text to CsvInspector.render_output(table, {output: "text"})
+        expect contains(rendered_text, ch) to be no
+    end
+    set formula_table to {headers: ["h"], rows: [["=1+1"]]}
+    set plain_csv to CsvInspector.render_csv_with_options(formula_table, {sanitize_csv: no})
+    expect contains(plain_csv, "\n=1+1") to be yes
+    set safe_csv to CsvInspector.render_csv_with_options(formula_table, {sanitize_csv: yes})
+    expect contains(safe_csv, "\n'=1+1") to be yes
+end
+
+test "final review: names_list enforces byte comma and list budgets without aliasing"
+    import CsvInspector
+    expect CsvInspector.names_list(" a , b ,, c ") to be ["a", "b", "c"]
+    expect CsvInspector.names_list("") to be []
+    expect CsvInspector.names_list(42) to be []
+    set source to ["a", "b"]
+    set copied to CsvInspector.names_list(source)
+    expect copied to be ["a", "b"]
+    append("copied", "c")
+    expect length(source) to be 2
+    expect source to be ["a", "b"]
+    expect length(copied) to be 3
+    expect CsvInspector.names_list(CsvInspector.repeat_text(",", CsvInspector.max_select_names())) to be []
+    set too_many to []
+    set i to 0
+    while i <= CsvInspector.max_select_names()
+        append("too_many", "a")
+        set i to i + 1
+    end
+    expect CsvInspector.names_list(too_many) to be []
+    set huge_text to CsvInspector.repeat_text("a", CsvInspector.max_select_bytes() + 1)
+    expect CsvInspector.names_list(huge_text) to be []
+    set huge_name to CsvInspector.repeat_text("a", CsvInspector.max_select_cell_chars())
+    set huge_list to []
+    set i to 0
+    while i < 124
+        append("huge_list", huge_name)
+        set i to i + 1
+    end
+    expect CsvInspector.names_list(huge_list) to be []
+    expect CsvInspector.names_list([huge_name, 42]) to be []
+    set long_one to CsvInspector.repeat_text("a", CsvInspector.max_select_cell_chars() + 1)
+    expect CsvInspector.names_list([long_one]) to be []
+end
+
+test "final review: keyed snapshot helpers reject empty keys instead of downgrading"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_final_key_empty_" + suffix + ".json"
+    set bad_path to path_name + ".bad"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    if files.exists(bad_path) then
+        files.delete(bad_path)
+    end
+    set table to {headers: ["a"], rows: [["1"]]}
+    set table_json to json.stringify(table)
+    set body to "payload-body"
+    expect CsvInspector.snapshot_checksum_unkeyed(body) to be lowercase(to_text(hash_sha256(body)))
+    expect CsvInspector.snapshot_checksum_with_key(body, "") to be ""
+    expect CsvInspector.snapshot_table_hash_unkeyed(table_json) to be lowercase(to_text(hash_sha256(table_json)))
+    expect CsvInspector.snapshot_table_hash_with_key(table_json, "") to be ""
+    expect CsvInspector.snapshot_checksum_with_key(body, "secret") is not CsvInspector.snapshot_checksum_unkeyed(body) to be yes
+    expect CsvInspector.snapshot_table_hash_with_key(table_json, "secret") is not CsvInspector.snapshot_table_hash_unkeyed(table_json) to be yes
+    set payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(table_json, "secret"), table: table}
+    expect CsvInspector.format_snapshot_with_key(payload, "") to be ""
+    set checked_format to CsvInspector.format_snapshot_checked_with_key(payload, "")
+    expect checked_format.ok to be no
+    expect contains(checked_format.message, "key") to be yes
+    set checked_payload to CsvInspector.snapshot_payload_checked_with_key(table, {}, "")
+    expect checked_payload.ok to be no
+    expect contains(checked_payload.message, "key") to be yes
+    set bad_save to CsvInspector.save_snapshot_with_key(bad_path, table, {}, "")
+    expect bad_save.ok to be no
+    expect contains(bad_save.message, "key") to be yes
+    expect files.exists(bad_path) to be no
+    expect CsvInspector.save_snapshot_unkeyed(path_name, table, {}).ok to be yes
+    set unkeyed_content to files.read(path_name)
+    expect CsvInspector.parse_snapshot_line_unkeyed(trim(unkeyed_content)).ok to be yes
+    expect CsvInspector.parse_snapshot_text_unkeyed(unkeyed_content).ok to be yes
+    expect CsvInspector.parse_snapshot_text_with_key(unkeyed_content, "").ok to be no
+    expect CsvInspector.parse_snapshot_line_with_key(trim(unkeyed_content), "").ok to be no
+    expect CsvInspector.read_snapshot_file_unkeyed(path_name).ok to be yes
+    expect CsvInspector.read_snapshot_file_with_key(path_name, "").ok to be no
+    expect CsvInspector.load_snapshot_unkeyed(path_name).ok to be yes
+    expect CsvInspector.load_snapshot_with_key(path_name, "").ok to be no
+    expect CsvInspector.load_or_recover_snapshot_unkeyed(path_name).ok to be yes
+    expect CsvInspector.load_or_recover_snapshot_with_key(path_name, "").ok to be no
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+end
+
+test "final review: concurrency residuals stay documented and malformed locks are refused"
+    import CsvInspector
+    import uuid
+    import files
+    set readme to files.read("README.md")
+    expect contains(readme, "[BLOCKED_BY_CORE]") to be yes
+    expect contains(readme, "open-time symlink/FIFO/device swap") to be yes
+    expect contains(readme, "check-to-rename race") to be yes
+    if files.exists("../../docs/ledger/csv_inspector.md") then
+        set ledger to files.read("../../docs/ledger/csv_inspector.md")
+        expect contains(ledger, "CSV-002") to be yes
+        expect contains(ledger, "CSV-006") to be yes
+        expect contains(ledger, "CSV-008") to be yes
+        expect contains(ledger, "`[BLOCKED_BY_CORE]`") to be yes
+    end
+    set lock_path to "tests/csv_inspector_final_lock_" + text.replace(uuid.generate(), "-", "") + ".lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    files.write(lock_path, "partial-lock")
+    set pid to CsvInspector.current_pid()
+    set acquired to CsvInspector.acquire_lock_wait(lock_path, pid, "final-session", "/proc", 0, 0.05)
+    expect acquired.acquired to be no
+    expect files.exists(lock_path) to be yes
+    expect files.read(lock_path) to be "partial-lock"
+    expect CsvInspector.release_lock_session(lock_path, pid, "final-session").ok to be no
+    expect files.read(lock_path) to be "partial-lock"
+    files.delete(lock_path)
+    expect CsvInspector.acquire_lock(lock_path, pid, "final-session", "/proc").acquired to be yes
+    expect files.exists(lock_path) to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid, "wrong-session").ok to be no
+    expect files.exists(lock_path) to be yes
+    expect CsvInspector.release_lock_session(lock_path, pid, "final-session").ok to be yes
+    expect files.exists(lock_path) to be no
+end

@@ -1,6 +1,7 @@
 test "slice3h: snapshot metadata headers and shape are strictly validated"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_meta"
+    import uuid
+    set prefix to "csv_inspector_slice3h_meta_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -21,14 +22,14 @@ test "slice3h: snapshot metadata headers and shape are strictly validated"
         {version: 1, app: "csv_inspector", table: {headers: [], rows: [[]]}}
     ]
     for each bad_payload in bad_payloads
-        files.write(path, CsvInspector.format_snapshot(bad_payload))
-        set loaded to CsvInspector.load_snapshot(path)
+        files.write(path, CsvInspector.format_snapshot_unkeyed(bad_payload))
+        set loaded to CsvInspector.load_snapshot_unkeyed(path)
         expect loaded.ok to be no
         expect contains(loaded.message, "valid") to be yes
     end
     set good_payload to {version: 1, app: "csv_inspector", app_version: "0.3.0", saved_at: "2026-01-01 00:00:00", source: "people.csv", delimiter: ",", has_header: yes, options: {limit: 1}, source_hash: hash_sha256(json.stringify(good_table)), table: good_table}
-    files.write(path, CsvInspector.format_snapshot(good_payload))
-    set loaded_good to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(good_payload))
+    set loaded_good to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded_good.ok to be yes
     expect loaded_good.table.headers to be ["a"]
     expect loaded_good.table.rows to be [["1"]]
@@ -41,25 +42,26 @@ end
 
 test "slice3h: no-recover disables backup fallback and quarantine"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_recover"
+    import uuid
+    set prefix to "csv_inspector_slice3h_recover_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
         end
     end
     set path to "tests/" + prefix + ".json"
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
     set corrupt to "0000000000000000000000000000000000000000000000000000000000000000 {\"version\": 1, \"app\": \"csv_inspector\", \"table\": {\"headers\": [\"a\"], \"rows\": [[\"9\"]]}}\n"
     files.write(path, corrupt)
-    set strict to CsvInspector.run_cli(["--load", path, "--no-recover", "--count"])
+    set strict to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path, "--no-recover", "--count"])
     expect strict.ok to be no
     expect files.exists(path) to be yes
     expect files.read(path) to be corrupt
     expect CsvInspector.parse_arguments(["x.csv", "--no-recover"]).options.recover to be no
     expect CsvInspector.parse_arguments(["x.csv", "--recover"]).options.recover to be yes
     expect contains(CsvInspector.usage(), "--no-recover") to be yes
-    set recovered to CsvInspector.run_cli(["--load", path, "--count"])
+    set recovered to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path, "--count"])
     expect recovered.ok to be yes
     expect recovered.output to be "1"
     expect files.exists(path) to be no
@@ -72,7 +74,8 @@ end
 
 test "slice3h: no-recover does not use a backup when the main file is missing"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_missing"
+    import uuid
+    set prefix to "csv_inspector_slice3h_missing_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -80,11 +83,11 @@ test "slice3h: no-recover does not use a backup when the main file is missing"
     end
     set path to "tests/" + prefix + ".json"
     set backup_table to {headers: ["a"], rows: [["7"]]}
-    files.write(path + ".bak", CsvInspector.format_snapshot({version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(backup_table)), table: backup_table}))
-    set strict to CsvInspector.run_cli(["--load", path, "--no-recover", "--count"])
+    files.write(path + ".bak", CsvInspector.format_snapshot_unkeyed({version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(backup_table)), table: backup_table}))
+    set strict to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path, "--no-recover", "--count"])
     expect strict.ok to be no
     expect contains(strict.message, "not found") to be yes
-    set recovered to CsvInspector.run_cli(["--load", path, "--count"])
+    set recovered to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path, "--count"])
     expect recovered.ok to be yes
     expect recovered.output to be "1"
     for each name in path.list("tests")
@@ -96,7 +99,8 @@ end
 
 test "slice3h: lock release verifies both pid and session"
     import CsvInspector
-    set lock_path to "tests/csv_inspector_slice3h_session.lock"
+    import uuid
+    set lock_path to "tests/csv_inspector_slice3h_session_" + text.replace(uuid.generate(), "-", "") + ".lock"
     if files.exists(lock_path) then
         files.delete(lock_path)
     end
@@ -123,7 +127,8 @@ end
 
 test "slice3h: count fast path agrees with full parsing across delimiters"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_count"
+    import uuid
+    set prefix to "csv_inspector_slice3h_count_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -174,7 +179,8 @@ end
 
 test "slice3h: run_cli roundtrips delimiter no-header options and unicode"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_roundtrip"
+    import uuid
+    set prefix to "csv_inspector_slice3h_roundtrip_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -183,15 +189,15 @@ test "slice3h: run_cli roundtrips delimiter no-header options and unicode"
     set csv_path to "tests/" + prefix + ".csv"
     set snapshot_path to "tests/" + prefix + ".json"
     files.write(csv_path, "α;β\n1;\"café\"\n2;\"x;y\"\n")
-    set saved to CsvInspector.run_cli([csv_path, "--delimiter", ";", "--save", snapshot_path, "--count"])
+    set saved to CsvInspector.run_cli(["--allow-unkeyed-snapshot", csv_path, "--delimiter", ";", "--save", snapshot_path, "--count"])
     expect saved.ok to be yes
     expect saved.output to be "2"
-    set payload to CsvInspector.load_snapshot(snapshot_path).payload
+    set payload to CsvInspector.load_snapshot_unkeyed(snapshot_path).payload
     expect payload.delimiter to be ";"
     expect payload.has_header to be yes
     expect payload.options.delimiter to be ";"
     expect payload.options.has_header to be yes
-    set rendered to CsvInspector.run_cli(["--load", snapshot_path, "--columns", "β", "--output", "json"])
+    set rendered to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", snapshot_path, "--columns", "β", "--output", "json"])
     expect rendered.ok to be yes
     set parsed to json.parse(rendered.output)
     expect parsed.headers to be ["β"]
@@ -206,7 +212,8 @@ end
 
 test "slice3h: snapshots accept uppercase digests and reject missing hash and bad options"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_digests"
+    import uuid
+    set prefix to "csv_inspector_slice3h_digests_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -216,19 +223,19 @@ test "slice3h: snapshots accept uppercase digests and reject missing hash and ba
     set good_table to {headers: ["a"], rows: [["1"]]}
     set good_hash to hash_sha256(json.stringify(good_table))
     set payload to {version: 1, app: "csv_inspector", source_hash: good_hash, table: good_table}
-    set formatted to CsvInspector.format_snapshot(payload)
+    set formatted to CsvInspector.format_snapshot_unkeyed(payload)
     set checksum to text.slice(formatted, 0, 64)
     set body to text.slice(formatted, 65, length(formatted) - 65)
     files.write(path, uppercase(checksum) + " " + body)
-    set loaded_upper to CsvInspector.load_snapshot(path)
+    set loaded_upper to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded_upper.ok to be yes
     expect loaded_upper.table.rows[0] to be ["1"]
     set upper_hash_payload to {version: 1, app: "csv_inspector", source_hash: uppercase(good_hash), table: good_table}
-    files.write(path, CsvInspector.format_snapshot(upper_hash_payload))
-    expect CsvInspector.load_snapshot(path).ok to be yes
+    files.write(path, CsvInspector.format_snapshot_unkeyed(upper_hash_payload))
+    expect CsvInspector.load_snapshot_unkeyed(path).ok to be yes
     set missing_hash to {version: 1, app: "csv_inspector", table: good_table}
-    files.write(path, CsvInspector.format_snapshot(missing_hash))
-    set missing_loaded to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(missing_hash))
+    set missing_loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect missing_loaded.ok to be no
     expect contains(missing_loaded.message, "valid") to be yes
     set bad_options to [
@@ -251,8 +258,8 @@ test "slice3h: snapshots accept uppercase digests and reject missing hash and ba
     ]
     for each bad_option in bad_options
         set bad_payload to {version: 1, app: "csv_inspector", source_hash: good_hash, table: good_table, options: bad_option}
-        files.write(path, CsvInspector.format_snapshot(bad_payload))
-        set bad_loaded to CsvInspector.load_snapshot(path)
+        files.write(path, CsvInspector.format_snapshot_unkeyed(bad_payload))
+        set bad_loaded to CsvInspector.load_snapshot_unkeyed(path)
         expect bad_loaded.ok to be no
         expect contains(bad_loaded.message, "valid") to be yes
     end
@@ -265,28 +272,29 @@ end
 
 test "slice3h: backup rotation ignores checksum-valid snapshots with invalid tables"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_bad_backup"
+    import uuid
+    set prefix to "csv_inspector_slice3h_bad_backup_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
         end
     end
     set path to "tests/" + prefix + ".json"
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n1\n"), {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n2\n"), {}).ok to be yes
     set tampered_table to {headers: ["a"], rows: [["9"]]}
     set wrong_hash to hash_sha256(json.stringify({headers: ["a"], rows: [["8"]]}))
     set wrong_payload to {version: 1, app: "csv_inspector", source_hash: wrong_hash, table: tampered_table}
-    files.write(path, CsvInspector.format_snapshot(wrong_payload))
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n3\n"), {}).ok to be yes
-    expect CsvInspector.load_snapshot(path).table.rows[0] to be ["3"]
-    expect CsvInspector.load_snapshot(path + ".bak").table.rows[0] to be ["1"]
+    files.write(path, CsvInspector.format_snapshot_unkeyed(wrong_payload))
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n3\n"), {}).ok to be yes
+    expect CsvInspector.load_snapshot_unkeyed(path).table.rows[0] to be ["3"]
+    expect CsvInspector.load_snapshot_unkeyed(path + ".bak").table.rows[0] to be ["1"]
     set bad_table to {headers: ["a", "b"], rows: [["1"]]}
     set bad_shape to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(bad_table)), table: bad_table}
-    files.write(path, CsvInspector.format_snapshot(bad_shape))
-    expect CsvInspector.save_snapshot(path, CsvInspector.parse("a\n4\n"), {}).ok to be yes
-    expect CsvInspector.load_snapshot(path).table.rows[0] to be ["4"]
-    expect CsvInspector.load_snapshot(path + ".bak").table.rows[0] to be ["1"]
+    files.write(path, CsvInspector.format_snapshot_unkeyed(bad_shape))
+    expect CsvInspector.save_snapshot_unkeyed(path, CsvInspector.parse("a\n4\n"), {}).ok to be yes
+    expect CsvInspector.load_snapshot_unkeyed(path).table.rows[0] to be ["4"]
+    expect CsvInspector.load_snapshot_unkeyed(path + ".bak").table.rows[0] to be ["1"]
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -296,7 +304,8 @@ end
 
 test "slice3h: lock sessions are unique and malformed locks are not reclaimed or session-released"
     import CsvInspector
-    set lock_path to "tests/csv_inspector_slice3h_lock_malformed.lock"
+    import uuid
+    set lock_path to "tests/csv_inspector_slice3h_lock_malformed_" + text.replace(uuid.generate(), "-", "") + ".lock"
     if files.exists(lock_path) then
         files.delete(lock_path)
     end
@@ -348,7 +357,8 @@ end
 
 test "slice3h: path aliases via dot segments and symlinks are rejected"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_alias"
+    import uuid
+    set prefix to "csv_inspector_slice3h_alias_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -362,7 +372,7 @@ test "slice3h: path aliases via dot segments and symlinks are rejected"
     expect save_alias.error to be "--save must not overwrite the input file."
     set load_alias to CsvInspector.parse_arguments(["--load", source, "--save", "tests/./" + prefix + ".csv"])
     expect load_alias.error to be "--save must not overwrite the input file."
-    set lexical_lock to CsvInspector.run_cli([source, "--save", snapshot, "--lock", "./tests/./" + prefix + ".csv", "--count"])
+    set lexical_lock to CsvInspector.run_cli(["--allow-unkeyed-snapshot", source, "--save", snapshot, "--lock", "./tests/./" + prefix + ".csv", "--count"])
     expect lexical_lock.ok to be no
     expect contains(lexical_lock.message, "--lock must not match") to be yes
     expect files.exists(snapshot) to be no
@@ -374,7 +384,7 @@ test "slice3h: path aliases via dot segments and symlinks are rejected"
     expect link_stat.is_symlink to be yes
     set symlink_save to CsvInspector.parse_arguments([victim_path, "--save", symlink_path])
     expect symlink_save.error to be "--save must not overwrite the input file."
-    set symlink_lock to CsvInspector.run_cli([victim_path, "--save", snapshot2, "--lock", symlink_path, "--count"])
+    set symlink_lock to CsvInspector.run_cli(["--allow-unkeyed-snapshot", victim_path, "--save", snapshot2, "--lock", symlink_path, "--count"])
     expect symlink_lock.ok to be no
     expect contains(symlink_lock.message, "--lock must not match") to be yes
     expect files.exists(snapshot2) to be no
@@ -389,6 +399,7 @@ end
 
 test "slice3h: public transforms reject nothing partial and non-list rows deterministically"
     import CsvInspector
+    import uuid
     set bad_tables to [nothing, {}, {headers: ["a"]}, {rows: [["1"]]}, {headers: ["a"], rows: "bad"}, {headers: ["a"], rows: ["not-a-row"]}]
     for each bad in bad_tables
         set results to [
@@ -415,6 +426,7 @@ end
 
 test "slice3h: resource budgets charge cell bytes and digit lengths"
     import CsvInspector
+    import uuid
     set huge to CsvInspector.repeat_text("a", 70000)
     set table to {headers: ["a"], rows: [[huge], ["1"]]}
     set filtered to CsvInspector.filter_rows(table, "a", "contains", "a")
@@ -441,27 +453,29 @@ end
 
 test "slice3h: snapshot parser avoids newline split amplification and rejects trailing data"
     import CsvInspector
+    import uuid
     set table to {headers: ["a"], rows: [["1"]]}
     set payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table}
-    set formatted to CsvInspector.format_snapshot(payload)
+    set formatted to CsvInspector.format_snapshot_unkeyed(payload)
     set bomb to formatted + CsvInspector.repeat_text("\n", 100000)
-    set loaded to CsvInspector.parse_snapshot_text(bomb)
+    set loaded to CsvInspector.parse_snapshot_text_unkeyed(bomb)
     expect loaded.ok to be yes
-    set parsed_line to CsvInspector.parse_snapshot_line(trim(formatted))
+    set parsed_line to CsvInspector.parse_snapshot_line_unkeyed(trim(formatted))
     expect parsed_line.ok to be yes
     set bad to formatted + "\n" + "trailing"
-    set rejected to CsvInspector.parse_snapshot_text(bad)
+    set rejected to CsvInspector.parse_snapshot_text_unkeyed(bad)
     expect rejected.ok to be no
     expect contains(rejected.message, "trailing data") to be yes
     set only_newlines to CsvInspector.repeat_text("\n", 100000)
-    set empty_loaded to CsvInspector.parse_snapshot_text(only_newlines)
+    set empty_loaded to CsvInspector.parse_snapshot_text_unkeyed(only_newlines)
     expect empty_loaded.ok to be no
     expect contains(empty_loaded.message, "empty") to be yes
 end
 
 test "slice3h: snapshots are unkeyed corruption detection not authentication"
     import CsvInspector
-    set prefix to "csv_inspector_slice3h_unauth"
+    import uuid
+    set prefix to "csv_inspector_slice3h_unauth_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -470,18 +484,19 @@ test "slice3h: snapshots are unkeyed corruption detection not authentication"
     set path to "tests/" + prefix + ".json"
     set tampered to {headers: ["a"], rows: [["9"]]}
     set forged to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(tampered)), table: tampered}
-    files.write(path, CsvInspector.format_snapshot(forged))
-    set loaded to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(forged))
+    set loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded.ok to be yes
     expect loaded.table.rows[0] to be ["9"]
-    set corrupt to text.slice(CsvInspector.format_snapshot(forged), 0, 64) + " " + json.stringify(forged) + "!\n"
+    set corrupt to text.slice(CsvInspector.format_snapshot_unkeyed(forged), 0, 64) + " " + json.stringify(forged) + "!\n"
     files.write(path, corrupt)
-    expect CsvInspector.load_snapshot(path).ok to be no
+    expect CsvInspector.load_snapshot_unkeyed(path).ok to be no
     files.delete(path)
 end
 
 test "slice3h: csv quote helper sanitizes spreadsheet formulas by default"
     import CsvInspector
+    import uuid
     set dangerous to ["=1+1", "+1+1", "-1+1", "@SUM(A1)", "\t=1+1", "\r=1+1", "\uFEFF=1+1", "\u200B=1+1"]
     for each cell in dangerous
         set quoted to CsvInspector.csv_quote_cell(cell)

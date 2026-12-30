@@ -1,5 +1,6 @@
 test "review: lock timeout and poll values are clamped at argument validation"
     import CsvInspector
+    import uuid
     set huge_timeout to CsvInspector.parse_arguments(["x.csv", "--save", "s.json", "--lock-timeout", "1e300"])
     expect huge_timeout.error is nothing to be yes
     expect huge_timeout.options.lock_timeout to be 5
@@ -12,14 +13,21 @@ test "review: lock timeout and poll values are clamped at argument validation"
     set negative to CsvInspector.parse_arguments(["x.csv", "--lock-timeout", "-5", "--lock-poll", "-1"])
     expect negative.options.lock_timeout to be 0
     expect negative.options.lock_poll to be 0.05
-    set clamped_wait to CsvInspector.acquire_lock_wait("tests/csv_inspector_review_clamped.lock", 999999999, "dead", "/proc", 1e300, 1e300)
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set lock_path to "tests/csv_inspector_review_clamped_" + suffix + ".lock"
+    set clamped_wait to CsvInspector.acquire_lock_wait(lock_path, 999999999, "dead", "/proc", 1e300, 1e300)
     expect clamped_wait.acquired to be yes
-    expect CsvInspector.release_lock("tests/csv_inspector_review_clamped.lock", 999999999).ok to be yes
+    expect CsvInspector.release_lock(lock_path, 999999999).ok to be yes
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
 end
 
 test "review: parse and load failures preserve structured error metadata"
     import CsvInspector
-    set missing to CsvInspector.load("tests/csv_inspector_review_missing.csv")
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set missing to CsvInspector.load("tests/csv_inspector_review_missing_" + suffix + ".csv")
     expect missing.ok to be no
     expect length(missing.errors) > 0 to be yes
     expect contains(missing.message, "cannot read") to be yes
@@ -32,7 +40,7 @@ test "review: parse and load failures preserve structured error metadata"
     set empty_ok to CsvInspector.parse("")
     expect empty_ok.ok to be yes
     expect empty_ok.errors to be []
-    set table_path to "tests/csv_inspector_review_load.csv"
+    set table_path to "tests/csv_inspector_review_load_" + suffix + ".csv"
     if files.exists(table_path) then
         files.delete(table_path)
     end
@@ -42,7 +50,7 @@ test "review: parse and load failures preserve structured error metadata"
     expect loaded.headers to be ["a", "b"]
     expect loaded.rows[0] to be ["1", "2"]
     files.write(table_path, "\"unclosed,2\n")
-    set strict_missing to CsvInspector.load("tests/csv_inspector_review_absent.csv")
+    set strict_missing to CsvInspector.load("tests/csv_inspector_review_absent_" + suffix + ".csv")
     expect strict_missing.ok to be no
     set dir_load to CsvInspector.load("tests/fixtures")
     expect dir_load.ok to be no
@@ -52,6 +60,7 @@ end
 
 test "review: unicode display width and grapheme-safe truncation align columns"
     import CsvInspector
+    import uuid
     expect CsvInspector.display_width("汉") to be 2
     expect CsvInspector.display_width("😀") to be 2
     expect CsvInspector.display_width("e\u0301") to be 1
@@ -74,7 +83,8 @@ end
 
 test "review: default lock path aliases are rejected at argument validation"
     import CsvInspector
-    set prefix to "csv_inspector_review_alias"
+    import uuid
+    set prefix to "csv_inspector_review_alias_" + text.replace(uuid.generate(), "-", "")
     for each name in path.list("tests")
         if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
@@ -86,7 +96,7 @@ test "review: default lock path aliases are rejected at argument validation"
     set parsed to CsvInspector.parse_arguments([input_shadow, "--save", snapshot])
     expect parsed.error is not nothing to be yes
     expect contains(parsed.error, "--lock must not match") to be yes
-    set cli to CsvInspector.run_cli([input_shadow, "--save", snapshot, "--count"])
+    set cli to CsvInspector.run_cli(["--allow-unkeyed-snapshot", input_shadow, "--save", snapshot, "--count"])
     expect cli.ok to be no
     expect files.exists(snapshot) to be no
     set backup_shadow to snapshot + ".bak"
@@ -105,6 +115,7 @@ end
 
 test "review: render byte and per-cell budgets fail closed"
     import CsvInspector
+    import uuid
     set big to CsvInspector.repeat_text("x", 70000)
     set table to {headers: ["a"], rows: [[big]]}
     expect CsvInspector.render_with_width(table, 10) to be "Error: render exceeds cell limit"
@@ -128,6 +139,7 @@ end
 
 test "review: unknown columns fail closed in unique and transforms"
     import CsvInspector
+    import uuid
     set table to CsvInspector.parse("a\n1\n1\n")
     set unique_bad to CsvInspector.unique_rows(table, "nope")
     expect unique_bad.ok to be no
@@ -142,7 +154,9 @@ end
 
 test "review: bounded reader rejects missing links non-regular paths oversized files and uncapped limits"
     import CsvInspector
-    set missing to CsvInspector.read_text_bounded("tests/csv_inspector_review_fifo", 100)
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set missing to CsvInspector.read_text_bounded("tests/csv_inspector_review_fifo_" + suffix, 100)
     expect missing.ok to be no
     set symlink_read to CsvInspector.read_text_bounded("tests/fixtures/symlink-temp/state.json.tmp", 100000)
     expect symlink_read.ok to be no
@@ -154,7 +168,7 @@ test "review: bounded reader rejects missing links non-regular paths oversized f
     set huge_limit to CsvInspector.read_text_bounded("/dev/null", max_read + 1)
     expect huge_limit.ok to be no
     expect contains(huge_limit.message, "invalid size limit") to be yes
-    set limited_path to "tests/csv_inspector_review_limit.csv"
+    set limited_path to "tests/csv_inspector_review_limit_" + suffix + ".csv"
     if files.exists(limited_path) then
         files.delete(limited_path)
     end
@@ -171,6 +185,7 @@ end
 
 test "review: malformed headers and cells fail closed across transforms and stats"
     import CsvInspector
+    import uuid
     set bad_tables to [
         {headers: [1], rows: [["a"]]},
         {headers: [yes], rows: [["a"]]},
@@ -208,6 +223,7 @@ end
 
 test "review: decimal division validates finite integer divisor and part records"
     import CsvInspector
+    import uuid
     set parts to {sign: 1, digits: "10", exp_num: 1, exp_text: "1"}
     set exact to CsvInspector.decimal_divide_text(parts, 2)
     expect exact.ok to be yes
@@ -254,6 +270,7 @@ end
 
 test "review: statistics ignore lossy fallback and keep variance and stddev paired"
     import CsvInspector
+    import uuid
     set huge to {headers: ["v"], rows: [["1e200"], ["-1e200"]]}
     set huge_summary to CsvInspector.stats_for_column(huge, "v")
     expect huge_summary.variance is nothing to be yes
@@ -274,6 +291,7 @@ end
 
 test "review: transforms deep-copy headers rows errors and empty-filter tables"
     import CsvInspector
+    import uuid
     set source to {headers: ["a", "b"], rows: [["1", "2"], ["3", "4"]], errors: [{row: 2, message: "warn"}], ok: yes, message: "", delimiter: ";"}
     set results to [
         CsvInspector.select_columns(source, ["a"]),
@@ -306,20 +324,21 @@ end
 
 test "review: snapshot policy is explicitly untrusted and forged checksums do not authenticate"
     import CsvInspector
+    import uuid
     set policy to CsvInspector.snapshot_security_policy()
     expect policy.authenticated to be no
     expect policy.integrity_only to be yes
     expect policy.untrusted to be yes
     expect policy.algorithm to be "unkeyed-sha256"
     expect contains(policy.message, "not") to be yes
-    set snapshot_path to "tests/csv_inspector_review_forged.json"
+    set snapshot_path to "tests/csv_inspector_review_forged_" + text.replace(uuid.generate(), "-", "") + ".json"
     if files.exists(snapshot_path) then
         files.delete(snapshot_path)
     end
     set forged_table to {headers: ["a"], rows: [["9"]]}
     set forged_payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(forged_table)), table: forged_table}
-    files.write(snapshot_path, CsvInspector.format_snapshot(forged_payload))
-    set loaded to CsvInspector.load_snapshot(snapshot_path)
+    files.write(snapshot_path, CsvInspector.format_snapshot_unkeyed(forged_payload))
+    set loaded to CsvInspector.load_snapshot_unkeyed(snapshot_path)
     expect loaded.ok to be yes
     expect loaded.authenticated to be no
     expect loaded.integrity_only to be yes

@@ -281,7 +281,8 @@ end
 
 test "load and inspect file read csv text from disk"
     import CsvInspector
-    set path to "tests/csv_inspector_tmp.csv"
+    import uuid
+    set path to "tests/csv_inspector_tmp_" + text.replace(uuid.generate(), "-", "") + ".csv"
     files.write(path, "name,age\nAlice,30\nBob,25\n")
     set loaded to CsvInspector.load(path)
     expect loaded.headers to be ["name", "age"]

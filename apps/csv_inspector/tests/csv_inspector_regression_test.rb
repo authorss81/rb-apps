@@ -119,7 +119,8 @@ end
 
 test "regression: run_cli sanitizes csv by default and can opt out"
     import CsvInspector
-    set path to "tests/csv_inspector_regression_formula.csv"
+    import uuid
+    set path to "tests/csv_inspector_regression_formula_" + text.replace(uuid.generate(), "-", "") + ".csv"
     if files.exists(path) then
         files.delete(path)
     end
@@ -139,77 +140,76 @@ end
 
 test "regression: loading a non-snapshot never renames the user file"
     import CsvInspector
-    set path to "tests/csv_inspector_regression_plain_load.csv"
+    import uuid
+    set prefix to "csv_inspector_regression_plain_load_" + text.replace(uuid.generate(), "-", "")
+    set path to "tests/" + prefix + ".csv"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_regression_plain_load") then
+        if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
         end
     end
     files.write(path, "important,data\n1,2\n")
-    set loaded to CsvInspector.run_cli(["--load", path])
+    set loaded to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path])
     expect loaded.ok to be no
     expect files.exists(path) to be yes
     expect files.read(path) to be "important,data\n1,2\n"
     for each name in path.list("tests")
-        if starts_with(name, "csv_inspector_regression_plain_load") then
+        if starts_with(name, prefix) then
             files.delete(path.join("tests", name))
         end
     end
 end
 
-test "regression: snapshot writes never follow a fixed temp symlink"
+test "regression: snapshot writes reject symlink targets without touching victims"
     import CsvInspector
-    set dir to "tests/fixtures/symlink-temp"
-    set target to dir + "/state.json"
-    if files.exists(target) then
-        files.delete(target)
-    end
-    if files.exists(target + ".bak") then
-        files.delete(target + ".bak")
-    end
-    set victim to dir + "/victim.txt"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set victim to "tests/csv_inspector_regression_symlink_victim_" + suffix + ".txt"
+    files.write(victim, "victim-data\n")
     set before to files.read(victim)
+    set victim_real to to_text(path.realpath(victim))
+    set before_matches to CsvInspector.matching_bound_descriptor_entries(victim_real)
+    set victim_handle to files.open_lines(victim)
+    set target to CsvInspector.find_new_matching_descriptor(victim_real, before_matches)
+    expect target is not "" to be yes
     set first to CsvInspector.parse("a\n1\n")
-    set second to CsvInspector.parse("a\n2\n")
-    expect CsvInspector.save_snapshot(target, first, {}).ok to be yes
-    expect CsvInspector.save_snapshot(target, second, {}).ok to be yes
+    set saved to CsvInspector.save_snapshot_unkeyed(target, first, {})
+    expect saved.ok to be no
+    expect contains(saved.message, "not a regular file") to be yes
     expect files.read(victim) to be before
-    expect files.exists(dir + "/state.json.tmp") to be yes
-    expect files.read(dir + "/state.json.tmp") to be before
-    if files.exists(target) then
-        files.delete(target)
-    end
-    if files.exists(target + ".bak") then
-        files.delete(target + ".bak")
-    end
+    expect CsvInspector.lstat_optional(target).is_symlink to be yes
+    CsvInspector.close_handle_quiet(victim_handle)
+    files.delete(victim)
 end
 
 test "regression: lock paths may not alias source snapshot or backup"
     import CsvInspector
+    import uuid
     set dir to "tests"
-    set source to "tests/csv_inspector_regression_lock_in.csv"
-    set snapshot to "tests/csv_inspector_regression_lock_state.json"
+    set prefix to "csv_inspector_regression_lock_" + text.replace(uuid.generate(), "-", "")
+    set source to "tests/" + prefix + "in.csv"
+    set snapshot to "tests/" + prefix + "state.json"
     for each name in path.list(dir)
-        if starts_with(name, "csv_inspector_regression_lock_") then
+        if starts_with(name, prefix) then
             files.delete(path.join(dir, name))
         end
     end
     files.write(source, "a\n1\n")
-    set source_alias to CsvInspector.run_cli([source, "--save", snapshot, "--lock", source, "--count"])
+    set source_alias to CsvInspector.run_cli(["--allow-unkeyed-snapshot", source, "--save", snapshot, "--lock", source, "--count"])
     expect source_alias.ok to be no
     expect contains(source_alias.message, "--lock must not match") to be yes
     expect files.exists(source) to be yes
     expect files.read(source) to be "a\n1\n"
     expect files.exists(snapshot) to be no
-    set snapshot_alias to CsvInspector.run_cli([source, "--save", snapshot, "--lock", snapshot, "--count"])
+    set snapshot_alias to CsvInspector.run_cli(["--allow-unkeyed-snapshot", source, "--save", snapshot, "--lock", snapshot, "--count"])
     expect snapshot_alias.ok to be no
     expect files.exists(snapshot) to be no
-    set backup_alias to CsvInspector.run_cli([source, "--save", snapshot, "--lock", snapshot + ".bak", "--count"])
+    set backup_alias to CsvInspector.run_cli(["--allow-unkeyed-snapshot", source, "--save", snapshot, "--lock", snapshot + ".bak", "--count"])
     expect backup_alias.ok to be no
     expect contains(backup_alias.message, "--lock must not match") to be yes
     expect files.exists(snapshot) to be no
     for each name in path.list(dir)
-        if starts_with(name, "csv_inspector_regression_lock_") then
+        if starts_with(name, prefix) then
             files.delete(path.join(dir, name))
         end
     end
@@ -217,15 +217,16 @@ end
 
 test "regression: snapshots verify the source hash as well as the checksum"
     import CsvInspector
-    set path to "tests/csv_inspector_regression_hash.json"
+    import uuid
+    set path to "tests/csv_inspector_regression_hash_" + text.replace(uuid.generate(), "-", "") + ".json"
     if files.exists(path) then
         files.delete(path)
     end
     set original to {headers: ["a"], rows: [["1"]]}
     set tampered to {headers: ["a"], rows: [["2"]]}
     set payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(original)), table: tampered}
-    files.write(path, CsvInspector.format_snapshot(payload))
-    set loaded to CsvInspector.load_snapshot(path)
+    files.write(path, CsvInspector.format_snapshot_unkeyed(payload))
+    set loaded to CsvInspector.load_snapshot_unkeyed(path)
     expect loaded.ok to be no
     expect contains(loaded.message, "hash mismatch") to be yes
     files.delete(path)

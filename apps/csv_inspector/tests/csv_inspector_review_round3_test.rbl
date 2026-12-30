@@ -1,0 +1,421 @@
+test "review3: source file has a single module and no duplicate function definitions"
+    import CsvInspector
+    import uuid
+    import files
+    set source to files.read("src/csv_inspector.rb")
+    set lines to split(source, "\n")
+    set module_count to 0
+    set export_count to 0
+    set main_count to 0
+    set seen_names to []
+    set duplicate_found to no
+    set last_nonempty to ""
+    for each line in lines
+        set t to trim(line)
+        if t is not "" then
+            set last_nonempty to t
+        end
+        if t is "module CsvInspector" then
+            set module_count to module_count + 1
+        end
+        if t is "export all" then
+            set export_count to export_count + 1
+        end
+        if starts_with(t, "to main(") then
+            set main_count to main_count + 1
+        end
+        if starts_with(t, "to ") then
+            set paren to text.index_of(t, "(")
+            if paren is not nothing then
+                set fn to trim(text.slice(t, 3, paren - 3))
+                if fn is not "" then
+                    for each existing in seen_names
+                        if existing is fn then
+                            set duplicate_found to yes
+                        end
+                    end
+                    append("seen_names", fn)
+                end
+            end
+        end
+    end
+    expect module_count to be 1
+    expect export_count to be 1
+    expect main_count to be 1
+    expect duplicate_found to be no
+    expect last_nonempty to be "end"
+    expect length(seen_names) > 100 to be yes
+    for each entry in ["src/main.rb", "src/main.rbl"]
+        set entry_src to files.read(entry)
+        expect contains(entry_src, "CsvInspector.main(sys.argv())") to be yes
+        expect contains(entry_src, "sys.exit(main_result.exit_code)") to be yes
+    end
+end
+
+test "review3: parse_with_options rejects malformed option types fail closed"
+    import CsvInspector
+    import uuid
+    set bad_options to [
+        {has_header: "yes"},
+        {has_header: 1},
+        {has_header: []},
+        {skip_blank: "no"},
+        {skip_blank: {}},
+        {strict: 1},
+        {strict: "no"},
+        {report_ragged: "yes"},
+        {report_ragged: []},
+        {delimiter: 1},
+        {delimiter: yes},
+        {delimiter: []},
+        {delimiter: {}}
+    ]
+    for each bad in bad_options
+        set parsed to CsvInspector.parse_with_options("a,b\n1,2\n", bad)
+        expect parsed.ok to be no
+        expect length(parsed.rows) to be 0
+        expect length(parsed.headers) to be 0
+        expect length(parsed.errors) > 0 to be yes
+        expect contains(parsed.message, "invalid parse option") to be yes
+    end
+    set valid_flags to CsvInspector.parse_with_options("a,b\n1,2\n", {has_header: yes, skip_blank: no, strict: yes, report_ragged: no, delimiter: ","})
+    expect valid_flags.ok to be yes
+    expect length(valid_flags.rows) to be 1
+    set valid_numeric_flags to CsvInspector.parse_with_options("a,b\n1\n", {has_header: yes, strict: no, report_ragged: no})
+    expect valid_numeric_flags.ok to be yes
+    expect length(valid_numeric_flags.rows) to be 1
+    expect length(valid_numeric_flags.errors) to be 0
+end
+
+test "review3: count agrees with full parsing and fails closed on malformed input"
+    import CsvInspector
+    import uuid
+    set prefix to "csv_inspector_review3_count_" + text.replace(uuid.generate(), "-", "")
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set path_name to "tests/" + prefix + ".csv"
+    files.write(path_name, "a;b\n1;\"x\ny\"\n2;\"z\"\n")
+    set counted to CsvInspector.run_cli([path_name, "--delimiter", ";", "--count"])
+    set full to CsvInspector.run_cli([path_name, "--delimiter", ";", "--output", "json"])
+    expect counted.ok to be yes
+    expect full.ok to be yes
+    expect counted.output to be "2"
+    expect to_number(counted.output) to be json.parse(full.output).count
+
+    set malformed_path to "tests/" + prefix + "_malformed.csv"
+    files.write(malformed_path, "a,b\n\"x\"x,2\n3,4\n")
+    set malformed_count to CsvInspector.run_cli([malformed_path, "--count"])
+    set malformed_full to CsvInspector.run_cli([malformed_path, "--output", "json"])
+    expect malformed_count.ok to be yes
+    expect malformed_full.ok to be yes
+    expect to_number(malformed_count.output) to be json.parse(malformed_full.output).count
+
+    set ragged_path to "tests/" + prefix + "_ragged.csv"
+    files.write(ragged_path, "a,b\n1\n2,3\n")
+    set strict_count to CsvInspector.run_cli([ragged_path, "--strict", "--count"])
+    set strict_full to CsvInspector.run_cli([ragged_path, "--strict", "--output", "json"])
+    expect strict_count.ok to be no
+    expect strict_count.output to be ""
+    expect strict_full.ok to be no
+    expect contains(strict_count.message, "malformed") to be yes
+
+    set flood to "\"x\"x"
+    set i to 0
+    while i < 17
+        set flood to flood + flood
+        set i to i + 1
+    end
+    set flood_path to "tests/" + prefix + "_flood.csv"
+    files.write(flood_path, flood)
+    set flood_count to CsvInspector.run_cli([flood_path, "--count"])
+    set flood_parsed to CsvInspector.parse_with_options(flood, {delimiter: ","})
+    expect flood_parsed.ok to be no
+    expect flood_count.ok to be no
+    expect flood_count.output to be ""
+    expect contains(flood_count.message, "too many") to be yes
+
+    set empty_path to "tests/" + prefix + "_empty.csv"
+    files.write(empty_path, "")
+    set empty_count to CsvInspector.run_cli([empty_path, "--count"])
+    expect empty_count.ok to be yes
+    expect empty_count.output to be "0"
+    set invalid_delimiter to CsvInspector.run_cli([path_name, "--delimiter", "long", "--count"])
+    expect invalid_delimiter.ok to be no
+    expect contains(invalid_delimiter.message, "Invalid delimiter") to be yes
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "review3: structured render result fails closed without prefix guessing"
+    import CsvInspector
+    import uuid
+    set bad_table to {headers: ["a"], rows: [[CsvInspector.repeat_text("x", 70000)]]}
+    set text_checked to CsvInspector.render_output_checked(bad_table, {output: "text"})
+    expect text_checked.ok to be no
+    expect text_checked.output to be ""
+    expect contains(text_checked.message, "Error: render exceeds") to be yes
+    set json_checked to CsvInspector.render_output_checked(bad_table, {output: "json"})
+    expect json_checked.ok to be no
+    expect contains(json_checked.message, "Error: render exceeds") to be yes
+    set csv_checked to CsvInspector.render_output_checked(bad_table, {output: "csv"})
+    expect csv_checked.ok to be no
+    expect contains(csv_checked.message, "Error: render exceeds") to be yes
+    expect CsvInspector.render_output(bad_table, {output: "json"}) to be "Error: render exceeds cell limit"
+    expect CsvInspector.render_with_width(bad_table, 10) to be "Error: render exceeds cell limit"
+
+    set literal_table to {headers: ["Error: render exceeds cell limit"], rows: []}
+    set literal_checked to CsvInspector.render_output_checked(literal_table, {output: "csv"})
+    expect literal_checked.ok to be yes
+    expect literal_checked.output to be "Error: render exceeds cell limit"
+    set literal_path to "tests/csv_inspector_review3_literal_" + text.replace(uuid.generate(), "-", "") + ".csv"
+    if files.exists(literal_path) then
+        files.delete(literal_path)
+    end
+    files.write(literal_path, "Error: render exceeds cell limit\n")
+    set literal_cli to CsvInspector.run_cli([literal_path, "--output", "csv"])
+    expect literal_cli.ok to be yes
+    expect literal_cli.output to be "Error: render exceeds cell limit"
+    files.delete(literal_path)
+end
+
+test "review3: lock start time is verified and symlink locks are not detached or released"
+    import CsvInspector
+    import uuid
+    set lock_path to "tests/csv_inspector_review3_" + text.replace(uuid.generate(), "-", "") + ".lock"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    set pid to CsvInspector.current_pid()
+    set session to CsvInspector.new_session(pid)
+    set acquired to CsvInspector.acquire_lock(lock_path, pid, session, "/proc")
+    expect acquired.acquired to be yes
+    set payload to CsvInspector.read_lock(lock_path).owner
+    set payload.pid_start to "1"
+    files.write(lock_path, json.stringify(payload) + "\n")
+    set tampered_acquire to CsvInspector.acquire_lock(lock_path, pid, session, "/proc")
+    expect tampered_acquire.acquired to be no
+    expect contains(tampered_acquire.message, "start time") to be yes
+    set tampered_release_session to CsvInspector.release_lock_session(lock_path, pid, session)
+    expect tampered_release_session.ok to be no
+    expect contains(tampered_release_session.message, "start time") to be yes
+    expect files.exists(lock_path) to be yes
+    set tampered_release to CsvInspector.release_lock(lock_path, pid)
+    expect tampered_release.ok to be no
+    expect contains(tampered_release.message, "start time") to be yes
+    expect files.exists(lock_path) to be yes
+    files.delete(lock_path)
+
+    set victim_path to "tests/csv_inspector_review3_victim_" + text.replace(uuid.generate(), "-", "") + ".txt"
+    files.write(victim_path, "lock-victim\n")
+    set victim_real to to_text(path.realpath(victim_path))
+    set before_matches to CsvInspector.matching_bound_descriptor_entries(victim_real)
+    set victim_handle to files.open_lines(victim_path)
+    set symlink_lock to CsvInspector.find_new_matching_descriptor(victim_real, before_matches)
+    expect symlink_lock is not "" to be yes
+    set sym_stat_before to CsvInspector.lstat_optional(symlink_lock)
+    expect sym_stat_before.is_symlink to be yes
+    set detach_symlink to CsvInspector.detach_lock_path(symlink_lock, "review3")
+    expect detach_symlink.ok to be no
+    expect contains(detach_symlink.message, "symbolic link") to be yes
+    expect files.exists(symlink_lock) to be yes
+    set release_symlink to CsvInspector.release_lock(symlink_lock, pid)
+    expect release_symlink.ok to be no
+    expect files.exists(symlink_lock) to be yes
+    CsvInspector.close_handle_quiet(victim_handle)
+    expect files.read(victim_path) to be "lock-victim\n"
+    files.delete(victim_path)
+end
+
+test "review3: snapshot load reports untrusted status explicitly for unkeyed snapshots"
+    import CsvInspector
+    import uuid
+    set path_name to "tests/csv_inspector_review3_snapshot_" + text.replace(uuid.generate(), "-", "") + ".json"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    set table to {headers: ["a"], rows: [["1"]]}
+    expect CsvInspector.save_snapshot_unkeyed(path_name, table, {}).ok to be yes
+    set unkeyed to CsvInspector.load_snapshot_unkeyed(path_name)
+    expect unkeyed.ok to be yes
+    expect unkeyed.authenticated to be no
+    expect unkeyed.integrity_only to be yes
+    expect unkeyed.untrusted to be yes
+    expect unkeyed.trust to be "untrusted"
+    set keyed_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(json.stringify(table), "k3y"), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_with_key(keyed_payload, "k3y"))
+    set keyed to CsvInspector.load_snapshot_with_key(path_name, "k3y")
+    expect keyed.ok to be yes
+    expect keyed.authenticated to be yes
+    expect keyed.integrity_only to be no
+    expect keyed.untrusted to be no
+    expect keyed.trust to be "keyed-hmac"
+    files.delete(path_name)
+end
+
+test "review3: bounded reader preserves lone CR and rejects unsafe paths without fd leaks"
+    import CsvInspector
+    import uuid
+    import bytes
+    set path_name to "tests/csv_inspector_review3_reader_" + text.replace(uuid.generate(), "-", "") + ".csv"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    files.write(path_name, "a\rb\r")
+    set cr_read to CsvInspector.read_text_bounded(path_name, 100)
+    expect cr_read.ok to be yes
+    expect cr_read.text to be "a\rb\r"
+    set before_fds to path.list("/proc/self/fd")
+    set i to 0
+    while i < 8
+        set ok_read to CsvInspector.read_text_bounded(path_name, 4)
+        expect ok_read.ok to be yes
+        set small_read to CsvInspector.read_text_bounded(path_name, 3)
+        expect small_read.ok to be no
+        set i to i + 1
+    end
+    set after_fds to path.list("/proc/self/fd")
+    expect length(after_fds) to be length(before_fds)
+    files.delete(path_name)
+    set victim_path to "tests/csv_inspector_review3_reader_victim_" + text.replace(uuid.generate(), "-", "") + ".txt"
+    files.write(victim_path, "reader-victim\n")
+    set victim_real to to_text(path.realpath(victim_path))
+    set before_matches to CsvInspector.matching_bound_descriptor_entries(victim_real)
+    set victim_handle to files.open_lines(victim_path)
+    set runtime_symlink to CsvInspector.find_new_matching_descriptor(victim_real, before_matches)
+    expect runtime_symlink is not "" to be yes
+    set symlink_read to CsvInspector.read_text_bounded(runtime_symlink, 1000)
+    expect symlink_read.ok to be no
+    expect contains(symlink_read.message, "symbolic link") to be yes
+    CsvInspector.close_handle_quiet(victim_handle)
+    files.delete(victim_path)
+    set dir_read to CsvInspector.read_text_bounded("tests/fixtures", 1000)
+    expect dir_read.ok to be no
+    expect contains(dir_read.message, "not a regular file") to be yes
+    set invalid_path to "tests/csv_inspector_review3_invalid_" + text.replace(uuid.generate(), "-", "") + ".bin"
+    bytes.write(invalid_path, [192, 175])
+    set invalid_read to CsvInspector.read_text_bounded(invalid_path, 100)
+    expect invalid_read.ok to be no
+    expect contains(invalid_read.message, "cannot read file") to be yes
+    files.delete(invalid_path)
+end
+
+
+test "review3: filter value and operator containers are bounded before conversion"
+    import CsvInspector
+    set table to {headers: ["a"], rows: [["1"], ["2"]]}
+    set huge_list to []
+    set i to 0
+    while i < 2000
+        append("huge_list", CsvInspector.repeat_text("x", 512))
+        set i to i + 1
+    end
+    set huge_value to CsvInspector.filter_rows(table, "a", "equals", huge_list)
+    expect huge_value.ok to be no
+    expect length(huge_value.rows) to be 0
+    expect contains(huge_value.message, "filter work budget exceeded") to be yes
+    set huge_operator to CsvInspector.filter_rows(table, "a", huge_list, "1")
+    expect huge_operator.ok to be no
+    expect contains(huge_operator.message, "filter work budget exceeded") to be yes
+    set huge_text to CsvInspector.repeat_text("x", 70000)
+    set huge_text_value to CsvInspector.filter_rows(table, "a", "equals", huge_text)
+    expect huge_text_value.ok to be no
+    expect contains(huge_text_value.message, "filter work budget exceeded") to be yes
+    set huge_applied_value to CsvInspector.apply_filters(table, [{column: "a", operator: "equals", value: huge_text}])
+    expect huge_applied_value.ok to be no
+    expect contains(huge_applied_value.message, "filter work budget exceeded") to be yes
+    expect CsvInspector.filter_spec_valid({column: "a", operator: "equals", value: huge_text}) to be no
+end
+
+test "review3: formula neutralization covers invisible unicode bypass prefixes"
+    import CsvInspector
+    import bytes
+    set hidden_chars to [
+        bytes.text([239, 184, 128]),
+        bytes.text([239, 184, 143]),
+        bytes.text([243, 160, 128, 128]),
+        bytes.text([243, 160, 129, 191]),
+        bytes.text([225, 133, 159]),
+        bytes.text([225, 133, 160]),
+        bytes.text([225, 158, 180]),
+        bytes.text([225, 158, 181]),
+        bytes.text([227, 133, 164]),
+        bytes.text([239, 190, 160]),
+        bytes.text([239, 191, 176]),
+        bytes.text([239, 191, 184]),
+        bytes.text([240, 155, 178, 160]),
+        bytes.text([240, 155, 178, 163])
+    ]
+    for each hidden in hidden_chars
+        expect CsvInspector.is_formula_ignorable(hidden) to be yes
+        for each lead in ["=", "+", "-", "@"]
+            set cell to hidden + lead + "1"
+            expect CsvInspector.csv_safe_cell(cell) to be "'" + cell
+            set rendered to CsvInspector.render_csv({headers: ["h"], rows: [[cell]]})
+            expect contains(rendered, "\n'") to be yes
+            expect contains(rendered, "\n" + lead) to be no
+        end
+    end
+end
+
+test "review3: snapshot metadata cannot authorize unkeyed loading"
+    import CsvInspector
+    import uuid
+    set path_name to "tests/csv_inspector_review3_forged_" + text.replace(uuid.generate(), "-", "") + ".json"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    set table to {headers: ["a"], rows: [["1"]]}
+    set forged to {version: 1, app: "csv_inspector", allow_unkeyed: yes, allow_unkeyed_snapshot: yes, source_hash: hash_sha256(json.stringify(table)), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_unkeyed(forged))
+    set default_load to CsvInspector.load_snapshot(path_name)
+    expect default_load.ok to be no
+    expect contains(default_load.message, "authenticated snapshot key required") to be yes
+    set unkeyed_load to CsvInspector.load_snapshot_unkeyed(path_name)
+    expect unkeyed_load.ok to be no
+    expect contains(unkeyed_load.message, "not a valid") to be yes
+    set cli_default to CsvInspector.run_cli(["--load", path_name, "--count"])
+    expect cli_default.ok to be no
+    expect contains(cli_default.message, "authenticated snapshot key required") to be yes
+    set cli_opted to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--no-recover", "--load", path_name, "--count"])
+    expect cli_opted.ok to be no
+    expect contains(cli_opted.message, "not a valid") to be yes
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+end
+
+test "review3: proc-like large files reject before raw whole-file fallback"
+    import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set one_line_path to "tests/csv_inspector_review3_proc_one_" + suffix + ".bin"
+    set many_lines_path to "tests/csv_inspector_review3_proc_many_" + suffix + ".bin"
+    set big_line to CsvInspector.repeat_text("a", 600000)
+    files.write(one_line_path, big_line + big_line + "\n")
+    set one_line_preflight to CsvInspector.preflight_bounded_lines(one_line_path, 1048576)
+    expect one_line_preflight.ok to be no
+    expect contains(one_line_preflight.message, "exceeds") to be yes
+    set many_lines to CsvInspector.repeat_text("b", 1024) + "\n"
+    set i to 0
+    while i < 11
+        set many_lines to many_lines + many_lines
+        set i to i + 1
+    end
+    files.write(many_lines_path, many_lines)
+    set many_lines_preflight to CsvInspector.preflight_bounded_lines(many_lines_path, 1048576)
+    expect many_lines_preflight.ok to be no
+    expect contains(many_lines_preflight.message, "exceeds") to be yes
+    set small_path to "tests/csv_inspector_review3_proc_small_" + suffix + ".bin"
+    files.write(small_path, "A=1\u0000B=2\u0000")
+    set small_preflight to CsvInspector.preflight_bounded_lines(small_path, 1048576)
+    expect small_preflight.ok to be yes
+    files.delete(one_line_path)
+    files.delete(many_lines_path)
+    files.delete(small_path)
+end

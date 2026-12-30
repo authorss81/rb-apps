@@ -156,6 +156,8 @@ end
 
 test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set digest to lowercase(to_text(hash_sha256("abc")))
     expect CsvInspector.checksum_digest_equal(digest, uppercase(digest)) to be yes
     expect CsvInspector.checksum_digest_equal(digest, to_text(hash_sha256("abd"))) to be no
@@ -180,14 +182,14 @@ test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
     expect unkeyed_policy.untrusted to be yes
     expect unkeyed_policy.algorithm to be "unkeyed-sha256"
     set policy to CsvInspector.snapshot_security_policy()
-    set path_name to "tests/csv_inspector_edge_snapshot.json"
+    set path_name to "tests/csv_inspector_edge_snapshot_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
     end
     set table to {headers: ["a"], rows: [["1"]]}
-    set saved to CsvInspector.save_snapshot(path_name, table, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path_name, table, {})
     expect saved.ok to be yes
-    set loaded to CsvInspector.load_snapshot(path_name)
+    set loaded to CsvInspector.load_snapshot_unkeyed(path_name)
     expect loaded.ok to be yes
     expect loaded.authenticated is policy.authenticated to be yes
     expect loaded.trust is policy.trust to be yes
@@ -196,7 +198,7 @@ test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
     set body to json.stringify(forged_payload)
     set unkeyed_checksum to lowercase(to_text(hash_sha256(body)))
     files.write(path_name, unkeyed_checksum + " " + body + "\n")
-    set forged_loaded to CsvInspector.load_snapshot(path_name)
+    set forged_loaded to CsvInspector.load_snapshot_unkeyed(path_name)
     if policy.authenticated is yes then
         expect forged_loaded.ok to be no
         expect contains(forged_loaded.message, "checksum mismatch") to be yes
@@ -241,7 +243,9 @@ end
 test "edge: bounded reader handles exact newlines invalid limits invalid UTF-8 and descriptor cleanup"
     import CsvInspector
     import bytes
-    set path_name to "tests/csv_inspector_edge_reader.csv"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_edge_reader_" + suffix + ".csv"
     if files.exists(path_name) then
         files.delete(path_name)
     end
@@ -273,7 +277,7 @@ test "edge: bounded reader handles exact newlines invalid limits invalid UTF-8 a
     set device_read to CsvInspector.read_text_bounded("/dev/null", 100)
     expect device_read.ok to be no
     expect contains(device_read.message, "not a regular file") to be yes
-    set invalid_path to "tests/csv_inspector_edge_invalid_utf8.bin"
+    set invalid_path to "tests/csv_inspector_edge_invalid_utf8_" + suffix + ".bin"
     bytes.write(invalid_path, [255, 254, 253])
     set invalid_read to CsvInspector.read_text_bounded(invalid_path, 100)
     expect invalid_read.ok to be no
@@ -365,7 +369,9 @@ end
 
 test "edge: snapshot preflight rejects normalized cell amplification before materializing rows"
     import CsvInspector
-    set path_name to "tests/csv_inspector_edge_amplify.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_edge_amplify_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
     end
@@ -383,11 +389,11 @@ test "edge: snapshot preflight rejects normalized cell amplification before mate
     end
     set amplified to {headers: headers, rows: rows}
     expect CsvInspector.snapshot_input_within_limits(amplified) to be no
-    set saved to CsvInspector.save_snapshot(path_name, amplified, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path_name, amplified, {})
     expect saved.ok to be no
     expect contains(saved.message, "size limit") to be yes
     expect files.exists(path_name) to be no
-    set payload_checked to CsvInspector.snapshot_payload_checked(amplified, {})
+    set payload_checked to CsvInspector.snapshot_payload_checked_with_key(amplified, {}, "")
     expect payload_checked.ok to be no
     expect contains(payload_checked.message, "size limit") to be yes
 end
@@ -431,7 +437,9 @@ end
 
 test "edge: snapshot byte budget accounts for escaped UTF-8 and control expansion"
     import CsvInspector
-    set path_name to "tests/csv_inspector_edge_escaped_budget.json"
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_edge_escaped_budget_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
     end
@@ -444,7 +452,7 @@ test "edge: snapshot byte budget accounts for escaped UTF-8 and control expansio
     set escaped to {headers: ["a"], rows: [[nul_cell, nul_cell, nul_cell, nul_cell, nul_cell, nul_cell]]}
     expect length(nul_cell) < 1000000 to be yes
     expect CsvInspector.snapshot_input_within_limits(escaped) to be no
-    set saved to CsvInspector.save_snapshot(path_name, escaped, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path_name, escaped, {})
     expect saved.ok to be no
     expect contains(saved.message, "size limit") to be yes
     expect files.exists(path_name) to be no
@@ -579,6 +587,8 @@ end
 
 test "edge: snapshot preflight budgets padded normalized cells before materialization"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set headers to []
     set h to 0
     while h < 10000
@@ -600,11 +610,11 @@ test "edge: snapshot preflight budgets padded normalized cells before materializ
     end
     set padded to {headers: headers, rows: rows}
     expect CsvInspector.snapshot_input_within_limits(padded) to be no
-    set path_name to "tests/csv_inspector_edge_padded_budget.json"
+    set path_name to "tests/csv_inspector_edge_padded_budget_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
     end
-    set saved to CsvInspector.save_snapshot(path_name, padded, {})
+    set saved to CsvInspector.save_snapshot_unkeyed(path_name, padded, {})
     expect saved.ok to be no
     expect contains(saved.message, "size limit") to be yes
     expect files.exists(path_name) to be no
@@ -612,6 +622,8 @@ end
 
 test "edge: review round2 finite JSON budgets normalization widths and bounded equality"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     expect CsvInspector.json_text_within_budget("{}", 1e308, 1e308) to be yes
     expect CsvInspector.json_text_within_budget("{}", 1.5, 10) to be no
     expect CsvInspector.json_text_within_budget("{}", -1, 10) to be no
@@ -661,6 +673,8 @@ end
 
 test "edge: review round2 deep metadata isolation and explicit keyed snapshot authentication"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set nested_source to {headers: ["a"], rows: [["1"]], errors: [{row: 0, message: "warn", detail: {items: ["x"]}}], ok: yes, message: "", delimiter: ","}
     set filtered to CsvInspector.filter_rows(nested_source, "a", "equals", "1")
     expect filtered.ok to be yes
@@ -712,7 +726,7 @@ test "edge: review round2 deep metadata isolation and explicit keyed snapshot au
     expect formatted is not "" to be yes
     expect CsvInspector.parse_snapshot_text_with_key(formatted, key).ok to be yes
     expect CsvInspector.parse_snapshot_text_with_key(formatted, "wrong-key").ok to be no
-    set path_name to "tests/csv_inspector_edge_keyed_snapshot.json"
+    set path_name to "tests/csv_inspector_edge_keyed_snapshot_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
     end
@@ -786,6 +800,8 @@ end
 
 test "edge: round3 budgets reject aggregate select and filter fields and numeric regex is strict"
     import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
     set huge_header to CsvInspector.repeat_text("a", 65536)
     set repeated_names to []
     set n to 0
@@ -829,7 +845,7 @@ test "edge: round3 budgets reject aggregate select and filter fields and numeric
     expect CsvInspector.normalize_operator(huge_field) to be ""
     expect CsvInspector.filter_spec_valid({column: huge_field, operator: "equals", value: "1"}) to be no
 
-    set reader_path to "tests/csv_inspector_edge_round3_reader.csv"
+    set reader_path to "tests/csv_inspector_edge_round3_reader_" + suffix + ".csv"
     if files.exists(reader_path) then
         files.delete(reader_path)
     end
@@ -845,4 +861,175 @@ test "edge: round3 budgets reject aggregate select and filter fields and numeric
     set after_fds to path.list("/proc/self/fd")
     expect length(after_fds) to be length(before_fds)
     files.delete(reader_path)
+end
+
+test "edge: table shape enforces row width unique headers and aggregate budgets"
+    import CsvInspector
+    set ambiguous to {headers: ["a", "A"], rows: [["1", "2"]]}
+    expect CsvInspector.table_shape_valid(ambiguous) to be no
+    set duplicate to {headers: ["a", "a"], rows: [["1", "2"]]}
+    expect CsvInspector.table_shape_valid(duplicate) to be no
+    set ragged_short to {headers: ["a", "b"], rows: [["1"]]}
+    expect CsvInspector.table_shape_valid(ragged_short) to be no
+    set ragged_long to {headers: ["a"], rows: [["1", "2"]]}
+    expect CsvInspector.table_shape_valid(ragged_long) to be no
+    set no_headers to {headers: [], rows: [["1"]]}
+    expect CsvInspector.table_shape_valid(no_headers) to be no
+    set too_many_columns to []
+    set i to 0
+    while i < 10001
+        append("too_many_columns", "h" + to_text(i))
+        set i to i + 1
+    end
+    expect CsvInspector.table_shape_valid({headers: too_many_columns, rows: []}) to be no
+    set tenk_headers to []
+    set i to 0
+    while i < 10000
+        append("tenk_headers", "h" + to_text(i))
+        set i to i + 1
+    end
+    set many_empty_rows to []
+    set outer to 0
+    while outer < 1001
+        set inner to 0
+        while inner < 1000
+            append("many_empty_rows", [])
+            set inner to inner + 1
+        end
+        set outer to outer + 1
+    end
+    expect CsvInspector.table_shape_valid({headers: ["a"], rows: many_empty_rows}) to be no
+    set cell_flood_rows to []
+    set i to 0
+    while i < 501
+        append("cell_flood_rows", [])
+        set i to i + 1
+    end
+    expect CsvInspector.table_shape_valid({headers: tenk_headers, rows: cell_flood_rows}) to be no
+    set huge_headers to []
+    set chunk to CsvInspector.repeat_text("x", 65536)
+    set i to 0
+    while i < 300
+        append("huge_headers", "h" + to_text(i) + chunk)
+        set i to i + 1
+    end
+    expect CsvInspector.table_shape_valid({headers: huge_headers, rows: []}) to be no
+    set cell_chunk to CsvInspector.repeat_text("y", 65536)
+    set big_rows to []
+    set i to 0
+    while i < 100
+        append("big_rows", [cell_chunk, cell_chunk, cell_chunk, cell_chunk])
+        set i to i + 1
+    end
+    expect CsvInspector.table_shape_valid({headers: ["a", "b", "c", "d"], rows: big_rows}) to be no
+    expect CsvInspector.table_shape_valid({headers: ["a"], rows: [["1"]]}) to be yes
+end
+
+test "edge: select_columns rejects comma floods before splitting and limits reject nonfinite values"
+    import CsvInspector
+    set table to {headers: ["a", "b"], rows: [["1", "2"]]}
+    set flood to CsvInspector.repeat_text(",", 4096)
+    set rejected to CsvInspector.select_columns(table, flood)
+    expect rejected.ok to be no
+    expect length(rejected.rows) to be 0
+    expect contains(rejected.message, "select work budget exceeded") to be yes
+    set nan to nothing
+    try
+        set nan to 0.0 / 0.0
+    catch nan_error
+        set nan to nothing
+    end
+    set bad_limits to [nothing, "x", "", "Infinity", "NaN", [1], {a: 1}]
+    if nan is not nothing then
+        append("bad_limits", nan)
+    end
+    for each bad in bad_limits
+        set limited to CsvInspector.limit_rows(table, bad)
+        expect limited.ok to be no
+        expect contains(limited.message, "invalid row limit") to be yes
+        set offsetted to CsvInspector.offset_rows(table, bad)
+        expect offsetted.ok to be no
+        expect contains(offsetted.message, "invalid row offset") to be yes
+    end
+end
+
+test "edge: snapshot authentication fails closed and supports explicit opt in"
+    import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_edge_auth_" + suffix + ".json"
+    set csv_path to "tests/csv_inspector_edge_auth_" + suffix + ".csv"
+    set reject_snapshot to "tests/csv_inspector_edge_auth_" + suffix + "_reject.json"
+    set table to {headers: ["a"], rows: [["1"]]}
+    set payload to {version: 1, app: "csv_inspector", source_hash: hash_sha256(json.stringify(table)), table: table}
+    set empty_key to CsvInspector.snapshot_key_status_from(yes, "")
+    expect empty_key.ok to be no
+    expect contains(empty_key.message, "present but empty") to be yes
+    set invalid_key to CsvInspector.snapshot_key_status_from(yes, 42)
+    expect invalid_key.ok to be no
+    expect contains(invalid_key.message, "invalid snapshot key") to be yes
+    if CsvInspector.process_env("CSV_INSPECTOR_SNAPSHOT_KEY") is "" then
+        set default_save to CsvInspector.save_snapshot(path_name, table, {})
+        expect default_save.ok to be no
+        expect contains(default_save.message, "authenticated snapshot key required") to be yes
+        expect files.exists(path_name) to be no
+        set opted_save to CsvInspector.save_snapshot(path_name, table, {allow_unkeyed: yes})
+        expect opted_save.ok to be yes
+        set default_load to CsvInspector.load_snapshot(path_name)
+        expect default_load.ok to be no
+        expect contains(default_load.message, "authenticated snapshot key required") to be yes
+        expect CsvInspector.load_snapshot_unkeyed(path_name).ok to be yes
+        expect CsvInspector.read_snapshot_file(path_name).ok to be no
+        expect CsvInspector.read_snapshot_file_unkeyed(path_name).ok to be yes
+        expect CsvInspector.load_or_recover_snapshot(path_name).ok to be no
+        expect CsvInspector.load_or_recover_snapshot_unkeyed(path_name).ok to be yes
+        expect CsvInspector.format_snapshot(payload) to be ""
+        set content to files.read(path_name)
+        expect CsvInspector.parse_snapshot_text(content).ok to be no
+        expect CsvInspector.parse_snapshot_text_unkeyed(content).ok to be yes
+        set line to split(trim(content), "\n")[0]
+        expect CsvInspector.parse_snapshot_line(line).ok to be no
+        expect CsvInspector.parse_snapshot_line_unkeyed(line).ok to be yes
+        files.write(csv_path, "a\n1\n")
+        set rejected_cli to CsvInspector.run_cli([csv_path, "--save", reject_snapshot, "--count"])
+        expect rejected_cli.ok to be no
+        expect contains(rejected_cli.message, "authenticated snapshot key required") to be yes
+        expect files.exists(reject_snapshot) to be no
+        set allowed_cli to CsvInspector.run_cli(["--allow-unkeyed-snapshot", csv_path, "--save", reject_snapshot, "--count"])
+        expect allowed_cli.ok to be yes
+        expect files.exists(reject_snapshot) to be yes
+        set default_cli_load to CsvInspector.run_cli(["--load", reject_snapshot, "--count"])
+        expect default_cli_load.ok to be no
+        expect contains(default_cli_load.message, "authenticated snapshot key required") to be yes
+        set allowed_cli_load to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", reject_snapshot, "--count"])
+        expect allowed_cli_load.ok to be yes
+        expect allowed_cli_load.output to be "1"
+        if files.exists(reject_snapshot) then
+            files.delete(reject_snapshot)
+        end
+        if files.exists(reject_snapshot + ".bak") then
+            files.delete(reject_snapshot + ".bak")
+        end
+        if files.exists(csv_path) then
+            files.delete(csv_path)
+        end
+    end
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    if files.exists(path_name + ".bak") then
+        files.delete(path_name + ".bak")
+    end
+end
+
+test "edge: bounded reader caps physical line count before appending"
+    import CsvInspector
+    import uuid
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_edge_lines_" + suffix + ".txt"
+    files.write(path_name, CsvInspector.repeat_text("\n", 200001))
+    set result to CsvInspector.read_text_bounded(path_name, 500000)
+    expect result.ok to be no
+    expect contains(result.message, "line limit") to be yes
+    files.delete(path_name)
 end

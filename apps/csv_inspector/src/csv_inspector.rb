@@ -14,6 +14,7 @@ module CsvInspector
     constant UNSAFE_TEXT_PATTERN to "[\u0000-\u001F\u007F-\u009F\u034F\u061C\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]"
     constant MAX_INPUT_BYTES to 67108864
     constant MAX_READ_BYTES to 67108864
+    constant MAX_READ_LINES to 200000
     constant MAX_SNAPSHOT_BYTES to 16777216
     constant MAX_SNAPSHOT_DEPTH to 64
     constant MAX_SNAPSHOT_ROWS to 1000000
@@ -149,7 +150,7 @@ module CsvInspector
             [4229, 4230],
             [4237, 4237],
             [4253, 4253],
-            [4448, 4607],
+            [4447, 4607],
             [4957, 4959],
             [5906, 5908],
             [5938, 5939],
@@ -210,6 +211,7 @@ module CsvInspector
             [11744, 11775],
             [12330, 12333],
             [12441, 12442],
+            [12644, 12644],
             [42607, 42610],
             [42612, 42621],
             [42654, 42655],
@@ -250,6 +252,8 @@ module CsvInspector
             [65024, 65039],
             [65056, 65071],
             [65279, 65279],
+            [65440, 65440],
+            [65520, 65528],
             [65529, 65531],
             [66045, 66045],
             [66272, 66272],
@@ -398,10 +402,19 @@ module CsvInspector
             [124398, 124399],
             [125136, 125142],
             [125252, 125258],
-            [917505, 917505],
+            [127995, 127999],
+            [917504, 917535],
             [917536, 917631],
-            [917760, 917999],
-            [127995, 127999]
+            [917760, 917999]
+        ]
+    constant UNICODE_FORMULA_IGNORABLE_EXTRA_RANGES to [
+            [160, 160],
+            [5760, 5760],
+            [8192, 8202],
+            [8287, 8287],
+            [12288, 12288],
+            [56192, 56255],
+            [65532, 65533]
         ]
     constant UNICODE_WIDE_RANGES to [
             [4352, 4447],
@@ -494,8 +507,8 @@ module CsvInspector
     constant MAX_EXACT_FALLBACK_BYTES to 8388608
     constant MAX_SANITIZE_BYTES to 16777216
     constant MAX_RENDER_CELLS to 1000000
-    constant FORMULA_PREFIX_PATTERN to "^[\u0000-\u0020\u007F-\u009F\u00A0\u00AD\u034F\u061C\u1680\u180B-\u180F\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\uFEFF\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]*[=+@-]"
-    constant IGNORABLE_PREFIX_PATTERN to "^[\u0000-\u0020\u007F-\u009F\u00A0\u00AD\u034F\u061C\u1680\u180B-\u180F\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\uFEFF\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]*"
+    constant FORMULA_PREFIX_PATTERN to "^[\u0000-\u0020\u007F-\u009F\u00A0\u00AD\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180B-\u180F𛲠-𛲣\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]*[=+@-]"
+    constant IGNORABLE_PREFIX_PATTERN to "^[\u0000-\u0020\u007F-\u009F\u00A0\u00AD\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180B-\u180F𛲠-𛲣\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]*"
 
     to lstat_optional(h_path)
         set h_result to nothing
@@ -601,6 +614,71 @@ module CsvInspector
         give back h_fd_path
     end
 
+    to matching_bound_descriptor_entries(h_real)
+        if not is_text(h_real) or h_real is "" then
+            give back []
+        end
+        set h_entries to []
+        try
+            set h_entries to path.list("/proc/self/fd")
+        catch h_fd_list_error
+            give back []
+        end
+        set h_matches to []
+        for each h_entry in h_entries
+            set h_num to CsvInspector.valid_pid_number(h_entry)
+            if h_num > 0 then
+                set h_candidate to "/proc/self/fd/" + to_text(h_entry)
+                set h_match to no
+                try
+                    set h_link to to_text(path.readlink(h_candidate))
+                    if h_link is h_real then
+                        if path.same_file(h_candidate, h_real) is yes then
+                            set h_match to yes
+                        end
+                    end
+                catch h_link_error
+                    set h_match to no
+                end
+                if h_match is yes then
+                    append("h_matches", to_text(h_entry))
+                end
+            end
+        end
+        give back h_matches
+    end
+
+    to find_new_matching_descriptor(h_real, h_before_matches)
+        set h_after_matches to CsvInspector.matching_bound_descriptor_entries(h_real)
+        if not is_list(h_after_matches) or length(h_after_matches) is 0 then
+            give back ""
+        end
+        set h_best to -1
+        set h_best_entry to ""
+        for each h_entry in h_after_matches
+            set h_seen to no
+            if is_list(h_before_matches) then
+                for each h_old in h_before_matches
+                    if h_old is h_entry then
+                        set h_seen to yes
+                        break
+                    end
+                end
+            end
+            if h_seen is no then
+                set h_num to CsvInspector.valid_pid_number(h_entry)
+                if h_num > h_best then
+                    set h_best to h_num
+                    set h_best_entry to h_entry
+                end
+            end
+        end
+        if h_best_entry is "" then
+            give back ""
+        end
+        give back "/proc/self/fd/" + to_text(h_best_entry)
+    end
+
     to text_byte_length_safe(tbl_text)
         if not is_text(tbl_text) then
             give back -1
@@ -682,12 +760,19 @@ module CsvInspector
         if h_pre_real is not h_real then
             give back {ok: no, text: "", message: "file changed before opening: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        set h_before_fds to []
+        // Fail closed before opening when descriptor identity binding is
+        // unavailable: core exposes no O_NOFOLLOW/O_NONBLOCK/fstat open, so
+        // /proc/self/fd binding is the only post-open identity proof we have.
+        set h_fd_listing to []
         try
-            set h_before_fds to path.list("/proc/self/fd")
+            set h_fd_listing to path.list("/proc/self/fd")
         catch h_before_error
-            set h_before_fds to []
+            set h_fd_listing to []
         end
+        if not is_list(h_fd_listing) or length(h_fd_listing) is 0 then
+            give back {ok: no, text: "", message: "file identity guarantees unavailable: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        set h_before_matches to CsvInspector.matching_bound_descriptor_entries(h_real)
         set h_handle to nothing
         try
             // Open the resolved real path rather than the caller path so a
@@ -700,15 +785,13 @@ module CsvInspector
         if h_handle is nothing then
             give back {ok: no, text: "", message: "cannot read file: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        // Bind the newly opened handle to its /proc/self/fd entry when
-        // possible. Descriptor numbers may be reused between path.list calls,
-        // so fall back to scanning by filesystem identity. Core still lacks
-        // O_NOFOLLOW/fstat/streaming APIs; open-time FIFO, replacement, and
-        // descriptor-swap races remain documented BLOCKED_BY_CORE residuals.
-        set h_fd_path to CsvInspector.find_new_bound_descriptor(h_real, h_before_fds)
-        if h_fd_path is "" then
-            set h_fd_path to CsvInspector.find_bound_descriptor(h_real)
-        end
+        // Bind the newly opened handle to the new /proc/self/fd entry that
+        // was not bound to this target before the open. Never fall back to a
+        // pre-existing descriptor for the same inode. Core still lacks
+        // O_NOFOLLOW/O_NONBLOCK/fstat open semantics, so an open-time FIFO or
+        // replacement race can still block or redirect before this check;
+        // that residual is documented as BLOCKED_BY_CORE.
+        set h_fd_path to CsvInspector.find_new_matching_descriptor(h_real, h_before_matches)
         if h_fd_path is "" then
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: "file identity changed while opening: " + CsvInspector.escape_for_terminal(h_path)}
@@ -800,7 +883,10 @@ module CsvInspector
                             set h_next_count to length(h_lines) + 1
                             // Minimum separator footprint: one LF between lines.
                             set h_next_lower to h_next_content + h_next_count - 1
-                            if h_line_bytes > h_max_bytes or h_next_content > h_max_bytes or h_next_lower > h_max_bytes then
+                            if h_next_count > MAX_READ_LINES then
+                                set h_stream_failed to "file exceeds line limit: " + CsvInspector.escape_for_terminal(h_path)
+                                set h_keep to no
+                            else if h_line_bytes > h_max_bytes or h_next_content > h_max_bytes or h_next_lower > h_max_bytes then
                                 set h_stream_failed to "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)
                                 set h_keep to no
                             else if h_next_lower > h_expected_size then
@@ -975,6 +1061,7 @@ module CsvInspector
                 untrusted: no,
                 trust: "keyed-hmac",
                 algorithm: "hmac-sha256",
+                usable: yes,
                 message: "snapshots are authenticated with HMAC-SHA256 using key material outside the snapshot"
             }
         end
@@ -984,7 +1071,8 @@ module CsvInspector
             untrusted: yes,
             trust: "untrusted",
             algorithm: "unkeyed-sha256",
-            message: "snapshots are untrusted input: the checksum detects corruption and stale tables, not deliberate forgery; set CSV_INSPECTOR_SNAPSHOT_KEY for keyed HMAC authentication"
+            usable: no,
+            message: "unkeyed snapshots are untrusted input: the checksum detects corruption, not deliberate forgery, and is rejected unless an explicit unkeyed opt-in is supplied; set CSV_INSPECTOR_SNAPSHOT_KEY for keyed HMAC authentication"
         }
     end
 
@@ -997,10 +1085,26 @@ module CsvInspector
                 untrusted: yes,
                 trust: "invalid",
                 algorithm: "none",
+                usable: no,
                 message: ssp_status.message
             }
         end
         give back CsvInspector.snapshot_security_policy_with_key(ssp_status.key)
+    end
+
+    to snapshot_meta_allows_unkeyed(meta_value)
+        // This is only consulted for caller-supplied save metadata after the
+        // caller explicitly passes allow_unkeyed: yes (the CLI sets it only
+        // for --allow-unkeyed-snapshot). It is never populated from snapshot
+        // payload metadata, and serialized snapshots carrying authorization
+        // fields are rejected by optional_snapshot_fields_valid().
+        if not is_record(meta_value) then
+            give back no
+        end
+        if meta_value.allow_unkeyed is yes then
+            give back yes
+        end
+        give back no
     end
 
     to text_has_nul(th_value)
@@ -1027,6 +1131,74 @@ module CsvInspector
         give back no
     end
 
+    to preflight_bounded_lines(pbl_path, pbl_max_bytes)
+        // Stream through physical lines and reject an over-cap file before a
+        // whole-file raw read. A single giant physical line is still
+        // materialized by files.next_line before rejection (BLOCKED_BY_CORE
+        // CSV-011), but multiline proc-like files never reach files.read().
+        if not is_text(pbl_path) or trim(pbl_path) is "" then
+            give back {ok: no, message: "cannot read file"}
+        end
+        if not is_number(pbl_max_bytes) or CsvInspector.is_finite_number(pbl_max_bytes) is no or pbl_max_bytes < 0 then
+            give back {ok: no, message: "invalid size limit"}
+        end
+        set pbl_handle to nothing
+        try
+            set pbl_handle to files.open_lines(pbl_path)
+        catch pbl_open_error
+            set pbl_handle to nothing
+        end
+        if pbl_handle is nothing then
+            give back {ok: no, message: "cannot read file"}
+        end
+        set pbl_keep to yes
+        set pbl_active to yes
+        set pbl_content_bytes to 0
+        set pbl_line_count to 0
+        set pbl_failed to ""
+        while pbl_keep is yes
+            set pbl_line to nothing
+            try
+                set pbl_line to files.next_line(pbl_handle)
+            catch pbl_next_error
+                set pbl_failed to "cannot read file"
+                set pbl_keep to no
+            end
+            if pbl_failed is "" then
+                if pbl_line is nothing then
+                    set pbl_active to no
+                    set pbl_keep to no
+                else if not is_text(pbl_line) then
+                    set pbl_failed to "cannot read file"
+                    set pbl_keep to no
+                else if length(pbl_line) > pbl_max_bytes then
+                    set pbl_failed to "file exceeds size limit"
+                    set pbl_keep to no
+                else
+                    set pbl_line_bytes to CsvInspector.text_byte_length_safe(pbl_line)
+                    if pbl_line_bytes < 0 then
+                        set pbl_failed to "cannot read file"
+                        set pbl_keep to no
+                    else
+                        set pbl_content_bytes to pbl_content_bytes + pbl_line_bytes
+                        set pbl_line_count to pbl_line_count + 1
+                        if pbl_content_bytes > pbl_max_bytes or pbl_content_bytes + pbl_line_count - 1 > pbl_max_bytes then
+                            set pbl_failed to "file exceeds size limit"
+                            set pbl_keep to no
+                        end
+                    end
+                end
+            end
+        end
+        if pbl_active is yes then
+            CsvInspector.close_handle_quiet(pbl_handle)
+        end
+        if pbl_failed is not "" then
+            give back {ok: no, message: pbl_failed}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to read_self_environ_entries()
         set rse_path to "/proc/self/environ"
         set rse_meta to CsvInspector.lstat_optional(rse_path)
@@ -1045,9 +1217,19 @@ module CsvInspector
         if CsvInspector.proc_self_environ_real_allowed(rse_real) is no then
             give back {ok: no, entries: [], message: "environment path is not allowed"}
         end
-        // Core exposes no raw chunk reader, so read /proc/self/environ once in
-        // raw form and fail closed on byte/entry caps. Unlike the line reader,
-        // this preserves embedded CR/LF/NUL bytes and counts separators exactly.
+        set rse_preflight to CsvInspector.preflight_bounded_lines(rse_real, MAX_PROCENV_BYTES)
+        if rse_preflight.ok is no then
+            if contains(to_text(rse_preflight.message), "exceeds") then
+                give back {ok: no, entries: [], message: "environment exceeds size limit"}
+            end
+            give back {ok: no, entries: [], message: "cannot read environment"}
+        end
+        // Core exposes no raw chunk reader, so preflight bounds multiline
+        // growth above before this single raw read; then fail closed on exact
+        // byte/entry caps. Unlike the line reader, this preserves embedded
+        // CR/LF/NUL bytes and counts separators exactly. A single physical line
+        // (the normal procfs environ layout) is still allocated by core before
+        // the post-read cap can reject it (BLOCKED_BY_CORE CSV-011).
         set rse_raw to nothing
         try
             set rse_raw to files.read(rse_real)
@@ -1182,7 +1364,7 @@ module CsvInspector
             give back {ok: no, present: yes, key: "", message: "invalid snapshot key configuration: " + sks_checked.message}
         end
         if sks_checked.key is "" then
-            give back {ok: yes, present: yes, key: "", message: ""}
+            give back {ok: no, present: yes, key: "", message: "invalid snapshot key configuration: snapshot key is present but empty"}
         end
         give back {ok: yes, present: yes, key: sks_checked.key, message: ""}
     end
@@ -1346,6 +1528,17 @@ module CsvInspector
     end
 
     to snapshot_checksum_with_key(body_text, scw_key)
+        if not is_text(scw_key) or scw_key is "" then
+            give back ""
+        end
+        give back CsvInspector.snapshot_checksum_value(body_text, scw_key)
+    end
+
+    to snapshot_checksum_unkeyed(body_text)
+        give back CsvInspector.snapshot_checksum_value(body_text, "")
+    end
+
+    to snapshot_checksum_value(body_text, scw_key)
         if not is_text(body_text) then
             give back ""
         end
@@ -1387,10 +1580,24 @@ module CsvInspector
         if sc_status.ok is no then
             give back ""
         end
-        give back CsvInspector.snapshot_checksum_with_key(body_text, sc_status.key)
+        if sc_status.key is "" then
+            give back ""
+        end
+        give back CsvInspector.snapshot_checksum_value(body_text, sc_status.key)
     end
 
     to snapshot_table_hash_with_key(table_text, sth_key)
+        if not is_text(sth_key) or sth_key is "" then
+            give back ""
+        end
+        give back CsvInspector.snapshot_table_hash_value(table_text, sth_key)
+    end
+
+    to snapshot_table_hash_unkeyed(table_text)
+        give back CsvInspector.snapshot_table_hash_value(table_text, "")
+    end
+
+    to snapshot_table_hash_value(table_text, sth_key)
         if not is_text(table_text) or not is_text(sth_key) then
             give back ""
         end
@@ -1429,7 +1636,10 @@ module CsvInspector
         if sth_status.ok is no then
             give back ""
         end
-        give back CsvInspector.snapshot_table_hash_with_key(table_text, sth_status.key)
+        if sth_status.key is "" then
+            give back ""
+        end
+        give back CsvInspector.snapshot_table_hash_value(table_text, sth_status.key)
     end
 
     to checksum_digest_equal(cd_left, cd_right)
@@ -2120,33 +2330,83 @@ module CsvInspector
         if not is_list(h2_table.headers) or not is_list(h2_table.rows) then
             give back no
         end
+        set h2_headers to h2_table.headers
+        set h2_rows to h2_table.rows
+        set h2_header_count to length(h2_headers)
+        set h2_row_count to length(h2_rows)
+        if h2_header_count > MAX_SNAPSHOT_COLUMNS or h2_row_count > MAX_SNAPSHOT_ROWS then
+            give back no
+        end
+        if h2_header_count is 0 and h2_row_count > 0 then
+            give back no
+        end
+        if h2_header_count + h2_row_count * h2_header_count > MAX_SNAPSHOT_CELLS then
+            give back no
+        end
+        set h2_total_bytes to 0
         set h2_i to 0
-        while h2_i < length(h2_table.headers)
-            set h2_header to h2_table.headers[h2_i]
+        while h2_i < h2_header_count
+            set h2_header to h2_headers[h2_i]
             if not is_text(h2_header) then
                 give back no
             end
             if trim(h2_header) is "" then
                 give back no
             end
+            if length(h2_header) > MAX_SNAPSHOT_CELL_CHARS then
+                give back no
+            end
+            set h2_header_bytes to CsvInspector.text_byte_length_safe(h2_header)
+            if h2_header_bytes < 0 or h2_header_bytes > MAX_SNAPSHOT_BYTES then
+                give back no
+            end
+            set h2_total_bytes to h2_total_bytes + h2_header_bytes + 1
+            if h2_total_bytes > MAX_SNAPSHOT_BYTES then
+                give back no
+            end
             set h2_i to h2_i + 1
         end
+        if CsvInspector.snapshot_headers_unique(h2_headers) is no then
+            give back no
+        end
         set h2_index to 0
-        set h2_total to length(h2_table.rows)
+        set h2_total to h2_row_count
         while h2_index < h2_total
             set h2_stop to h2_index + LOOP_CHUNK
             if h2_stop > h2_total then
                 set h2_stop to h2_total
             end
             while h2_index < h2_stop
-                set h2_row to h2_table.rows[h2_index]
+                set h2_row to h2_rows[h2_index]
                 if not is_list(h2_row) then
                     give back no
                 end
+                if length(h2_row) is not h2_header_count then
+                    give back no
+                end
                 set h2_cell_index to 0
-                while h2_cell_index < length(h2_row)
-                    if CsvInspector.scalar_cell_valid(h2_row[h2_cell_index]) is no then
+                while h2_cell_index < h2_header_count
+                    set h2_cell_value to h2_row[h2_cell_index]
+                    if CsvInspector.scalar_cell_valid(h2_cell_value) is no then
                         give back no
+                    end
+                    if is_text(h2_cell_value) then
+                        if length(h2_cell_value) > MAX_SNAPSHOT_CELL_CHARS then
+                            give back no
+                        end
+                        set h2_cell_bytes to CsvInspector.text_byte_length_safe(h2_cell_value)
+                        if h2_cell_bytes < 0 then
+                            give back no
+                        end
+                        set h2_total_bytes to h2_total_bytes + h2_cell_bytes + 1
+                        if h2_total_bytes > MAX_SNAPSHOT_BYTES then
+                            give back no
+                        end
+                    else
+                        set h2_total_bytes to h2_total_bytes + 8
+                        if h2_total_bytes > MAX_SNAPSHOT_BYTES then
+                            give back no
+                        end
                     end
                     set h2_cell_index to h2_cell_index + 1
                 end
@@ -2172,6 +2432,14 @@ module CsvInspector
         if is_text(f11_names) then
             set f11_ci_names_bytes to CsvInspector.text_byte_length_safe(f11_names)
             if length(f11_names) > MAX_SELECT_BYTES or f11_ci_names_bytes < 0 or f11_ci_names_bytes > MAX_SELECT_BYTES then
+                give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
+            end
+            // Count commas through a bounded native string pass before
+            // split so an all-comma request cannot allocate one list entry
+            // per comma ahead of the MAX_SELECT_NAMES budget.
+            set f11_ci_without_commas to text.replace(f11_names, ",", "")
+            set f11_ci_comma_count to length(f11_names) - length(f11_ci_without_commas)
+            if f11_ci_comma_count >= MAX_SELECT_NAMES then
                 give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
             end
             set f11_ci_parts to split(f11_names, ",")
@@ -2283,10 +2551,35 @@ module CsvInspector
         give back CsvInspector.preserve_table_metadata(f11_ci_table, {headers: f11_ci_headers, rows: f11_ci_rows})
     end
 
+    to max_select_names()
+        give back MAX_SELECT_NAMES
+    end
+
+    to max_select_bytes()
+        give back MAX_SELECT_BYTES
+    end
+
+    to max_select_cell_chars()
+        give back MAX_SELECT_CELL_CHARS
+    end
+
     to names_list(f12_names)
         if is_text(f12_names) then
+            set f12_ci_text_bytes to CsvInspector.text_byte_length_safe(f12_names)
+            if length(f12_names) > MAX_SELECT_BYTES or f12_ci_text_bytes < 0 or f12_ci_text_bytes > MAX_SELECT_BYTES then
+                give back []
+            end
+            set f12_ci_without_commas to text.replace(f12_names, ",", "")
+            set f12_ci_comma_count to length(f12_names) - length(f12_ci_without_commas)
+            if f12_ci_comma_count >= MAX_SELECT_NAMES then
+                give back []
+            end
+            set f12_ci_parts to split(f12_names, ",")
+            if not is_list(f12_ci_parts) or length(f12_ci_parts) > MAX_SELECT_NAMES then
+                give back []
+            end
             set f12_ci_out to []
-            for each f12_part in split(f12_names, ",")
+            for each f12_part in f12_ci_parts
                 set f12_ci_trimmed to trim(f12_part)
                 if f12_ci_trimmed is not "" then
                     append("f12_ci_out", f12_ci_trimmed)
@@ -2295,7 +2588,29 @@ module CsvInspector
             give back f12_ci_out
         end
         if is_list(f12_names) then
-            give back f12_names
+            if length(f12_names) > MAX_SELECT_NAMES then
+                give back []
+            end
+            set f12_ci_out to []
+            set f12_ci_bytes to 0
+            for each f12_name in f12_names
+                if not is_text(f12_name) then
+                    give back []
+                end
+                if length(f12_name) > MAX_SELECT_CELL_CHARS then
+                    give back []
+                end
+                set f12_ci_name_bytes to CsvInspector.text_byte_length_safe(f12_name)
+                if f12_ci_name_bytes < 0 then
+                    give back []
+                end
+                set f12_ci_bytes to f12_ci_bytes + f12_ci_name_bytes + 1
+                if f12_ci_bytes > MAX_SELECT_BYTES then
+                    give back []
+                end
+                append("f12_ci_out", f12_name)
+            end
+            give back f12_ci_out
         end
         give back []
     end
@@ -2304,7 +2619,14 @@ module CsvInspector
         if CsvInspector.table_shape_valid(f13_ci_table) is no then
             give back CsvInspector.invalid_table_result("invalid table for limit_rows")
         end
-        set f13_ci_count to math.floor(CsvInspector.to_number_or(f13_ci_limit, 0))
+        set f13_ci_number to CsvInspector.number_or_nothing(f13_ci_limit)
+        if f13_ci_number is nothing then
+            give back CsvInspector.table_error_result(f13_ci_table, "invalid row limit")
+        end
+        if not is_number(f13_ci_number) or CsvInspector.is_finite_number(f13_ci_number) is no then
+            give back CsvInspector.table_error_result(f13_ci_table, "invalid row limit")
+        end
+        set f13_ci_count to math.floor(f13_ci_number)
         if f13_ci_count < 0 then
             set f13_ci_count to 0
         end
@@ -2342,18 +2664,19 @@ module CsvInspector
         if f14_ci_column_bytes < 0 then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
-        set f14_ci_operator_text to to_text(f14_ci_operator)
-        if not is_text(f14_ci_operator) and not is_number(f14_ci_operator) and f14_ci_operator is not yes and f14_ci_operator is not no and f14_ci_operator is not nothing then
+        set f14_ci_operator_checked to CsvInspector.filter_scalar_text_bounded(f14_ci_operator)
+        if f14_ci_operator_checked.ok is no then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
-        if CsvInspector.filter_text_bounded(f14_ci_operator_text) is no then
+        set f14_ci_operator_text to f14_ci_operator_checked.text
+        set f14_ci_operator_bytes to f14_ci_operator_checked.bytes
+        set f14_ci_value_checked to CsvInspector.filter_scalar_text_bounded(f14_ci_value)
+        if f14_ci_value_checked.ok is no then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
-        set f14_ci_operator_bytes to CsvInspector.text_byte_length_safe(f14_ci_operator_text)
-        if f14_ci_operator_bytes < 0 then
-            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
-        end
-        set f14_ci_overhead to f14_ci_column_bytes + f14_ci_operator_bytes + 2
+        set f14_ci_wanted to f14_ci_value_checked.text
+        set f14_ci_value_bytes to f14_ci_value_checked.bytes
+        set f14_ci_overhead to f14_ci_column_bytes + f14_ci_operator_bytes + f14_ci_value_bytes + 2
         if f14_ci_overhead > MAX_FILTER_BYTE_WORK then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
@@ -2363,7 +2686,6 @@ module CsvInspector
             give back CsvInspector.table_error_result(f14_ci_table, f14_ci_message)
         end
         set f14_ci_op to CsvInspector.normalize_operator(f14_ci_operator_text)
-        set f14_ci_wanted to to_text(f14_ci_value)
         give back CsvInspector.filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted, f14_ci_overhead)
     end
 
@@ -2379,6 +2701,37 @@ module CsvInspector
             give back no
         end
         give back yes
+    end
+
+    to filter_scalar_text_bounded(fs_value)
+        // Validate scalar type and byte/character bounds BEFORE calling
+        // to_text(), so attacker-supplied containers or huge values cannot be
+        // materialized into a giant string before the work budget rejects them.
+        if is_text(fs_value) then
+            if CsvInspector.filter_text_bounded(fs_value) is no then
+                give back {ok: no, text: "", bytes: 0}
+            end
+            set fs_bytes to CsvInspector.text_byte_length_safe(fs_value)
+            if fs_bytes < 0 then
+                give back {ok: no, text: "", bytes: 0}
+            end
+            give back {ok: yes, text: fs_value, bytes: fs_bytes}
+        end
+        if is_number(fs_value) then
+            set fs_text to to_text(fs_value)
+        else if fs_value is yes or fs_value is no or fs_value is nothing then
+            set fs_text to to_text(fs_value)
+        else
+            give back {ok: no, text: "", bytes: 0}
+        end
+        if CsvInspector.filter_text_bounded(fs_text) is no then
+            give back {ok: no, text: "", bytes: 0}
+        end
+        set fs_text_bytes to CsvInspector.text_byte_length_safe(fs_text)
+        if fs_text_bytes < 0 then
+            give back {ok: no, text: "", bytes: 0}
+        end
+        give back {ok: yes, text: fs_text, bytes: fs_text_bytes}
     end
 
     to filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted, f14_ci_overhead)
@@ -2459,6 +2812,9 @@ module CsvInspector
         if is_list(f15_spec.value) or is_record(f15_spec.value) then
             give back no
         end
+        if is_text(f15_spec.value) and CsvInspector.filter_text_bounded(f15_spec.value) is no then
+            give back no
+        end
         give back yes
     end
 
@@ -2484,6 +2840,9 @@ module CsvInspector
                     give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                 end
                 if is_text(f15_spec.operator) and CsvInspector.filter_text_bounded(f15_spec.operator) is no then
+                    give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+                end
+                if is_text(f15_spec.value) and CsvInspector.filter_text_bounded(f15_spec.value) is no then
                     give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
                 end
             end
@@ -2517,11 +2876,12 @@ module CsvInspector
                 give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
             end
             set f15_ci_index to CsvInspector.column_index_unchecked(f15_ci_result, f15_spec.column)
-            set f15_ci_wanted_text to to_text(f15_spec.value)
-            set f15_ci_wanted_bytes to CsvInspector.text_byte_length_safe(f15_ci_wanted_text)
-            if length(f15_ci_wanted_text) > MAX_FILTER_CELL_CHARS or f15_ci_wanted_bytes < 0 then
+            set f15_ci_wanted_checked to CsvInspector.filter_scalar_text_bounded(f15_spec.value)
+            if f15_ci_wanted_checked.ok is no then
                 give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
             end
+            set f15_ci_wanted_text to f15_ci_wanted_checked.text
+            set f15_ci_wanted_bytes to f15_ci_wanted_checked.bytes
             if f15_ci_index is not nothing then
                 for each f15_scan_row in f15_ci_result.rows
                     set f15_scan_cell to to_text(CsvInspector.cell(f15_scan_row, f15_ci_index))
@@ -4384,6 +4744,20 @@ module CsvInspector
         give back CsvInspector.sanitize_text_model(f32_ci_text, yes)
     end
 
+    to utf8_bytes_codepoint(ubc_bytes, ubc_index, ubc_width)
+        set ubc_b0 to ubc_bytes[ubc_index]
+        if ubc_width is 2 then
+            give back (ubc_b0 - 192) * 64 + (ubc_bytes[ubc_index + 1] - 128)
+        end
+        if ubc_width is 3 then
+            give back (ubc_b0 - 224) * 4096 + (ubc_bytes[ubc_index + 1] - 128) * 64 + (ubc_bytes[ubc_index + 2] - 128)
+        end
+        if ubc_width is 4 then
+            give back (ubc_b0 - 240) * 262144 + (ubc_bytes[ubc_index + 1] - 128) * 4096 + (ubc_bytes[ubc_index + 2] - 128) * 64 + (ubc_bytes[ubc_index + 3] - 128)
+        end
+        give back ubc_b0
+    end
+
     to sanitize_text_model(f32_ci_text, f32_ci_keep_layout)
         if is_text(f32_ci_text) is no then
             give back to_text(f32_ci_text)
@@ -4491,6 +4865,12 @@ module CsvInspector
                         set f32_ci_keep to no
                     end
                 end
+                if f32_ci_valid is yes and f32_ci_width > 1 then
+                    set f32_ci_code to CsvInspector.utf8_bytes_codepoint(f32_ci_bytes, f32_ci_index, f32_ci_width)
+                    if CsvInspector.code_in_sorted_ranges(f32_ci_code, UNICODE_ZERO_WIDTH_RANGES) is yes then
+                        set f32_ci_keep to no
+                    end
+                end
                 if f32_ci_valid is no then
                     set f32_ci_keep to no
                     set f32_ci_width to 1
@@ -4528,6 +4908,14 @@ module CsvInspector
             end
         end
         give back no
+    end
+
+    to unicode_zero_width_ranges()
+        give back UNICODE_ZERO_WIDTH_RANGES
+    end
+
+    to unicode_formula_ignorable_extra_ranges()
+        give back UNICODE_FORMULA_IGNORABLE_EXTRA_RANGES
     end
 
     to code_in_sorted_ranges(csr_code, csr_ranges)
@@ -4816,6 +5204,7 @@ module CsvInspector
             "  --strict             fail when a row has the wrong field count",
             "  --save FILE          write a checksummed snapshot",
             "  --load FILE          read a checksummed snapshot",
+            "  --allow-unkeyed-snapshot  explicitly allow unauthenticated checksum-only snapshots",
             "  --lock FILE          lock file used while saving",
             "  --no-lock            skip the cooperative save lock",
             "  --lock-timeout s     wait up to s seconds for the save lock",
@@ -4833,7 +5222,7 @@ module CsvInspector
     to parse_arguments(f42_arguments)
         set f42_arguments to CsvInspector.normalize_cli_arguments(f42_arguments)
         set f42_ci_result to {path: nothing, options: nothing, error: nothing}
-        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, lock_path: nothing, use_lock: yes, lock_timeout: 0, lock_poll: 0.05, no_backup: no, recover: yes, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: yes}
+        set f42_ci_options to {filters: [], delimiter: nothing, has_header: yes, output: "text", count_only: no, errors_only: no, unique_column: nothing, offset: 0, snapshot_save: nothing, snapshot_load: nothing, allow_unkeyed_snapshot: no, lock_path: nothing, use_lock: yes, lock_timeout: 0, lock_poll: 0.05, no_backup: no, recover: yes, strict: no, show_stats: no, max_width: nothing, limit: nothing, columns: nothing, sort_column: nothing, descending: nothing, filter_column: nothing, filter_operator: nothing, filter_value: nothing, sanitize_csv: yes}
         if length(f42_arguments) is 0 then
             set f42_ci_result.error to "No CSV file given."
             give back f42_ci_result
@@ -5009,6 +5398,9 @@ module CsvInspector
                 end
                 set f42_ci_options.snapshot_load to f42_arguments[f42_ci_i + 1]
                 set f42_ci_i to f42_ci_i + 2
+            else if f42_ci_argument is "--allow-unkeyed-snapshot" or f42_ci_argument is "--allow-unkeyed-snapshots" then
+                set f42_ci_options.allow_unkeyed_snapshot to yes
+                set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--lock" then
                 if f42_ci_i + 1 >= length(f42_arguments) then
                     set f42_ci_result.error to "--lock needs a file."
@@ -5072,6 +5464,9 @@ module CsvInspector
                 else
                     set f42_ci_i to f42_ci_i + 1
                 end
+            else if f42_ci_result.path is nothing and not starts_with(f42_ci_argument, "-") then
+                set f42_ci_result.path to f42_ci_argument
+                set f42_ci_i to f42_ci_i + 1
             else if f42_ci_argument is "--version" or f42_ci_argument is "-V" then
                 set f42_ci_result.error to "version"
                 give back f42_ci_result
@@ -5833,19 +6228,43 @@ module CsvInspector
     to parse_with_options(h2_text, h2_options)
         set h2_opts to {has_header: yes, skip_blank: yes, strict: no, report_ragged: yes, delimiter: "auto"}
         if h2_options is not nothing and is_record(h2_options) then
+            // Option types are validated fail-closed. Redblue truthiness is
+            // not boolean coercion: only yes/no are accepted for flags, and a
+            // delimiter must be text rather than a number/container converted
+            // by to_text.
             if h2_options.has_header is not nothing then
+                if CsvInspector.snapshot_boolean_field_valid(h2_options.has_header) is no then
+                    set h2_bad_option to "invalid parse option: has_header must be yes or no"
+                    give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_bad_option}], delimiter: ",", record_count: 0, width: 0, message: h2_bad_option}
+                end
                 set h2_opts.has_header to h2_options.has_header
             end
             if h2_options.skip_blank is not nothing then
+                if CsvInspector.snapshot_boolean_field_valid(h2_options.skip_blank) is no then
+                    set h2_bad_option to "invalid parse option: skip_blank must be yes or no"
+                    give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_bad_option}], delimiter: ",", record_count: 0, width: 0, message: h2_bad_option}
+                end
                 set h2_opts.skip_blank to h2_options.skip_blank
             end
             if h2_options.strict is not nothing then
+                if CsvInspector.snapshot_boolean_field_valid(h2_options.strict) is no then
+                    set h2_bad_option to "invalid parse option: strict must be yes or no"
+                    give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_bad_option}], delimiter: ",", record_count: 0, width: 0, message: h2_bad_option}
+                end
                 set h2_opts.strict to h2_options.strict
             end
             if h2_options.report_ragged is not nothing then
+                if CsvInspector.snapshot_boolean_field_valid(h2_options.report_ragged) is no then
+                    set h2_bad_option to "invalid parse option: report_ragged must be yes or no"
+                    give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_bad_option}], delimiter: ",", record_count: 0, width: 0, message: h2_bad_option}
+                end
                 set h2_opts.report_ragged to h2_options.report_ragged
             end
             if h2_options.delimiter is not nothing then
+                if not is_text(h2_options.delimiter) then
+                    set h2_bad_option to "invalid parse option: delimiter must be text"
+                    give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: h2_bad_option}], delimiter: ",", record_count: 0, width: 0, message: h2_bad_option}
+                end
                 set h2_opts.delimiter to h2_options.delimiter
             end
             if h2_opts.strict is yes then
@@ -5925,7 +6344,14 @@ module CsvInspector
         if CsvInspector.table_shape_valid(h2_table) is no then
             give back CsvInspector.invalid_table_result("invalid table for offset_rows")
         end
-        set h2_start to math.floor(CsvInspector.to_number_or(h2_count, 0))
+        set h2_number to CsvInspector.number_or_nothing(h2_count)
+        if h2_number is nothing then
+            give back CsvInspector.table_error_result(h2_table, "invalid row offset")
+        end
+        if not is_number(h2_number) or CsvInspector.is_finite_number(h2_number) is no then
+            give back CsvInspector.table_error_result(h2_table, "invalid row offset")
+        end
+        set h2_start to math.floor(h2_number)
         if h2_start < 0 then
             set h2_start to 0
         end
@@ -6241,43 +6667,10 @@ module CsvInspector
         if h2_code >= 127 and h2_code <= 159 then
             give back yes
         end
-        if h2_code is 160 or h2_code is 173 or h2_code is 847 or h2_code is 1564 then
-            give back yes
-        end
-        if h2_code >= 6155 and h2_code <= 6159 then
-            give back yes
-        end
-        if h2_code is 5760 or h2_code is 6158 or h2_code is 8192 then
-            give back yes
-        end
-        if h2_code >= 917504 and h2_code <= 917631 then
-            give back yes
-        end
-        if h2_code >= 8192 and h2_code <= 8207 then
-            give back yes
-        end
-        if h2_code >= 8232 and h2_code <= 8239 then
-            give back yes
-        end
-        if h2_code >= 8287 and h2_code <= 8303 then
-            give back yes
-        end
-        if h2_code is 12288 or h2_code is 65279 then
-            give back yes
-        end
-        if h2_code >= 65529 and h2_code <= 65533 then
-            give back yes
-        end
-        if h2_code >= 65024 and h2_code <= 65039 then
-            give back yes
-        end
-        if h2_code >= 917760 and h2_code <= 917999 then
-            give back yes
-        end
-        if h2_code >= 56192 and h2_code <= 56255 then
-            give back yes
-        end
         if CsvInspector.code_in_sorted_ranges(h2_code, UNICODE_ZERO_WIDTH_RANGES) is yes then
+            give back yes
+        end
+        if CsvInspector.code_in_sorted_ranges(h2_code, UNICODE_FORMULA_IGNORABLE_EXTRA_RANGES) is yes then
             give back yes
         end
         give back no
@@ -6349,10 +6742,10 @@ module CsvInspector
         give back CsvInspector.render_csv_with_options(h2_table, nothing)
     end
 
-    to render_csv_with_options(h2_table, h2_options)
+    to render_csv_with_options_result(h2_table, h2_options)
         set h2_budget_error to CsvInspector.render_budget_error(h2_table)
         if h2_budget_error is not "" then
-            give back h2_budget_error
+            give back {ok: no, output: "", message: h2_budget_error}
         end
         set h2_sanitize to yes
         if h2_options is not nothing then
@@ -6385,7 +6778,20 @@ module CsvInspector
                 set h2_row_index to h2_row_index + 1
             end
         end
-        give back text.join(h2_lines, "\n")
+        give back {ok: yes, output: text.join(h2_lines, "\n"), message: ""}
+    end
+
+    to render_csv_with_options(h2_table, h2_options)
+        set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        try
+            set h2_result to CsvInspector.render_csv_with_options_result(h2_table, h2_options)
+        catch h2_render_error
+            set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        end
+        if h2_result.ok is yes then
+            give back h2_result.output
+        end
+        give back h2_result.message
     end
 
     to sanitize_json_text(h2_value)
@@ -6607,14 +7013,14 @@ module CsvInspector
         give back {ok: yes, value: h2_out, message: ""}
     end
 
-    to render_json(h2_table, h2_options)
+    to render_json_result(h2_table, h2_options)
         set h2_budget_error to CsvInspector.render_budget_error(h2_table)
         if h2_budget_error is not "" then
-            give back h2_budget_error
+            give back {ok: no, output: "", message: h2_budget_error}
         end
         set h2_clean_checked to CsvInspector.sanitize_table_for_json(h2_table)
         if h2_clean_checked.ok is no then
-            give back "Error: render exceeds cell limit"
+            give back {ok: no, output: "", message: "Error: render exceeds cell limit"}
         end
         set h2_clean to h2_clean_checked.value
         set h2_payload to {headers: h2_clean.headers, rows: h2_clean.rows, count: length(h2_clean.rows)}
@@ -6623,16 +7029,55 @@ module CsvInspector
                 if h2_options.show_stats is yes then
                     set h2_stats_checked to CsvInspector.sanitize_stats_for_json(CsvInspector.stats(h2_table))
                     if h2_stats_checked.ok is no then
-                        give back "Error: render exceeds cell limit"
+                        give back {ok: no, output: "", message: "Error: render exceeds cell limit"}
                     end
                     set h2_payload.stats to h2_stats_checked.value
                 end
             end
         end
-        give back json.stringify(h2_payload)
+        set h2_json to nothing
+        try
+            set h2_json to json.stringify(h2_payload)
+        catch h2_json_error
+            give back {ok: no, output: "", message: "Error: render failed"}
+        end
+        if not is_text(h2_json) then
+            give back {ok: no, output: "", message: "Error: render failed"}
+        end
+        give back {ok: yes, output: h2_json, message: ""}
     end
 
-    to render_output(h2_table, h2_options)
+    to render_json(h2_table, h2_options)
+        set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        try
+            set h2_result to CsvInspector.render_json_result(h2_table, h2_options)
+        catch h2_render_error
+            set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        end
+        if h2_result.ok is yes then
+            give back h2_result.output
+        end
+        give back h2_result.message
+    end
+
+    to render_text_result(h2_table, h2_width)
+        set h2_budget_error to CsvInspector.render_budget_error(h2_table)
+        if h2_budget_error is not "" then
+            give back {ok: no, output: "", message: h2_budget_error}
+        end
+        set h2_body to nothing
+        try
+            set h2_body to CsvInspector.render_with_width(h2_table, h2_width)
+        catch h2_text_error
+            give back {ok: no, output: "", message: "Error: render failed"}
+        end
+        if not is_text(h2_body) then
+            give back {ok: no, output: "", message: "Error: render failed"}
+        end
+        give back {ok: yes, output: h2_body, message: ""}
+    end
+
+    to render_output_checked(h2_table, h2_options)
         set h2_opts to {}
         if h2_options is not nothing then
             if is_record(h2_options) then
@@ -6640,27 +7085,55 @@ module CsvInspector
             end
         end
         if h2_opts.count_only is yes then
-            give back to_text(length(h2_table.rows))
+            if not is_record(h2_table) or not is_list(h2_table.rows) then
+                give back {ok: no, output: "", message: "Error: render exceeds cell limit"}
+            end
+            give back {ok: yes, output: to_text(length(h2_table.rows)), message: ""}
         end
         set h2_output to "text"
         if h2_opts.output is not nothing then
             set h2_output to lowercase(trim(to_text(h2_opts.output)))
         end
         if h2_output is "json" then
-            give back CsvInspector.render_json(h2_table, h2_opts)
+            give back CsvInspector.render_json_result(h2_table, h2_opts)
         end
         if h2_output is "csv" then
-            give back CsvInspector.render_csv_with_options(h2_table, h2_opts)
+            give back CsvInspector.render_csv_with_options_result(h2_table, h2_opts)
         end
         set h2_width to DEFAULT_MAX_WIDTH
         if h2_opts.max_width is not nothing then
             set h2_width to h2_opts.max_width
         end
-        set h2_body to CsvInspector.render_with_width(h2_table, h2_width)
-        if h2_opts.show_stats is yes then
-            give back h2_body + "\n\n" + CsvInspector.render_stats(h2_table)
+        set h2_body_result to CsvInspector.render_text_result(h2_table, h2_width)
+        if h2_body_result.ok is no then
+            give back h2_body_result
         end
-        give back h2_body
+        set h2_body to h2_body_result.output
+        if h2_opts.show_stats is yes then
+            set h2_stats to CsvInspector.render_stats(h2_table)
+            if not is_text(h2_stats) or starts_with(h2_stats, "Error: render ") then
+                set h2_stats_message to "Error: render failed"
+                if is_text(h2_stats) then
+                    set h2_stats_message to h2_stats
+                end
+                give back {ok: no, output: "", message: h2_stats_message}
+            end
+            give back {ok: yes, output: h2_body + "\n\n" + h2_stats, message: ""}
+        end
+        give back {ok: yes, output: h2_body, message: ""}
+    end
+
+    to render_output(h2_table, h2_options)
+        set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        try
+            set h2_result to CsvInspector.render_output_checked(h2_table, h2_options)
+        catch h2_render_error
+            set h2_result to {ok: no, output: "", message: "Error: render failed"}
+        end
+        if h2_result.ok is yes then
+            give back h2_result.output
+        end
+        give back h2_result.message
     end
 
     to render_errors(h2_errors)
@@ -6908,10 +7381,25 @@ module CsvInspector
         if spc_status.ok is no then
             give back {ok: no, payload: nothing, message: spc_status.message}
         end
-        give back CsvInspector.snapshot_payload_checked_with_key(h2_table, h2_meta, spc_status.key)
+        if spc_status.key is "" then
+            if CsvInspector.snapshot_meta_allows_unkeyed(h2_meta) is no then
+                give back {ok: no, payload: nothing, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or explicitly allow unkeyed snapshots)"}
+            end
+        end
+        give back CsvInspector.snapshot_payload_checked_value(h2_table, h2_meta, spc_status.key)
     end
 
     to snapshot_payload_checked_with_key(h2_table, h2_meta, spck_key)
+        if CsvInspector.snapshot_input_within_limits(h2_table) is no then
+            give back {ok: no, payload: nothing, message: "snapshot exceeds size limit"}
+        end
+        if not is_text(spck_key) or spck_key is "" then
+            give back {ok: no, payload: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.snapshot_payload_checked_value(h2_table, h2_meta, spck_key)
+    end
+
+    to snapshot_payload_checked_value(h2_table, h2_meta, spck_key)
         if not is_text(spck_key) then
             give back {ok: no, payload: nothing, message: "invalid snapshot key"}
         end
@@ -6957,7 +7445,7 @@ module CsvInspector
         if length(bytes.from_text(h2_table_json)) > MAX_SNAPSHOT_BYTES then
             give back {ok: no, payload: nothing, message: "snapshot exceeds size limit"}
         end
-        set h2_source_hash to CsvInspector.snapshot_table_hash_with_key(h2_table_json, spck_key)
+        set h2_source_hash to CsvInspector.snapshot_table_hash_value(h2_table_json, spck_key)
         if h2_source_hash is "" then
             give back {ok: no, payload: nothing, message: "invalid snapshot key"}
         end
@@ -6973,6 +7461,17 @@ module CsvInspector
     end
 
     to format_snapshot_checked_with_key(h2_snapshot, h2_key)
+        set fsck_key_check to CsvInspector.snapshot_key_validate_value(h2_key)
+        if fsck_key_check.ok is no then
+            give back {ok: no, content: "", message: "invalid snapshot key: " + fsck_key_check.message}
+        end
+        if fsck_key_check.key is "" then
+            give back {ok: no, content: "", message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.format_snapshot_checked_value(h2_snapshot, h2_key)
+    end
+
+    to format_snapshot_checked_value(h2_snapshot, h2_key)
         // With CSV_INSPECTOR_SNAPSHOT_KEY configured (or an explicit key),
         // the checksum and table hash are HMAC-SHA256 tags (key material
         // never enters the snapshot). Without a key they remain explicitly
@@ -6987,7 +7486,7 @@ module CsvInspector
             if not is_text(h2_body) then
                 give back {ok: no, content: "", message: "cannot format snapshot"}
             end
-            set h2_tag to CsvInspector.snapshot_checksum_with_key(h2_body, fsck_key_checked.key)
+            set h2_tag to CsvInspector.snapshot_checksum_value(h2_body, fsck_key_checked.key)
             if h2_tag is "" then
                 give back {ok: no, content: "", message: "cannot authenticate snapshot: invalid snapshot key or snapshot data"}
             end
@@ -7010,6 +7509,9 @@ module CsvInspector
         if fsc_status.ok is no then
             give back {ok: no, content: "", message: fsc_status.message}
         end
+        if fsc_status.key is "" then
+            give back {ok: no, content: "", message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or use explicit unkeyed helpers)"}
+        end
         give back CsvInspector.format_snapshot_checked_with_key(h2_snapshot, fsc_status.key)
     end
 
@@ -7021,19 +7523,32 @@ module CsvInspector
         give back fs_result.content
     end
 
+    to format_snapshot_unkeyed(h2_snapshot)
+        set fsu_result to CsvInspector.format_snapshot_checked_value(h2_snapshot, "")
+        if fsu_result.ok is no then
+            give back ""
+        end
+        give back fsu_result.content
+    end
+
     to unique_temp_path(h2_base, h2_tag)
         set h2_pid to CsvInspector.current_pid()
         set h2_now to time.now()
         set h2_counter to 0
-        set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + ".tmp"
-        while CsvInspector.lstat_optional(h2_candidate) is not nothing and h2_counter < 100
+        while h2_counter < 100
+            set h2_nonce to to_text(h2_now.nanoseconds) + "." + to_text(h2_counter)
+            try
+                set h2_nonce to h2_nonce + "." + uuid.generate()
+            catch h2_nonce_error
+                set h2_nonce to h2_nonce
+            end
+            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + h2_nonce + ".tmp"
+            if CsvInspector.lstat_optional(h2_candidate) is nothing then
+                give back h2_candidate
+            end
             set h2_counter to h2_counter + 1
-            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + ".tmp"
         end
-        if CsvInspector.lstat_optional(h2_candidate) is not nothing then
-            give back ""
-        end
-        give back h2_candidate
+        give back ""
     end
 
     to reserve_exclusive_temp(h2_base, h2_tag, h2_content)
@@ -7179,6 +7694,9 @@ module CsvInspector
         if swk_key_checked.ok is no then
             give back {ok: no, message: "cannot write snapshot " + swk_safe_path + ": invalid snapshot key: " + swk_key_checked.message}
         end
+        if swk_key_checked.key is "" then
+            give back {ok: no, message: "cannot write snapshot " + swk_safe_path + ": invalid snapshot key: snapshot key must be non-empty"}
+        end
         give back CsvInspector.save_snapshot_with_key_value(h2_path, h2_table, h2_meta, swk_key_checked.key)
     end
 
@@ -7190,7 +7708,21 @@ module CsvInspector
             end
             give back {ok: no, message: ss_key_status.message}
         end
+        if ss_key_status.key is "" then
+            if CsvInspector.snapshot_meta_allows_unkeyed(h2_meta) is no then
+                if is_text(h2_path) and trim(h2_path) is not "" then
+                    give back {ok: no, message: "cannot write snapshot " + CsvInspector.escape_for_terminal(h2_path) + ": authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or explicitly allow unkeyed snapshots)"}
+                end
+                give back {ok: no, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or explicitly allow unkeyed snapshots)"}
+            end
+        end
         give back CsvInspector.save_snapshot_with_key_value(h2_path, h2_table, h2_meta, ss_key_status.key)
+    end
+
+    to save_snapshot_unkeyed(h2_path, h2_table, h2_meta)
+        // Explicit unauthenticated opt-in helper: metadata is still validated
+        // exactly as on the default path.
+        give back CsvInspector.save_snapshot_with_key_value(h2_path, h2_table, h2_meta, "")
     end
 
     to save_snapshot_with_key_value(h2_path, h2_table, h2_meta, ssk_key)
@@ -7218,7 +7750,7 @@ module CsvInspector
                 end
             end
         end
-        set h2_payload_checked to CsvInspector.snapshot_payload_checked_with_key(h2_table, h2_meta, ssk_key)
+        set h2_payload_checked to CsvInspector.snapshot_payload_checked_value(h2_table, h2_meta, ssk_key)
         if h2_payload_checked.ok is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": " + h2_payload_checked.message}
         end
@@ -7226,11 +7758,11 @@ module CsvInspector
         if CsvInspector.snapshot_valid(h2_payload) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": invalid snapshot metadata"}
         end
-        set h2_expected_source_hash to CsvInspector.snapshot_table_hash_with_key(json.stringify(h2_payload.table), ssk_key)
+        set h2_expected_source_hash to CsvInspector.snapshot_table_hash_value(json.stringify(h2_payload.table), ssk_key)
         if CsvInspector.checksum_digest_equal(h2_expected_source_hash, h2_payload.source_hash) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot table hash mismatch"}
         end
-        set h2_formatted to CsvInspector.format_snapshot_checked_with_key(h2_payload, ssk_key)
+        set h2_formatted to CsvInspector.format_snapshot_checked_value(h2_payload, ssk_key)
         if h2_formatted.ok is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": " + h2_formatted.message}
         end
@@ -7238,14 +7770,14 @@ module CsvInspector
         if length(bytes.from_text(h2_content)) > MAX_SNAPSHOT_BYTES then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot exceeds size limit"}
         end
-        set h2_roundtrip to CsvInspector.parse_snapshot_text_with_key(h2_content, ssk_key)
+        set h2_roundtrip to CsvInspector.parse_snapshot_text_value(h2_content, ssk_key)
         if h2_roundtrip.ok is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": " + h2_roundtrip.message}
         end
         if CsvInspector.snapshot_valid(h2_roundtrip.payload) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": invalid snapshot metadata"}
         end
-        if CsvInspector.checksum_digest_equal(CsvInspector.snapshot_table_hash_with_key(json.stringify(h2_roundtrip.payload.table), ssk_key), h2_roundtrip.payload.source_hash) is no then
+        if CsvInspector.checksum_digest_equal(CsvInspector.snapshot_table_hash_value(json.stringify(h2_roundtrip.payload.table), ssk_key), h2_roundtrip.payload.source_hash) is no then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot table hash mismatch"}
         end
         set h2_existing_target to CsvInspector.lstat_optional(h2_path)
@@ -7267,11 +7799,11 @@ module CsvInspector
             if h2_make_backup is yes and h2_existing_target is not nothing then
                 set h2_old_read to CsvInspector.read_text_bounded(h2_path, MAX_SNAPSHOT_BYTES)
                 if h2_old_read.ok is yes then
-                    set h2_old_loaded to CsvInspector.parse_snapshot_text_with_key(h2_old_read.text, ssk_key)
+                    set h2_old_loaded to CsvInspector.parse_snapshot_text_value(h2_old_read.text, ssk_key)
                     set h2_old_valid to no
                     if h2_old_loaded.ok is yes then
                         if CsvInspector.snapshot_valid(h2_old_loaded.payload) is yes then
-                            set h2_old_actual_hash to CsvInspector.snapshot_table_hash_with_key(json.stringify(h2_old_loaded.payload.table), ssk_key)
+                            set h2_old_actual_hash to CsvInspector.snapshot_table_hash_value(json.stringify(h2_old_loaded.payload.table), ssk_key)
                             set h2_old_expected_hash to h2_old_loaded.payload.source_hash
                             if CsvInspector.checksum_digest_equal(h2_old_actual_hash, h2_old_expected_hash) is yes then
                                 set h2_old_valid to yes
@@ -7302,6 +7834,13 @@ module CsvInspector
     end
 
     to parse_snapshot_line_with_key(h2_line, psl_key)
+        if not is_text(psl_key) or psl_key is "" then
+            give back {ok: no, payload: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.parse_snapshot_line_value(h2_line, psl_key)
+    end
+
+    to parse_snapshot_line_value(h2_line, psl_key)
         set psl_key_checked to CsvInspector.snapshot_key_validate_value(psl_key)
         if psl_key_checked.ok is no then
             give back {ok: no, payload: nothing, message: "invalid snapshot key: " + psl_key_checked.message}
@@ -7328,7 +7867,7 @@ module CsvInspector
         if CsvInspector.is_sha256_hex(h2_checksum) is no then
             give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
         end
-        set h2_actual_checksum to CsvInspector.snapshot_checksum_with_key(h2_body, psl_effective_key)
+        set h2_actual_checksum to CsvInspector.snapshot_checksum_value(h2_body, psl_effective_key)
         if CsvInspector.checksum_digest_equal(h2_actual_checksum, h2_checksum) is no then
             give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
         end
@@ -7354,6 +7893,13 @@ module CsvInspector
     end
 
     to parse_snapshot_text_with_key(h2_text, pst_key)
+        if not is_text(pst_key) or pst_key is "" then
+            give back {ok: no, payload: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.parse_snapshot_text_value(h2_text, pst_key)
+    end
+
+    to parse_snapshot_text_value(h2_text, pst_key)
         if not is_text(h2_text) then
             give back {ok: no, payload: nothing, message: "snapshot is empty"}
         end
@@ -7376,7 +7922,7 @@ module CsvInspector
         if trim(h2_trailing) is not "" then
             give back {ok: no, payload: nothing, message: "snapshot has trailing data"}
         end
-        give back CsvInspector.parse_snapshot_line_with_key(trim(h2_first_line), pst_key)
+        give back CsvInspector.parse_snapshot_line_value(trim(h2_first_line), pst_key)
     end
 
     to parse_snapshot_line(psnl_input_line)
@@ -7388,8 +7934,15 @@ module CsvInspector
         if ps_line_key_status.ok is no then
             give back {ok: no, payload: nothing, message: ps_line_key_status.message}
         end
+        if ps_line_key_status.key is "" then
+            give back {ok: no, payload: nothing, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or use explicit unkeyed helpers)"}
+        end
         set ps_line_key to ps_line_key_status.key
-        give back CsvInspector.parse_snapshot_line_with_key(psnl_line_value, ps_line_key)
+        give back CsvInspector.parse_snapshot_line_value(psnl_line_value, ps_line_key)
+    end
+
+    to parse_snapshot_line_unkeyed(psnlu_input_line)
+        give back CsvInspector.parse_snapshot_line_value(psnlu_input_line, "")
     end
 
     to parse_snapshot_text(psnt_input_text)
@@ -7398,8 +7951,15 @@ module CsvInspector
         if ps_text_key_status.ok is no then
             give back {ok: no, payload: nothing, message: ps_text_key_status.message}
         end
+        if ps_text_key_status.key is "" then
+            give back {ok: no, payload: nothing, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or use explicit unkeyed helpers)"}
+        end
         set ps_text_key to ps_text_key_status.key
-        give back CsvInspector.parse_snapshot_text_with_key(psnt_text_value, ps_text_key)
+        give back CsvInspector.parse_snapshot_text_value(psnt_text_value, ps_text_key)
+    end
+
+    to parse_snapshot_text_unkeyed(psntu_input_text)
+        give back CsvInspector.parse_snapshot_text_value(psntu_input_text, "")
     end
 
     to is_sha256_hex(sv_text)
@@ -7592,6 +8152,11 @@ module CsvInspector
     end
 
     to optional_snapshot_fields_valid(h2_payload)
+        // Untrusted snapshot metadata must never authorize its own unkeyed
+        // acceptance; reject any self-authorization fields outright.
+        if h2_payload.allow_unkeyed is not nothing or h2_payload.allow_unkeyed_snapshot is not nothing or h2_payload.allow_unkeyed_snapshots is not nothing then
+            give back no
+        end
         if h2_payload.app_version is not nothing then
             if not is_text(h2_payload.app_version) then
                 give back no
@@ -7699,6 +8264,13 @@ module CsvInspector
     end
 
     to read_snapshot_file_with_key(h2_path, h2_key)
+        if not is_text(h2_key) or h2_key is "" then
+            give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.read_snapshot_file_value(h2_path, h2_key)
+    end
+
+    to read_snapshot_file_value(h2_path, h2_key)
         set rsfk_key_checked to CsvInspector.snapshot_key_validate_value(h2_key)
         if rsfk_key_checked.ok is no then
             give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: " + rsfk_key_checked.message}
@@ -7733,7 +8305,7 @@ module CsvInspector
             end
             give back {ok: no, payload: nothing, table: nothing, message: "cannot read snapshot: " + CsvInspector.escape_for_terminal(h2_read.message)}
         end
-        set h2_loaded to CsvInspector.parse_snapshot_text_with_key(h2_read.text, rsfk_effective_key)
+        set h2_loaded to CsvInspector.parse_snapshot_text_value(h2_read.text, rsfk_effective_key)
         if h2_loaded.ok is no then
             give back {ok: no, payload: nothing, table: nothing, message: h2_loaded.message}
         end
@@ -7741,12 +8313,12 @@ module CsvInspector
             give back {ok: no, payload: nothing, table: nothing, message: "snapshot is not a valid csv_inspector state"}
         end
         set h2_expected_hash to h2_loaded.payload.source_hash
-        set h2_actual_hash to CsvInspector.snapshot_table_hash_with_key(json.stringify(h2_loaded.payload.table), rsfk_effective_key)
+        set h2_actual_hash to CsvInspector.snapshot_table_hash_value(json.stringify(h2_loaded.payload.table), rsfk_effective_key)
         if CsvInspector.checksum_digest_equal(h2_actual_hash, h2_expected_hash) is no then
             give back {ok: no, payload: nothing, table: nothing, message: "snapshot table hash mismatch"}
         end
         set h2_policy to CsvInspector.snapshot_security_policy_with_key(rsfk_effective_key)
-        give back {ok: yes, payload: h2_loaded.payload, table: {headers: CsvInspector.copy_table_list(h2_loaded.payload.table.headers, 0), rows: CsvInspector.copy_table_rows(h2_loaded.payload.table.rows)}, message: "", authenticated: h2_policy.authenticated, integrity_only: h2_policy.integrity_only, trust: h2_policy.trust, security: h2_policy}
+        give back {ok: yes, payload: h2_loaded.payload, table: {headers: CsvInspector.copy_table_list(h2_loaded.payload.table.headers, 0), rows: CsvInspector.copy_table_rows(h2_loaded.payload.table.rows)}, message: "", authenticated: h2_policy.authenticated, integrity_only: h2_policy.integrity_only, untrusted: h2_policy.untrusted, trust: h2_policy.trust, security: h2_policy}
     end
 
     to read_snapshot_file(h2_path)
@@ -7754,7 +8326,14 @@ module CsvInspector
         if rsf_status.ok is no then
             give back {ok: no, payload: nothing, table: nothing, message: rsf_status.message}
         end
-        give back CsvInspector.read_snapshot_file_with_key(h2_path, rsf_status.key)
+        if rsf_status.key is "" then
+            give back {ok: no, payload: nothing, table: nothing, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or use explicit unkeyed helpers)"}
+        end
+        give back CsvInspector.read_snapshot_file_value(h2_path, rsf_status.key)
+    end
+
+    to read_snapshot_file_unkeyed(h2_path)
+        give back CsvInspector.read_snapshot_file_value(h2_path, "")
     end
 
     to load_snapshot(h2_path)
@@ -7762,7 +8341,14 @@ module CsvInspector
     end
 
     to load_snapshot_with_key(h2_path, h2_key)
-        give back CsvInspector.read_snapshot_file_with_key(h2_path, h2_key)
+        if not is_text(h2_key) or h2_key is "" then
+            give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.read_snapshot_file_value(h2_path, h2_key)
+    end
+
+    to load_snapshot_unkeyed(h2_path)
+        give back CsvInspector.read_snapshot_file_value(h2_path, "")
     end
 
     to looks_like_snapshot(h2_path)
@@ -7856,38 +8442,75 @@ module CsvInspector
         give back h2_backup
     end
 
+    to snapshot_cli_key_status(allow_unkeyed)
+        set sck_status to CsvInspector.snapshot_key_status()
+        if sck_status.ok is no then
+            give back {ok: no, key: "", message: sck_status.message}
+        end
+        if sck_status.key is "" then
+            if allow_unkeyed is yes then
+                give back {ok: yes, key: "", message: ""}
+            end
+            give back {ok: no, key: "", message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or pass --allow-unkeyed-snapshot)"}
+        end
+        give back {ok: yes, key: sck_status.key, message: ""}
+    end
+
     to load_or_recover_snapshot(h2_path)
+        set lr_key_status to CsvInspector.snapshot_key_status()
+        if lr_key_status.ok is no then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: lr_key_status.message}
+        end
+        if lr_key_status.key is "" then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "authenticated snapshot key required (set CSV_INSPECTOR_SNAPSHOT_KEY or use explicit unkeyed helpers)"}
+        end
+        give back CsvInspector.load_or_recover_snapshot_value(h2_path, lr_key_status.key)
+    end
+
+    to load_or_recover_snapshot_unkeyed(h2_path)
+        give back CsvInspector.load_or_recover_snapshot_value(h2_path, "")
+    end
+
+    to load_or_recover_snapshot_with_key(h2_path, lrk_key)
+        if not is_text(lrk_key) or lrk_key is "" then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "invalid snapshot key: snapshot key must be non-empty"}
+        end
+        give back CsvInspector.load_or_recover_snapshot_value(h2_path, lrk_key)
+    end
+
+    to load_or_recover_snapshot_value(h2_path, lrk_key)
         if not is_text(h2_path) then
             give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no snapshot path given"}
         end
         if trim(h2_path) is "" then
             give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no snapshot path given"}
         end
-        set lr_key_status to CsvInspector.snapshot_key_status()
-        if lr_key_status.ok is no then
-            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: lr_key_status.message}
+        set lrk_checked to CsvInspector.snapshot_key_validate_value(lrk_key)
+        if lrk_checked.ok is no then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "invalid snapshot key: " + lrk_checked.message}
         end
+        set lrk_effective_key to lrk_checked.key
         set h2_backup_path to h2_path + ".bak"
         if files.exists(h2_path) is no then
             if files.exists(h2_backup_path) is yes then
-                set h2_missing_backup to CsvInspector.read_snapshot_file(h2_backup_path)
+                set h2_missing_backup to CsvInspector.read_snapshot_file_value(h2_backup_path, lrk_effective_key)
                 if h2_missing_backup.ok is yes then
-                    set h2_missing_policy to CsvInspector.snapshot_security_policy()
+                    set h2_missing_policy to CsvInspector.snapshot_security_policy_with_key(lrk_effective_key)
                     give back {ok: yes, payload: h2_missing_backup.payload, table: h2_missing_backup.table, recovered: no, fresh: no, backup: "", backup_used: yes, message: "", authenticated: h2_missing_policy.authenticated, integrity_only: h2_missing_policy.integrity_only, trust: h2_missing_policy.trust, security: h2_missing_policy}
                 end
                 CsvInspector.quarantine_snapshot(h2_backup_path)
             end
             give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "snapshot not found: " + CsvInspector.escape_for_terminal(h2_path)}
         end
-        set h2_loaded to CsvInspector.read_snapshot_file(h2_path)
+        set h2_loaded to CsvInspector.read_snapshot_file_value(h2_path, lrk_effective_key)
         if h2_loaded.ok is yes then
-            set h2_loaded_policy to CsvInspector.snapshot_security_policy()
+            set h2_loaded_policy to CsvInspector.snapshot_security_policy_with_key(lrk_effective_key)
             give back {ok: yes, payload: h2_loaded.payload, table: h2_loaded.table, recovered: no, fresh: no, backup: "", backup_used: no, message: "", authenticated: h2_loaded_policy.authenticated, integrity_only: h2_loaded_policy.integrity_only, trust: h2_loaded_policy.trust, security: h2_loaded_policy}
         end
         set h2_backup to CsvInspector.quarantine_snapshot(h2_path)
-        set h2_backup_loaded to CsvInspector.read_snapshot_file(h2_backup_path)
+        set h2_backup_loaded to CsvInspector.read_snapshot_file_value(h2_backup_path, lrk_effective_key)
         if h2_backup_loaded.ok is yes then
-            set h2_backup_policy to CsvInspector.snapshot_security_policy()
+            set h2_backup_policy to CsvInspector.snapshot_security_policy_with_key(lrk_effective_key)
             give back {ok: yes, payload: h2_backup_loaded.payload, table: h2_backup_loaded.table, recovered: yes, fresh: no, backup: h2_backup, backup_used: yes, message: h2_loaded.message, authenticated: h2_backup_policy.authenticated, integrity_only: h2_backup_policy.integrity_only, trust: h2_backup_policy.trust, security: h2_backup_policy}
         end
         set h2_backup_quarantine to CsvInspector.quarantine_snapshot(h2_backup_path)
@@ -8302,6 +8925,19 @@ module CsvInspector
     end
 
     to detach_lock_path(h2_path, h2_tag)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, path: "", message: "no lock path given"}
+        end
+        set h2_detach_stat to CsvInspector.lstat_optional(h2_path)
+        if h2_detach_stat is nothing then
+            give back {ok: no, path: "", message: "lock disappeared before detach"}
+        end
+        if h2_detach_stat.is_symlink is yes or h2_detach_stat.kind is "symlink" then
+            give back {ok: no, path: "", message: "cannot detach symbolic link lock"}
+        end
+        if h2_detach_stat.kind is not "file" then
+            give back {ok: no, path: "", message: "cannot detach non-regular lock"}
+        end
         set h2_tombstone to CsvInspector.unique_temp_path(h2_path, h2_tag)
         if h2_tombstone is "" then
             give back {ok: no, path: "", message: "cannot allocate lock tombstone"}
@@ -8353,6 +8989,9 @@ module CsvInspector
             set h2_owner_session to trim(to_text(h2_current.owner.session))
             set h2_wanted_session to trim(to_text(h2_session))
             if h2_owner_pid is CsvInspector.valid_pid_number(h2_pid) and h2_owner_session is h2_wanted_session then
+                if CsvInspector.lock_start_time_matches(h2_current.owner, h2_owner_pid) is no then
+                    give back {ok: no, acquired: no, stale: no, owner: h2_current.owner, message: "lock owner start time mismatch"}
+                end
                 give back {ok: yes, acquired: yes, stale: no, owner: h2_current.owner, message: ""}
             end
             set h2_expected_start to nothing
@@ -8466,6 +9105,35 @@ module CsvInspector
         give back h2_result
     end
 
+    to lock_start_time_matches(h2_owner, h2_pid)
+        if not is_record(h2_owner) then
+            give back no
+        end
+        if h2_owner.pid_start is nothing then
+            give back yes
+        end
+        if not is_text(h2_owner.pid_start) then
+            give back no
+        end
+        set h2_recorded_start to trim(h2_owner.pid_start)
+        if h2_recorded_start is "" then
+            give back no
+        end
+        if h2_recorded_start is "unavailable" then
+            give back yes
+        end
+        set h2_owner_number to CsvInspector.valid_pid_number(h2_pid)
+        if h2_owner_number <= 0 then
+            give back no
+        end
+        set h2_actual_start to CsvInspector.process_start_time(h2_owner_number, "/proc")
+        if h2_actual_start is "" then
+            // Process may have exited; only an observable mismatch rejects.
+            give back yes
+        end
+        give back h2_actual_start is h2_recorded_start
+    end
+
     to release_lock(h2_path, h2_pid)
         if not is_text(h2_path) then
             give back {ok: no, message: "no lock path given"}
@@ -8493,6 +9161,9 @@ module CsvInspector
         set h2_owner_pid to CsvInspector.valid_pid_number(h2_current.owner.pid)
         if h2_owner_pid is not CsvInspector.valid_pid_number(h2_pid) then
             give back {ok: no, message: "lock is owned by pid " + to_text(h2_owner_pid)}
+        end
+        if CsvInspector.lock_start_time_matches(h2_current.owner, h2_owner_pid) is no then
+            give back {ok: no, message: "lock owner start time mismatch"}
         end
         set h2_detached to CsvInspector.detach_lock_path(h2_path, "release")
         if h2_detached.ok is no then
@@ -8548,6 +9219,9 @@ module CsvInspector
         set h2_owner_session to trim(to_text(h2_current.owner.session))
         if h2_owner_session is not h2_wanted_session then
             give back {ok: no, message: "lock is owned by another session"}
+        end
+        if CsvInspector.lock_start_time_matches(h2_current.owner, h2_owner_pid) is no then
+            give back {ok: no, message: "lock owner start time mismatch"}
         end
         set h2_detached to CsvInspector.detach_lock_path(h2_path, "release")
         if h2_detached.ok is no then
@@ -8660,10 +9334,15 @@ module CsvInspector
         set h2_input_path to nothing
         if h2_options.snapshot_load is not nothing then
             set h2_input_path to h2_options.snapshot_load
+            set h2_cli_key to CsvInspector.snapshot_cli_key_status(h2_options.allow_unkeyed_snapshot)
+            if h2_cli_key.ok is no then
+                console.error("Error: " + CsvInspector.escape_for_terminal(h2_cli_key.message))
+                give back {ok: no, message: h2_cli_key.message, output: ""}
+            end
             if h2_options.recover is no then
-                set h2_loaded to CsvInspector.read_snapshot_file(h2_options.snapshot_load)
+                set h2_loaded to CsvInspector.read_snapshot_file_value(h2_options.snapshot_load, h2_cli_key.key)
             else
-                set h2_loaded to CsvInspector.load_or_recover_snapshot(h2_options.snapshot_load)
+                set h2_loaded to CsvInspector.load_or_recover_snapshot_value(h2_options.snapshot_load, h2_cli_key.key)
             end
             if h2_loaded.ok is no then
                 console.error("Error: " + CsvInspector.escape_for_terminal(h2_loaded.message))
@@ -8695,29 +9374,9 @@ module CsvInspector
                 give back {ok: no, message: CsvInspector.escape_for_terminal(h2_read_message), output: ""}
             end
             set h2_text to h2_text_read.text
-            if CsvInspector.plain_count_options(h2_options) is yes then
-                set ci_count_body to CsvInspector.strip_bom(h2_text)
-                set ci_count_delimiter to CsvInspector.resolve_delimiter(h2_options.delimiter)
-                if ci_count_delimiter is "auto" then
-                    set ci_count_delimiter to CsvInspector.detect_delimiter(ci_count_body)
-                end
-                set ci_count_raw to []
-                set ci_count_limit to nothing
-                try
-                    set ci_count_checked to CsvInspector.parse_raw_checked(ci_count_body, ci_count_delimiter)
-                    set ci_count_raw to ci_count_checked.records
-                    set ci_count_limit to ci_count_checked.limit
-                catch error
-                    set ci_count_raw to []
-                end
-                if ci_count_limit is not nothing then
-                    console.error("Error: " + CsvInspector.escape_for_terminal(ci_count_limit))
-                    give back {ok: no, message: ci_count_limit, output: ""}
-                end
-                set ci_count_text to to_text(CsvInspector.count_rows_from_raw(ci_count_raw, h2_options.has_header, yes))
-                say ci_count_text
-                give back {ok: yes, message: "", output: ci_count_text}
-            end
+            // --count uses the same parser, limits, delimiter validation, and
+            // error handling as the full path so counts agree exactly and
+            // malformed input never silently reports zero rows.
             set h2_parsed_table to CsvInspector.parse_with_options(h2_text, h2_options)
             if h2_parsed_table.ok is no then
                 for each h2_error in h2_parsed_table.errors
@@ -8731,6 +9390,9 @@ module CsvInspector
         end
         set h2_meta.saved_options to CsvInspector.snapshot_options(h2_options)
         set h2_meta.backup to CsvInspector.backup_wanted(h2_options)
+        if h2_options.allow_unkeyed_snapshot is yes then
+            set h2_meta.allow_unkeyed to yes
+        end
         if h2_options.snapshot_save is not nothing then
             set h2_save_backup to h2_options.snapshot_save + ".bak"
             if h2_input_path is not nothing then
@@ -8800,13 +9462,13 @@ module CsvInspector
             console.error("Error: " + h2_transform_message)
             give back {ok: no, message: h2_transform_message, output: ""}
         end
-        set h2_rendered to CsvInspector.render_output(h2_final, h2_options)
-        if starts_with(h2_rendered, "Error: render exceeds") then
-            console.error(h2_rendered)
-            give back {ok: no, message: h2_rendered, output: ""}
+        set h2_render_checked to CsvInspector.render_output_checked(h2_final, h2_options)
+        if h2_render_checked.ok is no then
+            console.error(CsvInspector.escape_for_terminal(h2_render_checked.message))
+            give back {ok: no, message: h2_render_checked.message, output: ""}
         end
-        say h2_rendered
-        give back {ok: yes, message: h2_message, output: h2_rendered}
+        say h2_render_checked.output
+        give back {ok: yes, message: h2_message, output: h2_render_checked.output}
     end
 
     to main(f43_arguments)
