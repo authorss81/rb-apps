@@ -21,6 +21,7 @@ module CsvInspector
     constant MAX_SNAPSHOT_CELL_CHARS to 1000000
     constant MAX_SNAPSHOT_CELLS to 5000000
     constant MAX_JSON_NODES to 2000000
+    constant MAX_COPY_NODES to 100000
     constant MAX_PARSE_RECORDS to 1000000
     constant MAX_PARSE_COLUMNS to 10000
     constant MAX_PARSE_ERRORS to 100000
@@ -753,6 +754,7 @@ module CsvInspector
         set h_lines to []
         set h_content_bytes to 0
         set h_stream_failed to ""
+        set h_stream_active to yes
         set h_keep to yes
         while h_keep is yes
             set h_line to nothing
@@ -764,46 +766,58 @@ module CsvInspector
             end
             if h_stream_failed is "" then
                 if h_line is nothing then
+                    // files.next_line auto-closes the reader at EOF.
+                    set h_stream_active to no
                     set h_keep to no
                 else if not is_text(h_line) then
                     set h_stream_failed to "cannot read file: " + CsvInspector.escape_for_terminal(h_path)
                     set h_keep to no
                 else
-                    set h_line_bytes to nothing
-                    set h_line_roundtrip to no
-                    try
-                        if CsvInspector.text_strict_utf8_valid(h_line) is yes then
-                            set h_line_bytes to length(bytes.from_text(h_line))
-                            if bytes.text(bytes.from_text(h_line)) is h_line then
-                                set h_line_roundtrip to yes
-                            end
-                        end
-                    catch h_line_bytes_error
-                        set h_line_bytes to nothing
-                    end
-                    if h_line_bytes is nothing or h_line_roundtrip is no then
-                        set h_stream_failed to "cannot read file: " + CsvInspector.escape_for_terminal(h_path)
+                    // Core still materializes a physical line before this
+                    // check (BLOCKED_BY_CORE CSV-011); reject obvious
+                    // over-limit lines before UTF-8 validation/conversion.
+                    if length(h_line) > h_max_bytes then
+                        set h_stream_failed to "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)
                         set h_keep to no
                     else
-                        set h_next_content to h_content_bytes + h_line_bytes
-                        set h_next_count to length(h_lines) + 1
-                        // Minimum separator footprint: one LF between lines.
-                        set h_next_lower to h_next_content + h_next_count - 1
-                        if h_line_bytes > h_max_bytes or h_next_content > h_max_bytes or h_next_lower > h_max_bytes then
-                            set h_stream_failed to "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)
-                            set h_keep to no
-                        else if h_next_lower > h_expected_size then
-                            set h_stream_failed to "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)
+                        set h_line_bytes to nothing
+                        set h_line_roundtrip to no
+                        try
+                            if CsvInspector.text_strict_utf8_valid(h_line) is yes then
+                                set h_line_bytes to length(bytes.from_text(h_line))
+                                if bytes.text(bytes.from_text(h_line)) is h_line then
+                                    set h_line_roundtrip to yes
+                                end
+                            end
+                        catch h_line_bytes_error
+                            set h_line_bytes to nothing
+                        end
+                        if h_line_bytes is nothing or h_line_roundtrip is no then
+                            set h_stream_failed to "cannot read file: " + CsvInspector.escape_for_terminal(h_path)
                             set h_keep to no
                         else
-                            set h_content_bytes to h_next_content
-                            append("h_lines", h_line)
+                            set h_next_content to h_content_bytes + h_line_bytes
+                            set h_next_count to length(h_lines) + 1
+                            // Minimum separator footprint: one LF between lines.
+                            set h_next_lower to h_next_content + h_next_count - 1
+                            if h_line_bytes > h_max_bytes or h_next_content > h_max_bytes or h_next_lower > h_max_bytes then
+                                set h_stream_failed to "file exceeds size limit: " + CsvInspector.escape_for_terminal(h_path)
+                                set h_keep to no
+                            else if h_next_lower > h_expected_size then
+                                set h_stream_failed to "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)
+                                set h_keep to no
+                            else
+                                set h_content_bytes to h_next_content
+                                append("h_lines", h_line)
+                            end
                         end
                     end
                 end
             end
         end
-        CsvInspector.close_handle_quiet(h_stream_handle)
+        if h_stream_active is yes then
+            CsvInspector.close_handle_quiet(h_stream_handle)
+        end
         if h_stream_failed is not "" then
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: h_stream_failed}
@@ -819,7 +833,8 @@ module CsvInspector
         end
         set h_bound_still to no
         try
-            if path.same_file(h_fd_path, h_path) is yes then
+            set h_fd_link_still to to_text(path.readlink(h_fd_path))
+            if h_fd_link_still is h_real and path.same_file(h_fd_path, h_path) is yes then
                 set h_bound_still to yes
             end
         catch h_bound_still_error
@@ -904,7 +919,8 @@ module CsvInspector
         end
         set h_post_bound to no
         try
-            if path.same_file(h_fd_path, h_path) is yes then
+            set h_fd_link_after to to_text(path.readlink(h_fd_path))
+            if h_fd_link_after is h_real and path.same_file(h_fd_path, h_path) is yes then
                 set h_post_bound to yes
             end
         catch h_post_error
@@ -1848,7 +1864,20 @@ module CsvInspector
     end
 
     to column_index_unchecked(f9_ci_table, f9_ci_name)
-        set f9_ci_wanted to lowercase(trim(to_text(f9_ci_name)))
+        if not is_text(f9_ci_name) then
+            give back nothing
+        end
+        if length(f9_ci_name) > MAX_SELECT_CELL_CHARS then
+            give back nothing
+        end
+        set f9_ci_name_bytes to CsvInspector.text_byte_length_safe(f9_ci_name)
+        if f9_ci_name_bytes < 0 or f9_ci_name_bytes > MAX_SELECT_BYTES then
+            give back nothing
+        end
+        set f9_ci_wanted to lowercase(trim(f9_ci_name))
+        if f9_ci_wanted is "" then
+            give back nothing
+        end
         set f9_ci_i to 0
         while f9_ci_i < length(f9_ci_table.headers)
             set f9_ci_header to f9_ci_table.headers[f9_ci_i]
@@ -1904,8 +1933,15 @@ module CsvInspector
         else
             set cv_depth to math.floor(cv_depth)
         end
-        set cv_state to {stack: [{mode: "value", value: cv_value, depth: cv_depth}], results: []}
+        set cv_state to {stack: [{mode: "value", value: cv_value, depth: cv_depth}], results: [], nodes: 0, failed: no}
         while length(cv_state.stack) > 0
+            // Bound total traversal work so shared/cyclic container graphs with
+            // branching > 1 cannot expand exponentially before truncation.
+            if cv_state.nodes >= MAX_COPY_NODES then
+                set cv_state.failed to yes
+                break
+            end
+            set cv_state.nodes to cv_state.nodes + 1
             set cv_top to length(cv_state.stack) - 1
             set cv_task to cv_state.stack[cv_top]
             set cv_state.stack to take(cv_state.stack, cv_top)
@@ -1987,7 +2023,7 @@ module CsvInspector
                 end
             end
         end
-        if length(cv_state.results) is not 1 then
+        if cv_state.failed is yes or length(cv_state.results) is not 1 then
             if is_list(cv_value) then
                 give back []
             end
@@ -2134,7 +2170,8 @@ module CsvInspector
         end
         set f11_ci_wanted to []
         if is_text(f11_names) then
-            if length(f11_names) > MAX_SELECT_BYTES then
+            set f11_ci_names_bytes to CsvInspector.text_byte_length_safe(f11_names)
+            if length(f11_names) > MAX_SELECT_BYTES or f11_ci_names_bytes < 0 or f11_ci_names_bytes > MAX_SELECT_BYTES then
                 give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
             end
             set f11_ci_parts to split(f11_names, ",")
@@ -2151,32 +2188,59 @@ module CsvInspector
             if length(f11_names) > MAX_SELECT_NAMES then
                 give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
             end
+            // Bound aggregate request bytes before any per-name normalization.
+            set f11_ci_list_bytes to 0
+            for each f11_ci_list_name in f11_names
+                if not is_text(f11_ci_list_name) then
+                    give back CsvInspector.table_error_result(f11_ci_table, "invalid column name")
+                end
+                if length(f11_ci_list_name) > MAX_SELECT_CELL_CHARS then
+                    give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
+                end
+                set f11_ci_list_name_bytes to CsvInspector.text_byte_length_safe(f11_ci_list_name)
+                if f11_ci_list_name_bytes < 0 then
+                    give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
+                end
+                set f11_ci_list_bytes to f11_ci_list_bytes + f11_ci_list_name_bytes
+                if f11_ci_list_bytes > MAX_SELECT_BYTES then
+                    give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
+                end
+            end
             set f11_ci_wanted to f11_names
         else
-            set f11_ci_wanted to []
+            give back CsvInspector.table_error_result(f11_ci_table, "invalid column selection")
         end
         set f11_ci_indexes to []
         set f11_ci_headers to []
         for each f11_ci_name in f11_ci_wanted
-            if is_text(f11_ci_name) and (length(f11_ci_name) > MAX_SELECT_CELL_CHARS or CsvInspector.text_byte_length_safe(f11_ci_name) > MAX_SELECT_BYTES) then
+            if not is_text(f11_ci_name) then
+                give back CsvInspector.table_error_result(f11_ci_table, "invalid column name")
+            end
+            if length(f11_ci_name) > MAX_SELECT_CELL_CHARS then
+                give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
+            end
+            set f11_ci_name_bytes to CsvInspector.text_byte_length_safe(f11_ci_name)
+            if f11_ci_name_bytes < 0 or f11_ci_name_bytes > MAX_SELECT_BYTES then
                 give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
             end
             set f11_ci_index to CsvInspector.column_index_unchecked(f11_ci_table, f11_ci_name)
-            if f11_ci_index is not nothing then
-                set f11_ci_duplicate to no
-                for each f11_ci_seen in f11_ci_indexes
-                    if f11_ci_seen is f11_ci_index then
-                        set f11_ci_duplicate to yes
-                        break
-                    end
+            if f11_ci_index is nothing then
+                set f11_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(trim(f11_ci_name))
+                give back CsvInspector.table_error_result(f11_ci_table, f11_ci_message)
+            end
+            set f11_ci_duplicate to no
+            for each f11_ci_seen in f11_ci_indexes
+                if f11_ci_seen is f11_ci_index then
+                    set f11_ci_duplicate to yes
+                    break
                 end
-                if f11_ci_duplicate is no then
-                    if length(f11_ci_indexes) >= MAX_SELECT_COLUMNS then
-                        give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
-                    end
-                    append("f11_ci_indexes", f11_ci_index)
-                    append("f11_ci_headers", f11_ci_table.headers[f11_ci_index])
+            end
+            if f11_ci_duplicate is no then
+                if length(f11_ci_indexes) >= MAX_SELECT_COLUMNS then
+                    give back CsvInspector.table_error_result(f11_ci_table, "select work budget exceeded")
                 end
+                append("f11_ci_indexes", f11_ci_index)
+                append("f11_ci_headers", f11_ci_table.headers[f11_ci_index])
             end
         end
         set f11_ci_rows_total to length(f11_ci_table.rows)
@@ -2267,17 +2331,57 @@ module CsvInspector
         if CsvInspector.table_shape_valid(f14_ci_table) is no then
             give back CsvInspector.invalid_table_result("invalid table for filter_rows")
         end
+        if not is_text(f14_ci_column) then
+            set f14_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(f14_ci_column))
+            give back CsvInspector.table_error_result(f14_ci_table, f14_ci_message)
+        end
+        if CsvInspector.filter_text_bounded(f14_ci_column) is no then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        set f14_ci_column_bytes to CsvInspector.text_byte_length_safe(f14_ci_column)
+        if f14_ci_column_bytes < 0 then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        set f14_ci_operator_text to to_text(f14_ci_operator)
+        if not is_text(f14_ci_operator) and not is_number(f14_ci_operator) and f14_ci_operator is not yes and f14_ci_operator is not no and f14_ci_operator is not nothing then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        if CsvInspector.filter_text_bounded(f14_ci_operator_text) is no then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        set f14_ci_operator_bytes to CsvInspector.text_byte_length_safe(f14_ci_operator_text)
+        if f14_ci_operator_bytes < 0 then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        set f14_ci_overhead to f14_ci_column_bytes + f14_ci_operator_bytes + 2
+        if f14_ci_overhead > MAX_FILTER_BYTE_WORK then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
         set f14_ci_index to CsvInspector.column_index_unchecked(f14_ci_table, f14_ci_column)
         if f14_ci_index is nothing then
             set f14_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(f14_ci_column))
             give back CsvInspector.table_error_result(f14_ci_table, f14_ci_message)
         end
-        set f14_ci_op to CsvInspector.normalize_operator(f14_ci_operator)
+        set f14_ci_op to CsvInspector.normalize_operator(f14_ci_operator_text)
         set f14_ci_wanted to to_text(f14_ci_value)
-        give back CsvInspector.filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted)
+        give back CsvInspector.filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted, f14_ci_overhead)
     end
 
-    to filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted)
+    to filter_text_bounded(fb_text)
+        if not is_text(fb_text) then
+            give back no
+        end
+        if length(fb_text) > MAX_FILTER_CELL_CHARS then
+            give back no
+        end
+        set fb_bytes to CsvInspector.text_byte_length_safe(fb_text)
+        if fb_bytes < 0 or fb_bytes > MAX_FILTER_BYTE_WORK then
+            give back no
+        end
+        give back yes
+    end
+
+    to filter_rows_with_index(f14_ci_table, f14_ci_index, f14_ci_op, f14_ci_wanted, f14_ci_overhead)
         if length(f14_ci_wanted) > MAX_FILTER_CELL_CHARS then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
@@ -2291,7 +2395,10 @@ module CsvInspector
         if f14_ci_total > MAX_FILTER_WORK then
             give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
         end
-        set f14_ci_work to 0
+        if not is_number(f14_ci_overhead) or CsvInspector.is_finite_number(f14_ci_overhead) is no or f14_ci_overhead < 0 or math.floor(f14_ci_overhead) is not f14_ci_overhead or f14_ci_overhead > MAX_FILTER_BYTE_WORK then
+            give back CsvInspector.table_error_result(f14_ci_table, "filter work budget exceeded")
+        end
+        set f14_ci_work to f14_ci_overhead
         set f14_ci_i to 0
         while f14_ci_i < f14_ci_total
             set f14_ci_stop to f14_ci_i + LOOP_CHUNK
@@ -2337,10 +2444,16 @@ module CsvInspector
         if f15_spec.column is nothing or not is_text(f15_spec.column) then
             give back no
         end
+        if CsvInspector.filter_text_bounded(f15_spec.column) is no then
+            give back no
+        end
         if trim(f15_spec.column) is "" then
             give back no
         end
         if f15_spec.operator is not nothing and not is_text(f15_spec.operator) then
+            give back no
+        end
+        if f15_spec.operator is not nothing and CsvInspector.filter_text_bounded(f15_spec.operator) is no then
             give back no
         end
         if is_list(f15_spec.value) or is_record(f15_spec.value) then
@@ -2366,6 +2479,14 @@ module CsvInspector
         set f15_ci_work to 0
         set f15_ci_bytes to 0
         for each f15_spec in f15_ci_filters
+            if is_record(f15_spec) then
+                if is_text(f15_spec.column) and CsvInspector.filter_text_bounded(f15_spec.column) is no then
+                    give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+                end
+                if is_text(f15_spec.operator) and CsvInspector.filter_text_bounded(f15_spec.operator) is no then
+                    give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+                end
+            end
             if CsvInspector.filter_spec_valid(f15_spec) is no then
                 give back CsvInspector.table_error_result(f15_ci_result, "invalid filter specification")
             end
@@ -2378,6 +2499,23 @@ module CsvInspector
             set f15_ci_work to f15_ci_work + f15_ci_rows
             // Shape is validated once for the whole pipeline; internal lookups
             // must not re-scan every cell of the table per filter.
+            set f15_ci_column_bytes to CsvInspector.text_byte_length_safe(f15_spec.column)
+            if f15_ci_column_bytes < 0 then
+                give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+            end
+            set f15_ci_op to f15_spec.operator
+            if f15_ci_op is nothing then
+                set f15_ci_op to "equals"
+            end
+            set f15_ci_op_bytes to CsvInspector.text_byte_length_safe(f15_ci_op)
+            if f15_ci_op_bytes < 0 then
+                give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+            end
+            set f15_ci_overhead to f15_ci_column_bytes + f15_ci_op_bytes + 2
+            set f15_ci_bytes to f15_ci_bytes + f15_ci_overhead
+            if f15_ci_bytes > MAX_FILTER_BYTE_WORK then
+                give back CsvInspector.table_error_result(f15_ci_result, "filter work budget exceeded")
+            end
             set f15_ci_index to CsvInspector.column_index_unchecked(f15_ci_result, f15_spec.column)
             set f15_ci_wanted_text to to_text(f15_spec.value)
             set f15_ci_wanted_bytes to CsvInspector.text_byte_length_safe(f15_ci_wanted_text)
@@ -2400,16 +2538,12 @@ module CsvInspector
                     end
                 end
             end
-            set f15_ci_op to f15_spec.operator
-            if f15_ci_op is nothing then
-                set f15_ci_op to "equals"
-            end
             set f15_ci_op to CsvInspector.normalize_operator(f15_ci_op)
             if f15_ci_index is nothing then
                 set f15_ci_message to "unknown column: " + CsvInspector.escape_for_terminal(to_text(f15_spec.column))
                 set f15_ci_result to CsvInspector.table_error_result(f15_ci_result, f15_ci_message)
             else
-                set f15_ci_result to CsvInspector.filter_rows_with_index(f15_ci_result, f15_ci_index, f15_ci_op, f15_ci_wanted_text)
+                set f15_ci_result to CsvInspector.filter_rows_with_index(f15_ci_result, f15_ci_index, f15_ci_op, f15_ci_wanted_text, f15_ci_overhead)
             end
             if f15_ci_result.ok is no then
                 give back CsvInspector.preserve_table_metadata(f15_ci_table, f15_ci_result)
@@ -2419,7 +2553,15 @@ module CsvInspector
     end
 
     to normalize_operator(f16_ci_operator)
-        set f16_ci_op to lowercase(trim(to_text(f16_ci_operator)))
+        set f16_ci_raw to to_text(f16_ci_operator)
+        if length(f16_ci_raw) > MAX_FILTER_CELL_CHARS then
+            give back ""
+        end
+        set f16_ci_raw_bytes to CsvInspector.text_byte_length_safe(f16_ci_raw)
+        if f16_ci_raw_bytes < 0 or f16_ci_raw_bytes > MAX_FILTER_BYTE_WORK then
+            give back ""
+        end
+        set f16_ci_op to lowercase(trim(f16_ci_raw))
         if f16_ci_op is "=" or f16_ci_op is "==" or f16_ci_op is "is" or f16_ci_op is "equal" or f16_ci_op is "equals" then
             give back "equals"
         end
@@ -2508,12 +2650,20 @@ module CsvInspector
 
     // ---- exact decimal helpers ---------------------------------------------
     to int_text_normalize(int_raw)
-        if is_text(int_raw) is no then
-            give back "0"
+        set int_checked to CsvInspector.int_text_normalize_checked(int_raw)
+        if int_checked.ok is no then
+            give back ""
+        end
+        give back int_checked.text
+    end
+
+    to int_text_normalize_checked(int_raw)
+        if not is_text(int_raw) then
+            give back {ok: no, text: ""}
         end
         set int_text to trim(int_raw)
         if int_text is "" then
-            give back "0"
+            give back {ok: no, text: ""}
         end
         set int_negative to no
         if starts_with(int_text, "-") then
@@ -2523,39 +2673,35 @@ module CsvInspector
             set int_text to text.slice(int_text, 1, length(int_text) - 1)
         end
         if int_text is "" then
-            give back "0"
+            give back {ok: no, text: ""}
+        end
+        // Strict ASCII decimal validation: reject embedded signs, whitespace,
+        // fractions, Unicode digits, and arbitrary non-digit payloads.
+        if CsvInspector.decimal_digits_valid(int_text) is no then
+            give back {ok: no, text: ""}
         end
         set int_i to 0
-        set int_bytes to nothing
-        try
-            set int_bytes to bytes.from_text(int_text)
-        catch int_bytes_error
-            set int_bytes to nothing
-        end
-        if int_bytes is not nothing then
-            set int_byte_len to length(int_bytes)
-            while int_i < int_byte_len and int_bytes[int_i] is 48
-                set int_i to int_i + 1
+        set int_len to length(int_text)
+        while int_i < int_len
+            if text.slice(int_text, int_i, 1) is not "0" then
+                break
             end
-        else
-            while int_i < length(int_text)
-                if text.slice(int_text, int_i, 1) is not "0" then
-                    break
-                end
-                set int_i to int_i + 1
-            end
+            set int_i to int_i + 1
         end
-        set int_text to text.slice(int_text, int_i, length(int_text) - int_i)
+        set int_text to text.slice(int_text, int_i, int_len - int_i)
         if int_text is "" then
-            give back "0"
+            give back {ok: yes, text: "0"}
         end
         if int_negative is yes then
-            give back "-" + int_text
+            give back {ok: yes, text: "-" + int_text}
         end
-        give back int_text
+        give back {ok: yes, text: int_text}
     end
 
     to int_text_abs(int_text)
+        if not is_text(int_text) then
+            give back ""
+        end
         if starts_with(int_text, "-") then
             give back text.slice(int_text, 1, length(int_text) - 1)
         end
@@ -2563,9 +2709,25 @@ module CsvInspector
     end
 
     to digit_at(dig_text, dig_index)
-        set dig_value to text.index_of("0123456789", text.slice(dig_text, dig_index, 1))
+        if not is_text(dig_text) then
+            give back nothing
+        end
+        if not is_number(dig_index) or CsvInspector.is_finite_number(dig_index) is no then
+            give back nothing
+        end
+        if math.floor(dig_index) is not dig_index or dig_index < 0 then
+            give back nothing
+        end
+        set dig_pos to math.floor(dig_index)
+        if dig_pos >= length(dig_text) then
+            give back nothing
+        end
+        set dig_value to text.index_of("0123456789", text.slice(dig_text, dig_pos, 1))
         if dig_value is nothing then
-            give back 0
+            give back nothing
+        end
+        if dig_value < 0 or dig_value > 9 then
+            give back nothing
         end
         give back dig_value
     end
@@ -2588,7 +2750,10 @@ module CsvInspector
             give back {ok: no, text: ttz_text, removed: 0}
         end
         set ttz_end to ttz_len
-        while ttz_end > 1 and ttz_bytes[ttz_end - 1] is 48
+        while ttz_end > 1
+            if ttz_bytes[ttz_end - 1] is not 48 then
+                break
+            end
             set ttz_end to ttz_end - 1
         end
         if ttz_end is ttz_len then
@@ -2598,6 +2763,9 @@ module CsvInspector
     end
 
     to unsigned_add_text(ua_left, ua_right)
+        if CsvInspector.decimal_digits_valid(ua_left) is no or CsvInspector.decimal_digits_valid(ua_right) is no then
+            give back ""
+        end
         set ua_i to length(ua_left) - 1
         set ua_j to length(ua_right) - 1
         set ua_carry to 0
@@ -2621,8 +2789,21 @@ module CsvInspector
     end
 
     to unsigned_compare_text(uc_left, uc_right)
+        if not is_text(uc_left) or not is_text(uc_right) then
+            give back nothing
+        end
         set uc_a to CsvInspector.int_text_abs(uc_left)
         set uc_b to CsvInspector.int_text_abs(uc_right)
+        if CsvInspector.decimal_digits_valid(uc_a) is no or CsvInspector.decimal_digits_valid(uc_b) is no then
+            give back nothing
+        end
+        set uc_a_checked to CsvInspector.int_text_normalize_checked(uc_a)
+        set uc_b_checked to CsvInspector.int_text_normalize_checked(uc_b)
+        if uc_a_checked.ok is no or uc_b_checked.ok is no then
+            give back nothing
+        end
+        set uc_a to uc_a_checked.text
+        set uc_b to uc_b_checked.text
         if length(uc_a) < length(uc_b) then
             give back -1
         end
@@ -2643,8 +2824,16 @@ module CsvInspector
         if not is_number(um_limit) or CsvInspector.is_finite_number(um_limit) is no or um_limit < 0 or math.floor(um_limit) is not um_limit then
             give back {ok: no, text: nothing, work: 0}
         end
-        set um_a to CsvInspector.int_text_abs(CsvInspector.int_text_normalize(um_left))
-        set um_b to CsvInspector.int_text_abs(CsvInspector.int_text_normalize(um_right))
+        set um_left_checked to CsvInspector.int_text_normalize_checked(um_left)
+        set um_right_checked to CsvInspector.int_text_normalize_checked(um_right)
+        if um_left_checked.ok is no or um_right_checked.ok is no then
+            give back {ok: no, text: nothing, work: 0}
+        end
+        set um_a to CsvInspector.int_text_abs(um_left_checked.text)
+        set um_b to CsvInspector.int_text_abs(um_right_checked.text)
+        if CsvInspector.decimal_digits_valid(um_a) is no or CsvInspector.decimal_digits_valid(um_b) is no then
+            give back {ok: no, text: nothing, work: 0}
+        end
         if um_a is "0" or um_b is "0" then
             give back {ok: yes, text: "0", work: 1}
         end
@@ -2707,6 +2896,9 @@ module CsvInspector
 
     to unsigned_sub_text(us_left, us_right)
         // Requires left >= right as non-negative decimal integers.
+        if CsvInspector.decimal_digits_valid(us_left) is no or CsvInspector.decimal_digits_valid(us_right) is no then
+            give back ""
+        end
         set us_i to length(us_left) - 1
         set us_j to length(us_right) - 1
         set us_borrow to 0
@@ -2731,8 +2923,13 @@ module CsvInspector
     end
 
     to int_text_add(int_left, int_right)
-        set ia to CsvInspector.int_text_normalize(int_left)
-        set ib to CsvInspector.int_text_normalize(int_right)
+        set ia_checked to CsvInspector.int_text_normalize_checked(int_left)
+        set ib_checked to CsvInspector.int_text_normalize_checked(int_right)
+        if ia_checked.ok is no or ib_checked.ok is no then
+            give back ""
+        end
+        set ia to ia_checked.text
+        set ib to ib_checked.text
         if ia is "0" then
             give back ib
         end
@@ -2768,25 +2965,47 @@ module CsvInspector
         give back ia_diff
     end
 
-    to int_text_compare(int_left, int_right)
-        set ic_a to CsvInspector.int_text_normalize(int_left)
-        set ic_b to CsvInspector.int_text_normalize(int_right)
-        if ic_a is ic_b then
+    to int_text_compare_normalized(ic_left, ic_right)
+        if ic_left is ic_right then
             give back 0
         end
-        set ic_an to starts_with(ic_a, "-")
-        set ic_bn to starts_with(ic_b, "-")
+        set ic_an to starts_with(ic_left, "-")
+        set ic_bn to starts_with(ic_right, "-")
         if ic_an is yes and ic_bn is no then
             give back -1
         end
         if ic_an is no and ic_bn is yes then
             give back 1
         end
-        set ic_mag to CsvInspector.unsigned_compare_text(ic_a, ic_b)
+        set ic_a to CsvInspector.int_text_abs(ic_left)
+        set ic_b to CsvInspector.int_text_abs(ic_right)
+        if length(ic_a) < length(ic_b) then
+            set ic_mag to -1
+        else if length(ic_a) > length(ic_b) then
+            set ic_mag to 1
+        else if ic_a is ic_b then
+            set ic_mag to 0
+        else
+            set ic_pair to sort([ic_a, ic_b])
+            if ic_pair[0] is ic_a then
+                set ic_mag to -1
+            else
+                set ic_mag to 1
+            end
+        end
         if ic_an is yes then
             give back -ic_mag
         end
         give back ic_mag
+    end
+
+    to int_text_compare(int_left, int_right)
+        set ic_left_checked to CsvInspector.int_text_normalize_checked(int_left)
+        set ic_right_checked to CsvInspector.int_text_normalize_checked(int_right)
+        if ic_left_checked.ok is no or ic_right_checked.ok is no then
+            give back nothing
+        end
+        give back CsvInspector.int_text_compare_normalized(ic_left_checked.text, ic_right_checked.text)
     end
 
     to repeat_zero_text(rz_count)
@@ -3108,7 +3327,7 @@ module CsvInspector
             end
             set div_digits_ok to no
             try
-                if regex.is_match(div_parts.digits, "^[0-9]+$") is yes then
+                if regex.is_match(div_parts.digits, "\\A[0-9]+\\z") is yes then
                     set div_digits_ok to yes
                 end
             catch div_digits_error
@@ -3327,7 +3546,7 @@ module CsvInspector
         end
         set f18_ci_match to nothing
         try
-            set f18_ci_match to regex.match(f18_ci_text, "^([+-]?)([0-9]*)([.][0-9]*)?([eE][+-]?[0-9]+)?$")
+            set f18_ci_match to regex.match(f18_ci_text, "\\A([+-]?)([0-9]*)([.][0-9]*)?([eE][+-]?[0-9]+)?\\z")
         catch f18_ci_error
             set f18_ci_match to nothing
         end
@@ -3418,7 +3637,7 @@ module CsvInspector
         if f18_ci_left.sign is 0 then
             give back 0
         end
-        set f18_ci_exp_cmp to CsvInspector.int_text_compare(f18_ci_left.exp_text, f18_ci_right.exp_text)
+        set f18_ci_exp_cmp to CsvInspector.int_text_compare_normalized(f18_ci_left.exp_text, f18_ci_right.exp_text)
         if f18_ci_exp_cmp < 0 then
             if f18_ci_left.sign > 0 then
                 give back -1
@@ -3508,7 +3727,8 @@ module CsvInspector
 
     to sort_key_for_value(h2_value)
         set h2_text to to_text(h2_value)
-        give back {text: h2_text, lower: lowercase(h2_text), parts: CsvInspector.numeric_parts(h2_text)}
+        set h2_bytes to CsvInspector.text_byte_length_safe(h2_text)
+        give back {text: h2_text, lower: lowercase(h2_text), parts: CsvInspector.numeric_parts(h2_text), bytes: h2_bytes}
     end
 
     to compare_sort_keys(h2_left, h2_right, h2_descending)
@@ -3566,11 +3786,15 @@ module CsvInspector
             if length(f21_ci_cell_text) > MAX_SORT_CELL_CHARS then
                 give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
-            set f21_ci_input_bytes to f21_ci_input_bytes + length(f21_ci_cell_text) + 1
+            set f21_ci_key to CsvInspector.sort_key_for_value(f21_ci_cell_text)
+            if f21_ci_key.bytes < 0 then
+                give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
+            end
+            set f21_ci_input_bytes to f21_ci_input_bytes + f21_ci_key.bytes + 1
             if f21_ci_input_bytes > MAX_SORT_BYTE_WORK then
                 give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
-            append("f21_ci_items", {row: f21_ci_row, key: CsvInspector.sort_key_for_value(f21_ci_cell_text)})
+            append("f21_ci_items", {row: f21_ci_row, key: f21_ci_key})
         end
         set f21_ci_work to 0
         set f21_ci_width to 1
@@ -3591,7 +3815,7 @@ module CsvInspector
                 while f21_ci_left < f21_ci_middle and f21_ci_right < f21_ci_stop
                     set f21_ci_left_key to f21_ci_items[f21_ci_left].key
                     set f21_ci_right_key to f21_ci_items[f21_ci_right].key
-                    set f21_ci_work to f21_ci_work + length(f21_ci_left_key.text) + length(f21_ci_right_key.text) + 1
+                    set f21_ci_work to f21_ci_work + f21_ci_left_key.bytes + f21_ci_right_key.bytes + 1
                     if f21_ci_work > MAX_SORT_WORK then
                         give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
                     end
@@ -3659,17 +3883,35 @@ module CsvInspector
         if f23_ci_headers > MAX_STATS_COLUMNS then
             give back f23_ci_out
         end
+        // Charge validation plus every per-column cell scan before doing any
+        // full-table shape validation, so wide tables fail closed up front.
+        set f23_ci_cells to 0
+        for each f23_ci_check_row in f23_ci_table.rows
+            if not is_list(f23_ci_check_row) then
+                give back f23_ci_out
+            end
+            set f23_ci_cells to f23_ci_cells + length(f23_ci_check_row)
+            if f23_ci_cells > MAX_STATS_WORK then
+                give back f23_ci_out
+            end
+        end
+        set f23_ci_column_cells to f23_ci_rows * f23_ci_headers
+        if f23_ci_column_cells < 0 or f23_ci_column_cells > MAX_STATS_WORK then
+            give back f23_ci_out
+        end
+        if f23_ci_cells + f23_ci_column_cells > MAX_STATS_WORK then
+            give back f23_ci_out
+        end
         if CsvInspector.table_shape_valid(f23_ci_table) is no then
             give back f23_ci_out
         end
-        set f23_ci_work to 0
         set f23_ci_i to 0
         while f23_ci_i < f23_ci_headers
-            if f23_ci_work + f23_ci_rows > MAX_STATS_WORK then
-                give back f23_ci_out
+            set f23_ci_column to CsvInspector.column_stats_validated(f23_ci_table, f23_ci_i)
+            if f23_ci_column is nothing then
+                give back []
             end
-            set f23_ci_work to f23_ci_work + f23_ci_rows
-            append("f23_ci_out", CsvInspector.column_stats(f23_ci_table, f23_ci_i))
+            append("f23_ci_out", f23_ci_column)
             set f23_ci_i to f23_ci_i + 1
         end
         give back f23_ci_out
@@ -3685,14 +3927,30 @@ module CsvInspector
         if length(f24_ci_table.rows) > MAX_STATS_ROWS or length(f24_ci_table.headers) > MAX_STATS_COLUMNS then
             give back nothing
         end
+        if not is_text(f24_ci_name) then
+            give back nothing
+        end
+        set f24_ci_cells to 0
+        for each f24_ci_check_row in f24_ci_table.rows
+            if not is_list(f24_ci_check_row) then
+                give back nothing
+            end
+            set f24_ci_cells to f24_ci_cells + length(f24_ci_check_row)
+            if f24_ci_cells > MAX_STATS_WORK then
+                give back nothing
+            end
+        end
+        if f24_ci_cells + length(f24_ci_table.rows) > MAX_STATS_WORK then
+            give back nothing
+        end
         if CsvInspector.table_shape_valid(f24_ci_table) is no then
             give back nothing
         end
-        set f24_ci_index to CsvInspector.column_index(f24_ci_table, f24_ci_name)
+        set f24_ci_index to CsvInspector.column_index_unchecked(f24_ci_table, f24_ci_name)
         if f24_ci_index is nothing then
             give back nothing
         end
-        give back CsvInspector.column_stats(f24_ci_table, f24_ci_index)
+        give back CsvInspector.column_stats_validated(f24_ci_table, f24_ci_index)
     end
 
     to exact_stat_value(f25_ci_raw, f25_ci_number)
@@ -3733,10 +3991,47 @@ module CsvInspector
         if length(f25_ci_table.rows) > MAX_STATS_ROWS or length(f25_ci_table.headers) > MAX_STATS_COLUMNS then
             give back nothing
         end
-        if f25_ci_index is nothing or f25_ci_index < 0 or f25_ci_index >= length(f25_ci_table.headers) then
+        if not is_number(f25_ci_index) or CsvInspector.is_finite_number(f25_ci_index) is no then
+            give back nothing
+        end
+        if math.floor(f25_ci_index) is not f25_ci_index then
+            give back nothing
+        end
+        if f25_ci_index < 0 or f25_ci_index >= length(f25_ci_table.headers) then
+            give back nothing
+        end
+        set f25_ci_cells to 0
+        for each f25_ci_check_row in f25_ci_table.rows
+            if not is_list(f25_ci_check_row) then
+                give back nothing
+            end
+            set f25_ci_cells to f25_ci_cells + length(f25_ci_check_row)
+            if f25_ci_cells > MAX_STATS_WORK then
+                give back nothing
+            end
+        end
+        if f25_ci_cells + length(f25_ci_table.rows) > MAX_STATS_WORK then
             give back nothing
         end
         if CsvInspector.table_shape_valid(f25_ci_table) is no then
+            give back nothing
+        end
+        give back CsvInspector.column_stats_validated(f25_ci_table, f25_ci_index)
+    end
+
+    to column_stats_validated(f25_ci_table, f25_ci_index)
+        // Internal trusted-shape path: callers validate the table once so
+        // multi-column stats do not rescan every row per column.
+        if f25_ci_table is nothing or not is_record(f25_ci_table) then
+            give back nothing
+        end
+        if not is_list(f25_ci_table.rows) or not is_list(f25_ci_table.headers) then
+            give back nothing
+        end
+        if length(f25_ci_table.rows) > MAX_STATS_ROWS or length(f25_ci_table.headers) > MAX_STATS_COLUMNS then
+            give back nothing
+        end
+        if f25_ci_index is nothing or f25_ci_index < 0 or f25_ci_index >= length(f25_ci_table.headers) then
             give back nothing
         end
         set f25_ci_present to []
@@ -3749,7 +4044,11 @@ module CsvInspector
             if length(f25_ci_value_text) > MAX_STATS_CELL_CHARS then
                 give back nothing
             end
-            set f25_ci_bytes to f25_ci_bytes + length(f25_ci_value_text) + 1
+            set f25_ci_value_bytes to CsvInspector.text_byte_length_safe(f25_ci_value_text)
+            if f25_ci_value_bytes < 0 then
+                give back nothing
+            end
+            set f25_ci_bytes to f25_ci_bytes + f25_ci_value_bytes + 1
             if f25_ci_bytes > MAX_STATS_WORK then
                 give back nothing
             end
@@ -7111,7 +7410,7 @@ module CsvInspector
             give back no
         end
         try
-            if regex.is_match(sv_text, "^[0-9a-fA-F]+$") is yes then
+            if regex.is_match(sv_text, "\\A[0-9a-fA-F]+\\z") is yes then
                 give back yes
             end
         catch error
@@ -7498,7 +7797,7 @@ module CsvInspector
             give back no
         end
         set h2_checksum to text.slice(h2_first, 0, 64)
-        if regex.is_match(h2_checksum, "^[0-9a-fA-F]+$") is no then
+        if regex.is_match(h2_checksum, "\\A[0-9a-fA-F]+\\z") is no then
             give back no
         end
         if text.slice(h2_first, 64, 1) is not " " then

@@ -53,15 +53,18 @@ test "column lookup is case insensitive and values preserve order"
     expect CsvInspector.column_values(table, "missing") to be []
 end
 
-test "select columns keeps the requested order and ignores unknown names"
+test "select columns keeps the requested order and rejects unknown names"
     import CsvInspector
     set table to CsvInspector.parse("name,age,city\nAlice,30,Paris\nBob,25,London\n")
     set selected to CsvInspector.select_columns(table, ["city", "name"])
+    expect selected.ok to be yes
     expect selected.headers to be ["city", "name"]
     expect selected.rows[0] to be ["Paris", "Alice"]
     expect selected.rows[1] to be ["London", "Bob"]
     set text_selected to CsvInspector.select_columns(table, "name, city, nope")
-    expect text_selected.headers to be ["name", "city"]
+    expect text_selected.ok to be no
+    expect length(text_selected.rows) to be 0
+    expect contains(text_selected.message, "unknown column") to be yes
 end
 
 test "limit rows keeps the first rows"
