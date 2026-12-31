@@ -1,55 +1,23 @@
-test "review3: source file has a single module and no duplicate function definitions"
+test "review3: entry point behavior and fail-closed CLI dispatch"
     import CsvInspector
-    import uuid
-    import files
-    set source to files.read("src/csv_inspector.rb")
-    set lines to split(source, "\n")
-    set module_count to 0
-    set export_count to 0
-    set main_count to 0
-    set seen_names to []
-    set duplicate_found to no
-    set last_nonempty to ""
-    for each line in lines
-        set t to trim(line)
-        if t is not "" then
-            set last_nonempty to t
-        end
-        if t is "module CsvInspector" then
-            set module_count to module_count + 1
-        end
-        if t is "export all" then
-            set export_count to export_count + 1
-        end
-        if starts_with(t, "to main(") then
-            set main_count to main_count + 1
-        end
-        if starts_with(t, "to ") then
-            set paren to text.index_of(t, "(")
-            if paren is not nothing then
-                set fn to trim(text.slice(t, 3, paren - 3))
-                if fn is not "" then
-                    for each existing in seen_names
-                        if existing is fn then
-                            set duplicate_found to yes
-                        end
-                    end
-                    append("seen_names", fn)
-                end
-            end
-        end
-    end
-    expect module_count to be 1
-    expect export_count to be 1
-    expect main_count to be 1
-    expect duplicate_found to be no
-    expect last_nonempty to be "end"
-    expect length(seen_names) > 100 to be yes
-    for each entry in ["src/main.rb", "src/main.rbl"]
-        set entry_src to files.read(entry)
-        expect contains(entry_src, "CsvInspector.main(sys.argv())") to be yes
-        expect contains(entry_src, "sys.exit(main_result.exit_code)") to be yes
-    end
+    set help_result to CsvInspector.run_cli(["--help"])
+    expect help_result.ok to be yes
+    expect contains(help_result.output, "--unique col") to be yes
+    set version_result to CsvInspector.run_cli(["--version"])
+    expect version_result.ok to be yes
+    expect contains(version_result.output, CsvInspector.version_text()) to be yes
+    set missing_result to CsvInspector.run_cli([])
+    expect missing_result.ok to be no
+    expect contains(missing_result.message, "No CSV file given") to be yes
+    set bad_flag to CsvInspector.run_cli(["x.csv", "--definitely-unknown"])
+    expect bad_flag.ok to be no
+    expect contains(bad_flag.message, "unknown option") to be yes
+    set missing_file to CsvInspector.run_cli(["tests/csv_inspector_review3_absent.csv", "--count"])
+    expect missing_file.ok to be no
+    expect missing_file.exit_code to be 1
+    set main_result to CsvInspector.main(["--version"])
+    expect is_record(main_result) to be yes
+    expect main_result.ok to be yes
 end
 
 test "review3: parse_with_options rejects malformed option types fail closed"
@@ -247,9 +215,9 @@ test "review3: snapshot load reports untrusted status explicitly for unkeyed sna
     expect unkeyed.integrity_only to be yes
     expect unkeyed.untrusted to be yes
     expect unkeyed.trust to be "untrusted"
-    set keyed_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(json.stringify(table), "k3y"), table: table}
-    files.write(path_name, CsvInspector.format_snapshot_with_key(keyed_payload, "k3y"))
-    set keyed to CsvInspector.load_snapshot_with_key(path_name, "k3y")
+    set keyed_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(json.stringify(table), "k3y-0123456789abcdef"), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_with_key(keyed_payload, "k3y-0123456789abcdef"))
+    set keyed to CsvInspector.load_snapshot_with_key(path_name, "k3y-0123456789abcdef")
     expect keyed.ok to be yes
     expect keyed.authenticated to be yes
     expect keyed.integrity_only to be no

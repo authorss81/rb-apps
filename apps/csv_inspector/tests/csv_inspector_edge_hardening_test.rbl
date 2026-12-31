@@ -168,10 +168,12 @@ test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
     expect CsvInspector.secure_text_equal("abc", "abc") to be yes
     expect CsvInspector.secure_text_equal("é", "a") to be no
     expect CsvInspector.secure_text_equal("abc", "abd") to be no
-    expect CsvInspector.snapshot_hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
-    expect CsvInspector.snapshot_hmac_sha256("testkey", "hello") to be "4a27693183b28d2616209d6ff5e77646af5fc06ea6affac37415995b07be2ddf"
+    expect CsvInspector.snapshot_hmac_sha256("test-key-0123456789abcdef", "The quick brown fox jumps over the lazy dog") to be "ad98bdbd9ce125ab28b1e99f23a071494d60b57b817c91191bb5bb1ccc01d1dd"
+    expect CsvInspector.snapshot_hmac_sha256("key", "The quick brown fox jumps over the lazy dog") to be ""
+    expect CsvInspector.snapshot_hmac_sha256("0123456789abcde", "hello") to be ""
+    expect CsvInspector.snapshot_hmac_sha256("test-key-0123456789abcdef", "hello") to be "edb5bb107f16daeba899a588702f12c1f63e6e00a4719a8b5fbb2b867bb3c786"
     expect CsvInspector.snapshot_hmac_sha256("", "hello") to be ""
-    set keyed_policy to CsvInspector.snapshot_security_policy_with_key("test-key")
+    set keyed_policy to CsvInspector.snapshot_security_policy_with_key("test-key-0123456789abcdef")
     expect keyed_policy.authenticated to be yes
     expect keyed_policy.integrity_only to be no
     expect keyed_policy.untrusted to be no
@@ -207,10 +209,10 @@ test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
         expect forged_loaded.authenticated to be no
         expect forged_loaded.trust to be "untrusted"
     end
-    set keyed_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(json.stringify(table), "test-key"), table: table}
-    files.write(path_name, CsvInspector.format_snapshot_with_key(keyed_payload, "test-key"))
-    expect CsvInspector.load_snapshot_with_key(path_name, "test-key").ok to be yes
-    expect CsvInspector.load_snapshot_with_key(path_name, "wrong-key").ok to be no
+    set keyed_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(json.stringify(table), "test-key-0123456789abcdef"), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_with_key(keyed_payload, "test-key-0123456789abcdef"))
+    expect CsvInspector.load_snapshot_with_key(path_name, "test-key-0123456789abcdef").ok to be yes
+    expect CsvInspector.load_snapshot_with_key(path_name, "wrong-key-0123456789abcdef").ok to be no
     set overlong_key to CsvInspector.repeat_text("k", 4097)
     set nul_key to "good" + bytes.text([0]) + "key"
     for each bad_key in [overlong_key, nul_key, 42, nothing]
@@ -229,9 +231,9 @@ test "edge: snapshot integrity helpers and keyed HMAC mode are explicit"
     set absent_key_status to CsvInspector.snapshot_key_status_from(no, "")
     expect absent_key_status.ok to be yes
     expect absent_key_status.key to be ""
-    set valid_key_status to CsvInspector.snapshot_key_status_from(yes, "secret-key")
+    set valid_key_status to CsvInspector.snapshot_key_status_from(yes, "secret-key-0123456789abcdef")
     expect valid_key_status.ok to be yes
-    expect valid_key_status.key to be "secret-key"
+    expect valid_key_status.key to be "secret-key-0123456789abcdef"
     expect CsvInspector.text_strict_utf8_valid("café") to be yes
     expect CsvInspector.text_strict_utf8_valid(42) to be no
     expect CsvInspector.char_codepoint("é") to be 233
@@ -249,10 +251,14 @@ test "edge: bounded reader handles exact newlines invalid limits invalid UTF-8 a
     if files.exists(path_name) then
         files.delete(path_name)
     end
-    files.write(path_name, "a,b\r\n1,2\nNoNewline")
+    files.write(path_name, "a,b\r\n1,2\n")
+    set mixed_read to CsvInspector.read_text_bounded(path_name, 100)
+    expect mixed_read.ok to be no
+    expect contains(mixed_read.message, "ambiguous") to be yes
+    files.write(path_name, "a,b\r\n1,2\r\nNoNewline\r\n")
     set exact to CsvInspector.read_text_bounded(path_name, 100)
     expect exact.ok to be yes
-    expect exact.text to be "a,b\r\n1,2\nNoNewline"
+    expect exact.text to be "a,b\r\n1,2\r\nNoNewline\r\n"
     set exact_limit to CsvInspector.read_text_bounded(path_name, length(bytes.from_text(exact.text)))
     expect exact_limit.ok to be yes
     expect exact_limit.text to be exact.text
@@ -725,7 +731,7 @@ test "edge: review round2 deep metadata isolation and explicit keyed snapshot au
     set formatted to CsvInspector.format_snapshot_with_key(payload, key)
     expect formatted is not "" to be yes
     expect CsvInspector.parse_snapshot_text_with_key(formatted, key).ok to be yes
-    expect CsvInspector.parse_snapshot_text_with_key(formatted, "wrong-key").ok to be no
+    expect CsvInspector.parse_snapshot_text_with_key(formatted, "wrong-key-0123456789abcdef").ok to be no
     set path_name to "tests/csv_inspector_edge_keyed_snapshot_" + suffix + ".json"
     if files.exists(path_name) then
         files.delete(path_name)
@@ -737,7 +743,7 @@ test "edge: review round2 deep metadata isolation and explicit keyed snapshot au
     expect loaded.integrity_only to be no
     expect loaded.trust to be "keyed-hmac"
     expect loaded.table.rows[0] to be ["1"]
-    expect CsvInspector.load_snapshot_with_key(path_name, "wrong-key").ok to be no
+    expect CsvInspector.load_snapshot_with_key(path_name, "wrong-key-0123456789abcdef").ok to be no
     set forged_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(table_json, key), table: {headers: ["a"], rows: [["9"]]}}
     set forged_body to json.stringify(forged_payload)
     files.write(path_name, lowercase(to_text(hash_sha256(forged_body))) + " " + forged_body + "\n")
@@ -849,13 +855,17 @@ test "edge: round3 budgets reject aggregate select and filter fields and numeric
     if files.exists(reader_path) then
         files.delete(reader_path)
     end
-    files.write(reader_path, "a\r\nb\nc\n")
+    files.write(reader_path, "a\r\nb\n")
+    set mixed_reader to CsvInspector.read_text_bounded(reader_path, 100)
+    expect mixed_reader.ok to be no
+    expect contains(mixed_reader.message, "ambiguous") to be yes
+    files.write(reader_path, "a\r\nb\r\nc\r\n")
     set before_fds to path.list("/proc/self/fd")
     set reads to 0
     while reads < 8
         set read_result to CsvInspector.read_text_bounded(reader_path, 100)
         expect read_result.ok to be yes
-        expect read_result.text to be "a\r\nb\nc\n"
+        expect read_result.text to be "a\r\nb\r\nc\r\n"
         set reads to reads + 1
     end
     set after_fds to path.list("/proc/self/fd")

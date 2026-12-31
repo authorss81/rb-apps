@@ -26,55 +26,139 @@ test "final review: unicode zero-width table is sorted and binary search covers 
     end
 end
 
-test "final review: sanitizer formula and width agree on every zero-width range in all outputs"
+test "final review: sanitizer formula and width agree on every zero-width range boundary and interior"
     import CsvInspector
     import bytes
     set ranges to CsvInspector.unicode_zero_width_ranges()
+    set boundary_chars to []
     for each range in ranges
-        set cp to range[0]
-        set encoded to []
-        if cp < 128 then
-            append("encoded", cp)
-        else if cp < 2048 then
-            append("encoded", 192 + math.floor(cp / 64))
-            append("encoded", 128 + cp - math.floor(cp / 64) * 64)
-        else if cp < 65536 then
-            set r1 to math.floor(cp / 4096)
-            set rem1 to cp - r1 * 4096
-            set r2 to math.floor(rem1 / 64)
-            set r3 to rem1 - r2 * 64
-            append("encoded", 224 + r1)
-            append("encoded", 128 + r2)
-            append("encoded", 128 + r3)
-        else
-            set r1 to math.floor(cp / 262144)
-            set rem1 to cp - r1 * 262144
-            set r2 to math.floor(rem1 / 4096)
-            set rem2 to rem1 - r2 * 4096
-            set r3 to math.floor(rem2 / 64)
-            set r4 to rem2 - r3 * 64
-            append("encoded", 240 + r1)
-            append("encoded", 128 + r2)
-            append("encoded", 128 + r3)
-            append("encoded", 128 + r4)
+        set range_start to range[0]
+        set range_end to range[1]
+        set range_mid to math.floor((range_start + range_end) / 2)
+        set boundary_cps to [range_start, range_end, range_mid]
+        if range_start + 1 <= range_end then
+            append("boundary_cps", range_start + 1)
         end
-        set ch to bytes.text(encoded)
-        expect CsvInspector.char_codepoint(ch) to be cp
-        expect CsvInspector.char_display_width(ch) to be 0
-        expect CsvInspector.is_formula_ignorable(ch) to be yes
-        expect CsvInspector.sanitize_control_text("x" + ch + "y") to be "xy"
-        expect CsvInspector.sanitize_structured_text("x" + ch + "y") to be "xy"
-        expect CsvInspector.csv_safe_cell(ch + "=1") to be "'" + ch + "=1"
-        set table to {headers: ["h"], rows: [[ch + "=1"]]}
-        set rendered_csv to CsvInspector.render_csv(table)
-        expect contains(rendered_csv, ch) to be no
-        expect contains(rendered_csv, "'=1") to be yes
-        set rendered_json to CsvInspector.render_output(table, {output: "json"})
-        expect contains(rendered_json, ch) to be no
-        expect contains(rendered_json, "=1") to be yes
-        set rendered_text to CsvInspector.render_output(table, {output: "text"})
-        expect contains(rendered_text, ch) to be no
+        if range_end - 1 >= range_start then
+            append("boundary_cps", range_end - 1)
+        end
+        for each cp in boundary_cps
+            set encoded to []
+            if cp < 128 then
+                append("encoded", cp)
+            else if cp < 2048 then
+                append("encoded", 192 + math.floor(cp / 64))
+                append("encoded", 128 + cp - math.floor(cp / 64) * 64)
+            else if cp < 65536 then
+                set r1 to math.floor(cp / 4096)
+                set rem1 to cp - r1 * 4096
+                set r2 to math.floor(rem1 / 64)
+                set r3 to rem1 - r2 * 64
+                append("encoded", 224 + r1)
+                append("encoded", 128 + r2)
+                append("encoded", 128 + r3)
+            else
+                set r1 to math.floor(cp / 262144)
+                set rem1 to cp - r1 * 262144
+                set r2 to math.floor(rem1 / 4096)
+                set rem2 to rem1 - r2 * 4096
+                set r3 to math.floor(rem2 / 64)
+                set r4 to rem2 - r3 * 64
+                append("encoded", 240 + r1)
+                append("encoded", 128 + r2)
+                append("encoded", 128 + r3)
+                append("encoded", 128 + r4)
+            end
+            set ch to bytes.text(encoded)
+            expect CsvInspector.char_codepoint(ch) to be cp
+            expect CsvInspector.char_display_width(ch) to be 0
+            expect CsvInspector.is_formula_ignorable(ch) to be yes
+            expect CsvInspector.sanitize_control_text("x" + ch + "y") to be "xy"
+            expect CsvInspector.sanitize_structured_text("x" + ch + "y") to be "xy"
+            expect CsvInspector.sanitize_structured_text("a\tb\nc\rd" + ch + "e") to be "a\tb\nc\rde"
+            expect CsvInspector.sanitize_control_text("a\tb\nc\rd" + ch + "e") to be "a b c de"
+            expect CsvInspector.csv_safe_cell(ch + "=1") to be "'" + ch + "=1"
+            expect CsvInspector.csv_safe_cell(ch + "+1") to be "'" + ch + "+1"
+            expect CsvInspector.csv_safe_cell(ch + "-1") to be "'" + ch + "-1"
+            expect CsvInspector.csv_safe_cell(ch + "@1") to be "'" + ch + "@1"
+            expect CsvInspector.csv_safe_cell(ch + "safe") to be ch + "safe"
+        end
+        // Exercise both endpoints, midpoint, and adjacent interior points
+        // through every output surface, not just the range start.
+        for each sample_cp in [range_start, range_end, range_mid]
+            set encoded to []
+            if sample_cp < 128 then
+                append("encoded", sample_cp)
+            else if sample_cp < 2048 then
+                append("encoded", 192 + math.floor(sample_cp / 64))
+                append("encoded", 128 + sample_cp - math.floor(sample_cp / 64) * 64)
+            else if sample_cp < 65536 then
+                set r1 to math.floor(sample_cp / 4096)
+                set rem1 to sample_cp - r1 * 4096
+                set r2 to math.floor(rem1 / 64)
+                set r3 to rem1 - r2 * 64
+                append("encoded", 224 + r1)
+                append("encoded", 128 + r2)
+                append("encoded", 128 + r3)
+            else
+                set r1 to math.floor(sample_cp / 262144)
+                set rem1 to sample_cp - r1 * 262144
+                set r2 to math.floor(rem1 / 4096)
+                set rem2 to rem1 - r2 * 4096
+                set r3 to math.floor(rem2 / 64)
+                set r4 to rem2 - r3 * 64
+                append("encoded", 240 + r1)
+                append("encoded", 128 + r2)
+                append("encoded", 128 + r3)
+                append("encoded", 128 + r4)
+            end
+            set ch to bytes.text(encoded)
+            set table to {headers: ["h"], rows: [[ch + "=1"]]}
+            set rendered_csv to CsvInspector.render_csv(table)
+            expect contains(rendered_csv, ch) to be no
+            expect contains(rendered_csv, "'=1") to be yes
+            set rendered_json to CsvInspector.render_output(table, {output: "json"})
+            expect contains(rendered_json, ch) to be no
+            expect contains(rendered_json, "=1") to be yes
+            set rendered_text to CsvInspector.render_output(table, {output: "text"})
+            expect contains(rendered_text, ch) to be no
+        end
+        // Retain every representative endpoint for the multi-codepoint test.
+        set rep_encoded to []
+        if range_start < 128 then
+            append("rep_encoded", range_start)
+        else if range_start < 2048 then
+            append("rep_encoded", 192 + math.floor(range_start / 64))
+            append("rep_encoded", 128 + range_start - math.floor(range_start / 64) * 64)
+        else if range_start < 65536 then
+            set rr1 to math.floor(range_start / 4096)
+            set rrem to range_start - rr1 * 4096
+            append("rep_encoded", 224 + rr1)
+            append("rep_encoded", 128 + math.floor(rrem / 64))
+            append("rep_encoded", 128 + rrem - math.floor(rrem / 64) * 64)
+        else
+            set rr1 to math.floor(range_start / 262144)
+            set rrem to range_start - rr1 * 262144
+            set rr2 to math.floor(rrem / 4096)
+            set rrem2 to rrem - rr2 * 4096
+            append("rep_encoded", 240 + rr1)
+            append("rep_encoded", 128 + rr2)
+            append("rep_encoded", 128 + math.floor(rrem2 / 64))
+            append("rep_encoded", 128 + rrem2 - math.floor(rrem2 / 64) * 64)
+        end
+        append("boundary_chars", bytes.text(rep_encoded))
     end
+    set multi_prefix to text.join(boundary_chars, "")
+    set multi_middle to boundary_chars[0] + boundary_chars[1] + boundary_chars[length(boundary_chars) - 1] + boundary_chars[length(boundary_chars) - 2]
+    expect CsvInspector.sanitize_control_text("A" + multi_prefix + "B") to be "AB"
+    expect CsvInspector.sanitize_structured_text("A" + multi_prefix + "B") to be "AB"
+    expect CsvInspector.sanitize_structured_text("x\t" + multi_middle + "=1\n") to be "x\t=1\n"
+    expect CsvInspector.csv_safe_cell(multi_prefix + "=SUM(A1)") to be "'" + multi_prefix + "=SUM(A1)"
+    expect CsvInspector.csv_safe_cell(multi_middle + "@cmd") to be "'" + multi_middle + "@cmd"
+    set multi_table to {headers: ["h"], rows: [[multi_prefix + "=SUM(A1)"]]}
+    set multi_csv to CsvInspector.render_csv(multi_table)
+    expect contains(multi_csv, multi_prefix) to be no
+    expect contains(multi_csv, "'=SUM(A1)") to be yes
     set formula_table to {headers: ["h"], rows: [["=1+1"]]}
     set plain_csv to CsvInspector.render_csv_with_options(formula_table, {sanitize_csv: no})
     expect contains(plain_csv, "\n=1+1") to be yes
@@ -137,9 +221,9 @@ test "final review: keyed snapshot helpers reject empty keys instead of downgrad
     expect CsvInspector.snapshot_checksum_with_key(body, "") to be ""
     expect CsvInspector.snapshot_table_hash_unkeyed(table_json) to be lowercase(to_text(hash_sha256(table_json)))
     expect CsvInspector.snapshot_table_hash_with_key(table_json, "") to be ""
-    expect CsvInspector.snapshot_checksum_with_key(body, "secret") is not CsvInspector.snapshot_checksum_unkeyed(body) to be yes
-    expect CsvInspector.snapshot_table_hash_with_key(table_json, "secret") is not CsvInspector.snapshot_table_hash_unkeyed(table_json) to be yes
-    set payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(table_json, "secret"), table: table}
+    expect CsvInspector.snapshot_checksum_with_key(body, "secret-0123456789abcdef") is not CsvInspector.snapshot_checksum_unkeyed(body) to be yes
+    expect CsvInspector.snapshot_table_hash_with_key(table_json, "secret-0123456789abcdef") is not CsvInspector.snapshot_table_hash_unkeyed(table_json) to be yes
+    set payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(table_json, "secret-0123456789abcdef"), table: table}
     expect CsvInspector.format_snapshot_with_key(payload, "") to be ""
     set checked_format to CsvInspector.format_snapshot_checked_with_key(payload, "")
     expect checked_format.ok to be no
@@ -168,20 +252,52 @@ test "final review: keyed snapshot helpers reject empty keys instead of downgrad
     end
 end
 
-test "final review: concurrency residuals stay documented and malformed locks are refused"
+test "final review: fail-closed concurrency identity checks"
     import CsvInspector
     import uuid
     import files
-    set readme to files.read("README.md")
-    expect contains(readme, "[BLOCKED_BY_CORE]") to be yes
-    expect contains(readme, "open-time symlink/FIFO/device swap") to be yes
-    expect contains(readme, "check-to-rename race") to be yes
-    if files.exists("../../docs/ledger/csv_inspector.md") then
-        set ledger to files.read("../../docs/ledger/csv_inspector.md")
-        expect contains(ledger, "CSV-002") to be yes
-        expect contains(ledger, "CSV-006") to be yes
-        expect contains(ledger, "CSV-008") to be yes
-        expect contains(ledger, "`[BLOCKED_BY_CORE]`") to be yes
+    import bytes
+    // Behavioral concurrency/identity checks replace documentation grep tests.
+    expect CsvInspector.descriptor_identity("/proc/self/fd/0").ok to be yes
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set lower_path to "tests/csv_inspector_final_case_" + suffix + ".csv"
+    set upper_path to "tests/csv_inspector_final_CASE_" + suffix + ".csv"
+    if CsvInspector.host_path_case_insensitive() is no then
+        files.write(lower_path, "lower\n")
+        files.write(upper_path, "upper\n")
+        expect CsvInspector.paths_alias(lower_path, upper_path) to be no
+        expect files.read(lower_path) to be "lower\n"
+        expect files.read(upper_path) to be "upper\n"
+        files.delete(lower_path)
+        files.delete(upper_path)
+        set backslash_path to "tests/csv_inspector_final_bs_" + suffix + "\\x.csv"
+        set slash_path to "tests/csv_inspector_final_bs_" + suffix + "/x.csv"
+        expect CsvInspector.paths_alias(backslash_path, slash_path) to be no
+    end
+    set quarantine_base to "tests/csv_inspector_final_quarantine_" + suffix + ".corrupt"
+    files.write(quarantine_base, "occupied")
+    set reserved to CsvInspector.unique_quarantine_path(quarantine_base)
+    expect reserved is not "" to be yes
+    expect reserved is not quarantine_base to be yes
+    expect files.read(quarantine_base) to be "occupied"
+    expect CsvInspector.lstat_optional(reserved) is not nothing to be yes
+    files.delete(reserved)
+    files.delete(quarantine_base)
+    set symlink_read to CsvInspector.read_text_bounded("tests/fixtures/symlink-temp/state.json.tmp", 100000)
+    expect symlink_read.ok to be no
+    expect contains(symlink_read.message, "symbolic link") to be yes
+    set device_read to CsvInspector.read_text_bounded("/dev/null", 100)
+    expect device_read.ok to be no
+    expect contains(device_read.message, "not a regular file") to be yes
+    set directory_read to CsvInspector.read_text_bounded("tests/fixtures", 100000)
+    expect directory_read.ok to be no
+    expect contains(directory_read.message, "not a regular file") to be yes
+    set bad_utf_path to "tests/csv_inspector_final_bad_utf_" + suffix + ".json"
+    bytes.write(bad_utf_path, [255, 61, 49])
+    set bad_utf_load to CsvInspector.load_snapshot_unkeyed(bad_utf_path)
+    expect bad_utf_load.ok to be no
+    if files.exists(bad_utf_path) then
+        files.delete(bad_utf_path)
     end
     set lock_path to "tests/csv_inspector_final_lock_" + text.replace(uuid.generate(), "-", "") + ".lock"
     if files.exists(lock_path) then

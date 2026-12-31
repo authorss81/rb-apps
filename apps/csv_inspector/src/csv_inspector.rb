@@ -14,6 +14,7 @@ module CsvInspector
     constant UNSAFE_TEXT_PATTERN to "[\u0000-\u001F\u007F-\u009F\u034F\u061C\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]"
     constant MAX_INPUT_BYTES to 67108864
     constant MAX_READ_BYTES to 67108864
+    constant MAX_EXACT_FALLBACK_BYTES to 8388608
     constant MAX_READ_LINES to 200000
     constant MAX_SNAPSHOT_BYTES to 16777216
     constant MAX_SNAPSHOT_DEPTH to 64
@@ -482,6 +483,8 @@ module CsvInspector
     constant MAX_REPEAT_COUNT to 1000000
     constant MAX_JSON_RECORD_KEYS to 4096
     constant MAX_FILTERS to 1000
+    constant MIN_SNAPSHOT_KEY_BYTES to 16
+    constant MAX_SNAPSHOT_OPTION_COUNT to 1000000
     constant MAX_FILTER_WORK to 100000
     constant MAX_FILTER_BYTE_WORK to 8000000
     constant MAX_FILTER_CELL_CHARS to 65536
@@ -504,7 +507,6 @@ module CsvInspector
     constant MAX_SELECT_CELLS to 1000000
     constant MAX_SELECT_BYTES to 8000000
     constant MAX_SELECT_CELL_CHARS to 65536
-    constant MAX_EXACT_FALLBACK_BYTES to 8388608
     constant MAX_SANITIZE_BYTES to 16777216
     constant MAX_RENDER_CELLS to 1000000
     constant FORMULA_PREFIX_PATTERN to "^[\u0000-\u0020\u007F-\u009F\u00A0\u00AD\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180B-\u180F𛲠-𛲣\u2000-\u200F\u2028-\u202F\u205F-\u206F\u3000\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\uFFF9-\uFFFB𝅳-𝅺󠀀-󠁿]*[=+@-]"
@@ -695,6 +697,205 @@ module CsvInspector
         give back length(tbl_bytes)
     end
 
+    to descriptor_identity(fd_path)
+        if not is_text(fd_path) or fd_path is "" then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "invalid descriptor path"}
+        end
+        set di_prefix to "/proc/self/fd/"
+        if not starts_with(fd_path, di_prefix) then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "invalid descriptor path"}
+        end
+        set di_fd to text.slice(fd_path, length(di_prefix), length(fd_path) - length(di_prefix))
+        if not is_text(di_fd) or di_fd is "" or CsvInspector.decimal_digits_valid(di_fd) is no then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "invalid descriptor path"}
+        end
+        // Descriptor 0/1/2 are valid descriptors; only reject an
+        // overlong/noncanonical numeric field.
+        if length(di_fd) > 9 or CsvInspector.int_text_normalize(di_fd) is "" then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "invalid descriptor path"}
+        end
+        set di_info_path to "/proc/self/fdinfo/" + di_fd
+        set di_info_stat to CsvInspector.lstat_optional(di_info_path)
+        if di_info_stat is nothing or di_info_stat.is_symlink is yes or di_info_stat.kind is not "file" then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "descriptor identity unavailable"}
+        end
+        set di_handle to nothing
+        set di_ino to ""
+        set di_mnt to ""
+        set di_flags to ""
+        set di_ok to no
+        try
+            set di_handle to files.open_lines(di_info_path)
+            if di_handle is not nothing then
+                set di_count to 0
+                set di_keep to yes
+                while di_keep is yes and di_count < 128
+                    set di_line to files.next_line(di_handle)
+                    if di_line is nothing then
+                        set di_keep to no
+                    else if not is_text(di_line) or length(di_line) > 4096 then
+                        set di_keep to no
+                    else
+                        set di_t to trim(di_line)
+                        set di_colon to text.index_of(di_t, ":")
+                        if di_colon is not nothing then
+                            set di_key to trim(text.slice(di_t, 0, di_colon))
+                            set di_val to trim(text.slice(di_t, di_colon + 1, length(di_t) - di_colon - 1))
+                            if di_key is "ino" then
+                                set di_ino to di_val
+                            else if di_key is "mnt_id" then
+                                set di_mnt to di_val
+                            else if di_key is "flags" then
+                                set di_flags to di_val
+                            end
+                        end
+                        set di_count to di_count + 1
+                    end
+                end
+            end
+        catch di_error
+            set di_ino to ""
+            set di_mnt to ""
+        end
+        CsvInspector.close_handle_quiet(di_handle)
+        if di_ino is "" or di_mnt is "" or CsvInspector.int_text_normalize(di_ino) is "" or CsvInspector.int_text_normalize(di_mnt) is "" then
+            give back {ok: no, ino: "", mnt_id: "", flags: "", message: "descriptor identity unavailable"}
+        end
+        give back {ok: yes, ino: CsvInspector.int_text_normalize(di_ino), mnt_id: CsvInspector.int_text_normalize(di_mnt), flags: di_flags, message: ""}
+    end
+
+    to descriptor_identity_equal(di_left, di_right)
+        if not is_record(di_left) or not is_record(di_right) then
+            give back no
+        end
+        if di_left.ok is not yes or di_right.ok is not yes then
+            give back no
+        end
+        if not is_text(di_left.ino) or not is_text(di_right.ino) then
+            give back no
+        end
+        if not is_text(di_left.mnt_id) or not is_text(di_right.mnt_id) then
+            give back no
+        end
+        if di_left.ino is "" or di_right.ino is "" or di_left.mnt_id is "" or di_right.mnt_id is "" then
+            give back no
+        end
+        give back di_left.ino is di_right.ino and di_left.mnt_id is di_right.mnt_id
+    end
+
+    to text_line_endings_uniform(le_text)
+        if not is_text(le_text) then
+            give back no
+        end
+        if length(le_text) is 0 then
+            give back yes
+        end
+        set le_stripped to text.replace(le_text, "\r\n", "")
+        set le_has_crlf to length(le_stripped) is not length(le_text)
+        set le_has_lone_cr to contains(le_stripped, "\r")
+        set le_has_lone_lf to contains(le_stripped, "\n")
+        set le_kinds to 0
+        if le_has_crlf is yes then
+            set le_kinds to le_kinds + 1
+        end
+        if le_has_lone_cr is yes then
+            set le_kinds to le_kinds + 1
+        end
+        if le_has_lone_lf is yes then
+            set le_kinds to le_kinds + 1
+        end
+        if le_kinds > 1 then
+            give back no
+        end
+        give back yes
+    end
+
+    to read_text_candidate_match(rc_lines, rc_expected_size, rc_exact, rc_safe_path)
+        // Prove a streamed line list reconstructs exactly the pinned
+        // descriptor content under one uniform layout. A same-size in-place
+        // mutation that yields a torn or mismatched stream is rejected here.
+        if not is_list(rc_lines) or not is_text(rc_exact) then
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        if not is_number(rc_expected_size) or CsvInspector.is_finite_number(rc_expected_size) is no or rc_expected_size < 0 or math.floor(rc_expected_size) is not rc_expected_size then
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        set rc_content_bytes to 0
+        for each rc_line in rc_lines
+            if not is_text(rc_line) then
+                give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+            end
+            set rc_line_bytes to CsvInspector.text_byte_length_safe(rc_line)
+            if rc_line_bytes < 0 then
+                give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+            end
+            set rc_content_bytes to rc_content_bytes + rc_line_bytes
+        end
+        set rc_count to length(rc_lines)
+        set rc_total_sep to rc_expected_size - rc_content_bytes
+        if rc_total_sep < 0 then
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        if rc_count is not 0 and rc_total_sep < rc_count - 1 then
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        if rc_count > MAX_READ_LINES then
+            give back {ok: no, message: "file exceeds line limit: " + rc_safe_path}
+        end
+        set rc_candidates to []
+        if rc_count is 0 then
+            if rc_total_sep is not 0 then
+                give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+            end
+            append("rc_candidates", "")
+        else if rc_count is 1 and rc_total_sep is 0 then
+            set rc_single_bytes to CsvInspector.text_byte_length_safe(rc_lines[0])
+            if rc_single_bytes is not rc_expected_size then
+                give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+            end
+            if CsvInspector.text_line_endings_uniform(rc_lines[0]) is no then
+                give back {ok: no, message: "file has ambiguous or mixed line endings: " + rc_safe_path}
+            end
+            append("rc_candidates", rc_lines[0])
+        else
+            set rc_sep_list to ["\n", "\r\n", "\r"]
+            for each rc_sep_text in rc_sep_list
+                if rc_count > 1 then
+                    set rc_cand_no to join(rc_lines, rc_sep_text)
+                    if CsvInspector.text_byte_length_safe(rc_cand_no) is rc_expected_size then
+                        append("rc_candidates", rc_cand_no)
+                    end
+                end
+                set rc_cand_tr to join(rc_lines, rc_sep_text) + rc_sep_text
+                if CsvInspector.text_byte_length_safe(rc_cand_tr) is rc_expected_size then
+                    append("rc_candidates", rc_cand_tr)
+                end
+            end
+            if length(rc_candidates) is 0 then
+                give back {ok: no, message: "file has ambiguous or mixed line endings: " + rc_safe_path}
+            end
+        end
+        if CsvInspector.text_byte_length_safe(rc_exact) is not rc_expected_size then
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        set rc_exact_match to no
+        for each rc_candidate in rc_candidates
+            if rc_candidate is rc_exact then
+                set rc_exact_match to yes
+            end
+        end
+        if rc_exact_match is no then
+            if CsvInspector.text_line_endings_uniform(rc_exact) is no then
+                give back {ok: no, message: "file has ambiguous or mixed line endings: " + rc_safe_path}
+            end
+            give back {ok: no, message: "file changed while reading: " + rc_safe_path}
+        end
+        if CsvInspector.text_line_endings_uniform(rc_exact) is no then
+            give back {ok: no, message: "file has ambiguous or mixed line endings: " + rc_safe_path}
+        end
+        give back {ok: yes, message: ""}
+    end
+
     to read_text_bounded(h_path, h_max_bytes)
         if not is_text(h_path) then
             give back {ok: no, text: "", message: "no file path given"}
@@ -818,12 +1019,17 @@ module CsvInspector
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: "file identity changed while opening: " + CsvInspector.escape_for_terminal(h_path)}
         end
+        set h_pinned_id to CsvInspector.descriptor_identity(h_fd_path)
+        if h_pinned_id.ok is not yes then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file identity unavailable: " + CsvInspector.escape_for_terminal(h_path)}
+        end
         // Stream through a separate handle opened from the pinned
         // descriptor path. The reader handle auto-closes at EOF; keeping the
-        // original handle open preserves /proc/self/fd/N for identity checks
-        // and the rare exact-layout fallback. Bytes are bounded after every
-        // line before appending, so growth cannot be accumulated past
-        // h_max_bytes (a single giant line is still allocated by core).
+        // original handle open preserves /proc/self/fd/N for identity checks.
+        // Verify the stream descriptor's inode/mount identity against the
+        // pinned descriptor so a path/descriptor swap cannot redirect reads.
+        set h_before_stream to CsvInspector.matching_bound_descriptor_entries(h_real)
         set h_stream_handle to nothing
         try
             set h_stream_handle to files.open_lines(h_fd_path)
@@ -833,6 +1039,18 @@ module CsvInspector
         if h_stream_handle is nothing then
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: "cannot read file: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        set h_stream_fd_path to CsvInspector.find_new_matching_descriptor(h_real, h_before_stream)
+        if h_stream_fd_path is "" then
+            CsvInspector.close_handle_quiet(h_stream_handle)
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file identity changed while opening: " + CsvInspector.escape_for_terminal(h_path)}
+        end
+        set h_stream_id to CsvInspector.descriptor_identity(h_stream_fd_path)
+        if CsvInspector.descriptor_identity_equal(h_pinned_id, h_stream_id) is no then
+            CsvInspector.close_handle_quiet(h_stream_handle)
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file identity changed while opening: " + CsvInspector.escape_for_terminal(h_path)}
         end
         set h_lines to []
         set h_content_bytes to 0
@@ -930,79 +1148,45 @@ module CsvInspector
             CsvInspector.close_handle_quiet(h_handle)
             give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        // Reconstruct exact separators where line contents + byte footprint
-        // make the layout unique. Mixed/ambiguous separator placement needs
-        // the bounded fallback read below because core exposes no raw chunk
-        // or byte-offset reader; metadata/binding are rechecked immediately
-        // before that fallback.
-        set h_text to ""
-        set h_need_exact to no
-        set h_count to length(h_lines)
-        set h_total_sep to h_expected_size - h_content_bytes
-        if h_count is 0 then
-            if h_total_sep is not 0 then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            end
-            set h_text to ""
-        else if h_count is 1 then
-            if h_total_sep is 0 then
-                set h_text to h_lines[0]
-            else if h_total_sep is 1 then
-                set h_text to h_lines[0] + "\n"
-            else if h_total_sep is 2 then
-                set h_text to h_lines[0] + "\r\n"
-            else
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            end
-        else
-            set h_last_empty to no
-            if h_lines[h_count - 1] is "" then
-                set h_last_empty to yes
-            end
-            if h_total_sep < h_count - 1 then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            else if h_last_empty is yes and h_total_sep < h_count then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            else if h_last_empty is no and h_total_sep is h_count - 1 then
-                set h_text to join(h_lines, "\n")
-            else if h_last_empty is yes and h_total_sep is h_count then
-                set h_text to join(h_lines, "\n") + "\n"
-            else if h_total_sep is 2 * h_count then
-                set h_text to join(h_lines, "\r\n") + "\r\n"
-            else
-                set h_need_exact to yes
-            end
+        set h_after_id to CsvInspector.descriptor_identity(h_fd_path)
+        if CsvInspector.descriptor_identity_equal(h_pinned_id, h_after_id) is no then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
         end
-        if h_need_exact is yes then
-            set h_pre_fallback to CsvInspector.lstat_optional(h_path)
-            if h_pre_fallback is nothing or h_pre_fallback.is_symlink is yes or h_pre_fallback.kind is not "file" then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            end
-            if h_pre_fallback.size is not h_expected_size or h_pre_fallback.size > h_max_bytes then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file changed while reading: " + CsvInspector.escape_for_terminal(h_path)}
-            end
-            // Core exposes no raw chunk/offset reader, so mixed-separator
-            // reconstruction needs one whole-file read. Keep that fallback
-            // bounded by an explicit hard cap and fail closed instead of
-            // allocating arbitrary-sized files (descriptor identity and size
-            // are rechecked before and after the read).
-            if h_expected_size > MAX_EXACT_FALLBACK_BYTES then
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "file exceeds exact read fallback limit: " + CsvInspector.escape_for_terminal(h_path)}
-            end
-            try
-                set h_text to files.read(h_fd_path)
-            catch h_fallback_error
-                CsvInspector.close_handle_quiet(h_handle)
-                give back {ok: no, text: "", message: "cannot read file: " + CsvInspector.escape_for_terminal(h_path)}
-            end
+        // Read the pinned descriptor's exact raw content, then prove the
+        // streamed lines reconstruct it under one uniform layout, so a
+        // same-size in-place mutation producing a torn stream is rejected at
+        // every file size (LF, CRLF or CR).
+        set h_safe_path to CsvInspector.escape_for_terminal(h_path)
+        set h_exact to nothing
+        try
+            set h_exact to files.read(h_fd_path)
+        catch h_exact_error
+            set h_exact to nothing
         end
+        if not is_text(h_exact) then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "cannot read file: " + h_safe_path}
+        end
+        set h_exact_bytes to CsvInspector.text_byte_length_safe(h_exact)
+        if h_exact_bytes < 0 then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "cannot read file: " + h_safe_path}
+        end
+        if h_exact_bytes > h_max_bytes then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file exceeds size limit: " + h_safe_path}
+        end
+        if h_exact_bytes is not h_expected_size then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: "file changed while reading: " + h_safe_path}
+        end
+        set h_candidate_check to CsvInspector.read_text_candidate_match(h_lines, h_expected_size, h_exact, h_safe_path)
+        if h_candidate_check.ok is no then
+            CsvInspector.close_handle_quiet(h_handle)
+            give back {ok: no, text: "", message: h_candidate_check.message}
+        end
+        set h_text to h_exact
         set h_post_bound to no
         try
             set h_fd_link_after to to_text(path.readlink(h_fd_path))
@@ -1055,6 +1239,18 @@ module CsvInspector
 
     to snapshot_security_policy_with_key(pswk_key)
         if is_text(pswk_key) and pswk_key is not "" then
+            set pswk_checked to CsvInspector.snapshot_key_validate_value(pswk_key)
+            if pswk_checked.ok is no then
+                give back {
+                    authenticated: no,
+                    integrity_only: no,
+                    untrusted: yes,
+                    trust: "invalid",
+                    algorithm: "none",
+                    usable: no,
+                    message: "invalid snapshot key: " + pswk_checked.message
+                }
+            end
             give back {
                 authenticated: yes,
                 integrity_only: no,
@@ -1132,24 +1328,134 @@ module CsvInspector
     end
 
     to preflight_bounded_lines(pbl_path, pbl_max_bytes)
-        // Stream through physical lines and reject an over-cap file before a
-        // whole-file raw read. A single giant physical line is still
-        // materialized by files.next_line before rejection (BLOCKED_BY_CORE
-        // CSV-011), but multiline proc-like files never reach files.read().
+        // Stream physical lines through a pinned descriptor and reject an
+        // over-cap file before any whole-file raw read. The path is resolved
+        // and bound to a descriptor identity before streaming so a concurrent
+        // symlink/FIFO swap cannot bypass the lstat guard.
         if not is_text(pbl_path) or trim(pbl_path) is "" then
             give back {ok: no, message: "cannot read file"}
         end
         if not is_number(pbl_max_bytes) or CsvInspector.is_finite_number(pbl_max_bytes) is no or pbl_max_bytes < 0 then
             give back {ok: no, message: "invalid size limit"}
         end
+        set pbl_stat to CsvInspector.lstat_optional(pbl_path)
+        if pbl_stat is nothing then
+            give back {ok: no, message: "cannot read file"}
+        end
+        if pbl_stat.is_symlink is yes or pbl_stat.kind is "symlink" then
+            give back {ok: no, message: "refusing to read symbolic link"}
+        end
+        if pbl_stat.kind is not "file" then
+            give back {ok: no, message: "not a regular file"}
+        end
+        set pbl_reported_size to pbl_stat.size
+        if not is_number(pbl_reported_size) or CsvInspector.is_finite_number(pbl_reported_size) is no or pbl_reported_size < 0 then
+            give back {ok: no, message: "cannot read file"}
+        end
+        if pbl_reported_size > pbl_max_bytes then
+            give back {ok: no, message: "file exceeds size limit"}
+        end
+        set pbl_real to ""
+        try
+            set pbl_real to to_text(path.realpath(pbl_path))
+        catch pbl_real_error
+            give back {ok: no, message: "cannot read file"}
+        end
+        if pbl_real is "" then
+            give back {ok: no, message: "cannot read file"}
+        end
+        // Re-check metadata and resolution immediately before opening.
+        set pbl_pre to CsvInspector.lstat_optional(pbl_path)
+        if pbl_pre is nothing or pbl_pre.is_symlink is yes or pbl_pre.kind is not "file" then
+            give back {ok: no, message: "file changed before opening"}
+        end
+        if pbl_pre.size is not pbl_reported_size then
+            give back {ok: no, message: "file changed before opening"}
+        end
+        set pbl_pre_real to ""
+        try
+            set pbl_pre_real to to_text(path.realpath(pbl_path))
+        catch pbl_pre_real_error
+            set pbl_pre_real to ""
+        end
+        if pbl_pre_real is not pbl_real then
+            give back {ok: no, message: "file changed before opening"}
+        end
+        set pbl_fd_listing to []
+        try
+            set pbl_fd_listing to path.list("/proc/self/fd")
+        catch pbl_fd_list_error
+            set pbl_fd_listing to []
+        end
+        if not is_list(pbl_fd_listing) or length(pbl_fd_listing) is 0 then
+            give back {ok: no, message: "file identity guarantees unavailable"}
+        end
+        set pbl_before_matches to CsvInspector.matching_bound_descriptor_entries(pbl_real)
         set pbl_handle to nothing
         try
-            set pbl_handle to files.open_lines(pbl_path)
+            set pbl_handle to files.open_lines(pbl_real)
         catch pbl_open_error
             set pbl_handle to nothing
         end
         if pbl_handle is nothing then
             give back {ok: no, message: "cannot read file"}
+        end
+        set pbl_fd_path to CsvInspector.find_new_matching_descriptor(pbl_real, pbl_before_matches)
+        if pbl_fd_path is "" then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file identity changed while opening"}
+        end
+        set pbl_mid to CsvInspector.lstat_optional(pbl_path)
+        if pbl_mid is nothing or pbl_mid.is_symlink is yes or pbl_mid.kind is not "file" then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while opening"}
+        end
+        if pbl_mid.size is not pbl_reported_size then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while opening"}
+        end
+        set pbl_bound to no
+        try
+            set pbl_fd_link to to_text(path.readlink(pbl_fd_path))
+            if pbl_fd_link is pbl_real and path.same_file(pbl_fd_path, pbl_path) is yes then
+                set pbl_bound to yes
+            end
+        catch pbl_bound_error
+            set pbl_bound to no
+        end
+        if pbl_bound is no then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file identity changed while opening"}
+        end
+        set pbl_pinned_id to CsvInspector.descriptor_identity(pbl_fd_path)
+        if pbl_pinned_id.ok is not yes then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file identity unavailable"}
+        end
+        // Stream through a separate handle opened from the pinned descriptor
+        // path and verify its inode/mount identity against the pinned handle.
+        set pbl_before_stream to CsvInspector.matching_bound_descriptor_entries(pbl_real)
+        set pbl_stream_handle to nothing
+        try
+            set pbl_stream_handle to files.open_lines(pbl_fd_path)
+        catch pbl_stream_open_error
+            set pbl_stream_handle to nothing
+        end
+        if pbl_stream_handle is nothing then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "cannot read file"}
+        end
+        set pbl_stream_fd_path to CsvInspector.find_new_matching_descriptor(pbl_real, pbl_before_stream)
+        if pbl_stream_fd_path is "" then
+            CsvInspector.close_handle_quiet(pbl_stream_handle)
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file identity changed while opening"}
+        end
+        set pbl_stream_id to CsvInspector.descriptor_identity(pbl_stream_fd_path)
+        if CsvInspector.descriptor_identity_equal(pbl_pinned_id, pbl_stream_id) is no then
+            CsvInspector.close_handle_quiet(pbl_stream_handle)
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file identity changed while opening"}
         end
         set pbl_keep to yes
         set pbl_active to yes
@@ -1157,12 +1463,26 @@ module CsvInspector
         set pbl_line_count to 0
         set pbl_failed to ""
         while pbl_keep is yes
-            set pbl_line to nothing
-            try
-                set pbl_line to files.next_line(pbl_handle)
-            catch pbl_next_error
-                set pbl_failed to "cannot read file"
-                set pbl_keep to no
+            // Recheck path metadata periodically so a growing newline-free
+            // file is rejected before the next unbounded line allocation.
+            if pbl_line_count % 256 is 0 then
+                set pbl_grown_stat to CsvInspector.lstat_optional(pbl_path)
+                if pbl_grown_stat is nothing or pbl_grown_stat.is_symlink is yes or pbl_grown_stat.kind is not "file" then
+                    set pbl_failed to "file changed while reading"
+                    set pbl_keep to no
+                else if is_number(pbl_grown_stat.size) and pbl_grown_stat.size > pbl_max_bytes then
+                    set pbl_failed to "file exceeds size limit"
+                    set pbl_keep to no
+                end
+            end
+            if pbl_failed is "" then
+                set pbl_line to nothing
+                try
+                    set pbl_line to files.next_line(pbl_stream_handle)
+                catch pbl_next_error
+                    set pbl_failed to "cannot read file"
+                    set pbl_keep to no
+                end
             end
             if pbl_failed is "" then
                 if pbl_line is nothing then
@@ -1182,7 +1502,10 @@ module CsvInspector
                     else
                         set pbl_content_bytes to pbl_content_bytes + pbl_line_bytes
                         set pbl_line_count to pbl_line_count + 1
-                        if pbl_content_bytes > pbl_max_bytes or pbl_content_bytes + pbl_line_count - 1 > pbl_max_bytes then
+                        if pbl_line_count > MAX_READ_LINES then
+                            set pbl_failed to "file exceeds line limit"
+                            set pbl_keep to no
+                        else if pbl_content_bytes > pbl_max_bytes or pbl_content_bytes + pbl_line_count - 1 > pbl_max_bytes then
                             set pbl_failed to "file exceeds size limit"
                             set pbl_keep to no
                         end
@@ -1191,10 +1514,48 @@ module CsvInspector
             end
         end
         if pbl_active is yes then
-            CsvInspector.close_handle_quiet(pbl_handle)
+            CsvInspector.close_handle_quiet(pbl_stream_handle)
         end
         if pbl_failed is not "" then
+            CsvInspector.close_handle_quiet(pbl_handle)
             give back {ok: no, message: pbl_failed}
+        end
+        set pbl_after_stat to CsvInspector.lstat_optional(pbl_path)
+        if pbl_after_stat is nothing or pbl_after_stat.is_symlink is yes or pbl_after_stat.kind is not "file" then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while reading"}
+        end
+        if pbl_reported_size > 0 and is_number(pbl_after_stat.size) and pbl_after_stat.size is not pbl_reported_size then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while reading"}
+        end
+        set pbl_after_real to ""
+        try
+            set pbl_after_real to to_text(path.realpath(pbl_path))
+        catch pbl_after_real_error
+            set pbl_after_real to ""
+        end
+        if pbl_after_real is not pbl_real then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while reading"}
+        end
+        set pbl_after_bound to no
+        try
+            set pbl_fd_link_after to to_text(path.readlink(pbl_fd_path))
+            if pbl_fd_link_after is pbl_real and path.same_file(pbl_fd_path, pbl_path) is yes then
+                set pbl_after_bound to yes
+            end
+        catch pbl_after_bound_error
+            set pbl_after_bound to no
+        end
+        if pbl_after_bound is no then
+            CsvInspector.close_handle_quiet(pbl_handle)
+            give back {ok: no, message: "file changed while reading"}
+        end
+        set pbl_after_id to CsvInspector.descriptor_identity(pbl_fd_path)
+        CsvInspector.close_handle_quiet(pbl_handle)
+        if CsvInspector.descriptor_identity_equal(pbl_pinned_id, pbl_after_id) is no then
+            give back {ok: no, message: "file changed while reading"}
         end
         give back {ok: yes, message: ""}
     end
@@ -1328,10 +1689,13 @@ module CsvInspector
             give back {ok: no, key: "", message: "snapshot key must be text"}
         end
         if skv_value is "" then
-            give back {ok: yes, key: "", message: ""}
+            give back {ok: no, key: "", message: "snapshot key is present but empty"}
         end
         if length(skv_value) > 4096 or CsvInspector.text_has_nul(skv_value) is yes then
             give back {ok: no, key: "", message: "snapshot key material exceeds limits or contains NUL"}
+        end
+        if trim(skv_value) is "" then
+            give back {ok: no, key: "", message: "snapshot key material must not be empty or whitespace-only"}
         end
         if CsvInspector.text_strict_utf8_valid(skv_value) is no then
             give back {ok: no, key: "", message: "snapshot key material is not valid UTF-8"}
@@ -1344,6 +1708,14 @@ module CsvInspector
         end
         if skv_bytes is nothing or length(skv_bytes) > 4096 then
             give back {ok: no, key: "", message: "snapshot key material exceeds byte limit"}
+        end
+        if length(skv_bytes) < MIN_SNAPSHOT_KEY_BYTES then
+            give back {ok: no, key: "", message: "snapshot key material is too short (minimum " + to_text(MIN_SNAPSHOT_KEY_BYTES) + " bytes)"}
+        end
+        for each skv_byte in skv_bytes
+            if not is_number(skv_byte) or skv_byte < 32 or skv_byte is 127 then
+                give back {ok: no, key: "", message: "snapshot key material contains control bytes"}
+            end
         end
         try
             if bytes.text(skv_bytes) is not skv_value then
@@ -1472,11 +1844,25 @@ module CsvInspector
         give back tul_total <= tul_max_bytes
     end
 
+    to snapshot_sha256_hex(sh_value)
+        set ssh_digest to ""
+        try
+            set ssh_digest to to_text(hash.sha256(sh_value))
+        catch ssh_error
+            give back ""
+        end
+        if CsvInspector.is_sha256_hex(ssh_digest) is no then
+            give back ""
+        end
+        give back lowercase(ssh_digest)
+    end
+
     to snapshot_hmac_sha256(shm_key_text, shm_message)
         if not is_text(shm_key_text) or shm_key_text is "" or not is_text(shm_message) then
             give back ""
         end
-        if CsvInspector.text_utf8_within_limit(shm_key_text, 4096) is no then
+        set shm_key_checked to CsvInspector.snapshot_key_validate_value(shm_key_text)
+        if shm_key_checked.ok is no then
             give back ""
         end
         if CsvInspector.text_utf8_within_limit(shm_message, MAX_HMAC_MESSAGE_BYTES) is no then
@@ -1486,7 +1872,7 @@ module CsvInspector
         set shm_message_bytes to []
         set shm_inner_hex to ""
         try
-            set shm_key to bytes.from_text(shm_key_text)
+            set shm_key to bytes.from_text(shm_key_checked.key)
             if length(shm_key) > 4096 then
                 give back ""
             end
@@ -1495,8 +1881,12 @@ module CsvInspector
                 give back ""
             end
             if length(shm_key) > 64 then
-                set shm_key to hex.decode(to_text(hash.sha256(shm_key)))
-                if not is_list(shm_key) or length(shm_key) > 64 then
+                set shm_hashed_hex to CsvInspector.snapshot_sha256_hex(shm_key)
+                if shm_hashed_hex is "" then
+                    give back ""
+                end
+                set shm_key to hex.decode(shm_hashed_hex)
+                if not is_list(shm_key) or length(shm_key) is not 32 then
                     give back ""
                 end
             end
@@ -1515,13 +1905,19 @@ module CsvInspector
             set shm_i to shm_i + 1
         end
         try
-            set shm_inner_hex to hash_sha256(chain(shm_ipad, shm_message_bytes))
-            set shm_inner to hex.decode(shm_inner_hex)
-            set shm_tag to hash_sha256(chain(shm_opad, shm_inner))
-            if not is_text(shm_tag) then
+            set shm_inner_hex to CsvInspector.snapshot_sha256_hex(chain(shm_ipad, shm_message_bytes))
+            if shm_inner_hex is "" then
                 give back ""
             end
-            give back shm_tag
+            set shm_inner to hex.decode(shm_inner_hex)
+            if not is_list(shm_inner) or length(shm_inner) is not 32 then
+                give back ""
+            end
+            set shm_tag to CsvInspector.snapshot_sha256_hex(chain(shm_opad, shm_inner))
+            if shm_tag is "" then
+                give back ""
+            end
+            give back lowercase(shm_tag)
         catch shm_error2
             give back ""
         end
@@ -1531,7 +1927,11 @@ module CsvInspector
         if not is_text(scw_key) or scw_key is "" then
             give back ""
         end
-        give back CsvInspector.snapshot_checksum_value(body_text, scw_key)
+        set scw_checked to CsvInspector.snapshot_key_validate_value(scw_key)
+        if scw_checked.ok is no then
+            give back ""
+        end
+        give back CsvInspector.snapshot_checksum_value(body_text, scw_checked.key)
     end
 
     to snapshot_checksum_unkeyed(body_text)
@@ -1547,16 +1947,14 @@ module CsvInspector
         end
         try
             if scw_key is not "" then
-                if length(scw_key) > 4096 or CsvInspector.text_has_nul(scw_key) is yes then
-                    give back ""
-                end
-                if CsvInspector.text_utf8_within_limit(scw_key, 4096) is no then
+                set scw_checked to CsvInspector.snapshot_key_validate_value(scw_key)
+                if scw_checked.ok is no then
                     give back ""
                 end
                 if CsvInspector.text_utf8_within_limit(body_text, MAX_SNAPSHOT_BYTES) is no then
                     give back ""
                 end
-                set sc_tag to CsvInspector.snapshot_hmac_sha256(scw_key, "csv_inspector-snapshot-keyed-v1\n" + body_text)
+                set sc_tag to CsvInspector.snapshot_hmac_sha256(scw_checked.key, "csv_inspector-snapshot-keyed-v1\n" + body_text)
                 if sc_tag is "" then
                     give back ""
                 end
@@ -1565,8 +1963,8 @@ module CsvInspector
             if CsvInspector.text_utf8_within_limit(body_text, MAX_SNAPSHOT_BYTES) is no then
                 give back ""
             end
-            set sc_hash to lowercase(to_text(hash_sha256(body_text)))
-            if not is_text(sc_hash) then
+            set sc_hash to CsvInspector.snapshot_sha256_hex(body_text)
+            if sc_hash is "" then
                 give back ""
             end
             give back sc_hash
@@ -1590,7 +1988,11 @@ module CsvInspector
         if not is_text(sth_key) or sth_key is "" then
             give back ""
         end
-        give back CsvInspector.snapshot_table_hash_value(table_text, sth_key)
+        set sth_checked to CsvInspector.snapshot_key_validate_value(sth_key)
+        if sth_checked.ok is no then
+            give back ""
+        end
+        give back CsvInspector.snapshot_table_hash_value(table_text, sth_checked.key)
     end
 
     to snapshot_table_hash_unkeyed(table_text)
@@ -1603,16 +2005,14 @@ module CsvInspector
         end
         try
             if sth_key is not "" then
-                if length(sth_key) > 4096 or CsvInspector.text_has_nul(sth_key) is yes then
-                    give back ""
-                end
-                if CsvInspector.text_utf8_within_limit(sth_key, 4096) is no then
+                set sth_checked to CsvInspector.snapshot_key_validate_value(sth_key)
+                if sth_checked.ok is no then
                     give back ""
                 end
                 if CsvInspector.text_utf8_within_limit(table_text, MAX_SNAPSHOT_BYTES) is no then
                     give back ""
                 end
-                set sth_tag to CsvInspector.snapshot_hmac_sha256(sth_key, "csv_inspector-table-keyed-v1\n" + table_text)
+                set sth_tag to CsvInspector.snapshot_hmac_sha256(sth_checked.key, "csv_inspector-table-keyed-v1\n" + table_text)
                 if sth_tag is "" then
                     give back ""
                 end
@@ -1621,8 +2021,8 @@ module CsvInspector
             if CsvInspector.text_utf8_within_limit(table_text, MAX_SNAPSHOT_BYTES) is no then
                 give back ""
             end
-            set sth_hash to lowercase(to_text(hash_sha256(table_text)))
-            if not is_text(sth_hash) then
+            set sth_hash to CsvInspector.snapshot_sha256_hex(table_text)
+            if sth_hash is "" then
                 give back ""
             end
             give back sth_hash
@@ -1679,15 +2079,30 @@ module CsvInspector
         if CsvInspector.text_utf8_within_limit(h_right, MAX_SECURE_EQUAL_CHARS * 4) is no then
             give back no
         end
-        set h_ld to ""
-        set h_rd to ""
-        try
-            set h_ld to lowercase(to_text(hash_sha256(h_left)))
-            set h_rd to lowercase(to_text(hash_sha256(h_right)))
-        catch h_hash_error
+        set h_ld to CsvInspector.snapshot_sha256_hex(h_left)
+        set h_rd to CsvInspector.snapshot_sha256_hex(h_right)
+        if h_ld is "" or h_rd is "" then
             give back no
         end
         give back CsvInspector.checksum_digest_equal(h_ld, h_rd)
+    end
+
+    to snapshot_text_equal_bounded(h_left, h_right)
+        if not is_text(h_left) or not is_text(h_right) then
+            give back no
+        end
+        if CsvInspector.text_utf8_within_limit(h_left, MAX_SNAPSHOT_BYTES) is no then
+            give back no
+        end
+        if CsvInspector.text_utf8_within_limit(h_right, MAX_SNAPSHOT_BYTES) is no then
+            give back no
+        end
+        set h_left_digest to CsvInspector.snapshot_sha256_hex(h_left)
+        set h_right_digest to CsvInspector.snapshot_sha256_hex(h_right)
+        if h_left_digest is "" or h_right_digest is "" then
+            give back no
+        end
+        give back CsvInspector.checksum_digest_equal(h_left_digest, h_right_digest)
     end
 
     to is_finite_number(h_value)
@@ -1710,52 +2125,53 @@ module CsvInspector
         if length(h_text) > MAX_SNAPSHOT_BYTES then
             give back MAX_SNAPSHOT_BYTES + 1
         end
-        set h_raw_bytes to 0
+        set h_raw to []
         try
             set h_raw to bytes.from_text(h_text)
-            set h_raw_bytes to length(h_raw)
         catch h_bytes_error
             give back MAX_SNAPSHOT_BYTES + 1
         end
+        set h_raw_bytes to length(h_raw)
         if h_raw_bytes > MAX_SNAPSHOT_BYTES then
             give back MAX_SNAPSHOT_BYTES + 1
         end
-        // Exact JSON string escape accounting over UTF-8 bytes. Use strict
-        // \A...\z anchors so trailing newlines/multiline controls are never
-        // misclassified as printable ASCII.
+        // Exact JSON string escape accounting over UTF-8 bytes with bounded
+        // constant-pass regex/count aggregates (no 32x per-control scans and
+        // no per-character Redblue loop on large cells).
         set h_total to h_raw_bytes + 2
         if h_total > MAX_SNAPSHOT_BYTES then
             give back MAX_SNAPSHOT_BYTES + 1
         end
-        set h_printable to no
+        set h_needs_escape to yes
         try
-            if regex.is_match(h_text, "\\A[\\u0020-\\u007E]*\\z") is yes then
-                set h_printable to yes
+            if regex.is_match(h_text, "[\\x00-\\x1F\"\\\\]") is no then
+                set h_needs_escape to no
             end
-        catch h_regex_error
-            set h_printable to no
+        catch h_escape_probe_error
+            set h_needs_escape to yes
+        end
+        if h_needs_escape is no then
+            give back h_total
         end
         set h_total to h_total + text.count(h_text, "\"") + text.count(h_text, "\\")
         if h_total > MAX_SNAPSHOT_BYTES then
             give back MAX_SNAPSHOT_BYTES + 1
         end
-        if h_printable is yes then
-            give back h_total
+        set h_control_text to ""
+        set h_short_text to ""
+        try
+            set h_control_text to regex.replace(h_text, "[^\\x00-\\x1F]", "")
+            set h_short_text to regex.replace(h_text, "[^\\x08\\x09\\x0A\\x0C\\x0D]", "")
+        catch h_escape_regex_error
+            give back MAX_SNAPSHOT_BYTES + 1
         end
-        set h_code to 0
-        while h_code < 32
-            set h_count to text.count(h_text, bytes.text([h_code]))
-            if h_count > 0 then
-                if h_code is 8 or h_code is 9 or h_code is 10 or h_code is 12 or h_code is 13 then
-                    set h_total to h_total + h_count
-                else
-                    set h_total to h_total + h_count * 5
-                end
-                if h_total > MAX_SNAPSHOT_BYTES then
-                    give back MAX_SNAPSHOT_BYTES + 1
-                end
+        set h_controls to length(h_control_text)
+        if h_controls > 0 then
+            set h_short to length(h_short_text)
+            set h_total to h_total + h_short + (h_controls - h_short) * 5
+            if h_total > MAX_SNAPSHOT_BYTES then
+                give back MAX_SNAPSHOT_BYTES + 1
             end
-            set h_code to h_code + 1
         end
         give back h_total
     end
@@ -1767,35 +2183,88 @@ module CsvInspector
         if h_depth < 0 or math.floor(h_depth) is not h_depth then
             give back -1
         end
-        // Iterative traversal: Redblue recursion reuses function-local
-        // bindings, so recursive walks would corrupt depth/node totals.
-        set jb_stack to [{value: h_value, depth: math.floor(h_depth)}]
-        set jb_nodes to 0
-        while length(jb_stack) > 0
-            set jb_top to length(jb_stack) - 1
-            set jb_task to jb_stack[jb_top]
-            set jb_stack to take(jb_stack, jb_top)
-            set jb_depth to jb_task.depth
-            if jb_depth > MAX_SNAPSHOT_DEPTH then
-                give back -1
-            end
-            set jb_nodes to jb_nodes + 1
-            if jb_nodes > MAX_JSON_NODES then
-                give back -1
-            end
-            set jb_value to jb_task.value
-            if is_list(jb_value) then
-                set jb_i to length(jb_value) - 1
-                while jb_i >= 0
-                    set jb_stack to push(jb_stack, {value: jb_value[jb_i], depth: jb_depth + 1})
-                    set jb_i to jb_i - 1
-                end
-            else if is_record(jb_value) then
-                set jb_keys to keys(jb_value)
-                set jb_i to length(jb_keys) - 1
-                while jb_i >= 0
-                    set jb_stack to push(jb_stack, {value: collections.field(jb_value, jb_keys[jb_i]), depth: jb_depth + 1})
-                    set jb_i to jb_i - 1
+        set jb_root_depth to math.floor(h_depth)
+        if jb_root_depth > MAX_SNAPSHOT_DEPTH then
+            give back -1
+        end
+        set jb_nodes to 1
+        if jb_nodes > MAX_JSON_NODES then
+            give back -1
+        end
+        set jb_active to no
+        set jb_kind to ""
+        set jb_value to nothing
+        set jb_keys to []
+        set jb_index to 0
+        set jb_count to 0
+        set jb_child_depth to jb_root_depth + 1
+        if is_list(h_value) then
+            set jb_active to yes
+            set jb_kind to "list"
+            set jb_value to h_value
+            set jb_count to length(h_value)
+        else if is_record(h_value) then
+            set jb_active to yes
+            set jb_kind to "record"
+            set jb_value to h_value
+            set jb_keys to keys(h_value)
+            set jb_count to length(jb_keys)
+        end
+        // Depth-first cursor traversal: the active container cursor lives in
+        // locals and only parent containers go on the stack (bounded by
+        // MAX_SNAPSHOT_DEPTH), so flat 2M-node arrays do zero list copying per
+        // scalar child and never materialize a pending task stack.
+        set jb_stack to []
+        while jb_active is yes
+            set jb_chunk_steps to 0
+            while jb_active is yes and jb_chunk_steps < LOOP_CHUNK
+                set jb_chunk_steps to jb_chunk_steps + 1
+                if jb_index >= jb_count then
+                    if length(jb_stack) is 0 then
+                        set jb_active to no
+                    else
+                        set jb_top to length(jb_stack) - 1
+                        set jb_frame to jb_stack[jb_top]
+                        set jb_stack to take(jb_stack, jb_top)
+                        set jb_kind to jb_frame.kind
+                        set jb_value to jb_frame.value
+                        set jb_keys to jb_frame.keys
+                        set jb_index to jb_frame.index
+                        set jb_count to jb_frame.count
+                        set jb_child_depth to jb_frame.child_depth
+                    end
+                else
+                    set jb_child to nothing
+                    if jb_kind is "list" then
+                        set jb_child to jb_value[jb_index]
+                    else
+                        set jb_child to collections.field(jb_value, jb_keys[jb_index])
+                    end
+                    set jb_index to jb_index + 1
+                    if jb_child_depth > MAX_SNAPSHOT_DEPTH then
+                        give back -1
+                    end
+                    set jb_nodes to jb_nodes + 1
+                    if jb_nodes > MAX_JSON_NODES then
+                        give back -1
+                    end
+                    if is_list(jb_child) then
+                        append("jb_stack", {kind: jb_kind, value: jb_value, keys: jb_keys, index: jb_index, count: jb_count, child_depth: jb_child_depth})
+                        set jb_kind to "list"
+                        set jb_value to jb_child
+                        set jb_keys to []
+                        set jb_index to 0
+                        set jb_count to length(jb_child)
+                        set jb_child_depth to jb_child_depth + 1
+                    else if is_record(jb_child) then
+                        append("jb_stack", {kind: jb_kind, value: jb_value, keys: jb_keys, index: jb_index, count: jb_count, child_depth: jb_child_depth})
+                        set jb_kind to "record"
+                        set jb_value to jb_child
+                        set jb_keys to keys(jb_child)
+                        set jb_index to 0
+                        set jb_count to length(jb_keys)
+                        set jb_child_depth to jb_child_depth + 1
+                    end
                 end
             end
         end
@@ -2348,6 +2817,9 @@ module CsvInspector
         while h2_i < h2_header_count
             set h2_header to h2_headers[h2_i]
             if not is_text(h2_header) then
+                give back no
+            end
+            if CsvInspector.text_strict_utf8_valid(h2_header) is no then
                 give back no
             end
             if trim(h2_header) is "" then
@@ -3092,6 +3564,22 @@ module CsvInspector
         give back dig_value
     end
 
+    to numeric_ascii_bytes(ttz_text)
+        if not is_text(ttz_text) then
+            give back nothing
+        end
+        set ttz_bytes to nothing
+        try
+            set ttz_bytes to bytes.from_text(ttz_text)
+        catch ttz_error
+            give back nothing
+        end
+        if ttz_bytes is nothing or length(ttz_bytes) is not length(ttz_text) then
+            give back nothing
+        end
+        give back ttz_bytes
+    end
+
     to trim_trailing_zeros_text(ttz_text)
         if not is_text(ttz_text) or ttz_text is "" then
             give back {ok: no, text: "", removed: 0}
@@ -3529,10 +4017,12 @@ module CsvInspector
         if dpa_mag is "0" then
             give back {ok: yes, sign: 0, digits: "", exp_num: 0, exp_text: "0"}
         end
-        while length(dpa_mag) > 1 and ends_with(dpa_mag, "0")
-            set dpa_mag to text.slice(dpa_mag, 0, length(dpa_mag) - 1)
-            set dpa_min to dpa_min + 1
+        set dpa_trimmed to CsvInspector.trim_trailing_zeros_text(dpa_mag)
+        if dpa_trimmed.ok is no then
+            give back {ok: no}
         end
+        set dpa_mag to dpa_trimmed.text
+        set dpa_min to dpa_min + dpa_trimmed.removed
         set dpa_exp to dpa_min + length(dpa_mag) - 1
         if math.abs(dpa_exp) > 1000000000 then
             give back {ok: no}
@@ -3615,9 +4105,11 @@ module CsvInspector
             give back {ok: yes, sign: 0, digits: "", exp_num: 0, exp_text: "0"}
         end
         set dpm_exp to dpm_left.exp_num + dpm_right.exp_num + length(dpm_digits) - dpm_left_len - dpm_right_len + 1
-        while length(dpm_digits) > 1 and ends_with(dpm_digits, "0")
-            set dpm_digits to text.slice(dpm_digits, 0, length(dpm_digits) - 1)
+        set dpm_trimmed to CsvInspector.trim_trailing_zeros_text(dpm_digits)
+        if dpm_trimmed.ok is no then
+            give back {ok: no}
         end
+        set dpm_digits to dpm_trimmed.text
         if math.abs(dpm_exp) > 1000000000 then
             give back {ok: no}
         end
@@ -3777,17 +4269,32 @@ module CsvInspector
             set div_pos to length(div_q) - div_frac
             set div_text to text.slice(div_q, 0, div_pos) + "." + text.slice(div_q, div_pos, length(div_q) - div_pos)
         end
-        while ends_with(div_text, "0")
-            set div_text to text.slice(div_text, 0, length(div_text) - 1)
+        // Trim the decimal representation with single-pass index scans and
+        // one slice each so long quotients stay strictly linear-time.
+        set div_bytes to CsvInspector.numeric_ascii_bytes(div_text)
+        if not is_list(div_bytes) then
+            give back {ok: no, text: nothing}
         end
-        if ends_with(div_text, ".") then
-            set div_text to text.slice(div_text, 0, length(div_text) - 1)
+        set div_end to length(div_bytes)
+        while div_end > 0 and div_bytes[div_end - 1] is 48
+            set div_end to div_end - 1
         end
-        while length(div_text) > 1 and starts_with(div_text, "0") and not starts_with(div_text, "0.")
-            set div_text to text.slice(div_text, 1, length(div_text) - 1)
+        if div_end > 0 and div_bytes[div_end - 1] is 46 then
+            set div_end to div_end - 1
         end
+        set div_text to text.slice(div_text, 0, div_end)
         if div_text is "" then
             set div_text to "0"
+        end
+        if not starts_with(div_text, "0.") then
+            set div_start to 0
+            set div_len to length(div_text)
+            while div_start < div_len - 1 and div_bytes[div_start] is 48
+                set div_start to div_start + 1
+            end
+            if div_start > 0 then
+                set div_text to text.slice(div_text, div_start, div_len - div_start)
+            end
         end
         if div_parts.sign < 0 and div_text is not "0" then
             set div_text to "-" + div_text
@@ -3944,9 +4451,11 @@ module CsvInspector
             give back {ok: yes, sign: 0, exp: 0, exp_num: 0, exp_text: "0", digits: ""}
         end
         set f18_ci_digits to text.slice(f18_ci_combined, f18_ci_lead, length(f18_ci_combined) - f18_ci_lead)
-        while length(f18_ci_digits) > 1 and ends_with(f18_ci_digits, "0")
-            set f18_ci_digits to text.slice(f18_ci_digits, 0, length(f18_ci_digits) - 1)
+        set f18_ci_trimmed to CsvInspector.trim_trailing_zeros_text(f18_ci_digits)
+        if f18_ci_trimmed.ok is no then
+            give back {ok: no}
         end
+        set f18_ci_digits to f18_ci_trimmed.text
         set f18_ci_sign to 1
         if f18_ci_match.groups[1] is "-" then
             set f18_ci_sign to -1
@@ -4146,12 +4655,18 @@ module CsvInspector
             if length(f21_ci_cell_text) > MAX_SORT_CELL_CHARS then
                 give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
-            set f21_ci_key to CsvInspector.sort_key_for_value(f21_ci_cell_text)
-            if f21_ci_key.bytes < 0 then
+            // Charge the full source cell width before parsing/normalizing
+            // its numeric key so wide-digit inputs are budgeted up front.
+            set f21_ci_cell_bytes to CsvInspector.text_byte_length_safe(f21_ci_cell_text)
+            if f21_ci_cell_bytes < 0 then
                 give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
-            set f21_ci_input_bytes to f21_ci_input_bytes + f21_ci_key.bytes + 1
+            set f21_ci_input_bytes to f21_ci_input_bytes + f21_ci_cell_bytes + 1
             if f21_ci_input_bytes > MAX_SORT_BYTE_WORK then
+                give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
+            end
+            set f21_ci_key to CsvInspector.sort_key_for_value(f21_ci_cell_text)
+            if f21_ci_key.bytes is not f21_ci_cell_bytes then
                 give back CsvInspector.table_error_result(f21_ci_table, "sort work budget exceeded")
             end
             append("f21_ci_items", {row: f21_ci_row, key: f21_ci_key})
@@ -4398,6 +4913,8 @@ module CsvInspector
         set f25_ci_numbers to []
         set f25_ci_number_raws to []
         set f25_ci_bytes to 0
+        set f25_ci_decimal_work to 0
+        set f25_ci_max_digits to 1
         for each f25_row in f25_ci_table.rows
             set f25_ci_value to CsvInspector.cell(f25_row, f25_ci_index)
             set f25_ci_value_text to to_text(f25_ci_value)
@@ -4416,8 +4933,27 @@ module CsvInspector
                 append("f25_ci_present", f25_ci_value)
                 set f25_ci_number to CsvInspector.number_or_nothing(f25_ci_value)
                 if f25_ci_number is not nothing then
+                    set f25_ci_numeric_raw to trim(to_text(f25_ci_value))
                     append("f25_ci_numbers", f25_ci_number)
-                    append("f25_ci_number_raws", trim(to_text(f25_ci_value)))
+                    append("f25_ci_number_raws", f25_ci_numeric_raw)
+                    // Charge decimal normalization/alignment width up front,
+                    // including any long-zero trimming work, before exact
+                    // arithmetic can run over many wide values.
+                    set f25_ci_width_part to CsvInspector.numeric_parts(f25_ci_numeric_raw)
+                    set f25_ci_work_width to 1
+                    if f25_ci_width_part.ok is yes then
+                        set f25_ci_work_width to length(f25_ci_width_part.digits)
+                        if f25_ci_work_width < 1 then
+                            set f25_ci_work_width to 1
+                        end
+                    end
+                    if f25_ci_work_width > f25_ci_max_digits then
+                        set f25_ci_max_digits to f25_ci_work_width
+                    end
+                    set f25_ci_decimal_work to f25_ci_decimal_work + f25_ci_max_digits + 8
+                    if f25_ci_decimal_work > MAX_STATS_DECIMAL_WORK then
+                        give back nothing
+                    end
                 end
             end
         end
@@ -4492,6 +5028,15 @@ module CsvInspector
                                 set f25_ci_dev_ok to no
                                 break
                             end
+                            set f25_ci_dev_width to length(f25_ci_raw_parts.digits)
+                            if f25_ci_dev_width < 1 then
+                                set f25_ci_dev_width to 1
+                            end
+                            set f25_ci_decimal_work to f25_ci_decimal_work + f25_ci_dev_width * f25_ci_dev_width + f25_ci_dev_width * 4 + 64
+                            if f25_ci_decimal_work > MAX_STATS_DECIMAL_WORK then
+                                set f25_ci_dev_ok to no
+                                break
+                            end
                             set f25_ci_dev to CsvInspector.decimal_parts_add(f25_ci_raw_parts, f25_ci_neg_mean)
                             if f25_ci_dev.ok is no then
                                 set f25_ci_dev_ok to no
@@ -4504,6 +5049,11 @@ module CsvInspector
                             end
                             set f25_ci_sq_text to CsvInspector.decimal_parts_to_text(f25_ci_sq)
                             if f25_ci_sq_text is nothing then
+                                set f25_ci_dev_ok to no
+                                break
+                            end
+                            set f25_ci_decimal_work to f25_ci_decimal_work + length(f25_ci_sq_text) + 8
+                            if f25_ci_decimal_work > MAX_STATS_DECIMAL_WORK then
                                 set f25_ci_dev_ok to no
                                 break
                             end
@@ -4617,7 +5167,11 @@ module CsvInspector
                 if length(f30_ci_text) > MAX_RENDER_CELL_CHARS then
                     give back "Error: render exceeds cell limit"
                 end
-                set f30_ci_bytes to f30_ci_bytes + length(bytes.from_text(f30_ci_text)) + 1
+                set f30_ci_text_bytes to CsvInspector.text_byte_length_safe(f30_ci_text)
+                if f30_ci_text_bytes < 0 then
+                    give back "Error: render exceeds byte limit"
+                end
+                set f30_ci_bytes to f30_ci_bytes + f30_ci_text_bytes + 1
                 if f30_ci_bytes > MAX_RENDER_BYTES then
                     give back "Error: render exceeds byte limit"
                 end
@@ -4631,7 +5185,11 @@ module CsvInspector
                         if length(f30_ci_text) > MAX_RENDER_CELL_CHARS then
                             give back "Error: render exceeds cell limit"
                         end
-                        set f30_ci_bytes to f30_ci_bytes + length(bytes.from_text(f30_ci_text)) + 1
+                        set f30_ci_text_bytes to CsvInspector.text_byte_length_safe(f30_ci_text)
+                        if f30_ci_text_bytes < 0 then
+                            give back "Error: render exceeds byte limit"
+                        end
+                        set f30_ci_bytes to f30_ci_bytes + f30_ci_text_bytes + 1
                         if f30_ci_bytes > MAX_RENDER_BYTES then
                             give back "Error: render exceeds byte limit"
                         end
@@ -4759,15 +5317,24 @@ module CsvInspector
     end
 
     to sanitize_text_model(f32_ci_text, f32_ci_keep_layout)
-        if is_text(f32_ci_text) is no then
-            give back to_text(f32_ci_text)
+        set f32_ci_input to f32_ci_text
+        if is_text(f32_ci_input) is no then
+            set f32_ci_input to ""
+            try
+                set f32_ci_input to to_text(f32_ci_text)
+            catch f32_ci_convert_error
+                give back ""
+            end
         end
-        if length(f32_ci_text) > MAX_SANITIZE_BYTES then
+        if CsvInspector.text_strict_utf8_valid(f32_ci_input) is no then
+            give back ""
+        end
+        if length(f32_ci_input) > MAX_SANITIZE_BYTES then
             give back "[unsafe text exceeds limit]"
         end
         set f32_ci_bytes to nothing
         try
-            set f32_ci_bytes to bytes.from_text(f32_ci_text)
+            set f32_ci_bytes to bytes.from_text(f32_ci_input)
         catch f32_ci_bytes_error
             give back ""
         end
@@ -4781,12 +5348,13 @@ module CsvInspector
         try
             // Strict absolute anchors: a trailing newline or multiline value
             // must never take the printable-ASCII fast path.
-            if regex.is_match(f32_ci_text, "\\A[\\u0020-\\u007E]*\\z") is yes then
-                give back f32_ci_text
+            if regex.is_match(f32_ci_input, "\\A[\\u0020-\\u007E]*\\z") is yes then
+                give back f32_ci_input
             end
         catch error
             set f32_ci_regex_problem to nothing
         end
+        set f32_ci_chunks to []
         set f32_ci_out to []
         set f32_ci_index to 0
         while f32_ci_index < f32_ci_length
@@ -4878,19 +5446,30 @@ module CsvInspector
             end
             if f32_ci_replace is yes then
                 append("f32_ci_out", 32)
+                if length(f32_ci_out) >= 4096 then
+                    append("f32_ci_chunks", bytes.text(f32_ci_out))
+                    set f32_ci_out to []
+                end
                 set f32_ci_index to f32_ci_index + 1
             else
                 if f32_ci_keep is yes then
                     set f32_ci_j to 0
                     while f32_ci_j < f32_ci_width
                         append("f32_ci_out", f32_ci_bytes[f32_ci_index + f32_ci_j])
+                        if length(f32_ci_out) >= 4096 then
+                            append("f32_ci_chunks", bytes.text(f32_ci_out))
+                            set f32_ci_out to []
+                        end
                         set f32_ci_j to f32_ci_j + 1
                     end
                 end
                 set f32_ci_index to f32_ci_index + f32_ci_width
             end
         end
-        give back bytes.text(f32_ci_out)
+        if length(f32_ci_out) > 0 then
+            append("f32_ci_chunks", bytes.text(f32_ci_out))
+        end
+        give back text.join(f32_ci_chunks, "")
     end
 
     to is_bidi_or_separator(f32_ci_second, f32_ci_third)
@@ -5102,7 +5681,10 @@ module CsvInspector
         if f35_ci_count > MAX_REPEAT_COUNT then
             give back ""
         end
-        set f35_ci_value_bytes to length(bytes.from_text(f35_ci_value))
+        set f35_ci_value_bytes to CsvInspector.text_byte_length_safe(f35_ci_value)
+        if f35_ci_value_bytes < 0 then
+            set f35_ci_value_bytes to MAX_SELECT_BYTES + 1
+        end
         if f35_ci_value_bytes > MAX_RENDER_BYTES then
             give back ""
         end
@@ -6274,7 +6856,14 @@ module CsvInspector
         if is_text(h2_text) is no then
             give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input is not text"}], delimiter: ",", record_count: 0, width: 0, message: "input is not text"}
         end
-        if length(bytes.from_text(h2_text)) > MAX_INPUT_BYTES then
+        if CsvInspector.text_strict_utf8_valid(h2_text) is no then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input is not valid UTF-8"}], delimiter: ",", record_count: 0, width: 0, message: "input is not valid UTF-8"}
+        end
+        set h2_input_bytes to CsvInspector.text_byte_length_safe(h2_text)
+        if h2_input_bytes < 0 then
+            give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input is not valid UTF-8"}], delimiter: ",", record_count: 0, width: 0, message: "input is not valid UTF-8"}
+        end
+        if h2_input_bytes > MAX_INPUT_BYTES then
             give back {ok: no, headers: [], rows: [], errors: [{row: 0, message: "input exceeds maximum size"}], delimiter: ",", record_count: 0, width: 0, message: "input exceeds maximum size"}
         end
         if CsvInspector.scan_linebreak_over_limit(h2_text) is yes then
@@ -6565,7 +7154,15 @@ module CsvInspector
         if not is_text(h2_char) or h2_char is "" then
             give back nothing
         end
-        set h2_bytes to bytes.from_text(h2_char)
+        set h2_bytes to nothing
+        try
+            set h2_bytes to bytes.from_text(h2_char)
+        catch h2_bytes_error
+            give back nothing
+        end
+        if h2_bytes is nothing then
+            give back nothing
+        end
         set h2_len to length(h2_bytes)
         if h2_len < 1 or h2_len > 4 then
             give back nothing
@@ -6676,31 +7273,40 @@ module CsvInspector
         give back no
     end
 
-    to first_significant_char(h2_text)
-        if not is_text(h2_text) or h2_text is "" then
+    to first_significant_char(fsc_text)
+        if not is_text(fsc_text) or fsc_text is "" then
             give back ""
         end
         // Use the same complete Unicode ignorable definition as sanitization
         // so format characters, variation selectors, and combining marks
-        // cannot hide a leading spreadsheet formula character.
-        set h2_len to length(h2_text)
-        set h2_i to 0
-        while h2_i < h2_len
-            set h2_char to text.slice(h2_text, h2_i, 1)
-            if CsvInspector.is_formula_ignorable(h2_char) is no then
-                give back h2_char
+        // cannot hide a leading spreadsheet formula character. Use a unique
+        // variable prefix because char_codepoint also uses h2_ locals.
+        set fsc_len to length(fsc_text)
+        set fsc_i to 0
+        while fsc_i < fsc_len
+            set fsc_char to text.slice(fsc_text, fsc_i, 1)
+            if CsvInspector.is_formula_ignorable(fsc_char) is no then
+                give back fsc_char
             end
-            set h2_i to h2_i + 1
+            set fsc_i to fsc_i + 1
         end
         give back ""
     end
 
     to csv_safe_cell(h2_value)
-        set h2_text to to_text(h2_value)
+        set h2_text to ""
+        try
+            set h2_text to to_text(h2_value)
+        catch h2_value_error
+            give back "'"
+        end
         if length(h2_text) is 0 then
             give back h2_text
         end
         set h2_dangerous to no
+        if CsvInspector.text_strict_utf8_valid(h2_text) is no then
+            set h2_dangerous to yes
+        end
         if starts_with(h2_text, "\t") or starts_with(h2_text, "\r") or starts_with(h2_text, "\n") then
             set h2_dangerous to yes
         end
@@ -7262,7 +7868,7 @@ module CsvInspector
             if CsvInspector.is_finite_number(h2_offset) is no then
                 give back {ok: no, options: {}, message: "invalid snapshot offset option"}
             end
-            if h2_offset < 0 or math.floor(h2_offset) is not h2_offset then
+            if h2_offset < 0 or math.floor(h2_offset) is not h2_offset or h2_offset > MAX_SNAPSHOT_OPTION_COUNT then
                 give back {ok: no, options: {}, message: "invalid snapshot offset option"}
             end
             set h2_out.offset to h2_offset
@@ -7272,7 +7878,7 @@ module CsvInspector
             if CsvInspector.is_finite_number(h2_limit) is no then
                 give back {ok: no, options: {}, message: "invalid snapshot limit option"}
             end
-            if h2_limit < 0 or math.floor(h2_limit) is not h2_limit then
+            if h2_limit < 0 or math.floor(h2_limit) is not h2_limit or h2_limit > MAX_SNAPSHOT_OPTION_COUNT then
                 give back {ok: no, options: {}, message: "invalid snapshot limit option"}
             end
             set h2_out.limit to h2_limit
@@ -7310,7 +7916,11 @@ module CsvInspector
         if h2_options.max_width is not nothing then
             set h2_width to h2_options.max_width
             if is_number(h2_width) and CsvInspector.is_finite_number(h2_width) and h2_width >= 0 then
-                set h2_out.max_width to math.floor(h2_width)
+                set h2_width to math.floor(h2_width)
+                if h2_width > MAX_RENDER_WIDTH then
+                    set h2_width to MAX_RENDER_WIDTH
+                end
+                set h2_out.max_width to h2_width
             else
                 set h2_out.max_width to DEFAULT_MAX_WIDTH
             end
@@ -7396,7 +8006,11 @@ module CsvInspector
         if not is_text(spck_key) or spck_key is "" then
             give back {ok: no, payload: nothing, message: "invalid snapshot key: snapshot key must be non-empty"}
         end
-        give back CsvInspector.snapshot_payload_checked_value(h2_table, h2_meta, spck_key)
+        set spck_checked to CsvInspector.snapshot_key_validate_value(spck_key)
+        if spck_checked.ok is no then
+            give back {ok: no, payload: nothing, message: "invalid snapshot key: " + spck_checked.message}
+        end
+        give back CsvInspector.snapshot_payload_checked_value(h2_table, h2_meta, spck_checked.key)
     end
 
     to snapshot_payload_checked_value(h2_table, h2_meta, spck_key)
@@ -7441,8 +8055,20 @@ module CsvInspector
             end
         end
         set h2_table_payload to CsvInspector.snapshot_table(h2_table)
-        set h2_table_json to json.stringify(h2_table_payload)
-        if length(bytes.from_text(h2_table_json)) > MAX_SNAPSHOT_BYTES then
+        set h2_table_json to ""
+        try
+            set h2_table_json to json.stringify(h2_table_payload)
+        catch h2_table_json_error
+            give back {ok: no, payload: nothing, message: "cannot format snapshot"}
+        end
+        if not is_text(h2_table_json) or CsvInspector.text_strict_utf8_valid(h2_table_json) is no then
+            give back {ok: no, payload: nothing, message: "cannot format snapshot"}
+        end
+        set h2_table_json_bytes to CsvInspector.text_byte_length_safe(h2_table_json)
+        if h2_table_json_bytes < 0 then
+            give back {ok: no, payload: nothing, message: "cannot format snapshot"}
+        end
+        if h2_table_json_bytes > MAX_SNAPSHOT_BYTES then
             give back {ok: no, payload: nothing, message: "snapshot exceeds size limit"}
         end
         set h2_source_hash to CsvInspector.snapshot_table_hash_value(h2_table_json, spck_key)
@@ -7477,16 +8103,23 @@ module CsvInspector
         // never enters the snapshot). Without a key they remain explicitly
         // untrusted corruption checks. Invalid key material fails closed
         // instead of silently downgrading to an unkeyed checksum.
-        set fsck_key_checked to CsvInspector.snapshot_key_validate_value(h2_key)
-        if fsck_key_checked.ok is no then
-            give back {ok: no, content: "", message: "invalid snapshot key: " + fsck_key_checked.message}
+        set fsck_effective_key to ""
+        if is_text(h2_key) and h2_key is not "" then
+            set fsck_key_checked to CsvInspector.snapshot_key_validate_value(h2_key)
+            if fsck_key_checked.ok is no then
+                give back {ok: no, content: "", message: "invalid snapshot key: " + fsck_key_checked.message}
+            end
+            set fsck_effective_key to fsck_key_checked.key
         end
         try
             set h2_body to json.stringify(h2_snapshot)
             if not is_text(h2_body) then
                 give back {ok: no, content: "", message: "cannot format snapshot"}
             end
-            set h2_tag to CsvInspector.snapshot_checksum_value(h2_body, fsck_key_checked.key)
+            if CsvInspector.text_strict_utf8_valid(h2_body) is no then
+                give back {ok: no, content: "", message: "cannot format snapshot"}
+            end
+            set h2_tag to CsvInspector.snapshot_checksum_value(h2_body, fsck_effective_key)
             if h2_tag is "" then
                 give back {ok: no, content: "", message: "cannot authenticate snapshot: invalid snapshot key or snapshot data"}
             end
@@ -7532,31 +8165,16 @@ module CsvInspector
     end
 
     to unique_temp_path(h2_base, h2_tag)
-        set h2_pid to CsvInspector.current_pid()
-        set h2_now to time.now()
-        set h2_counter to 0
-        while h2_counter < 100
-            set h2_nonce to to_text(h2_now.nanoseconds) + "." + to_text(h2_counter)
-            try
-                set h2_nonce to h2_nonce + "." + uuid.generate()
-            catch h2_nonce_error
-                set h2_nonce to h2_nonce
-            end
-            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + h2_nonce + ".tmp"
-            if CsvInspector.lstat_optional(h2_candidate) is nothing then
-                give back h2_candidate
-            end
-            set h2_counter to h2_counter + 1
-        end
-        give back ""
+        // Atomically reserve the returned path; never check-then-use.
+        give back CsvInspector.reserve_exclusive_temp(h2_base, h2_tag, "")
     end
 
     to reserve_exclusive_temp(h2_base, h2_tag, h2_content)
-        set h2_pid to CsvInspector.current_pid()
+        set ret_pid to CsvInspector.current_pid()
         set h2_now to time.now()
         set h2_counter to 0
         while h2_counter < 200
-            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(h2_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + "." + uuid.generate() + ".tmp"
+            set h2_candidate to h2_base + "." + h2_tag + "." + to_text(ret_pid) + "." + to_text(h2_now.seconds) + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter) + "." + uuid.generate() + ".tmp"
             set h2_created to no
             try
                 set h2_created to files.create_exclusive(h2_candidate, h2_content)
@@ -7589,27 +8207,54 @@ module CsvInspector
         give back nothing
     end
 
-    to unique_quarantine_path(h2_base)
+    to reserve_quarantine_path(h2_base, h2_content)
         if not is_text(h2_base) then
             give back ""
         end
         if trim(h2_base) is "" then
             give back ""
         end
-        if CsvInspector.lstat_optional(h2_base) is nothing then
-            give back h2_base
-        end
-        set h2_now to time.now()
-        set h2_candidate to h2_base + "." + to_text(h2_now.nanoseconds)
-        set h2_counter to 0
-        while CsvInspector.lstat_optional(h2_candidate) is not nothing and h2_counter < 1000
-            set h2_counter to h2_counter + 1
-            set h2_candidate to h2_base + "." + to_text(h2_now.nanoseconds) + "." + to_text(h2_counter)
-        end
-        if CsvInspector.lstat_optional(h2_candidate) is not nothing then
+        if not is_text(h2_content) then
             give back ""
         end
-        give back h2_candidate
+        // Reserve the destination atomically with create_exclusive. Never
+        // check-then-rename, and never write over an existing path.
+        if CsvInspector.lstat_optional(h2_base) is nothing then
+            set h2_base_created to no
+            try
+                set h2_base_created to files.create_exclusive(h2_base, h2_content)
+            catch h2_base_error
+                set h2_base_created to no
+            end
+            if h2_base_created is yes then
+                give back h2_base
+            end
+        end
+        set h2_now to time.now()
+        set h2_counter to 0
+        while h2_counter < 1000
+            set h2_candidate to h2_base + "." + to_text(h2_now.nanoseconds)
+            if h2_counter > 0 then
+                set h2_candidate to h2_candidate + "." + to_text(h2_counter)
+            end
+            set h2_created to no
+            try
+                set h2_created to files.create_exclusive(h2_candidate, h2_content)
+            catch h2_create_error
+                set h2_created to no
+            end
+            if h2_created is yes then
+                give back h2_candidate
+            end
+            set h2_counter to h2_counter + 1
+        end
+        give back ""
+    end
+
+    to unique_quarantine_path(h2_base)
+        // Atomically reserve a unique quarantine path (with empty placeholder
+        // content) so callers cannot race a later check-then-use.
+        give back CsvInspector.reserve_quarantine_path(h2_base, "")
     end
 
     to snapshot_input_within_limits(h2_table)
@@ -7767,7 +8412,14 @@ module CsvInspector
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": " + h2_formatted.message}
         end
         set h2_content to h2_formatted.content
-        if length(bytes.from_text(h2_content)) > MAX_SNAPSHOT_BYTES then
+        if CsvInspector.text_strict_utf8_valid(h2_content) is no then
+            give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot is not valid UTF-8"}
+        end
+        set h2_content_bytes to CsvInspector.text_byte_length_safe(h2_content)
+        if h2_content_bytes < 0 then
+            give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot is not valid UTF-8"}
+        end
+        if h2_content_bytes > MAX_SNAPSHOT_BYTES then
             give back {ok: no, message: "cannot write snapshot " + h2_safe_path + ": snapshot exceeds size limit"}
         end
         set h2_roundtrip to CsvInspector.parse_snapshot_text_value(h2_content, ssk_key)
@@ -7841,13 +8493,22 @@ module CsvInspector
     end
 
     to parse_snapshot_line_value(h2_line, psl_key)
-        set psl_key_checked to CsvInspector.snapshot_key_validate_value(psl_key)
-        if psl_key_checked.ok is no then
-            give back {ok: no, payload: nothing, message: "invalid snapshot key: " + psl_key_checked.message}
+        if not is_text(psl_key) then
+            give back {ok: no, payload: nothing, message: "invalid snapshot key: snapshot key must be text"}
         end
-        set psl_effective_key to psl_key_checked.key
+        set psl_effective_key to ""
+        if psl_key is not "" then
+            set psl_key_checked to CsvInspector.snapshot_key_validate_value(psl_key)
+            if psl_key_checked.ok is no then
+                give back {ok: no, payload: nothing, message: "invalid snapshot key: " + psl_key_checked.message}
+            end
+            set psl_effective_key to psl_key_checked.key
+        end
         if not is_text(h2_line) then
             give back {ok: no, payload: nothing, message: "snapshot is empty"}
+        end
+        if CsvInspector.text_strict_utf8_valid(h2_line) is no then
+            give back {ok: no, payload: nothing, message: "snapshot is not valid UTF-8"}
         end
         if trim(h2_line) is "" then
             give back {ok: no, payload: nothing, message: "snapshot is empty"}
@@ -7871,7 +8532,11 @@ module CsvInspector
         if CsvInspector.checksum_digest_equal(h2_actual_checksum, h2_checksum) is no then
             give back {ok: no, payload: nothing, message: "snapshot checksum mismatch"}
         end
-        if length(bytes.from_text(h2_body)) > MAX_SNAPSHOT_BYTES then
+        set h2_body_bytes to CsvInspector.text_byte_length_safe(h2_body)
+        if h2_body_bytes < 0 then
+            give back {ok: no, payload: nothing, message: "snapshot is not valid UTF-8"}
+        end
+        if h2_body_bytes > MAX_SNAPSHOT_BYTES then
             give back {ok: no, payload: nothing, message: "snapshot exceeds size limit"}
         end
         if CsvInspector.json_text_within_budget(h2_body, MAX_SNAPSHOT_DEPTH, MAX_JSON_NODES) is no then
@@ -7902,6 +8567,9 @@ module CsvInspector
     to parse_snapshot_text_value(h2_text, pst_key)
         if not is_text(h2_text) then
             give back {ok: no, payload: nothing, message: "snapshot is empty"}
+        end
+        if CsvInspector.text_strict_utf8_valid(h2_text) is no then
+            give back {ok: no, payload: nothing, message: "snapshot is not valid UTF-8"}
         end
         if trim(h2_text) is "" then
             give back {ok: no, payload: nothing, message: "snapshot is empty"}
@@ -7993,7 +8661,7 @@ module CsvInspector
 
     to snapshot_scalar_valid(sv_value)
         if is_text(sv_value) then
-            give back yes
+            give back CsvInspector.text_strict_utf8_valid(sv_value)
         end
         if is_number(sv_value) then
             if CsvInspector.is_finite_number(sv_value) is yes then
@@ -8117,14 +8785,24 @@ module CsvInspector
                 if not is_text(sv_value) then
                     give back no
                 end
-            else if sv_key is "offset" or sv_key is "limit" or sv_key is "max_width" then
+            else if sv_key is "offset" or sv_key is "limit" then
                 if CsvInspector.is_finite_number(sv_value) is no then
                     give back no
                 end
                 if math.floor(sv_value) is not sv_value then
                     give back no
                 end
-                if sv_value < 0 then
+                if sv_value < 0 or sv_value > MAX_SNAPSHOT_OPTION_COUNT then
+                    give back no
+                end
+            else if sv_key is "max_width" then
+                if CsvInspector.is_finite_number(sv_value) is no then
+                    give back no
+                end
+                if math.floor(sv_value) is not sv_value then
+                    give back no
+                end
+                if sv_value < 0 or sv_value > MAX_RENDER_WIDTH then
                     give back no
                 end
             else if sv_key is "lock_timeout" then
@@ -8158,22 +8836,22 @@ module CsvInspector
             give back no
         end
         if h2_payload.app_version is not nothing then
-            if not is_text(h2_payload.app_version) then
+            if not is_text(h2_payload.app_version) or CsvInspector.text_strict_utf8_valid(h2_payload.app_version) is no then
                 give back no
             end
         end
         if h2_payload.saved_at is not nothing then
-            if not is_text(h2_payload.saved_at) then
+            if not is_text(h2_payload.saved_at) or CsvInspector.text_strict_utf8_valid(h2_payload.saved_at) is no then
                 give back no
             end
         end
         if h2_payload.source is not nothing then
-            if not is_text(h2_payload.source) then
+            if not is_text(h2_payload.source) or CsvInspector.text_strict_utf8_valid(h2_payload.source) is no then
                 give back no
             end
         end
         if h2_payload.delimiter is not nothing then
-            if not is_text(h2_payload.delimiter) then
+            if not is_text(h2_payload.delimiter) or CsvInspector.text_strict_utf8_valid(h2_payload.delimiter) is no then
                 give back no
             end
             if CsvInspector.resolve_delimiter(h2_payload.delimiter) is "" then
@@ -8255,6 +8933,9 @@ module CsvInspector
                 if not is_text(h2_cell) then
                     give back no
                 end
+                if CsvInspector.text_strict_utf8_valid(h2_cell) is no then
+                    give back no
+                end
                 if length(h2_cell) > MAX_SNAPSHOT_CELL_CHARS then
                     give back no
                 end
@@ -8271,11 +8952,17 @@ module CsvInspector
     end
 
     to read_snapshot_file_value(h2_path, h2_key)
-        set rsfk_key_checked to CsvInspector.snapshot_key_validate_value(h2_key)
-        if rsfk_key_checked.ok is no then
-            give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: " + rsfk_key_checked.message}
+        if not is_text(h2_key) then
+            give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: snapshot key must be text"}
         end
-        set rsfk_effective_key to rsfk_key_checked.key
+        set rsfk_effective_key to ""
+        if h2_key is not "" then
+            set rsfk_key_checked to CsvInspector.snapshot_key_validate_value(h2_key)
+            if rsfk_key_checked.ok is no then
+                give back {ok: no, payload: nothing, table: nothing, message: "invalid snapshot key: " + rsfk_key_checked.message}
+            end
+            set rsfk_effective_key to rsfk_key_checked.key
+        end
         if not is_text(h2_path) then
             give back {ok: no, payload: nothing, table: nothing, message: "no snapshot path given"}
         end
@@ -8351,33 +9038,14 @@ module CsvInspector
         give back CsvInspector.read_snapshot_file_value(h2_path, "")
     end
 
-    to looks_like_snapshot(h2_path)
-        if not is_text(h2_path) then
+    to snapshot_text_looks_like(h2_text)
+        if not is_text(h2_text) then
             give back no
         end
-        if trim(h2_path) is "" then
-            give back no
-        end
-        set h2_stat to CsvInspector.lstat_optional(h2_path)
-        if h2_stat is nothing then
-            give back no
-        end
-        if h2_stat.is_symlink is yes or h2_stat.kind is not "file" then
-            give back no
-        end
-        if h2_stat.size is not nothing then
-            if h2_stat.size > MAX_SNAPSHOT_BYTES then
-                give back no
-            end
-        end
-        set h2_read to CsvInspector.read_text_bounded(h2_path, MAX_SNAPSHOT_BYTES)
-        if h2_read.ok is no then
-            give back no
-        end
-        set h2_first_newline to text.index_of(h2_read.text, "\n")
-        set h2_first to h2_read.text
+        set h2_first_newline to text.index_of(h2_text, "\n")
+        set h2_first to h2_text
         if h2_first_newline is not nothing then
-            set h2_first to text.slice(h2_read.text, 0, h2_first_newline)
+            set h2_first to text.slice(h2_text, 0, h2_first_newline)
         end
         if length(h2_first) < 66 then
             give back no
@@ -8417,6 +9085,216 @@ module CsvInspector
         give back yes
     end
 
+    to looks_like_snapshot(h2_path)
+        if not is_text(h2_path) then
+            give back no
+        end
+        if trim(h2_path) is "" then
+            give back no
+        end
+        set h2_stat to CsvInspector.lstat_optional(h2_path)
+        if h2_stat is nothing then
+            give back no
+        end
+        if h2_stat.is_symlink is yes or h2_stat.kind is not "file" then
+            give back no
+        end
+        if h2_stat.size is not nothing then
+            if h2_stat.size > MAX_SNAPSHOT_BYTES then
+                give back no
+            end
+        end
+        set h2_read to CsvInspector.read_text_bounded(h2_path, MAX_SNAPSHOT_BYTES)
+        if h2_read.ok is no then
+            give back no
+        end
+        give back CsvInspector.snapshot_text_looks_like(h2_read.text)
+    end
+
+    to pin_regular_text(h2_path, h2_max_bytes)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "no file path given"}
+        end
+        if not is_number(h2_max_bytes) or CsvInspector.is_finite_number(h2_max_bytes) is no or h2_max_bytes < 0 then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "invalid size limit"}
+        end
+        set h2_stat to CsvInspector.lstat_optional(h2_path)
+        if h2_stat is nothing or h2_stat.is_symlink is yes or h2_stat.kind is not "file" then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "not a regular file"}
+        end
+        if not is_number(h2_stat.size) or CsvInspector.is_finite_number(h2_stat.size) is no or h2_stat.size < 0 or h2_stat.size > h2_max_bytes then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file exceeds size limit"}
+        end
+        set h2_expected_size to h2_stat.size
+        set h2_real to ""
+        try
+            set h2_real to to_text(path.realpath(h2_path))
+        catch h2_real_error
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "cannot resolve file"}
+        end
+        if h2_real is "" then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "cannot resolve file"}
+        end
+        set h2_pre to CsvInspector.lstat_optional(h2_path)
+        if h2_pre is nothing or h2_pre.is_symlink is yes or h2_pre.kind is not "file" or h2_pre.size is not h2_expected_size then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file changed before opening"}
+        end
+        set h2_before to CsvInspector.matching_bound_descriptor_entries(h2_real)
+        set h2_handle to nothing
+        try
+            set h2_handle to files.open_lines(h2_real)
+        catch h2_open_error
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "cannot open file"}
+        end
+        if h2_handle is nothing then
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "cannot open file"}
+        end
+        set h2_fd_path to CsvInspector.find_new_matching_descriptor(h2_real, h2_before)
+        if h2_fd_path is "" then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file identity changed while opening"}
+        end
+        set h2_bound to no
+        try
+            if path.same_file(h2_fd_path, h2_path) is yes then
+                set h2_bound to yes
+            end
+        catch h2_bound_error
+            set h2_bound to no
+        end
+        if h2_bound is no then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file identity changed while opening"}
+        end
+        set h2_identity to CsvInspector.descriptor_identity(h2_fd_path)
+        if h2_identity.ok is not yes then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file identity unavailable"}
+        end
+        set h2_text to nothing
+        try
+            set h2_text to files.read(h2_fd_path)
+        catch h2_read_error
+            set h2_text to nothing
+        end
+        if not is_text(h2_text) or CsvInspector.text_strict_utf8_valid(h2_text) is no then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "cannot read file"}
+        end
+        set h2_text_bytes to CsvInspector.text_byte_length_safe(h2_text)
+        if h2_text_bytes < 0 or h2_text_bytes > h2_max_bytes or h2_text_bytes is not h2_expected_size then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file changed while reading"}
+        end
+        set h2_after_stat to CsvInspector.lstat_optional(h2_path)
+        if h2_after_stat is nothing or h2_after_stat.is_symlink is yes or h2_after_stat.kind is not "file" or h2_after_stat.size is not h2_text_bytes then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file changed while reading"}
+        end
+        set h2_after_bound to no
+        try
+            if path.same_file(h2_fd_path, h2_path) is yes then
+                set h2_after_bound to yes
+            end
+        catch h2_after_bound_error
+            set h2_after_bound to no
+        end
+        set h2_after_identity to CsvInspector.descriptor_identity(h2_fd_path)
+        if h2_after_bound is no or CsvInspector.descriptor_identity_equal(h2_identity, h2_after_identity) is no then
+            CsvInspector.close_handle_quiet(h2_handle)
+            give back {ok: no, text: "", handle: nothing, fd_path: "", identity: nothing, size: 0, message: "file changed while reading"}
+        end
+        give back {ok: yes, text: h2_text, handle: h2_handle, fd_path: h2_fd_path, identity: h2_identity, size: h2_text_bytes, message: ""}
+    end
+
+    to restore_quarantine_source(h2_backup, h2_original)
+        if CsvInspector.lstat_optional(h2_original) is nothing then
+            try
+                files.rename(h2_backup, h2_original)
+            catch h2_restore_error
+                give back no
+            end
+            give back yes
+        end
+        give back no
+    end
+
+    to quarantine_pinned_source(h2_path, h2_pin)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back ""
+        end
+        if not is_record(h2_pin) or h2_pin.ok is not yes then
+            give back ""
+        end
+        if not is_text(h2_pin.text) or not is_text(h2_pin.fd_path) or h2_pin.fd_path is "" then
+            give back ""
+        end
+        if not is_record(h2_pin.identity) or h2_pin.identity.ok is not yes then
+            give back ""
+        end
+        set h2_source_bytes to CsvInspector.text_byte_length_safe(h2_pin.text)
+        if h2_source_bytes < 0 or h2_source_bytes > MAX_SNAPSHOT_BYTES then
+            give back ""
+        end
+        set h2_backup to CsvInspector.reserve_quarantine_path(h2_path + ".corrupt." + to_text(time.now().seconds), h2_pin.text)
+        if h2_backup is "" then
+            give back ""
+        end
+        // Move the source onto the exclusively reserved destination with one
+        // atomic rename, then prove the moved destination is the exact inode
+        // pinned for the read. A path swap after pinning is therefore never
+        // deleted: a mismatched file is restored instead of quarantined.
+        set h2_pre_stat to CsvInspector.lstat_optional(h2_path)
+        if h2_pre_stat is nothing or h2_pre_stat.is_symlink is yes or h2_pre_stat.kind is not "file" or h2_pre_stat.size is not h2_source_bytes then
+            CsvInspector.remove_file_quiet(h2_backup)
+            give back ""
+        end
+        set h2_pre_bound to no
+        try
+            if path.same_file(h2_pin.fd_path, h2_path) is yes then
+                set h2_pre_bound to yes
+            end
+        catch h2_pre_bound_error
+            set h2_pre_bound to no
+        end
+        set h2_pre_identity to CsvInspector.descriptor_identity(h2_pin.fd_path)
+        if h2_pre_bound is no or CsvInspector.descriptor_identity_equal(h2_pin.identity, h2_pre_identity) is no then
+            CsvInspector.remove_file_quiet(h2_backup)
+            give back ""
+        end
+        try
+            files.rename(h2_path, h2_backup)
+        catch h2_rename_error
+            CsvInspector.remove_file_quiet(h2_backup)
+            give back ""
+        end
+        set h2_dest_bound to no
+        try
+            if path.same_file(h2_pin.fd_path, h2_backup) is yes then
+                set h2_dest_bound to yes
+            end
+        catch h2_dest_bound_error
+            set h2_dest_bound to no
+        end
+        set h2_dest_identity to CsvInspector.descriptor_identity(h2_pin.fd_path)
+        set h2_dest_stat to CsvInspector.lstat_optional(h2_backup)
+        if h2_dest_bound is no or CsvInspector.descriptor_identity_equal(h2_pin.identity, h2_dest_identity) is no or h2_dest_stat is nothing or h2_dest_stat.is_symlink is yes or h2_dest_stat.kind is not "file" or h2_dest_stat.size is not h2_source_bytes then
+            CsvInspector.restore_quarantine_source(h2_backup, h2_path)
+            give back ""
+        end
+        set h2_recheck to nothing
+        try
+            set h2_recheck to files.read(h2_pin.fd_path)
+        catch h2_recheck_error
+            set h2_recheck to nothing
+        end
+        if not is_text(h2_recheck) or CsvInspector.snapshot_text_equal_bounded(h2_recheck, h2_pin.text) is no then
+            CsvInspector.restore_quarantine_source(h2_backup, h2_path)
+            give back ""
+        end
+        give back h2_backup
+    end
+
     to quarantine_snapshot(h2_path)
         if not is_text(h2_path) then
             give back ""
@@ -8427,18 +9305,16 @@ module CsvInspector
         if CsvInspector.lstat_optional(h2_path) is nothing then
             give back ""
         end
-        if CsvInspector.looks_like_snapshot(h2_path) is no then
+        set h2_pin to CsvInspector.pin_regular_text(h2_path, MAX_SNAPSHOT_BYTES)
+        if h2_pin.ok is no then
             give back ""
         end
-        set h2_backup to CsvInspector.unique_quarantine_path(h2_path + ".corrupt." + to_text(time.now().seconds))
-        if h2_backup is "" then
+        if CsvInspector.snapshot_text_looks_like(h2_pin.text) is no then
+            CsvInspector.close_handle_quiet(h2_pin.handle)
             give back ""
         end
-        try
-            files.rename(h2_path, h2_backup)
-        catch error
-            give back ""
-        end
+        set h2_backup to CsvInspector.quarantine_pinned_source(h2_path, h2_pin)
+        CsvInspector.close_handle_quiet(h2_pin.handle)
         give back h2_backup
     end
 
@@ -8485,11 +9361,17 @@ module CsvInspector
         if trim(h2_path) is "" then
             give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "no snapshot path given"}
         end
-        set lrk_checked to CsvInspector.snapshot_key_validate_value(lrk_key)
-        if lrk_checked.ok is no then
-            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "invalid snapshot key: " + lrk_checked.message}
+        if not is_text(lrk_key) then
+            give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "invalid snapshot key: snapshot key must be text"}
         end
-        set lrk_effective_key to lrk_checked.key
+        set lrk_effective_key to ""
+        if lrk_key is not "" then
+            set lrk_checked to CsvInspector.snapshot_key_validate_value(lrk_key)
+            if lrk_checked.ok is no then
+                give back {ok: no, payload: nothing, table: nothing, recovered: no, fresh: yes, backup: "", backup_used: no, message: "invalid snapshot key: " + lrk_checked.message}
+            end
+            set lrk_effective_key to lrk_checked.key
+        end
         set h2_backup_path to h2_path + ".bak"
         if files.exists(h2_path) is no then
             if files.exists(h2_backup_path) is yes then
@@ -8521,18 +9403,138 @@ module CsvInspector
     end
 
     // ---- cooperative single-writer lock -----------------------------------
-    to normalize_path(h2_path)
+    to path_is_windows_style(pws_path)
+        if not is_text(pws_path) then
+            give back no
+        end
+        if CsvInspector.host_path_windows_separators() is yes then
+            give back yes
+        end
+        if starts_with(pws_path, "\\\\") or starts_with(pws_path, "//") then
+            give back yes
+        end
+        // On POSIX a drive-looking prefix such as "a:/tmp/x" or "a:snap"
+        // is a legal filename, so only a backslash-separated drive path is
+        // unambiguous explicit Windows syntax there.
+        if length(pws_path) >= 3 and text.slice(pws_path, 1, 1) is ":" then
+            set pws_ord to CsvInspector.char_codepoint(text.slice(pws_path, 0, 1))
+            set pws_third to text.slice(pws_path, 2, 1)
+            if is_number(pws_ord) and ((pws_ord >= 65 and pws_ord <= 90) or (pws_ord >= 97 and pws_ord <= 122)) and pws_third is "\\" then
+                give back yes
+            end
+        end
+        give back no
+    end
+
+    to host_path_windows_separators()
+        set hpw_joined to ""
+        try
+            set hpw_joined to to_text(path.join("a", "b"))
+        catch hpw_error
+            give back no
+        end
+        if contains(hpw_joined, "\\") and not contains(hpw_joined, "/") then
+            give back yes
+        end
+        give back no
+    end
+
+    to host_path_case_insensitive()
+        if CsvInspector.host_path_windows_separators() is yes then
+            give back yes
+        end
+        set hpc_probes to ["/proc/self/stat", "/etc/hosts", "/usr", "/tmp"]
+        set hpc_cwd to ""
+        try
+            set hpc_cwd to to_text(path.realpath("."))
+        catch hpc_cwd_error
+            set hpc_cwd to ""
+        end
+        if hpc_cwd is not "" then
+            append("hpc_probes", hpc_cwd)
+            append("hpc_probes", hpc_cwd + "/.")
+        end
+        try
+            set hpc_resolved to to_text(path.resolve("."))
+            if hpc_resolved is not "" then
+                append("hpc_probes", hpc_resolved)
+            end
+        catch hpc_resolve_error
+            set hpc_resolve_error to nothing
+        end
+        for each hpc_probe in hpc_probes
+            if is_text(hpc_probe) and hpc_probe is not "" then
+                if CsvInspector.lstat_optional(hpc_probe) is not nothing then
+                    for each hpc_variant in [uppercase(hpc_probe), lowercase(hpc_probe)]
+                        if hpc_variant is not hpc_probe and CsvInspector.lstat_optional(hpc_variant) is not nothing then
+                            try
+                                if path.same_file(hpc_probe, hpc_variant) is yes then
+                                    give back yes
+                                end
+                            catch hpc_same_error
+                                set hpc_same_error to nothing
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        give back no
+    end
+
+    to path_key_fold(pkf_text)
+        if not is_text(pkf_text) then
+            give back ""
+        end
+        if CsvInspector.host_path_case_insensitive() is yes then
+            give back lowercase(pkf_text)
+        end
+        give back pkf_text
+    end
+
+    to normalize_path_mode(h2_path, h2_windows_style)
         if not is_text(h2_path) then
             give back ""
         end
-        set h2_value to text.replace(h2_path, "\\", "/")
-        set h2_absolute to starts_with(h2_value, "/")
+        set h2_value to h2_path
+        if h2_windows_style is yes then
+            set h2_value to text.replace(h2_value, "\\", "/")
+        end
+        set h2_prefix to ""
+        set h2_absolute to no
+        // UNC paths (//server/share/...) and explicit Windows drive paths get
+        // explicit roots so ".." can never escape above them. POSIX colon and
+        // backslash filenames are kept verbatim.
+        if starts_with(h2_value, "//") then
+            set h2_prefix to "//"
+            set h2_absolute to yes
+            set h2_value to text.slice(h2_value, 2, length(h2_value) - 2)
+        else if h2_windows_style is yes and length(h2_value) >= 2 and text.slice(h2_value, 1, 1) is ":" then
+            set h2_drive_letter to text.slice(h2_value, 0, 1)
+            set h2_drive_ord to CsvInspector.char_codepoint(h2_drive_letter)
+            if is_number(h2_drive_ord) and ((h2_drive_ord >= 65 and h2_drive_ord <= 90) or (h2_drive_ord >= 97 and h2_drive_ord <= 122)) then
+                set h2_prefix to uppercase(h2_drive_letter) + ":"
+                set h2_absolute to yes
+                set h2_value to text.slice(h2_value, 2, length(h2_value) - 2)
+            end
+        else if starts_with(h2_value, "/") then
+            set h2_prefix to "/"
+            set h2_absolute to yes
+        end
+        if h2_prefix is "" and starts_with(h2_value, "/") then
+            set h2_prefix to "/"
+            set h2_absolute to yes
+        end
         set h2_parts to text.split(h2_value, "/")
         set h2_stack to []
         for each h2_part in h2_parts
             if h2_part is not "" and h2_part is not "." then
                 if h2_part is ".." then
-                    if length(h2_stack) > 0 then
+                    set h2_unc_floor to 0
+                    if h2_prefix is "//" then
+                        set h2_unc_floor to 2
+                    end
+                    if length(h2_stack) > h2_unc_floor then
                         if h2_stack[length(h2_stack) - 1] is not ".." then
                             set h2_stack to take(h2_stack, length(h2_stack) - 1)
                         else if h2_absolute is no then
@@ -8546,13 +9548,40 @@ module CsvInspector
                 end
             end
         end
-        if h2_absolute is yes then
-            give back "/" + join(h2_stack, "/")
+        set h2_joined to join(h2_stack, "/")
+        if h2_prefix is "//" then
+            give back "//" + h2_joined
+        end
+        if h2_prefix is "/" then
+            give back "/" + h2_joined
+        end
+        if h2_prefix is not "" then
+            if h2_joined is "" then
+                give back h2_prefix + "/"
+            end
+            give back h2_prefix + "/" + h2_joined
         end
         if length(h2_stack) is 0 then
             give back "."
         end
-        give back join(h2_stack, "/")
+        give back h2_joined
+    end
+
+    to normalize_path(h2_path)
+        if not is_text(h2_path) then
+            give back ""
+        end
+        if CsvInspector.path_is_windows_style(h2_path) is yes then
+            give back CsvInspector.normalize_path_mode(h2_path, yes)
+        end
+        give back CsvInspector.normalize_path_mode(h2_path, no)
+    end
+
+    to normalize_path_windows(h2_path)
+        if not is_text(h2_path) then
+            give back ""
+        end
+        give back CsvInspector.normalize_path_mode(h2_path, yes)
     end
 
     to canonical_path_key(h2_path)
@@ -8562,21 +9591,30 @@ module CsvInspector
         if trim(h2_path) is "" then
             give back ""
         end
+        // Windows drive and UNC paths are canonicalized platform-independently
+        // because Windows filesystems are case-insensitive and separator
+        // agnostic; host POSIX resolution must not reinterpret them.
+        if CsvInspector.path_is_windows_style(h2_path) is yes then
+            set h2_windows_key to CsvInspector.normalize_path_windows(h2_path)
+            if h2_windows_key is not "" then
+                give back lowercase(h2_windows_key)
+            end
+        end
         set h2_norm to CsvInspector.normalize_path(h2_path)
         set h2_resolved to h2_norm
         try
-            set h2_resolved to to_text(path.resolve(h2_path))
+            set h2_resolved to CsvInspector.normalize_path(to_text(path.resolve(h2_path)))
         catch h2_resolve_error
             set h2_resolved to h2_norm
         end
         set h2_real to ""
         try
-            set h2_real to to_text(path.realpath(h2_path))
+            set h2_real to CsvInspector.normalize_path(to_text(path.realpath(h2_path)))
         catch h2_real_error
             set h2_real to ""
         end
         if h2_real is not "" then
-            give back lowercase(h2_real)
+            give back CsvInspector.path_key_fold(h2_real)
         end
         set h2_base to h2_resolved
         if h2_base is "" then
@@ -8591,6 +9629,9 @@ module CsvInspector
         if h2_slash is not nothing then
             if h2_slash > 0 then
                 set h2_parent to text.slice(h2_base, 0, h2_slash)
+                if length(h2_parent) >= 2 and text.slice(h2_parent, 1, 1) is ":" then
+                    set h2_parent to h2_parent + "/"
+                end
             else
                 set h2_parent to "/"
             end
@@ -8598,17 +9639,17 @@ module CsvInspector
         end
         set h2_parent_real to ""
         try
-            set h2_parent_real to to_text(path.realpath(h2_parent))
+            set h2_parent_real to CsvInspector.normalize_path(to_text(path.realpath(h2_parent)))
         catch h2_parent_error
             set h2_parent_real to ""
         end
         if h2_parent_real is not "" then
             if ends_with(h2_parent_real, "/") then
-                give back lowercase(h2_parent_real + h2_leaf)
+                give back CsvInspector.path_key_fold(h2_parent_real + h2_leaf)
             end
-            give back lowercase(h2_parent_real + "/" + h2_leaf)
+            give back CsvInspector.path_key_fold(h2_parent_real + "/" + h2_leaf)
         end
-        give back lowercase(h2_base)
+        give back CsvInspector.path_key_fold(h2_base)
     end
 
     to paths_alias(h2_left, h2_right)
@@ -8617,6 +9658,16 @@ module CsvInspector
         end
         if trim(h2_left) is "" or trim(h2_right) is "" then
             give back no
+        end
+        // When either side is explicit Windows syntax, compare both under
+        // Windows drive/UNC/Case folding so a mixed C:\... vs c:/... alias is
+        // still caught without misclassifying POSIX colon filenames.
+        if CsvInspector.path_is_windows_style(h2_left) is yes or CsvInspector.path_is_windows_style(h2_right) is yes then
+            set h2_left_win to CsvInspector.normalize_path_windows(h2_left)
+            set h2_right_win to CsvInspector.normalize_path_windows(h2_right)
+            if h2_left_win is not "" and lowercase(h2_left_win) is lowercase(h2_right_win) then
+                give back yes
+            end
         end
         set h2_left_key to CsvInspector.canonical_path_key(h2_left)
         set h2_right_key to CsvInspector.canonical_path_key(h2_right)
@@ -8924,6 +9975,164 @@ module CsvInspector
         give back no
     end
 
+    to lock_guard_path(lock_path)
+        if not is_text(lock_path) or trim(lock_path) is "" then
+            give back ""
+        end
+        give back lock_path + ".guard"
+    end
+
+    to lock_guard_release(lock_path, lock_pid, lock_session)
+        set lg_guard to CsvInspector.lock_guard_path(lock_path)
+        if lg_guard is "" then
+            give back {ok: no, message: "no lock guard path given"}
+        end
+        set lg_stat to CsvInspector.lstat_optional(lg_guard)
+        if lg_stat is nothing then
+            give back {ok: yes, message: ""}
+        end
+        if lg_stat.is_symlink is yes or lg_stat.kind is not "file" then
+            give back {ok: no, message: "refusing to remove non-regular lock guard"}
+        end
+        set lg_current to CsvInspector.read_lock(lg_guard)
+        if lg_current.ok is no then
+            give back {ok: no, message: "cannot verify lock guard before release: " + CsvInspector.escape_for_terminal(lg_current.message)}
+        end
+        if CsvInspector.valid_lock_owner(lg_current.owner) is no then
+            give back {ok: no, message: "cannot verify lock guard owner before release"}
+        end
+        set lg_owner_pid to CsvInspector.valid_pid_number(lg_current.owner.pid)
+        if lg_owner_pid is not CsvInspector.valid_pid_number(lock_pid) then
+            give back {ok: no, message: "lock guard is owned by pid " + to_text(lg_owner_pid)}
+        end
+        set lg_wanted_session to trim(to_text(lock_session))
+        if trim(to_text(lg_current.owner.session)) is not lg_wanted_session then
+            give back {ok: no, message: "lock guard is owned by another session"}
+        end
+        if CsvInspector.lock_start_time_matches(lg_current.owner, lg_owner_pid) is no then
+            give back {ok: no, message: "lock guard owner start time mismatch"}
+        end
+        set lg_detached to CsvInspector.detach_lock_path(lg_guard, "guard-release")
+        if lg_detached.ok is no then
+            give back {ok: no, message: "cannot remove lock guard: " + CsvInspector.escape_for_terminal(lg_detached.message)}
+        end
+        set lg_detached_owner to CsvInspector.read_lock(lg_detached.path)
+        if lg_detached_owner.ok is no or CsvInspector.same_lock_owner(lg_detached_owner.owner, lg_current.owner) is no then
+            CsvInspector.restore_detached_lock(lg_detached.path, lg_guard)
+            give back {ok: no, message: "lock guard changed during release"}
+        end
+        CsvInspector.remove_file_quiet(lg_detached.path)
+        give back {ok: yes, message: ""}
+    end
+
+    to lock_guard_acquire(lock_path, lock_pid, lock_session, lock_root)
+        set lg_guard to CsvInspector.lock_guard_path(lock_path)
+        if lg_guard is "" then
+            give back {ok: no, acquired: no, message: "no lock guard path given"}
+        end
+        if CsvInspector.valid_pid_number(lock_pid) <= 0 then
+            give back {ok: no, acquired: no, message: "invalid lock guard pid"}
+        end
+        if not is_text(lock_session) or trim(lock_session) is "" then
+            give back {ok: no, acquired: no, message: "invalid lock guard session"}
+        end
+        if CsvInspector.normalized_proc_root(lock_root) is "" then
+            give back {ok: no, acquired: no, message: "invalid lock guard proc root"}
+        end
+        set lg_stat to CsvInspector.lstat_optional(lg_guard)
+        if lg_stat is not nothing then
+            if lg_stat.is_symlink is yes or lg_stat.kind is "symlink" then
+                give back {ok: no, acquired: no, message: "cannot use symbolic link as lock guard: " + CsvInspector.escape_for_terminal(lg_guard)}
+            end
+            if lg_stat.kind is not "file" then
+                give back {ok: no, acquired: no, message: "cannot use non-regular lock guard: " + CsvInspector.escape_for_terminal(lg_guard)}
+            end
+            set lg_current to CsvInspector.read_lock(lg_guard)
+            if lg_current.ok is no or CsvInspector.valid_lock_owner(lg_current.owner) is no then
+                give back {ok: no, acquired: no, message: "cannot reclaim malformed lock guard " + CsvInspector.escape_for_terminal(lg_guard)}
+            end
+            set lg_owner_pid to CsvInspector.valid_pid_number(lg_current.owner.pid)
+            set lg_owner_session to trim(to_text(lg_current.owner.session))
+            if lg_owner_pid is CsvInspector.valid_pid_number(lock_pid) and lg_owner_session is trim(to_text(lock_session)) then
+                if CsvInspector.lock_start_time_matches(lg_current.owner, lg_owner_pid) is no then
+                    give back {ok: no, acquired: no, message: "lock guard owner start time mismatch"}
+                end
+                give back {ok: yes, acquired: yes, guard: lg_guard, owner: lg_current.owner, message: ""}
+            end
+            set lg_expected_start to nothing
+            if lg_current.owner.pid_start is not nothing then
+                set lg_expected_start to to_text(lg_current.owner.pid_start)
+            end
+            set lg_owner_live to no
+            if lg_expected_start is nothing then
+                set lg_owner_live to CsvInspector.pid_alive(lg_owner_pid, lock_root)
+            else
+                set lg_owner_live to CsvInspector.pid_alive_with_start(lg_owner_pid, lg_expected_start, lock_root)
+            end
+            if lg_owner_live is yes then
+                give back {ok: no, acquired: no, message: "lock guard busy (pid " + to_text(lg_owner_pid) + ")"}
+            end
+            set lg_detached to CsvInspector.detach_lock_path(lg_guard, "guard-stale")
+            if lg_detached.ok is no then
+                give back {ok: no, acquired: no, message: "cannot reclaim stale lock guard: " + CsvInspector.escape_for_terminal(lg_detached.message)}
+            end
+            set lg_detached_owner to CsvInspector.read_lock(lg_detached.path)
+            if lg_detached_owner.ok is no or CsvInspector.same_lock_owner(lg_detached_owner.owner, lg_current.owner) is no then
+                CsvInspector.restore_detached_lock(lg_detached.path, lg_guard)
+                give back {ok: no, acquired: no, message: "lock guard changed during stale reclamation"}
+            end
+            CsvInspector.remove_file_quiet(lg_detached.path)
+        end
+        set lg_payload to CsvInspector.lock_payload_for(lock_pid, lock_session, lock_root)
+        if not is_record(lg_payload) then
+            give back {ok: no, acquired: no, message: "cannot build lock guard payload"}
+        end
+        if not is_text(lg_payload.pid_start) or trim(lg_payload.pid_start) is "" then
+            if CsvInspector.valid_pid_number(lock_pid) > 0 and CsvInspector.normalized_proc_root(lock_root) is not "" and CsvInspector.pid_alive(lock_pid, lock_root) is no then
+                set lg_payload.pid_start to "unavailable"
+            else
+                give back {ok: no, acquired: no, message: "cannot read process start time for lock guard"}
+            end
+        end
+        set lg_created to no
+        set lg_problem to ""
+        try
+            set lg_created to files.create_exclusive(lg_guard, json.stringify(lg_payload) + "\n")
+        catch error of Error lg_error
+            set lg_problem to lg_error.message
+        end
+        if lg_created is no then
+            set lg_message to "lock guard busy"
+            if lg_problem is not "" then
+                set lg_message to lg_message + ": " + CsvInspector.escape_for_terminal(lg_problem)
+            end
+            give back {ok: no, acquired: no, message: lg_message}
+        end
+        set lg_created_stat to CsvInspector.lstat_optional(lg_guard)
+        if lg_created_stat is nothing or lg_created_stat.is_symlink is yes or lg_created_stat.kind is not "file" then
+            CsvInspector.remove_file_quiet(lg_guard)
+            give back {ok: no, acquired: no, message: "cannot verify lock guard"}
+        end
+        give back {ok: yes, acquired: yes, guard: lg_guard, owner: lg_payload, message: ""}
+    end
+
+    to acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+        set lg_acq to CsvInspector.lock_guard_acquire(h2_path, h2_pid, h2_session, h2_root)
+        if lg_acq.acquired is no then
+            give back {ok: no, acquired: no, stale: no, owner: nothing, message: lg_acq.message}
+        end
+        set lg_result to CsvInspector.acquire_lock_under_guard(h2_path, h2_pid, h2_session, h2_root)
+        set lg_rel to CsvInspector.lock_guard_release(h2_path, h2_pid, h2_session)
+        if lg_rel.ok is no then
+            set lg_result.message to to_text(lg_result.message) + "; " + lg_rel.message
+            if lg_result.acquired is yes then
+                set lg_result.ok to no
+                set lg_result.acquired to no
+            end
+        end
+        give back lg_result
+    end
+
     to detach_lock_path(h2_path, h2_tag)
         if not is_text(h2_path) or trim(h2_path) is "" then
             give back {ok: no, path: "", message: "no lock path given"}
@@ -8938,19 +10147,25 @@ module CsvInspector
         if h2_detach_stat.kind is not "file" then
             give back {ok: no, path: "", message: "cannot detach non-regular lock"}
         end
-        set h2_tombstone to CsvInspector.unique_temp_path(h2_path, h2_tag)
+        set h2_tombstone to CsvInspector.reserve_exclusive_temp(h2_path, h2_tag, "")
         if h2_tombstone is "" then
             give back {ok: no, path: "", message: "cannot allocate lock tombstone"}
+        end
+        set h2_reserved_stat to CsvInspector.lstat_optional(h2_tombstone)
+        if h2_reserved_stat is nothing or h2_reserved_stat.is_symlink is yes or h2_reserved_stat.kind is not "file" then
+            CsvInspector.remove_file_quiet(h2_tombstone)
+            give back {ok: no, path: "", message: "cannot reserve lock tombstone"}
         end
         try
             files.rename(h2_path, h2_tombstone)
         catch h2_detach_error
+            CsvInspector.remove_file_quiet(h2_tombstone)
             give back {ok: no, path: "", message: "cannot detach lock: " + CsvInspector.escape_for_terminal(to_text(h2_detach_error))}
         end
         give back {ok: yes, path: h2_tombstone, message: ""}
     end
 
-    to acquire_lock(h2_path, h2_pid, h2_session, h2_root)
+    to acquire_lock_under_guard(h2_path, h2_pid, h2_session, h2_root)
         if not is_text(h2_path) then
             give back {ok: no, acquired: no, stale: no, owner: nothing, message: "no lock path given"}
         end
@@ -9135,6 +10350,30 @@ module CsvInspector
     end
 
     to release_lock(h2_path, h2_pid)
+        if not is_text(h2_path) or trim(h2_path) is "" then
+            give back {ok: no, message: "no lock path given"}
+        end
+        if CsvInspector.lstat_optional(h2_path) is nothing then
+            if CsvInspector.lstat_optional(CsvInspector.lock_guard_path(h2_path)) is nothing then
+                give back {ok: yes, message: ""}
+            end
+        end
+        set lg_acq to CsvInspector.lock_guard_acquire(h2_path, h2_pid, "release", "/proc")
+        if lg_acq.acquired is no then
+            give back {ok: no, message: "cannot acquire lock release guard: " + to_text(lg_acq.message)}
+        end
+        set lg_result to CsvInspector.release_lock_under_guard(h2_path, h2_pid)
+        set lg_rel to CsvInspector.lock_guard_release(h2_path, h2_pid, "release")
+        if lg_rel.ok is no then
+            set lg_result.message to to_text(lg_result.message) + "; " + lg_rel.message
+            if lg_result.ok is yes then
+                set lg_result.ok to no
+            end
+        end
+        give back lg_result
+    end
+
+    to release_lock_under_guard(h2_path, h2_pid)
         if not is_text(h2_path) then
             give back {ok: no, message: "no lock path given"}
         end
@@ -9191,6 +10430,27 @@ module CsvInspector
         if trim(h2_session) is "" then
             give back {ok: no, message: "invalid lock session"}
         end
+        if CsvInspector.lstat_optional(h2_path) is nothing then
+            if CsvInspector.lstat_optional(CsvInspector.lock_guard_path(h2_path)) is nothing then
+                give back {ok: yes, message: ""}
+            end
+        end
+        set lg_acq to CsvInspector.lock_guard_acquire(h2_path, h2_pid, h2_session, "/proc")
+        if lg_acq.acquired is no then
+            give back {ok: no, message: "cannot acquire lock release guard: " + to_text(lg_acq.message)}
+        end
+        set lg_result to CsvInspector.release_lock_session_under_guard(h2_path, h2_pid, h2_session)
+        set lg_rel to CsvInspector.lock_guard_release(h2_path, h2_pid, h2_session)
+        if lg_rel.ok is no then
+            set lg_result.message to to_text(lg_result.message) + "; " + lg_rel.message
+            if lg_result.ok is yes then
+                set lg_result.ok to no
+            end
+        end
+        give back lg_result
+    end
+
+    to release_lock_session_under_guard(h2_path, h2_pid, h2_session)
         set h2_stat to CsvInspector.lstat_optional(h2_path)
         if h2_stat is nothing then
             give back {ok: yes, message: ""}
@@ -9325,7 +10585,11 @@ module CsvInspector
         if h2_parsed.error is not nothing then
             console.error("Error: " + CsvInspector.escape_for_terminal(h2_parsed.error))
             console.error(CsvInspector.usage())
-            give back {ok: no, message: to_text(h2_parsed.error), output: ""}
+            set h2_error_text to to_text(h2_parsed.error)
+            if starts_with(h2_error_text, "Unknown option:") then
+                set h2_error_text to "unknown option:" + text.slice(h2_error_text, 15, length(h2_error_text) - 15)
+            end
+            give back {ok: no, message: h2_error_text, output: ""}
         end
         set h2_options to h2_parsed.options
         set h2_table to nothing

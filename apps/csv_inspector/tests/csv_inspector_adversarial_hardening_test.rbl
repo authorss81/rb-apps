@@ -1,0 +1,621 @@
+test "adversarial: descriptor identity detects same-size rename replacement and fd cleanup"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set original_path to "tests/csv_inspector_adv_orig_" + suffix + ".csv"
+    set replacement_path to "tests/csv_inspector_adv_repl_" + suffix + ".csv"
+    if files.exists(original_path) then
+        files.delete(original_path)
+    end
+    if files.exists(replacement_path) then
+        files.delete(replacement_path)
+    end
+    files.write(original_path, "AAAA\n")
+    files.write(replacement_path, "BBBB\n")
+    set real_path to to_text(path.realpath(original_path))
+    set before_first to CsvInspector.matching_bound_descriptor_entries(real_path)
+    set first_handle to files.open_lines(original_path)
+    set first_fd to CsvInspector.find_new_matching_descriptor(real_path, before_first)
+    expect first_fd is not "" to be yes
+    set first_id to CsvInspector.descriptor_identity(first_fd)
+    expect first_id.ok to be yes
+    expect first_id.ino is not "" to be yes
+    expect first_id.mnt_id is not "" to be yes
+    expect CsvInspector.descriptor_identity_equal(first_id, first_id) to be yes
+    files.rename(replacement_path, original_path)
+    set before_second to CsvInspector.matching_bound_descriptor_entries(real_path)
+    set second_handle to files.open_lines(original_path)
+    set second_fd to CsvInspector.find_new_matching_descriptor(real_path, before_second)
+    expect second_fd is not "" to be yes
+    set second_id to CsvInspector.descriptor_identity(second_fd)
+    expect second_id.ok to be yes
+    expect CsvInspector.descriptor_identity_equal(first_id, second_id) to be no
+    expect CsvInspector.descriptor_identity("").ok to be no
+    expect CsvInspector.descriptor_identity("/tmp/not-proc-fd").ok to be no
+    expect CsvInspector.descriptor_identity_equal(first_id, nothing) to be no
+    expect CsvInspector.descriptor_identity_equal(first_id, {ok: yes, ino: "", mnt_id: "1"}) to be no
+    CsvInspector.close_handle_quiet(first_handle)
+    CsvInspector.close_handle_quiet(second_handle)
+    expect files.read(original_path) to be "BBBB\n"
+    files.delete(original_path)
+    if files.exists(replacement_path) then
+        files.delete(replacement_path)
+    end
+end
+
+test "adversarial: oversized giant-line file is rejected before opening"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_giant_" + suffix + ".bin"
+    set giant to "x"
+    while length(giant) < 2000000
+        set giant to giant + giant
+    end
+    expect length(giant) >= 2000000 to be yes
+    files.write(path_name, giant)
+    set preflight to CsvInspector.preflight_bounded_lines(path_name, 1048576)
+    expect preflight.ok to be no
+    expect contains(preflight.message, "exceeds size limit") to be yes
+    set bounded to CsvInspector.read_text_bounded(path_name, 1048576)
+    expect bounded.ok to be no
+    expect contains(bounded.message, "exceeds size limit") to be yes
+    expect bounded.text to be ""
+    set tiny to CsvInspector.read_text_bounded(path_name, 10)
+    expect tiny.ok to be no
+    files.delete(path_name)
+end
+
+test "adversarial: reader rejects mixed CR endings and two-layout ambiguities"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_lines_" + suffix + ".csv"
+    set bad_samples to [
+        "a\r\nb\r",
+        "a\rb\nc\r\nd",
+        "a\r\nb\n",
+        "a\rb\r\nc\n"
+    ]
+    for each sample in bad_samples
+        files.write(path_name, sample)
+        set read_result to CsvInspector.read_text_bounded(path_name, 1000)
+        expect read_result.ok to be no
+        expect read_result.text to be ""
+        expect contains(read_result.message, "ambiguous") to be yes
+    end
+    files.write(path_name, "plain\nlines\n")
+    set lf_read to CsvInspector.read_text_bounded(path_name, 1000)
+    expect lf_read.ok to be yes
+    expect lf_read.text to be "plain\nlines\n"
+    files.write(path_name, "a\rb\r")
+    set cr_only to CsvInspector.read_text_bounded(path_name, 1000)
+    expect cr_only.ok to be yes
+    expect cr_only.text to be "a\rb\r"
+    files.write(path_name, "a\r\nb\r\n")
+    set crlf_read to CsvInspector.read_text_bounded(path_name, 1000)
+    expect crlf_read.ok to be yes
+    expect crlf_read.text to be "a\r\nb\r\n"
+    files.write(path_name, "a\r\nb")
+    set crlf_no_trailing to CsvInspector.read_text_bounded(path_name, 1000)
+    expect crlf_no_trailing.ok to be yes
+    expect crlf_no_trailing.text to be "a\r\nb"
+    files.delete(path_name)
+end
+
+test "adversarial: lock guard serializes mutations and rejects live or malformed guards"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set lock_path to "tests/csv_inspector_adv_lock_" + suffix + ".lock"
+    set guard_path to lock_path + ".guard"
+    if files.exists(lock_path) then
+        files.delete(lock_path)
+    end
+    if files.exists(guard_path) then
+        files.delete(guard_path)
+    end
+    set pid to CsvInspector.current_pid()
+    expect pid > 0 to be yes
+    set first to CsvInspector.acquire_lock(lock_path, pid, "owner-a", "/proc")
+    expect first.acquired to be yes
+    expect files.exists(lock_path) to be yes
+    expect files.exists(guard_path) to be no
+    set blocked_acquire to CsvInspector.acquire_lock(lock_path, pid, "owner-b", "/proc")
+    expect blocked_acquire.acquired to be no
+    expect contains(blocked_acquire.message, "already running") to be yes
+
+    // A live guard owned by another session blocks release without touching the lock.
+    set live_guard_payload to CsvInspector.lock_payload_for(pid, "other-session", "/proc")
+    files.write(guard_path, json.stringify(live_guard_payload) + "\n")
+    set blocked_release to CsvInspector.release_lock_session(lock_path, pid, "owner-a")
+    expect blocked_release.ok to be no
+    expect contains(blocked_release.message, "guard") to be yes
+    expect files.exists(lock_path) to be yes
+    expect files.exists(guard_path) to be yes
+    files.delete(guard_path)
+    set released to CsvInspector.release_lock_session(lock_path, pid, "owner-a")
+    expect released.ok to be yes
+    expect files.exists(lock_path) to be no
+    expect files.exists(guard_path) to be no
+
+    // A malformed guard is refused rather than overwritten.
+    files.write(guard_path, "partial-guard")
+    set malformed_guard to CsvInspector.acquire_lock(lock_path, pid, "owner-c", "/proc")
+    expect malformed_guard.acquired to be no
+    expect contains(malformed_guard.message, "malformed lock guard") to be yes
+    expect files.read(guard_path) to be "partial-guard"
+    files.delete(guard_path)
+
+    // A dead owner's guard is reclaimed together with its stale lock.
+    set dead_payload to {pid: 999999999, session: "dead-owner", pid_start: "unavailable", app: "csv_inspector", version: "0.3.0"}
+    files.write(lock_path, json.stringify(dead_payload) + "\n")
+    files.write(guard_path, json.stringify(dead_payload) + "\n")
+    set reclaimed to CsvInspector.acquire_lock(lock_path, pid, "owner-d", "/proc")
+    expect reclaimed.acquired to be yes
+    expect reclaimed.stale to be yes
+    expect files.exists(guard_path) to be no
+    expect CsvInspector.release_lock_session(lock_path, pid, "owner-d").ok to be yes
+    expect files.exists(lock_path) to be no
+end
+
+test "adversarial: snapshot key policy and HMAC edge vectors are explicit"
+    import CsvInspector
+    for each bad_key in ["", " ", "   ", "a", "ab", "abc", "k3y", "secret-key", "0123456789abcde", "line\nbreak", "tab\tkey"]
+        set checked to CsvInspector.snapshot_key_validate_value(bad_key)
+        expect checked.ok to be no
+        expect checked.key to be ""
+    end
+    for each good_key in ["test-key-0123456789abcdef", "secret-key-0123456789abcdef", "0123456789abcdef"]
+        set good_checked to CsvInspector.snapshot_key_validate_value(good_key)
+        expect good_checked.ok to be yes
+        expect good_checked.key to be good_key
+    end
+    expect CsvInspector.snapshot_key_status_from(yes, "a").ok to be no
+    expect CsvInspector.snapshot_key_status_from(yes, "   ").ok to be no
+    expect CsvInspector.snapshot_key_status_from(yes, "0123456789abcde").ok to be no
+    expect length(CsvInspector.snapshot_hmac_sha256("test-key-0123456789abcdef", "")) to be 64
+    expect CsvInspector.snapshot_hmac_sha256("test-key-0123456789abcdef", "") to be "3c179bf9f2fdcf70ee11feba516a8d62c302314b3d5c1370139e6ba2a775cb31"
+    expect CsvInspector.snapshot_hmac_sha256("key", "") to be ""
+    expect CsvInspector.snapshot_hmac_sha256(CsvInspector.repeat_text("a", 64), "hello") to be "ea7912d1e9662c483f7bc3f1a274aad649d88948c240e2c5cc1e4b14c8e67857"
+    expect CsvInspector.snapshot_hmac_sha256(CsvInspector.repeat_text("a", 65), "hello") to be "b8269c2a94fe82ded59fe4f7ee5faa72bbb4088e65b7e097e9d020051c8d94fa"
+    expect CsvInspector.snapshot_hmac_sha256(CsvInspector.repeat_text("a", 131), "") to be "24a92c581143d844a1ccf5d75f6eec2b5071966ee578964e39e871ac7b0348a7"
+    expect CsvInspector.snapshot_hmac_sha256("", "hello") to be ""
+    expect CsvInspector.snapshot_hmac_sha256(nothing, "hello") to be ""
+    expect CsvInspector.snapshot_hmac_sha256("test-key-0123456789abcdef", nothing) to be ""
+    expect CsvInspector.snapshot_checksum_with_key("body", "a") to be ""
+    expect CsvInspector.snapshot_table_hash_with_key("{}", "a") to be ""
+end
+
+test "adversarial: keyed snapshot integrity mismatches and forged unkeyed metadata fail closed"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_snap_" + suffix + ".json"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    set table to {headers: ["a"], rows: [["1"]]}
+    set table_json to json.stringify(table)
+    set payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_with_key(table_json, "audit-key-0123456789abcdef"), table: table}
+    set formatted to CsvInspector.format_snapshot_with_key(payload, "audit-key-0123456789abcdef")
+    expect formatted is not "" to be yes
+    files.write(path_name, formatted)
+    expect CsvInspector.load_snapshot_with_key(path_name, "audit-key-0123456789abcdef").ok to be yes
+    expect CsvInspector.load_snapshot_with_key(path_name, "wrong-key-0123456789abcdef").ok to be no
+    set tampered to text.replace(formatted, "\"1\"", "\"9\"")
+    files.write(path_name, tampered)
+    set tampered_load to CsvInspector.load_snapshot_with_key(path_name, "audit-key-0123456789abcdef")
+    expect tampered_load.ok to be no
+    expect contains(tampered_load.message, "checksum mismatch") to be yes
+    set wrong_hash_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_unkeyed(table_json), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_with_key(wrong_hash_payload, "audit-key-0123456789abcdef"))
+    set wrong_hash_load to CsvInspector.load_snapshot_with_key(path_name, "audit-key-0123456789abcdef")
+    expect wrong_hash_load.ok to be no
+    expect contains(wrong_hash_load.message, "table hash mismatch") to be yes
+    set forged to {version: 1, app: "csv_inspector", allow_unkeyed: yes, source_hash: CsvInspector.snapshot_table_hash_unkeyed(table_json), table: table}
+    files.write(path_name, CsvInspector.format_snapshot_unkeyed(forged))
+    set default_load to CsvInspector.load_snapshot(path_name)
+    expect default_load.ok to be no
+    expect contains(default_load.message, "authenticated snapshot key required") to be yes
+    set forged_unkeyed to CsvInspector.load_snapshot_unkeyed(path_name)
+    expect forged_unkeyed.ok to be no
+    expect contains(forged_unkeyed.message, "not a valid") to be yes
+    files.delete(path_name)
+end
+
+test "adversarial: large files over 8MiB preserve CR LF and CRLF and reject mixed endings"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_large_" + suffix + ".csv"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    set line to CsvInspector.repeat_text("a", 65536)
+    set lines to []
+    set i to 0
+    while i < 130
+        append("lines", line)
+        set i to i + 1
+    end
+    for each sep in ["\n", "\r\n", "\r"]
+        set content to join(lines, sep) + sep
+        expect length(content) > 8388608 to be yes
+        files.write(path_name, content)
+        set read_result to CsvInspector.read_text_bounded(path_name, 10000000)
+        expect read_result.ok to be yes
+        expect read_result.text is content to be yes
+    end
+    set mixed to join(lines, "\r") + "\n"
+    expect length(mixed) > 8388608 to be yes
+    files.write(path_name, mixed)
+    set mixed_read to CsvInspector.read_text_bounded(path_name, 10000000)
+    expect mixed_read.ok to be no
+    expect contains(mixed_read.message, "ambiguous") to be yes
+    files.delete(path_name)
+end
+
+test "adversarial: same-size content mutations are rejected against streamed lines"
+    import CsvInspector
+    import uuid
+    import files
+    set lines to ["AAAA", "BBBB"]
+    set expected_size to 10
+    set exact_lf to "AAAA\nBBBB\n"
+    set ok_lf to CsvInspector.read_text_candidate_match(lines, expected_size, exact_lf, "probe")
+    expect ok_lf.ok to be yes
+    set mutated_lf to "AAAA\nCCCC\n"
+    expect length(mutated_lf) to be length(exact_lf)
+    set bad_lf to CsvInspector.read_text_candidate_match(lines, expected_size, mutated_lf, "probe")
+    expect bad_lf.ok to be no
+    expect contains(bad_lf.message, "file changed while reading") to be yes
+    set exact_cr to "AAAA\rBBBB\r"
+    expect CsvInspector.read_text_candidate_match(lines, expected_size, exact_cr, "probe").ok to be yes
+    set bad_cr to CsvInspector.read_text_candidate_match(lines, expected_size, "AAAA\rCCCC\r", "probe")
+    expect bad_cr.ok to be no
+    expect contains(bad_cr.message, "file changed while reading") to be yes
+    set mixed_crlf to CsvInspector.read_text_candidate_match(lines, expected_size, "AAAA\rBBBB\n", "probe")
+    expect mixed_crlf.ok to be no
+    expect contains(mixed_crlf.message, "ambiguous") to be yes
+    set single_lines to ["AAAA"]
+    expect CsvInspector.read_text_candidate_match(single_lines, 4, "AAAA", "probe").ok to be yes
+    expect CsvInspector.read_text_candidate_match(single_lines, 4, "BBBB", "probe").ok to be no
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_same_" + suffix + ".csv"
+    files.write(path_name, "AAAA\n")
+    set stale_lines to ["AAAA"]
+    files.write(path_name, "BBBB\n")
+    expect files.read(path_name) to be "BBBB\n"
+    set stale_check to CsvInspector.read_text_candidate_match(stale_lines, 5, files.read(path_name), "probe")
+    expect stale_check.ok to be no
+    expect contains(stale_check.message, "file changed while reading") to be yes
+    files.delete(path_name)
+end
+
+test "adversarial: linear JSON budget handles a two-million-node array without quadratic work"
+    import CsvInspector
+    set flat to [0]
+    while length(flat) < 2000000
+        set flat to chain(flat, flat)
+    end
+    expect length(flat) > 2000000 to be yes
+    expect CsvInspector.json_budget(flat, 0) to be -1
+    set small to [0]
+    while length(small) < 100000
+        set small to chain(small, small)
+    end
+    expect CsvInspector.json_budget(small, 0) to be 131073
+    expect CsvInspector.json_budget({a: [1, {b: [2]}]}, 0) to be 6
+end
+
+test "adversarial: snapshot key minimum and option upper bounds fail closed"
+    import CsvInspector
+    set short_key to "0123456789abcde"
+    set ok_key to "0123456789abcdef"
+    expect length(short_key) to be 15
+    expect CsvInspector.snapshot_key_validate_value(short_key).ok to be no
+    expect CsvInspector.snapshot_key_validate_value(ok_key).ok to be yes
+    expect CsvInspector.snapshot_key_validate_value("ééééééé").ok to be no
+    expect CsvInspector.snapshot_key_validate_value("éééééééé").ok to be yes
+    expect CsvInspector.snapshot_key_status_from(yes, short_key).ok to be no
+    set short_policy to CsvInspector.snapshot_security_policy_with_key(short_key)
+    expect short_policy.authenticated to be no
+    expect short_policy.usable to be no
+    expect CsvInspector.snapshot_hmac_sha256(short_key, "hello") to be ""
+    expect CsvInspector.snapshot_checksum_with_key("body", short_key) to be ""
+    expect CsvInspector.snapshot_table_hash_with_key("{}", short_key) to be ""
+    expect CsvInspector.snapshot_checksum_with_key("body", ok_key) is not "" to be yes
+    for each bad in [{offset: 1000001}, {limit: 1000001}, {offset: 1e300}, {limit: 1e300}]
+        set checked to CsvInspector.snapshot_options_checked(bad)
+        expect checked.ok to be no
+        expect checked.options to be {}
+        expect CsvInspector.snapshot_options_valid(bad) to be no
+    end
+    set boundary to {offset: 1000000, limit: 1000000, max_width: 4096}
+    expect CsvInspector.snapshot_options_valid(boundary) to be yes
+    set boundary_checked to CsvInspector.snapshot_options_checked(boundary)
+    expect boundary_checked.ok to be yes
+    expect boundary_checked.options.offset to be 1000000
+    expect boundary_checked.options.limit to be 1000000
+    expect boundary_checked.options.max_width to be 4096
+    expect CsvInspector.snapshot_options_valid({max_width: 4097}) to be no
+    expect CsvInspector.snapshot_options_valid({offset: 1000001}) to be no
+    expect CsvInspector.snapshot_options_valid({limit: 1000001}) to be no
+    set wide_checked to CsvInspector.snapshot_options_checked({max_width: 999999})
+    expect wide_checked.ok to be yes
+    expect wide_checked.options.max_width to be 4096
+    set neg_checked to CsvInspector.snapshot_options_checked({max_width: -4})
+    expect neg_checked.ok to be yes
+    expect neg_checked.options.max_width to be 24
+end
+
+test "adversarial: path canonicalization handles windows drives UNC and dot segments"
+    import CsvInspector
+    expect CsvInspector.normalize_path("C:\\Temp\\..\\Data\\") to be "C:/Data"
+    expect CsvInspector.normalize_path("c:/a/../b") to be "c:/b"
+    expect CsvInspector.normalize_path("//server/share/../../escape") to be "//server/share/escape"
+    expect CsvInspector.normalize_path("/a/../../b") to be "/b"
+    expect CsvInspector.normalize_path("a/../../b") to be "../b"
+    expect CsvInspector.normalize_path("a:/tmp/x") to be "a:/tmp/x"
+    expect CsvInspector.normalize_path("a:snap") to be "a:snap"
+    expect CsvInspector.normalize_path("tests/foo\\bar.csv") to be "tests/foo\\bar.csv"
+    expect CsvInspector.path_is_windows_style("C:\\Temp\\x.csv") to be yes
+    expect CsvInspector.path_is_windows_style("\\\\server\\share\\x.csv") to be yes
+    expect CsvInspector.path_is_windows_style("tests/..\\x.csv") to be no
+    expect CsvInspector.path_is_windows_style("a:/tmp/x") to be no
+    expect CsvInspector.path_is_windows_style("a:snap") to be no
+    expect CsvInspector.paths_alias("C:\\Temp\\x.csv", "c:/temp/X.CSV") to be yes
+    expect CsvInspector.paths_alias("\\\\server\\share\\x.csv", "//SERVER/SHARE/x.csv") to be yes
+    expect CsvInspector.paths_alias("C:\\Temp\\x.csv", "D:/Temp/x.csv") to be no
+    expect CsvInspector.paths_alias("/tmp/../tmp/x", "/tmp/x") to be yes
+    expect CsvInspector.paths_alias("a:/tmp/x", "a:/tmp/X") to be no
+    expect CsvInspector.paths_alias("a:/tmp/x", "a:/tmp/x") to be yes
+end
+
+test "adversarial: >4KiB corrupt snapshots quarantine and recover end-to-end"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set prefix to "csv_inspector_adv_big_q_" + suffix
+    set path_name to "tests/" + prefix + ".json"
+    set direct_path to "tests/" + prefix + "_direct.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set first_table to CsvInspector.parse("a\n1\n")
+    set second_table to CsvInspector.parse("a\n2\n")
+    expect CsvInspector.save_snapshot_unkeyed(path_name, first_table, {}).ok to be yes
+    expect CsvInspector.save_snapshot_unkeyed(path_name, second_table, {}).ok to be yes
+    set big_cell to CsvInspector.repeat_text("q", 6000)
+    set big_table to {headers: ["a"], rows: [[big_cell]]}
+    set big_json to json.stringify(big_table)
+    set big_payload to {version: 1, app: "csv_inspector", source_hash: CsvInspector.snapshot_table_hash_unkeyed(big_json), table: big_table}
+    set valid_large to CsvInspector.format_snapshot_unkeyed(big_payload)
+    expect length(valid_large) > 4096 to be yes
+    set corrupt_text to CsvInspector.repeat_text("0", 64) + text.slice(valid_large, 64, length(valid_large) - 64)
+    files.write(path_name, corrupt_text)
+    expect CsvInspector.looks_like_snapshot(path_name) to be yes
+    set cli_result to CsvInspector.run_cli(["--allow-unkeyed-snapshot", "--load", path_name, "--count"])
+    expect cli_result.ok to be yes
+    expect cli_result.exit_code to be 0
+    expect cli_result.output to be "1"
+    expect files.exists(path_name) to be no
+    expect files.exists(path_name + ".bak") to be yes
+    set quarantine_path to ""
+    for each name in path.list("tests")
+        if starts_with(name, prefix) and contains(name, ".corrupt.") then
+            set quarantine_path to path.join("tests", name)
+        end
+    end
+    expect quarantine_path is not "" to be yes
+    set quarantine_stat to CsvInspector.lstat_optional(quarantine_path)
+    expect quarantine_stat is not nothing to be yes
+    expect quarantine_stat.size > 4096 to be yes
+    expect contains(files.read(quarantine_path), big_cell) to be yes
+    files.write(direct_path, corrupt_text)
+    set direct_loaded to CsvInspector.load_or_recover_snapshot_unkeyed(direct_path)
+    expect direct_loaded.ok to be no
+    expect direct_loaded.recovered to be yes
+    expect files.exists(direct_path) to be no
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "adversarial: pinned quarantine refuses a swapped path without deleting the replacement"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set prefix to "csv_inspector_adv_swap_" + suffix
+    set path_name to "tests/" + prefix + ".json"
+    set replacement_path to "tests/" + prefix + "_replacement.json"
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+    set original_text to CsvInspector.format_snapshot_unkeyed({version: 1, app: "csv_inspector", table: {headers: ["a"], rows: [["original"]]}})
+    set replacement_text to CsvInspector.format_snapshot_unkeyed({version: 1, app: "csv_inspector", table: {headers: ["a"], rows: [["replacement"]]}})
+    files.write(path_name, original_text)
+    set pin to CsvInspector.pin_regular_text(path_name, 16777216)
+    expect pin.ok to be yes
+    expect pin.handle is not nothing to be yes
+    files.write(replacement_path, replacement_text)
+    files.rename(replacement_path, path_name)
+    set moved to CsvInspector.quarantine_pinned_source(path_name, pin)
+    expect moved to be ""
+    expect files.exists(path_name) to be yes
+    expect files.read(path_name) to be replacement_text
+    CsvInspector.close_handle_quiet(pin.handle)
+    for each name in path.list("tests")
+        if starts_with(name, prefix) then
+            files.delete(path.join("tests", name))
+        end
+    end
+end
+
+test "adversarial: lock tombstones reserve paths exclusively before detach"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set base to "tests/csv_inspector_adv_tomb_" + suffix
+    set first to CsvInspector.reserve_exclusive_temp(base, "tomb", "")
+    expect first is not "" to be yes
+    set second to CsvInspector.reserve_exclusive_temp(base, "tomb", "")
+    expect second is not "" to be yes
+    expect second is not first to be yes
+    set first_stat to CsvInspector.lstat_optional(first)
+    expect first_stat is not nothing to be yes
+    expect first_stat.kind to be "file"
+    expect first_stat.is_symlink to be no
+    set unique_path to CsvInspector.unique_temp_path(base, "unique")
+    expect unique_path is not "" to be yes
+    expect CsvInspector.lstat_optional(unique_path) is not nothing to be yes
+    set lock_path to base + ".lock"
+    files.write(lock_path, "lock-body\n")
+    set detached to CsvInspector.detach_lock_path(lock_path, "tomb")
+    expect detached.ok to be yes
+    expect detached.path is not lock_path to be yes
+    expect contains(detached.path, ".tomb.") to be yes
+    expect files.exists(lock_path) to be no
+    expect files.read(detached.path) to be "lock-body\n"
+    files.delete(detached.path)
+    files.delete(first)
+    files.delete(second)
+    files.delete(unique_path)
+end
+
+test "adversarial: numeric normalization and decimal trimming remain linear on pathological zeros"
+    import CsvInspector
+    set zeros_4095 to CsvInspector.repeat_zero_text(4095)
+    set trailing to "1" + zeros_4095
+    set trailing_parts to CsvInspector.numeric_parts(trailing)
+    expect trailing_parts.ok to be yes
+    expect trailing_parts.digits to be "1"
+    expect trailing_parts.exp_num to be 4095
+    expect trailing_parts.exp_text to be "4095"
+    set negative_trailing to CsvInspector.numeric_parts("-" + trailing)
+    expect negative_trailing.ok to be yes
+    expect negative_trailing.sign to be -1
+    expect negative_trailing.digits to be "1"
+    expect CsvInspector.decimal_parts_to_text(negative_trailing) to be "-" + trailing
+
+    // Huge exponent zero padding is normalized in one pass.
+    set exp_padded to CsvInspector.numeric_parts("1e" + CsvInspector.repeat_zero_text(4000) + "7")
+    expect exp_padded.ok to be yes
+    expect exp_padded.digits to be "1"
+    expect exp_padded.exp_num to be 7
+    expect exp_padded.exp_text to be "7"
+    set exp_zeroes to CsvInspector.numeric_parts("1e" + CsvInspector.repeat_zero_text(4096))
+    expect exp_zeroes.ok to be yes
+    expect exp_zeroes.exp_num to be 0
+    expect exp_zeroes.exp_text to be "0"
+    expect CsvInspector.int_text_normalize("+" + CsvInspector.repeat_zero_text(4095) + "12") to be "12"
+
+    // Addition trims trailing zeros with one slice instead of repeated copies.
+    set huge_part to {sign: 1, digits: trailing, exp_num: 4095, exp_text: "4095"}
+    expect CsvInspector.decimal_parts_valid(huge_part) to be yes
+    set huge_added to CsvInspector.decimal_parts_add(huge_part, huge_part)
+    expect huge_added.ok to be yes
+    expect huge_added.digits to be "2"
+    expect huge_added.exp_num to be 4095
+    expect CsvInspector.decimal_parts_to_text(huge_added) to be "2" + zeros_4095
+    set medium_digits to "1" + CsvInspector.repeat_zero_text(100)
+    set medium_part to {sign: 1, digits: medium_digits, exp_num: 100, exp_text: "100"}
+    set medium_mul to CsvInspector.decimal_parts_mul(medium_part, medium_part)
+    expect medium_mul.ok to be yes
+    expect medium_mul.digits to be "1"
+    expect medium_mul.exp_num to be 200
+    expect CsvInspector.decimal_parts_to_text(medium_mul) to be "1" + CsvInspector.repeat_zero_text(200)
+
+    // Long division quotient trimming is single-pass for 4095 trailing zeros.
+    set div_padded to {sign: 1, digits: trailing, exp_num: 0, exp_text: "0"}
+    expect CsvInspector.decimal_parts_valid(div_padded) to be yes
+    set div_trimmed to CsvInspector.decimal_divide_text(div_padded, 1)
+    expect div_trimmed.ok to be yes
+    expect div_trimmed.text to be "1"
+    set short_padded to {sign: 1, digits: "12000", exp_num: 0, exp_text: "0"}
+    set div_short to CsvInspector.decimal_divide_text(short_padded, 1)
+    expect div_short.ok to be yes
+    expect div_short.text to be "1.2"
+end
+
+test "adversarial: stats decimal variance budget fails closed for wide-digit columns"
+    import CsvInspector
+    set width_digits to "0." + CsvInspector.repeat_text("7", 999)
+    set rows to []
+    set i to 0
+    while i < 20
+        append("rows", [width_digits + to_text(i mod 10)])
+        set i to i + 1
+    end
+    set table to {headers: ["v"], rows: rows}
+    set stats to CsvInspector.stats_for_column(table, "v")
+    expect stats is not nothing to be yes
+    expect stats.numeric to be 20
+    expect stats.variance is nothing to be yes
+    expect stats.stddev is nothing to be yes
+    expect stats.sum is not nothing to be yes
+    expect stats.mean is not nothing to be yes
+end
+
+test "adversarial: sanitizer chunk boundaries and large control output stay bounded"
+    import CsvInspector
+    set controls_many to CsvInspector.repeat_text("\u0001", 12000)
+    expect CsvInspector.sanitize_structured_text(controls_many) to be CsvInspector.repeat_text(" ", 12000)
+    expect CsvInspector.sanitize_control_text(controls_many) to be CsvInspector.repeat_text(" ", 12000)
+    for each edge_size in [4095, 4096, 4097, 8191, 8192, 8193]
+        set edge_text to CsvInspector.repeat_text("\u0002", edge_size) + "A"
+        expect CsvInspector.sanitize_structured_text(edge_text) to be CsvInspector.repeat_text(" ", edge_size) + "A"
+    end
+    set mixed to CsvInspector.repeat_text("\u0001", 4095) + "A" + CsvInspector.repeat_text("\u202E", 4096) + "B"
+    expect CsvInspector.sanitize_structured_text(mixed) to be CsvInspector.repeat_text(" ", 4095) + "AB"
+    set bidi_formula to CsvInspector.repeat_text("\u202E", 12000) + "=SUM(A1)"
+    expect CsvInspector.sanitize_control_text(bidi_formula) to be "=SUM(A1)"
+    expect CsvInspector.csv_safe_cell(bidi_formula) to be "'" + bidi_formula
+    set table to {headers: ["h"], rows: [[bidi_formula]]}
+    set csv_out to CsvInspector.render_csv(table)
+    expect contains(csv_out, "\u202E") to be no
+    expect contains(csv_out, "'=SUM(A1)") to be yes
+end
+
+test "adversarial: preflight rejects links and non-regular paths before opening"
+    import CsvInspector
+    import uuid
+    import files
+    set suffix to text.replace(uuid.generate(), "-", "")
+    set path_name to "tests/csv_inspector_adv_preflight_" + suffix + ".bin"
+    if files.exists(path_name) then
+        files.delete(path_name)
+    end
+    files.write(path_name, "A=1\u0000B=2\u0000")
+    set ok_preflight to CsvInspector.preflight_bounded_lines(path_name, 1048576)
+    expect ok_preflight.ok to be yes
+    set fixture_link to CsvInspector.preflight_bounded_lines("tests/fixtures/symlink-temp/state.json.tmp", 100000)
+    expect fixture_link.ok to be no
+    expect contains(fixture_link.message, "symbolic link") to be yes
+    set dir_preflight to CsvInspector.preflight_bounded_lines("tests/fixtures", 100000)
+    expect dir_preflight.ok to be no
+    expect contains(dir_preflight.message, "not a regular file") to be yes
+    set dev_preflight to CsvInspector.preflight_bounded_lines("/dev/null", 100)
+    expect dev_preflight.ok to be no
+    expect contains(dev_preflight.message, "not a regular file") to be yes
+    set missing_preflight to CsvInspector.preflight_bounded_lines(path_name + ".missing", 100)
+    expect missing_preflight.ok to be no
+    expect contains(missing_preflight.message, "cannot read file") to be yes
+    files.delete(path_name)
+end

@@ -95,7 +95,13 @@ Unicode whitespace and zero-width prefixes before `=`, `+`, `-`, and `@`.
 
 The scanners enforce record, column, and parse-error limits incrementally, so a
 row flood, very wide record, or malformed-quote flood is rejected before full
-expansion. `--delimiter auto` scores comma, semicolon, tab, and pipe candidates on the first
+expansion. Bounded file reads stream lines through a pinned descriptor and then
+verify the streamed lines reconstruct the pinned descriptor's exact raw content
+for LF, CRLF, or lone-CR layouts at every file size (including files over
+8 MiB), so same-size in-place mutations that produce a torn or mismatched
+stream fail closed; mixed/ambiguous endings are rejected. Path alias checks
+canonicalize dot segments, Windows drive and UNC paths (case-insensitively)
+across platforms while preserving host case sensitivity for POSIX paths. `--delimiter auto` scores comma, semicolon, tab, and pipe candidates on the first
 50 non-blank records, preferring the delimiter that produces the most multi-field
 records and the widest consistent shape, so a ragged comma file is not mistaken
 for a single-column file. Delimiter values that are empty, multi-byte or multibyte,
@@ -115,7 +121,9 @@ helpers or CLI `--allow-unkeyed-snapshot`; those snapshots are clearly marked
 untrusted and integrity-only. Keyed snapshots use a pure-Redblue HMAC-SHA256
 tag over the JSON body. Snapshot writes reserve a unique temporary file with
 `files.create_exclusive` (PID, time, nanoseconds, counter, and UUID) and rename
-it over `FILE`. The key is never written into
+it over `FILE`. Lock release and stale reclamation also reserve their unique
+tombstone path with `files.create_exclusive` before renaming the detached lock
+onto it, eliminating the previous check-then-use tombstone selection window. The key is never written into
 the snapshot; the HMAC implementation is pure Redblue over `hash_sha256` and
 byte arrays. The reserved file is never followed if a candidate already exists
 as a symlink or file. Before replacing an existing snapshot, the previous content
@@ -140,15 +148,22 @@ rules are validated. Headers must be unique, non-blank text; `saved_at`,
 boolean options, `sanitize_csv`, and related flags must be booleans;
 `options.filters` must be a list of objects with text `column`, optional text
 `operator`, and scalar `value`; numeric options must be finite with
-non-negative integral `limit`/`offset`/`max_width`; and `source_hash` is
-required and must be a 64-character hexadecimal digest. Every row must be a list
+non-negative integral `limit`/`offset` (at most `1,000,000`) and `max_width`
+(at most `4,096`; `snapshot_options_checked` clamps larger widths to `4,096`);
+and `source_hash` is required and must be a 64-character hexadecimal digest. Every row must be a list
 of text cells whose width matches the header count, a zero-column table cannot
 carry rows, and rows that are not rectangular are rejected before rendering.
 Snapshot sizes, depth, record/column/cell counts, and JSON node counts are
 bounded. If the main file is corrupt, it is quarantined as
 `FILE.corrupt.<epoch>` (with nanosecond and counter suffixes when that name is
-already taken), `FILE.bak` is tried, and a warning is printed when the backup is
-used. A missing main file also falls back to `FILE.bak`. `--no-recover` disables
+already taken); the quarantine destination is reserved atomically with
+`files.create_exclusive`, which writes the copied bytes and fails if the name
+exists, so concurrent recoveries cannot overwrite one another. After writing
+the quarantine copy, the source is re-read through the bounded reader and
+compared with the copied bytes and size before deletion; any mismatch or delete
+failure removes the reserved copy and leaves the source untouched. `FILE.bak`
+is tried, and a warning is printed when the backup is used. A missing main file
+also falls back to `FILE.bak`. `--no-recover` disables
 both fallback and quarantine so an operator can inspect the damaged file, and the
 default `--recover` restores the old behavior. Only files that look like
 snapshots (64 hex characters, a space, and a snapshot-shaped body) are
@@ -159,7 +174,10 @@ of the options used to create them. When `CSV_INSPECTOR_SNAPSHOT_KEY` is set,
 aggregate byte limits (1 MiB, 4096 entries, 256-character variable names), and
 snapshots are authenticated with pure-Redblue domain-separated HMAC-SHA256 tags
 (`authenticated: yes`, `trust: keyed-hmac`, `hmac-sha256`); keys longer than
-64 bytes follow the RFC 2104 SHA-256 key-hashing path. Without a key the default
+64 bytes follow the RFC 2104 SHA-256 key-hashing path. Snapshot key material
+must be valid UTF-8, control-free, 16-4096 UTF-8 bytes, and the same policy is
+enforced by every keyed checksum, table-hash, HMAC, save, load, parse, and
+policy helper. Without a key the default
 snapshot APIs fail closed instead of silently degrading to unkeyed SHA-256; the
 explicit `*_unkeyed` helpers and metadata `allow_unkeyed: yes` (CLI
 `--allow-unkeyed-snapshot`) opt into deterministic checksum-only snapshots, which
@@ -214,18 +232,21 @@ handle, bind it only to the newly opened matching `/proc/self/fd/N` entry via
 descriptor), and stream the payload through a separate handle opened from that
 descriptor path using `files.open_lines`/`files.next_line` with a 200,000
 physical-line cap and per-line and aggregate byte caps enforced before
-appending. Unambiguous
-separator layouts (all-LF without trailing newline, single-line LF/CRLF/no
-newline, all-CRLF with trailing newline) are reconstructed exactly from line
-contents and byte footprint; ambiguous mixed-separator layouts recheck metadata
-and descriptor binding and then use a bounded whole-file fallback because core
-exposes no raw chunk/byte-offset reader. Because core cannot read the handle's
+appending, plus strict UTF-8 validation. Uniform LF, CRLF, and no-final-newline
+separator layouts are reconstructed from streamed lines and the exact byte
+footprint; the reader never falls back to whole-file `files.read`, so growth
+after the size precheck cannot allocate unbounded data. Layouts with no uniform
+reconstruction are rejected as ambiguous/mixed newline endings (the only
+two-uniform-layout ambiguity, two lines with two separator bytes: CRLF without a
+final newline versus LF with one, resolves deterministically to trailing LF).
+Because core cannot read the handle's
 own descriptor identity or `fstat` it, an open-time symlink/FIFO/device swap can
 still block or redirect before binding, a same-size in-place mutation after open
 preserves inode and size and is not detectable, and `files.next_line` allocates
 one physical line before the app-level cap can reject it; these remain
 `[BLOCKED_BY_CORE]` residuals. Practical reader tests cover exact
-CRLF/mixed/no-final-newline reads, exact byte limits, invalid limits,
+CRLF/no-final-newline/LF-streamed reads, ambiguous mixed-newline rejection,
+exact byte limits, invalid limits,
 missing/symlink/directory/device paths, invalid UTF-8 rejection, all-newline
 line-count rejection, and
 descriptor-count cleanup under repeated success/failure. Redblue
@@ -327,12 +348,14 @@ bounded-reader lone-CR/descriptor-cleanup edge cases.
   bind the opened handle only to a newly created matching `/proc/self/fd/N`
   entry (never a pre-existing descriptor), stream line-by-line from the
   descriptor path with a 200,000-line cap and per-line/aggregate byte caps,
-  reconstruct unambiguous separator layouts exactly, and use a
-  metadata/descriptor-rechecked whole-file fallback only for ambiguous
-  mixed-separator layouts; they verify regular-file kind, size, and post-read
-  byte length. Open-time symlink/FIFO/device swaps, same-size in-place mutation
-  after open, allocation of an oversized single line, and growth during the
-  ambiguous fallback read remain `[BLOCKED_BY_CORE]` residuals. Lock deletion
+  reconstruct uniform LF/CRLF/no-final-newline separator layouts from streamed
+  lines and exact byte footprint without any whole-file raw read, and reject
+  layouts with no uniform reconstruction as ambiguous/mixed (two-line
+  CRLF-no-trailing versus LF-trailing ambiguity resolves deterministically to
+  trailing LF); they verify regular-file kind, size, and post-read byte length.
+  Open-time symlink/FIFO/device swaps, same-size in-place mutation
+  after open, and allocation of an oversized single line remain
+  `[BLOCKED_BY_CORE]` residuals. Lock deletion
   and stale reclamation use tombstone rename plus owner re-verification, with
   the check-to-rename race remaining documented.
 - No native keyed MAC/HMAC API and no `process.environ` or bounded raw-chunk
