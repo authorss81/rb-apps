@@ -190,6 +190,7 @@ end
 
 test "slice2 store: lock status, refresh, live refusal and stale cleanup"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2_lock.md"
     set lock_path to MarkdownStore.default_lock_path(path)
     for each candidate in [path, path + ".bak", lock_path, path + ".tmp.1", path + ".tmp.2"]
@@ -241,6 +242,7 @@ end
 
 test "slice2 session: explicit backup restore and artifact clearing"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set session_path to "tests/.markdown_ide_s2_session.json"
     set backup to session_path + ".bak"
@@ -279,6 +281,7 @@ end
 test "slice2 cli: stats, search, replace, restore, lock status and clean"
     import MarkdownIde
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2_cli.md"
     set backup to path + ".bak"
     set lock_path to path + ".lock"

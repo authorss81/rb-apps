@@ -1,0 +1,269 @@
+test "appfix202: safe_url rejects protocol-relative and backslash-confusable URLs"
+    import MarkdownInline
+    expect MarkdownInline.safe_url("//evil.example/x") to be "#"
+    expect MarkdownInline.safe_url("///evil.example/x") to be "#"
+    expect MarkdownInline.safe_url("\\\\evil.example\\share") to be "#"
+    expect MarkdownInline.safe_url("/\\evil.example/x") to be "#"
+    expect MarkdownInline.safe_url("\\/evil.example/x") to be "#"
+    expect MarkdownInline.safe_url("relative\\path.md") to be "#"
+    expect MarkdownInline.safe_url("  //evil.example/x  ") to be "#"
+    expect MarkdownInline.safe_url("https://evil.example\\x") to be "#"
+    expect MarkdownInline.safe_url("/relative/path") to be "/relative/path"
+    expect MarkdownInline.safe_url("relative/path.md") to be "relative/path.md"
+    expect MarkdownInline.safe_url("#anchor") to be "#anchor"
+    expect MarkdownInline.safe_url("?query=1") to be "?query=1"
+    expect MarkdownInline.safe_url("https://example.test/a") to be "https://example.test/a"
+    set rendered to MarkdownInline.render(MarkdownInline.parse("[x](//evil.example/a) and [y](\\\\evil\\b)"))
+    expect contains(rendered, "//evil.example") to be no
+    expect contains(rendered, "href=\"#\"") to be yes
+end
+
+test "appfix202: session loading and saving fail closed without an authentication key"
+    import MarkdownStore
+    import MarkdownEditor
+    import MarkdownIde
+    MarkdownStore.session_clear_configured_key()
+    expect MarkdownStore.session_integrity_key() to be ""
+    set session_path to "tests/.mdi_appfix202_nokey.session.json"
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set state to MarkdownEditor.new_editor("safe content", "tests/.mdi_appfix202_doc.md")
+    set blocked_save to MarkdownStore.save_session(state, session_path)
+    expect blocked_save.ok to be no
+    expect contains(blocked_save.error, "authentication key") to be yes
+    expect files.exists(session_path) to be no
+    expect MarkdownStore.save_session_locked(state, session_path, {}).ok to be no
+    expect files.exists(session_path) to be no
+    set blocked_cmd to MarkdownIde.apply_command(state, ":session " + session_path)
+    expect blocked_cmd.ok to be no
+
+    set core to {path: "tests/.mdi_appfix202_doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "forged"}
+    set unkeyed to MarkdownStore.session_integrity(core)
+    expect starts_with(unkeyed, "sha256:") to be yes
+    set payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: core.path, cursor_line: 0, cursor_col: 0, dirty: no, text: core.text, integrity: unkeyed}
+    files.write(session_path, json.stringify(payload))
+    set shape to MarkdownStore.session_shape(payload)
+    expect shape.ok to be no
+    expect shape.kind to be "unauthenticated"
+    expect contains(shape.error, "authentication key") to be yes
+    set loaded to MarkdownStore.load_session(session_path)
+    expect loaded.ok to be no
+    expect loaded.kind to be "unauthenticated"
+    set recovered to MarkdownStore.load_session_with_recovery(session_path)
+    expect recovered.ok to be no
+    expect files.exists(session_path) to be yes
+    set restored to MarkdownIde.apply_command(state, ":restore " + session_path)
+    expect restored.ok to be no
+    set cli_load to MarkdownIde.run(["--session-load", session_path])
+    expect cli_load.ok to be no
+    for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "appfix202: keyed sessions round trip absolute and normalized document paths"
+    import MarkdownStore
+    import MarkdownEditor
+    expect MarkdownStore.session_configure_key("appfix202-secret-key") to be yes
+    expect MarkdownStore.session_configure_key("") to be no
+    expect MarkdownStore.session_configure_key(nothing) to be no
+    expect MarkdownStore.session_integrity_key() to be "appfix202-secret-key"
+
+    set session_path to "tests/.mdi_appfix202_abs.session.json"
+    set backup to session_path + ".bak"
+    set lock_path to session_path + ".lock"
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set abs_doc to to_text(path.resolve("tests/.mdi_appfix202_abs.md"))
+    set abs_state to MarkdownEditor.new_editor("absolute path body\n", abs_doc)
+    set abs_state to MarkdownEditor.goto_position(abs_state, 1, 4)
+    set saved_abs to MarkdownStore.save_session(abs_state, session_path)
+    expect saved_abs.ok to be yes
+    set raw_abs to json.parse(files.read(session_path))
+    expect raw_abs.path to be abs_doc
+    set loaded_abs to MarkdownStore.load_session(session_path)
+    expect loaded_abs.ok to be yes
+    expect loaded_abs.state.path to be abs_doc
+    expect MarkdownEditor.text_of(loaded_abs.state) to be "absolute path body\n"
+    expect loaded_abs.state.cursor_col to be 3
+    expect loaded_abs.integrity to be MarkdownStore.session_integrity(MarkdownStore.session_core(abs_state))
+
+    set norm_core to {path: "tests/./.mdi_appfix202_norm.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "normalized"}
+    set norm_canon to MarkdownStore.session_document_path_canonical(norm_core.path)
+    expect norm_canon.ok to be yes
+    expect norm_canon.path to be "tests/.mdi_appfix202_norm.md"
+    set norm_state to MarkdownEditor.new_editor("normalized", "tests/./.mdi_appfix202_norm.md")
+    set saved_norm to MarkdownStore.save_session(norm_state, session_path)
+    expect saved_norm.ok to be yes
+    set raw_norm to json.parse(files.read(session_path))
+    expect raw_norm.path to be "tests/.mdi_appfix202_norm.md"
+    set loaded_norm to MarkdownStore.load_session(session_path)
+    expect loaded_norm.ok to be yes
+    expect loaded_norm.state.path to be "tests/.mdi_appfix202_norm.md"
+    expect MarkdownEditor.text_of(loaded_norm.state) to be "normalized"
+
+    set outside_state to MarkdownEditor.new_editor("outside", "/tmp/.mdi_appfix202_outside.md")
+    expect MarkdownStore.save_session(outside_state, session_path).ok to be no
+    set bad_payload_core to {path: "/tmp/.mdi_appfix202_outside.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "outside"}
+    set bad_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: bad_payload_core.path, cursor_line: 0, cursor_col: 0, dirty: no, text: "outside", integrity: MarkdownStore.session_integrity(bad_payload_core)}
+    expect MarkdownStore.session_shape(bad_payload).ok to be no
+    expect MarkdownStore.session_shape(bad_payload).kind to be "schema"
+    set escape_state to MarkdownEditor.new_editor("escape", "tests/../.mdi_appfix202_escape.md")
+    expect MarkdownStore.save_session(escape_state, session_path).ok to be no
+
+    // Keyed tags are not interchangeable with a different configured key.
+    set saved_keyed to MarkdownStore.save_session(norm_state, session_path)
+    expect saved_keyed.ok to be yes
+    expect MarkdownStore.session_configure_key("different-key") to be yes
+    set wrong_key_load to MarkdownStore.load_session(session_path)
+    expect wrong_key_load.ok to be no
+    expect wrong_key_load.kind to be "integrity"
+    expect MarkdownStore.session_configure_key("appfix202-secret-key") to be yes
+    expect MarkdownStore.load_session(session_path).ok to be yes
+    for each candidate in [session_path, backup, lock_path]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    MarkdownStore.session_clear_configured_key()
+end
+
+test "appfix202: session path containment rejects symlinks, sibling roots, and unsafe recovery"
+    import MarkdownStore
+    import MarkdownEditor
+    import MarkdownIde
+    expect MarkdownStore.session_configure_key("appfix202-secret-key") to be yes
+    set cwd_root to to_text(path.resolve("."))
+    set sibling_dir to cwd_root + "-appfix202_sibling"
+    set sibling_doc to sibling_dir + "/escape.md"
+    set sibling_session to sibling_dir + "/escape.session.json"
+    if files.exists(sibling_doc) then
+        files.delete(sibling_doc)
+    end
+    expect MarkdownStore.session_document_path_canonical(sibling_doc).ok to be no
+    expect MarkdownStore.session_document_path_canonical(cwd_root + "/tests/.mdi_appfix202_abs.md").ok to be yes
+    set base_session to "tests/.mdi_appfix202_containment.session.json"
+    set base_cleanup to [base_session, base_session + ".bak", base_session + ".lock", base_session + ".corrupt", sibling_session, sibling_session + ".bak", sibling_session + ".lock"]
+    for each candidate in base_cleanup
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    set valid_state to MarkdownEditor.new_editor("inside", "tests/.mdi_appfix202_doc.md")
+    set sibling_state to MarkdownEditor.new_editor("sibling", sibling_doc)
+    expect MarkdownStore.save_session(sibling_state, base_session).ok to be no
+    expect files.exists(base_session) to be no
+    expect MarkdownStore.save_session(valid_state, sibling_session).ok to be no
+    expect files.exists(sibling_session) to be no
+    expect MarkdownStore.load_session_with_recovery(sibling_session).ok to be no
+    expect MarkdownIde.apply_command(valid_state, ":restore " + sibling_session).ok to be no
+    expect files.exists(sibling_session) to be no
+
+    // A symlink leaf inside the workspace pointing outside the workspace must
+    // never be followed as a document or session target.
+    set outside_target to "/tmp/.mdi_appfix202_outside_target.md"
+    set outside_session to "/tmp/.mdi_appfix202_outside_target.json"
+    files.write(outside_target, "outside secret")
+    files.write(outside_session, "keep outside session")
+    expect MarkdownStore.session_document_path_canonical("tests/fixtures/symlink-outside.md").ok to be no
+    set link_state to MarkdownEditor.new_editor("link", "tests/fixtures/symlink-outside.md")
+    expect MarkdownStore.save_session(link_state, base_session).ok to be no
+    expect files.exists(base_session) to be no
+    set link_session to "tests/fixtures/symlink-outside-session.json"
+    expect MarkdownStore.save_session(valid_state, link_session).ok to be no
+    expect MarkdownStore.save_session_locked(valid_state, link_session, {}).ok to be no
+    expect MarkdownStore.load_session(link_session).ok to be no
+    expect MarkdownStore.load_session_with_recovery(link_session).ok to be no
+    expect MarkdownStore.backup_session(link_session).ok to be no
+    expect MarkdownStore.clear_session(link_session).ok to be no
+    expect MarkdownStore.session_restore_backup(link_session).ok to be no
+    expect MarkdownIde.apply_command(valid_state, ":restore " + link_session).ok to be no
+    expect files.read(outside_session) to be "keep outside session"
+    expect files.exists(link_session) to be yes
+
+    // Recovery through a symlinked parent directory must not read or restore a
+    // backup that lives outside the workspace, even when the backup is valid.
+    set outside_recovery to "/tmp/.mdi_appfix202_recovery.session.json.bak"
+    set outside_primary to "/tmp/.mdi_appfix202_recovery.session.json"
+    if files.exists(outside_primary) then
+        files.delete(outside_primary)
+    end
+    set recovery_core to {path: "tests/.mdi_appfix202_doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "recovered outside"}
+    set recovery_payload to {format: "markdown-ide-session", version: 1, app: "markdown_ide", path: recovery_core.path, cursor_line: 0, cursor_col: 0, dirty: no, text: recovery_core.text, integrity: MarkdownStore.session_integrity(recovery_core)}
+    files.write(outside_recovery, json.stringify(recovery_payload))
+    set recovery_session to "tests/fixtures/symlink-outside-dir/.mdi_appfix202_recovery.session.json"
+    expect MarkdownStore.load_session(recovery_session).ok to be no
+    expect MarkdownStore.load_session_with_recovery(recovery_session).ok to be no
+    expect MarkdownStore.session_restore_backup(recovery_session).ok to be no
+    expect MarkdownIde.apply_command(valid_state, ":restore " + recovery_session).ok to be no
+    expect files.exists(outside_primary) to be no
+    expect files.exists(recovery_session) to be no
+    for each candidate in base_cleanup
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    if files.exists(outside_recovery) then
+        files.delete(outside_recovery)
+    end
+    if files.exists(outside_target) then
+        files.delete(outside_target)
+    end
+    if files.exists(outside_session) then
+        files.delete(outside_session)
+    end
+    if files.exists(sibling_doc) then
+        files.delete(sibling_doc)
+    end
+    MarkdownStore.session_clear_configured_key()
+end
+
+test "appfix202: runtime suffix spoofing, slug aliasing/caps, and virtual-tail line cap"
+    import MarkdownStore
+    import MarkdownParser
+    import MarkdownInline
+    import MarkdownEditor
+    set tricky_path to "/tmp/a': stream did not contain valid utf-8"
+    set spoofed to "Failed to read '" + tricky_path + "': unexpected failure"
+    expect MarkdownStore.runtime_quoted_message_suffix(spoofed) to be "unexpected failure"
+    expect MarkdownStore.runtime_error_code({message: spoofed}) to be "io"
+    set quoted_reason to "Failed to read '/tmp/a.md': invalid utf-8 'fake': trailing"
+    expect MarkdownStore.runtime_quoted_message_suffix(quoted_reason) to be "invalid utf-8 'fake': trailing"
+    expect MarkdownStore.runtime_error_code({message: quoted_reason}) to be "invalid_utf8"
+
+    set long_slug to MarkdownParser.slugify(text.pad("", 12000, "A"))
+    expect length(long_slug) <= 4096 to be yes
+    expect length(long_slug) > 0 to be yes
+    MarkdownInline.work_begin(5)
+    expect MarkdownParser.slugify("Hello") to be "section"
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    MarkdownInline.render(MarkdownInline.parse("**recovered**"))
+
+    set shared_map to collections.defaultdict(no)
+    set shared_map to collections.put(shared_map, "title", yes)
+    set before_entries to length(shared_map.entries)
+    set alias_slug to MarkdownParser.unique_slug_counted("Title", shared_map, shared_map)
+    expect alias_slug.slug to be "title-2"
+    expect length(shared_map.entries) to be before_entries
+    expect collections.get(shared_map, "title-2").value to be no
+
+    set cap_state to MarkdownEditor.new_editor(text.pad("", 100000, "\n"), "tests/.mdi_appfix202_cap.md")
+    expect cap_state.ok to be yes
+    set cap_state.cursor_line to length(cap_state.lines)
+    set capped_working to MarkdownEditor.edit_working_state(cap_state)
+    expect length(capped_working.lines) to be 100000
+    expect capped_working.ends_with_newline to be yes
+    set blocked_newline to MarkdownEditor.insert_newline(cap_state)
+    expect blocked_newline.ok to be no
+    expect blocked_newline.error_code to be "too_many_lines"
+    expect length(blocked_newline.lines) to be 100000
+end

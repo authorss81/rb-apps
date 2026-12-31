@@ -446,6 +446,7 @@ end
 
 test "edge: store primitives, bounded reads and atomic writes reject invalid input"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.safe_char(nothing, 0) to be ""
     expect MarkdownStore.safe_char("abc", -1) to be ""
     expect MarkdownStore.safe_char("abc", 3) to be ""
@@ -566,6 +567,7 @@ end
 
 test "edge: store sessions validate integrity, NUL text and raw backup"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set state to MarkdownEditor.new_editor("hello\nworld", "doc.md")
     set payload to MarkdownStore.session_payload(state)
@@ -623,6 +625,7 @@ end
 test "edge: ide file commands handle missing paths, conflicts and cleanup"
     import MarkdownIde
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set base to "tests/.edge_ide_doc.md"
     set backup to base + ".bak"

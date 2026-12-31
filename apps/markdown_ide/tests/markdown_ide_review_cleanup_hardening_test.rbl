@@ -1,0 +1,75 @@
+test "review cleanup: exact temp grammar preserves prefix collisions and live owners"
+    import MarkdownStore
+    set path to "tests/.md_review_cleanup_exact.md"
+    set keep_orphan to path + ".tmp.keep"
+    set keep_nested to path + ".tmp.keep.tmp.1"
+    set keep_dash to path + ".tmp.1-keep"
+    set keep_zero to path + ".tmp.0"
+    set keep_uuid to path + ".tmp.12345678-1234-1234-1234-123456789abc"
+    set keep_lock to path + ".lock.tmp.keep"
+    set keep_backup to path + ".bak.tmp.keep"
+    set keep_attempt_zero to path + ".tmp.999999-12345678-1234-1234-1234-123456789abc-0"
+    set keep_attempt_big to path + ".tmp.999999-12345678-1234-1234-1234-123456789abc-100"
+    set live to path + ".tmp." + to_text(MarkdownStore.current_pid()) + "-12345678-1234-1234-1234-123456789abc"
+    set stale_doc to path + ".tmp.999999-12345678-1234-1234-1234-123456789abc"
+    set stale_lock to path + ".lock.tmp.999999-12345678-1234-1234-1234-123456789abc"
+    set stale_backup to path + ".bak.tmp.999999-12345678-1234-1234-1234-123456789abc-7"
+    set candidates to [keep_orphan, keep_nested, keep_dash, keep_zero, keep_uuid, keep_lock, keep_backup, keep_attempt_zero, keep_attempt_big, live, stale_doc, stale_lock, stale_backup]
+    for each candidate in candidates
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    for each candidate in candidates
+        files.write(candidate, "x")
+    end
+    set cleaned to MarkdownStore.cleanup_temporary_files(path)
+    expect cleaned.ok to be yes
+    expect cleaned.removed to be 3
+    expect files.exists(stale_doc) to be no
+    expect files.exists(stale_lock) to be no
+    expect files.exists(stale_backup) to be no
+    for each candidate in [keep_orphan, keep_nested, keep_dash, keep_zero, keep_uuid, keep_lock, keep_backup, keep_attempt_zero, keep_attempt_big, live]
+        expect files.exists(candidate) to be yes
+    end
+    // A second pass must remain idempotent and keep the live temp intact.
+    set second to MarkdownStore.cleanup_temporary_files(path)
+    expect second.ok to be yes
+    expect second.removed to be 0
+    expect files.exists(live) to be yes
+    for each candidate in candidates
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review cleanup: non-regular and symlink temp leaves are preserved"
+    import MarkdownStore
+    set path to "tests/.md_review_cleanup_regular.md"
+    set dir_temp to path + ".tmp.999999-12345678-1234-1234-1234-123456789abc"
+    set symlink_temp to path + ".lock.tmp.999999-12345678-1234-1234-1234-123456789abd"
+    if files.exists(dir_temp) then
+        try
+            files.delete(dir_temp)
+        catch error
+        end
+    end
+    if files.exists(symlink_temp) then
+        files.delete(symlink_temp)
+    end
+    try
+        path.create_directory(dir_temp)
+    catch error
+    end
+    if files.exists(dir_temp) then
+        set cleaned to MarkdownStore.cleanup_temporary_files(path)
+        expect cleaned.ok to be yes
+        expect cleaned.removed to be 0
+        expect files.exists(dir_temp) to be yes
+        try
+            files.delete(dir_temp)
+        catch error
+        end
+    end
+end

@@ -1,5 +1,204 @@
 module MarkdownHtml
 
+    // Reentrant state lives in a closure captured by a module constant.
+    // Every state transition is applied atomically inside one closure call;
+    // no read-modify-write pair is split across helper calls.
+    to hb_state_new()
+        set hbst to {
+            depth: 0,
+            work_used: 0,
+            work_limit: 0,
+            rows_used: 0,
+            rows_limit: 0,
+            failed: no,
+            error_code: "",
+            truncated: no
+        }
+        give back to(op, a, b)
+            if op is 1 then
+                give back hbst.depth
+            end
+            if op is 2 then
+                give back hbst.work_used
+            end
+            if op is 3 then
+                give back hbst.work_limit
+            end
+            if op is 4 then
+                give back hbst.rows_used
+            end
+            if op is 5 then
+                give back hbst.rows_limit
+            end
+            if op is 6 then
+                give back hbst.failed
+            end
+            if op is 7 then
+                give back hbst.error_code
+            end
+            if op is 8 then
+                give back hbst.truncated
+            end
+            if op is 9 then
+                if hbst.depth <= 0 then
+                    set hbst.depth to 0
+                    set hbst.work_used to 0
+                    set hbst.work_limit to MAX_HTML_WORK
+                    set hbst.rows_used to 0
+                    set hbst.rows_limit to MAX_HTML_TABLE_ROWS_TOTAL
+                    set hbst.failed to no
+                    set hbst.error_code to ""
+                    set hbst.truncated to no
+                    if is_number(a) is yes then
+                        if a is a and a > 0 and a <= 9007199254740991 then
+                            set hbst.work_limit to floor(a)
+                        end
+                    end
+                    if is_number(b) is yes then
+                        if b is b and b > 0 and b <= 9007199254740991 then
+                            set hbst.rows_limit to floor(b)
+                        end
+                    end
+                end
+                set hbst.depth to hbst.depth + 1
+                give back 0
+            end
+            if op is 10 then
+                if hbst.depth > 0 then
+                    set hbst.depth to hbst.depth - 1
+                end
+                if hbst.depth <= 0 then
+                    set hbst.depth to 0
+                    set hbst.work_used to 0
+                    set hbst.work_limit to 0
+                    set hbst.rows_used to 0
+                    set hbst.rows_limit to 0
+                    set hbst.failed to no
+                    set hbst.error_code to ""
+                    set hbst.truncated to no
+                end
+                give back 0
+            end
+            if op is 11 then
+                if hbst.depth > 0 then
+                    set hbst.failed to yes
+                    if is_text(a) is yes and a is not "" and hbst.error_code is "" then
+                        set hbst.error_code to a
+                    end
+                    if b is yes then
+                        set hbst.truncated to yes
+                    end
+                end
+                give back 0
+            end
+            if op is 12 then
+                if hbst.depth <= 0 then
+                    give back no
+                end
+                if hbst.failed is yes then
+                    give back no
+                end
+                if is_number(a) is no then
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    set hbst.work_used to hbst.work_limit + 1
+                    give back no
+                end
+                if a is not a or a < 1 or a > 9007199254740991 or a < -9007199254740991 or floor(a) is not a then
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    set hbst.work_used to hbst.work_limit + 1
+                    give back no
+                end
+                set add to floor(a)
+                if add < 1 or add > hbst.work_limit or hbst.work_used > hbst.work_limit - add then
+                    set hbst.work_used to hbst.work_limit + 1
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    give back no
+                end
+                set hbst.work_used to hbst.work_used + add
+                give back yes
+            end
+            if op is 13 then
+                if hbst.depth <= 0 then
+                    give back no
+                end
+                if hbst.failed is yes then
+                    give back no
+                end
+                if is_number(a) is no then
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    set hbst.rows_used to hbst.rows_limit + 1
+                    give back no
+                end
+                if a is not a or a < 1 or a > 9007199254740991 or a < -9007199254740991 or floor(a) is not a then
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    set hbst.rows_used to hbst.rows_limit + 1
+                    give back no
+                end
+                set add to floor(a)
+                if add < 1 or add > hbst.rows_limit or hbst.rows_used > hbst.rows_limit - add then
+                    set hbst.rows_used to hbst.rows_limit + 1
+                    set hbst.failed to yes
+                    set hbst.truncated to yes
+                    if hbst.error_code is "" then
+                        set hbst.error_code to "truncated"
+                    end
+                    give back no
+                end
+                set hbst.rows_used to hbst.rows_used + add
+                give back yes
+            end
+            give back 0
+        end
+    end
+
+    constant HB_STATE to hb_state_new()
+
+    to hb_state_depth_get()
+        give back HB_STATE(1, 0, 0)
+    end
+    to hb_state_work_used_get()
+        give back HB_STATE(2, 0, 0)
+    end
+    to hb_state_work_limit_get()
+        give back HB_STATE(3, 0, 0)
+    end
+    to hb_state_rows_used_get()
+        give back HB_STATE(4, 0, 0)
+    end
+    to hb_state_rows_limit_get()
+        give back HB_STATE(5, 0, 0)
+    end
+    to hb_state_failed_get()
+        give back HB_STATE(6, 0, 0)
+    end
+    to hb_state_error_code_get()
+        give back HB_STATE(7, 0, 0)
+    end
+    to hb_state_truncated_get()
+        give back HB_STATE(8, 0, 0)
+    end
+
+
     constant MAX_HTML_BLOCKS to 50000
     constant MAX_HTML_ITEMS to 50000
     constant MAX_HTML_TABLE_ROWS to 100000
@@ -11,74 +210,25 @@ module MarkdownHtml
     constant MAX_TITLE_HEADINGS to 256
     constant MAX_TITLE_BYTES to 4096
 
-    set hb_depth to 0
-    set hb_work_used to 0
-    set hb_work_limit to 0
-    set hb_rows_used to 0
-    set hb_rows_limit to 0
-    set hb_failed to no
-    set hb_error_code to ""
-    set hb_truncated to no
 
     to html_begin(hb_work_arg, hb_rows_arg)
-        if hb_depth <= 0 then
-            set hb_depth to 0
-            set hb_work_used to 0
-            set hb_work_limit to MAX_HTML_WORK
-            set hb_rows_used to 0
-            set hb_rows_limit to MAX_HTML_TABLE_ROWS_TOTAL
-            set hb_failed to no
-            set hb_error_code to ""
-            set hb_truncated to no
-            // Reject NaN, Infinity and unsafe-magnitude finite limits before floor().
-            if is_number(hb_work_arg) is yes then
-                if hb_work_arg is hb_work_arg and hb_work_arg > 0 and hb_work_arg <= 9007199254740991 then
-                    set hb_work_limit to floor(hb_work_arg)
-                end
-            end
-            if is_number(hb_rows_arg) is yes then
-                if hb_rows_arg is hb_rows_arg and hb_rows_arg > 0 and hb_rows_arg <= 9007199254740991 then
-                    set hb_rows_limit to floor(hb_rows_arg)
-                end
-            end
-        end
-        set hb_depth to hb_depth + 1
+        HB_STATE(9, hb_work_arg, hb_rows_arg)
     end
 
     to html_end()
-        if hb_depth > 0 then
-            set hb_depth to hb_depth - 1
-        end
-        if hb_depth <= 0 then
-            set hb_depth to 0
-            set hb_work_used to 0
-            set hb_work_limit to 0
-            set hb_rows_used to 0
-            set hb_rows_limit to 0
-            set hb_failed to no
-            set hb_error_code to ""
-            set hb_truncated to no
-        end
+        HB_STATE(10, 0, 0)
     end
 
     to html_active()
-        give back hb_depth > 0
+        give back HB_STATE(1, 0, 0) > 0
     end
 
     to html_failed()
-        give back hb_failed
+        give back HB_STATE(6, 0, 0)
     end
 
     to html_mark_failed_with(code, trunc)
-        if hb_depth > 0 then
-            set hb_failed to yes
-            if is_text(code) is yes and code is not "" and hb_error_code is "" then
-                set hb_error_code to code
-            end
-            if trunc is yes then
-                set hb_truncated to yes
-            end
-        end
+        HB_STATE(11, code, trunc)
     end
 
     to html_mark_failed()
@@ -90,73 +240,25 @@ module MarkdownHtml
     end
 
     to html_error_code()
-        if hb_failed is no then
+        if HB_STATE(6, 0, 0) is no then
             give back ""
         end
-        if hb_error_code is "" then
+        if HB_STATE(7, 0, 0) is "" then
             give back "render_failed"
         end
-        give back hb_error_code
+        give back HB_STATE(7, 0, 0)
     end
 
     to html_truncated()
-        give back hb_truncated
+        give back HB_STATE(8, 0, 0)
     end
 
     to html_charge(hc_cost)
-        if hb_depth <= 0 then
-            // Fail closed outside an active render frame instead of silently
-            // granting unlimited work/row budget to direct callers.
-            give back no
-        end
-        if hb_failed is yes then
-            give back no
-        end
-        set hc_add to 1
-        if is_number(hc_cost) is yes then
-            if hc_cost is hc_cost and hc_cost > 0 then
-                if hc_cost > 9007199254740991 then
-                    set hb_work_used to hb_work_limit + 1
-                    MarkdownHtml.html_mark_truncated()
-                    give back no
-                end
-                set hc_add to floor(hc_cost)
-            end
-        end
-        if hc_add > hb_work_limit or hb_work_used > hb_work_limit - hc_add then
-            set hb_work_used to hb_work_limit + 1
-            MarkdownHtml.html_mark_truncated()
-            give back no
-        end
-        set hb_work_used to hb_work_used + hc_add
-        give back yes
+        give back HB_STATE(12, hc_cost, 0)
     end
 
     to html_charge_rows(hr_count)
-        if hb_depth <= 0 then
-            give back no
-        end
-        if hb_failed is yes then
-            give back no
-        end
-        set hr_add to 1
-        if is_number(hr_count) is yes then
-            if hr_count is hr_count and hr_count > 0 then
-                if hr_count > 9007199254740991 then
-                    set hb_rows_used to hb_rows_limit + 1
-                    MarkdownHtml.html_mark_truncated()
-                    give back no
-                end
-                set hr_add to floor(hr_count)
-            end
-        end
-        if hr_add > hb_rows_limit or hb_rows_used > hb_rows_limit - hr_add then
-            set hb_rows_used to hb_rows_limit + 1
-            MarkdownHtml.html_mark_truncated()
-            give back no
-        end
-        set hb_rows_used to hb_rows_used + hr_add
-        give back yes
+        give back HB_STATE(13, hr_count, 0)
     end
 
     to cap_items(ci_value, ci_limit)
@@ -451,8 +553,10 @@ module MarkdownHtml
                     MarkdownHtml.html_mark_truncated()
                     give back ""
                 end
-                if MarkdownHtml.html_charge(f0_items_len) is no then
-                    give back ""
+                if f0_items_len > 0 then
+                    if MarkdownHtml.html_charge(f0_items_len) is no then
+                        give back ""
+                    end
                 end
                 set f0_inline_limit to MarkdownInline.render_default_limit()
                 if MarkdownHtml.block_inline_node_count(f0_block, f0_inline_limit) > f0_inline_limit then
@@ -486,8 +590,10 @@ module MarkdownHtml
                 MarkdownHtml.html_mark_truncated()
                 give back ""
             end
-            if MarkdownHtml.html_charge(f0_row_count) is no then
-                give back ""
+            if f0_row_count > 0 then
+                if MarkdownHtml.html_charge(f0_row_count) is no then
+                    give back ""
+                end
             end
             set f0_total_cells to f0_header_len
             if type_of(f0_block.rows) is "list" then
@@ -507,8 +613,15 @@ module MarkdownHtml
                     set f0_total_cells to f0_total_cells + f0_row_len
                 end
             end
-            if MarkdownHtml.html_charge(f0_header_len + f0_total_cells) is no or MarkdownHtml.html_charge_rows(f0_row_count) is no then
-                give back ""
+            if f0_header_len + f0_total_cells > 0 then
+                if MarkdownHtml.html_charge(f0_header_len + f0_total_cells) is no then
+                    give back ""
+                end
+            end
+            if f0_row_count > 0 then
+                if MarkdownHtml.html_charge_rows(f0_row_count) is no then
+                    give back ""
+                end
             end
             set f0_aligns to []
             if type_of(f0_block.aligns) is "list" then
@@ -630,8 +743,10 @@ module MarkdownHtml
             end
             // Charge item inspection before the loop so aliased list records
             // cannot force repeated uncharged scans across many blocks.
-            if MarkdownHtml.html_charge(bic_items_len) is no then
-                give back bic_remaining + 1
+            if bic_items_len > 0 then
+                if MarkdownHtml.html_charge(bic_items_len) is no then
+                    give back bic_remaining + 1
+                end
             end
             while bic_i < bic_items_len
                 set bic_item to bic_block.items[bic_i]
@@ -704,11 +819,13 @@ module MarkdownHtml
                 end
                 give back btc_limit + 1
             end
-            if MarkdownHtml.html_charge(btc_rows_len) is no then
-                if btc_limit < 0 then
-                    give back 0
+            if btc_rows_len > 0 then
+                if MarkdownHtml.html_charge(btc_rows_len) is no then
+                    if btc_limit < 0 then
+                        give back 0
+                    end
+                    give back btc_limit + 1
                 end
-                give back btc_limit + 1
             end
             set btc_row_count to 0
             for each btc_row in btc_block.rows
@@ -895,8 +1012,11 @@ module MarkdownHtml
             give back ""
         end
         set f1_blocks to MarkdownHtml.cap_items(f1_document.blocks, MAX_HTML_BLOCKS)
-        if MarkdownHtml.html_charge(length(f1_blocks) * 2) is no then
-            give back ""
+        set f1_block_cost to length(f1_blocks) * 2
+        if f1_block_cost > 0 then
+            if MarkdownHtml.html_charge(f1_block_cost) is no then
+                give back ""
+            end
         end
         // Preflight every block before emitting any HTML so aliased tables
         // cannot repeatedly scan rows during incremental rendering. Count
@@ -1208,5 +1328,5 @@ module MarkdownHtml
         give back MarkdownHtml.render_document(f4_value, f4_title)
     end
 
-    export html_active, html_failed, html_error_code, html_truncated, cap_items, field_text, escape_bounded_text, escaped_field_html, text_byte_size, alignment_attr, safe_render, render_block, known_block_type, render_block_checked, render_block_inner, block_table_cells, render_fragment_result, render_fragment, render_fragment_inner, render_fragment_core, document_title, fallback_document_html, fallback_document_with_title, render_document_result, render_document_result_inner, render_document, render_document_inner, to_html
+    export all
 end

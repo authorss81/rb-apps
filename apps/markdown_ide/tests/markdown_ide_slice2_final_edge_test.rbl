@@ -56,6 +56,7 @@ end
 
 test "slice2 hardening: nil, blank and binary editor inputs fail safely"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     import MarkdownIde
     set now to time.now().seconds

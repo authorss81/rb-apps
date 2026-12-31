@@ -86,6 +86,7 @@ end
 
 test "slice2 hardening: session application identity and empty payloads"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set session_path to "tests/.markdown_ide_s2h_session.json"
     for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
         if files.exists(candidate) then
@@ -115,6 +116,7 @@ end
 
 test "slice2 hardening: session clear removes temporary and backup artifacts"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set session_path to "tests/.markdown_ide_s2h_clear.json"
     set backup to session_path + ".bak"
     set lock_path to session_path + ".lock"
@@ -174,6 +176,7 @@ end
 
 test "slice2 hardening: future lock epochs are stale and directory locks stay visible"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2h_lock.md"
     set lock_path to path + ".lock"
     if files.exists(lock_path) then
@@ -260,6 +263,7 @@ end
 
 test "slice2 hardening: lock ownership, verification and empty lock reclaim"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2h_lock.md"
     set lock_path to path + ".lock"
     for each candidate in [path, lock_path, lock_path + ".tmp.1"]
@@ -351,6 +355,7 @@ end
 test "slice2 hardening: stats separators and session save refuses missing documents"
     import MarkdownIde
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2h_stats_sep.md"
     set session_path to "tests/.markdown_ide_s2h_missing_session.json"
     for each candidate in [path, session_path, session_path + ".bak", session_path + ".lock"]

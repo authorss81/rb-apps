@@ -764,6 +764,11 @@ module MarkdownParser
         if is_text(f17_value) is no then
             give back "section"
         end
+        if MarkdownInline.work_active() is yes then
+            if MarkdownParser.slug_charge(length(f17_value) + 1) is no then
+                give back "section"
+            end
+        end
         if MarkdownInline.utf8_bounded_code(f17_value, MAX_PARSE_BYTES) is not "" then
             give back "section"
         end
@@ -782,6 +787,18 @@ module MarkdownParser
         if f17_clean is "" then
             give back "section"
         end
+        // Leave room for bounded collision suffixes while keeping every
+        // generated slug within MAX_SLUG_KEY_CHARS.
+        set f17_slug_cap to MAX_SLUG_KEY_CHARS - 64
+        if length(f17_clean) > f17_slug_cap then
+            set f17_clean to MarkdownParser.safe_slice(f17_clean, 0, f17_slug_cap)
+            if ends_with(f17_clean, "-") then
+                set f17_clean to MarkdownParser.safe_slice(f17_clean, 0, length(f17_clean) - 1)
+            end
+        end
+        if f17_clean is "" then
+            give back "section"
+        end
         give back f17_clean
     end
 
@@ -795,16 +812,61 @@ module MarkdownParser
         give back floor(sac_value)
     end
 
-    to slug_map_ready(smr_map)
-        if is_record(smr_map) is no then
-            give back collections.defaultdict(no)
+    to slug_map_copy(smc_map)
+        import MarkdownInline
+        set smc_empty to collections.defaultdict(no)
+        if is_record(smc_map) is no then
+            give back smc_empty
         end
+        set smc_factory to no
+        set smc_entries to nothing
         try
-            set smr_probe to collections.get(smr_map, "__markdown_ide_probe__")
-            give back smr_map
+            set smc_probe to collections.get(smc_map, "__markdown_ide_probe__")
+            if smc_map.factory is yes then
+                set smc_factory to yes
+            end
+            set smc_entries to smc_map.entries
         catch error
-            give back collections.defaultdict(no)
+            give back smc_empty
         end
+        if type_of(smc_entries) is not "list" then
+            give back smc_empty
+        end
+        if length(smc_entries) > MAX_PARSE_LINES then
+            give back smc_empty
+        end
+        set smc_out to collections.defaultdict(smc_factory)
+        set smc_i to 0
+        while smc_i < length(smc_entries)
+            set smc_pair to smc_entries[smc_i]
+            if type_of(smc_pair) is not "list" then
+                give back collections.defaultdict(no)
+            end
+            if length(smc_pair) is not 2 then
+                give back collections.defaultdict(no)
+            end
+            if is_text(smc_pair[0]) is no then
+                give back collections.defaultdict(no)
+            end
+            if length(smc_pair[0]) > MAX_SLUG_KEY_CHARS then
+                give back collections.defaultdict(no)
+            end
+            if MarkdownInline.work_active() is yes then
+                if MarkdownParser.slug_charge(1 + length(smc_pair[0])) is no then
+                    give back collections.defaultdict(no)
+                end
+            end
+            if MarkdownInline.has_control_char(smc_pair[0]) is yes then
+                give back collections.defaultdict(no)
+            end
+            set smc_out to collections.put(smc_out, smc_pair[0], smc_pair[1])
+            set smc_i to smc_i + 1
+        end
+        give back smc_out
+    end
+
+    to slug_map_ready(smr_map)
+        give back MarkdownParser.slug_map_copy(smr_map)
     end
 
     to unique_slug_map(usm_value, usm_map)
@@ -843,6 +905,9 @@ module MarkdownParser
         set usm_hash_cap to MarkdownParser.slug_attempt_cap(usm_hash_cap, 4096)
         set usm_map to MarkdownParser.slug_map_ready(usm_map)
         set usm_base to MarkdownParser.slugify(usm_value)
+        if MarkdownInline.work_failed() is yes then
+            give back nothing
+        end
         set usm_candidate to usm_base
         set usm_suffix to 2
         set usm_attempts to 0
@@ -916,11 +981,19 @@ module MarkdownParser
 
     to unique_slug_counted_bounded_inner(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
         import MarkdownInline
+        set usc_used_copy to MarkdownParser.slug_map_ready(usc_used)
+        set usc_next_copy to MarkdownParser.slug_map_ready(usc_next)
+        give back MarkdownParser.unique_slug_counted_maps_core(usc_value, usc_used_copy, usc_next_copy, usc_suffix_cap, usc_hash_cap)
+    end
+
+    to unique_slug_counted_maps_core(usc_value, usc_used, usc_next, usc_suffix_cap, usc_hash_cap)
+        import MarkdownInline
         set usc_suffix_cap to MarkdownParser.slug_attempt_cap(usc_suffix_cap, MAX_SLUG_SUFFIX)
         set usc_hash_cap to MarkdownParser.slug_attempt_cap(usc_hash_cap, 4096)
-        set usc_used to MarkdownParser.slug_map_ready(usc_used)
-        set usc_next to MarkdownParser.slug_map_ready(usc_next)
         set usc_base to MarkdownParser.slugify(usc_value)
+        if MarkdownInline.work_failed() is yes then
+            give back {slug: nothing, next: usc_next, truncated: yes}
+        end
         set usc_candidate to usc_base
         set usc_suffix to collections.get(usc_next, usc_base).value
         set usc_suffix_valid to no
@@ -1069,8 +1142,10 @@ module MarkdownParser
             if f18_len > MAX_SLUG_USED_ENTRIES then
                 give back nothing
             end
-            if MarkdownParser.slug_charge(f18_len) is no then
-                give back nothing
+            if f18_len > 0 then
+                if MarkdownParser.slug_charge(f18_len) is no then
+                    give back nothing
+                end
             end
             for each f18_item in f18_used
                 set f18_key to MarkdownParser.slug_used_key(f18_item)
@@ -1132,7 +1207,7 @@ module MarkdownParser
                 end
                 set f19_slug_result to {slug: nothing, next: f19_next, truncated: yes}
                 if MarkdownInline.work_failed() is no then
-                    set f19_slug_result to MarkdownParser.unique_slug_counted(f19_heading_text, f19_used, f19_next)
+                    set f19_slug_result to MarkdownParser.unique_slug_counted_maps_core(f19_heading_text, f19_used, f19_next, MAX_SLUG_SUFFIX, 4096)
                 end
                 set f19_slug to f19_slug_result.slug
                 set f19_next to f19_slug_result.next

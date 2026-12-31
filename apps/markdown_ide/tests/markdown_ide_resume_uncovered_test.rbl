@@ -353,6 +353,7 @@ end
 
 test "resume uncovered: hmac helpers reject malformed input"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
 
     expect is_text(MarkdownStore.session_integrity_key()) to be yes
     expect MarkdownStore.session_hmac_xor_byte(0, 54) to be 54

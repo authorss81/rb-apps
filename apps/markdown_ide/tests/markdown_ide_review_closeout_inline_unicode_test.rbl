@@ -81,6 +81,7 @@ end
 
 test "review closeout: store tail save lock atomic cleanup remains safe"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set base to "tests/.md_review_closeout_store"
     set doc to base + ".md"
     set lock to doc + ".lock"
@@ -112,12 +113,12 @@ test "review closeout: store tail save lock atomic cleanup remains safe"
     expect files.exists(lock) to be no
     expect MarkdownStore.load_document(doc).text to be "world\n"
     // Cleanup removes only temp files belonging to this target and preserves the doc/backup.
-    files.write(doc + ".tmp.orphan", "tmp")
+    files.write(doc + ".tmp.77", "tmp")
     files.write(base + ".other.tmp.keep", "keep")
     set cleaned to MarkdownStore.cleanup_temporary_files(doc)
     expect cleaned.ok to be yes
     expect cleaned.removed >= 1 to be yes
-    expect files.exists(doc + ".tmp.orphan") to be no
+    expect files.exists(doc + ".tmp.77") to be no
     expect files.exists(base + ".other.tmp.keep") to be yes
     expect files.exists(doc) to be yes
     expect files.exists(bak) to be yes

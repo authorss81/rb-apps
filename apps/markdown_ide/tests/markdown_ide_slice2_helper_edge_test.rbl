@@ -132,6 +132,7 @@ end
 test "helper edge: link safety and malformed store lock/session entrypoints"
     import MarkdownInline
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownIde
     import MarkdownEditor
     expect MarkdownInline.safe_url(nothing) to be ""

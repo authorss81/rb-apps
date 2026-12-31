@@ -42,6 +42,7 @@ end
 
 test "slice2 public edge closeout: lock identity comparison rejects malformed and mismatched owners"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set owner to {pid: 123, session: "s1", epoch: 1000, start_time: "42"}
     expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 123, session: "s1", epoch: 1000, start_time: "42"}) to be yes
     expect MarkdownStore.lock_owner_identity_matches(owner, {pid: 124, session: "s1", epoch: 1000, start_time: "42"}) to be no

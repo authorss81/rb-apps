@@ -1,0 +1,165 @@
+test "review round28: editor helpers cap huge line lists before per-line work"
+    import MarkdownEditor
+    set huge to []
+    set i to 0
+    while i < 100005
+        append("huge", "")
+        set i to i + 1
+    end
+    expect MarkdownEditor.candidate_bytes(huge, no) > 16777216 to be yes
+    expect MarkdownEditor.candidate_bytes(huge, yes) > 16777216 to be yes
+    expect MarkdownEditor.state_lines_invalid_code({lines: huge}) to be "too_many_lines"
+    expect MarkdownEditor.text_of({lines: huge}) to be ""
+    expect MarkdownEditor.copy_line_list(huge) to be []
+
+    set copied to MarkdownEditor.copy_state_fields({ok: yes}, huge, 0, 0)
+    expect length(copied.lines) to be 0
+    set status_copy to MarkdownEditor.state_copy_for_status({lines: huge, ok: yes})
+    expect length(status_copy.lines) to be 1
+    expect status_copy.lines[0] to be ""
+
+    set source_lines to ["a", "b"]
+    set base to MarkdownEditor.new_editor("a\nb", "doc.md")
+    set base.lines to source_lines
+    set copied_lines to MarkdownEditor.copy_state_fields(base, source_lines, 0, 0)
+    append("source_lines", "c")
+    expect length(copied_lines.lines) to be 2
+    set copied_list to copied_lines.lines
+    append("copied_list", "d")
+    expect length(source_lines) to be 3
+    expect source_lines[0] to be "a"
+end
+
+test "review round28: editor state copies validate untrusted metadata types"
+    import MarkdownEditor
+    set bad to {
+        lines: ["ok", 42],
+        path: 99,
+        dirty: "yes",
+        message: 7,
+        ok: "yes",
+        error_code: 8,
+        baseline_kind: "forged",
+        baseline_hash: 9,
+        ends_with_newline: "no"
+    }
+    set clean to MarkdownEditor.copy_state_fields(bad, bad.lines, 0, 0)
+    expect clean.lines[0] to be "ok"
+    expect clean.lines[1] to be 42
+    expect clean.path is nothing to be yes
+    expect clean.dirty is no to be yes
+    expect clean.message to be ""
+    expect clean.ok is no to be yes
+    expect clean.error_code to be ""
+    expect clean.baseline_kind to be "none"
+    expect clean.baseline_hash to be ""
+    expect clean.ends_with_newline is no to be yes
+
+    set path_bad to MarkdownEditor.copy_state_fields({lines: ["x"], path: "bad" + bytes.text([7]) + "path"}, ["x"], 0, 0)
+    expect path_bad.path is nothing to be yes
+    set status_bad to MarkdownEditor.state_copy_for_status(bad)
+    expect status_bad.path is nothing to be yes
+    expect status_bad.dirty is no to be yes
+    expect status_bad.ok is no to be yes
+    expect status_bad.baseline_kind to be "none"
+    expect status_bad.ends_with_newline is no to be yes
+end
+
+test "review round28: cli module APIs reject malformed and oversized lock/session/search arguments"
+    import MarkdownIde
+    import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
+    set base to "tests/.round28_api_doc.md"
+    set lock to base + ".lock"
+    set session to "tests/.round28_api_session.json"
+    for each candidate in [base, lock, session, session + ".lock", session + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+    files.write(base, "alpha")
+
+    set bad_values to [[1, 2], {a: 1}, yes, 125, bytes.text([0])]
+    for each bad in bad_values
+        expect MarkdownIde.search_file(base, bad).ok to be no
+        expect MarkdownIde.lock_acquire_file(base, bad).ok to be no
+        expect MarkdownIde.lock_refresh_file(base, bad).ok to be no
+        expect MarkdownIde.lock_release_file(base, bad).ok to be no
+        expect MarkdownIde.session_save_file(base, bad).ok to be no
+    end
+    expect files.exists(lock) to be no
+    expect files.exists(session) to be no
+
+    set nul_query to "a" + bytes.text([0]) + "b"
+    expect MarkdownIde.search_file(base, nul_query).ok to be no
+    expect contains(MarkdownIde.search_file(base, nul_query).message, "NUL") to be yes
+    set chunk to text.pad("", 1000000, "a")
+    set huge_query to ""
+    set ci to 0
+    while ci < 17
+        set huge_query to huge_query + chunk
+        set ci to ci + 1
+    end
+    expect length(huge_query) > 16777216 to be yes
+    set huge_search to MarkdownIde.search_file(base, huge_query)
+    expect huge_search.ok to be no
+    expect contains(huge_search.message, "too large") to be yes
+
+    set huge_token to text.pad("", 5000, "s")
+    expect MarkdownIde.lock_acquire_file(base, huge_token).ok to be no
+    expect MarkdownIde.lock_refresh_file(base, huge_token).ok to be no
+    expect MarkdownIde.lock_release_file(base, huge_token).ok to be no
+    expect MarkdownIde.session_save_file(base, huge_token).ok to be no
+    expect files.exists(lock) to be no
+    expect files.exists(session) to be no
+
+    set ctl_token to "tok" + bytes.text([7]) + "en"
+    expect MarkdownIde.lock_acquire_file(base, ctl_token).ok to be no
+    expect files.exists(lock) to be no
+
+    expect MarkdownIde.lock_acquire_file(base, "round28-session").ok to be yes
+    expect MarkdownIde.lock_refresh_file(base, "round28-session").ok to be yes
+    expect MarkdownIde.lock_release_file(base, "round28-session").ok to be yes
+    expect files.exists(lock) to be no
+    expect MarkdownIde.search_file(base, "alp").ok to be yes
+    expect MarkdownIde.session_save_file(base, session).ok to be yes
+    expect files.exists(session) to be yes
+
+    for each candidate in [base, lock, session, session + ".lock", session + ".bak"]
+        if files.exists(candidate) then
+            files.delete(candidate)
+        end
+    end
+end
+
+test "review round28: parser and HTML link rendering escape attributes and block unsafe schemes"
+    import MarkdownInline
+    import MarkdownHtml
+    set parsed to MarkdownInline.parse("[x](javascript:alert(1))")
+    expect length(parsed) to be 1
+    expect parsed[0].type to be "link"
+    expect parsed[0].href to be "#"
+    set obfuscated to MarkdownInline.parse("[x](javascript&#58;alert(1))")
+    expect obfuscated[0].href to be "#"
+    set data_link to MarkdownInline.parse("[x](data:text/html,<script>)")
+    expect data_link[0].href to be "#"
+
+    set hostile to [{type: "link", text: "x", href: "javascript:alert(1)", title: "t\"<&", children: [{type: "text", text: "<b>"}]}]
+    set rendered to MarkdownInline.render(hostile)
+    expect contains(rendered, "href=\"#\"") to be yes
+    expect contains(rendered, "javascript:") to be no
+    expect contains(rendered, "title=\"t&quot;&lt;&amp;\"") to be yes
+    expect contains(rendered, "&lt;b&gt;") to be yes
+
+    set image_nodes to [{type: "image", src: "data:text/html,x", alt: "a\"<&", title: "s'" + "&"}]
+    set image_html to MarkdownInline.render(image_nodes)
+    expect contains(image_html, "src=\"#\"") to be yes
+    expect contains(image_html, "data:text") to be no
+    expect contains(image_html, "alt=\"a&quot;&lt;&amp;\"") to be yes
+    expect contains(image_html, "title=\"s&#39;&amp;\"") to be yes
+
+    set doc to MarkdownHtml.render_document_result("[x](vbscript:msgbox(1))", "<T>")
+    expect doc.ok to be yes
+    expect contains(doc.html, "vbscript:") to be no
+    expect contains(doc.html, "<title>&lt;T&gt;</title>") to be yes
+end

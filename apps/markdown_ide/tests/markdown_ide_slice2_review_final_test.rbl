@@ -46,6 +46,7 @@ test "slice2 review final: line-count budgets reject hostile newline amplificati
     import MarkdownEditor
     import MarkdownParser
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set many_newlines to text.pad("", 100005, "\n")
     set parsed to MarkdownParser.parse(many_newlines)
     expect parsed.ok to be no
@@ -104,6 +105,7 @@ end
 
 test "slice2 review final: cleanup and session loading reject unsafe paths without deleting files"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set safe_path to "tests/.md_s2_review_clean.md"
     set safe_temp to safe_path + ".tmp.1"
@@ -143,6 +145,7 @@ end
 
 test "slice2 review final: lock operations leave no placeholder artifacts on refused paths"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.md_s2_review_lock.md"
     set lock_path to path + ".lock"
     for each candidate in [path, lock_path]

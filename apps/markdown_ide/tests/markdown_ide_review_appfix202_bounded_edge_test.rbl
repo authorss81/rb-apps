@@ -1,0 +1,85 @@
+test "appfix202 bounded: clamp_column rejects over-limit line lists before copying"
+    import MarkdownEditor
+    set lines to []
+    set i to 0
+    while i < 100001
+        append("lines", "x")
+        set i to i + 1
+    end
+    set state to {lines: lines, cursor_line: 0, cursor_col: 0, path: "doc.md", dirty: no, message: "", ok: yes, error_code: "", baseline_kind: "none", baseline_hash: "", ends_with_newline: no}
+    set clamped to MarkdownEditor.clamp_column(state)
+    expect clamped.ok to be no
+    expect clamped.error_code to be "too_many_lines"
+    expect length(clamped.lines) to be 1
+end
+
+test "appfix202 bounded: render budget accounts embedded newlines through line cap"
+    import MarkdownIde
+    set huge_multiline to text.pad("", 100001, "\n")
+    set budget to MarkdownIde.render_new_budget()
+    set budget to MarkdownIde.render_budget_add(budget, huge_multiline)
+    expect budget.truncated to be yes
+    expect length(budget.lines) <= 100000 to be yes
+    set finished to MarkdownIde.render_budget_finish(budget)
+    set parts to text.split(finished, "\n")
+    expect length(parts) <= 100000 to be yes
+    expect contains(finished, "... (output truncated)") to be yes
+
+    set direct to MarkdownIde.render_budget_finish({lines: [huge_multiline], bytes: 0, truncated: no})
+    expect length(text.split(direct, "\n")) <= 100000 to be yes
+    expect contains(direct, "... (output truncated)") to be yes
+end
+
+test "appfix202 bounded: message sanitization enforces size and UTF-8 bounds"
+    import MarkdownStore
+    set over to text.pad("", 4097, "a")
+    expect MarkdownStore.sanitize_message(over) to be ""
+    expect MarkdownStore.display_path(over) to be ""
+    expect MarkdownStore.sanitize_message(text.pad("", 4096, "a")) is not "" to be yes
+    expect MarkdownStore.sanitize_message("a" + bytes.text([27]) + "b") to be "ab"
+end
+
+test "appfix202 bounded: slug map copying charges work per entry and key character"
+    import MarkdownParser
+    import MarkdownInline
+    set used to collections.defaultdict(no)
+    set big_key to text.pad("", 4095, "a")
+    set i to 0
+    while i < 5
+        set used to collections.put(used, big_key + to_text(i), yes)
+        set i to i + 1
+    end
+    expect MarkdownInline.work_active() to be no
+    set result to MarkdownParser.unique_slug_map_bounded("Hello", used, 10, 10)
+    expect result is nothing to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set counted to MarkdownParser.unique_slug_counted_bounded("Hello", used, collections.defaultdict(no), 10, 10)
+    expect counted.truncated to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set small to collections.defaultdict(no)
+    set small to collections.put(small, "hello", yes)
+    expect MarkdownParser.slug_map_ready(small) is not nothing to be yes
+    expect collections.get(MarkdownParser.slug_map_ready(small), "hello").value to be yes
+end
+
+test "appfix202 bounded: word counting is linear and preserves semantics"
+    import MarkdownEditor
+    import MarkdownStore
+    expect MarkdownEditor.words_in(" a\t b  c ") to be ["a", "b", "c"]
+    expect MarkdownEditor.word_count_in(" a\t b  c ") to be 3
+    expect MarkdownEditor.word_count_in(nothing) to be 0
+    expect MarkdownEditor.word_count_in("a" + bytes.text([0]) + "b") to be 0
+    set state to {lines: ["one two", "", "three\tfour five"]}
+    expect MarkdownEditor.word_count(state) to be 5
+    set path to "tests/.mdi_appfix202_words.md"
+    if files.exists(path) then
+        files.delete(path)
+    end
+    expect MarkdownStore.save_document(path, "a\tb c\r\nd\r\n").ok to be yes
+    set stats to MarkdownStore.document_stats(path)
+    expect stats.ok to be yes
+    expect stats.words to be 4
+    files.delete(path)
+end

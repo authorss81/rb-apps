@@ -79,6 +79,8 @@ test "slice2 final: ide result helpers, usage and rendering"
 end
 
 test "slice2 final: lock file helpers acquire refresh status release and stale"
+    import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownIde
     set path to "tests/.markdown_ide_s2uncovered_lock.md"
     set lock_path to path + ".lock"
@@ -125,6 +127,7 @@ end
 
 test "slice2 final: store limited saves, locks, sessions and pid probing"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2uncovered_store.md"
     set target to "tests/.markdown_ide_s2uncovered_store2.md"
     set lock_path to path + ".lock"

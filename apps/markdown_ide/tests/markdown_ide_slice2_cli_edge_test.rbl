@@ -1,4 +1,6 @@
 test "slice2 cli edge: missing args and unknown options"
+    import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownIde
     expect MarkdownIde.run([]).ok to be yes
     expect MarkdownIde.run(["--help"]).ok to be yes
@@ -79,6 +81,7 @@ end
 test "slice2 cli edge: lock and session command flows"
     import MarkdownIde
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set path to "tests/.markdown_ide_s2edge_lock.md"
     set session_path to "tests/.markdown_ide_s2edge_session.json"
@@ -130,6 +133,7 @@ test "slice2 apply_command edge: validation, dirty-quit and stateful info comman
     import MarkdownIde
     import MarkdownEditor
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set state to MarkdownEditor.new_editor("# T\n\nbody", "doc.md")
     expect MarkdownIde.apply_command(state, ":search").ok to be no
     expect MarkdownIde.apply_command(state, ":replace").ok to be no
@@ -178,6 +182,7 @@ test "slice2 apply_command edge: file-backed commands and recovery guards"
     import MarkdownIde
     import MarkdownEditor
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2edge_live.md"
     set session_path to "tests/.markdown_ide_s2edge_live.session.json"
     for each candidate in [path, path + ".bak", path + ".lock", session_path, session_path + ".bak", session_path + ".lock"]

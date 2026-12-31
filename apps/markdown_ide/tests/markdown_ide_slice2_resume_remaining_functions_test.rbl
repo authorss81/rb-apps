@@ -28,6 +28,7 @@ end
 
 test "slice2 resume remaining: document and session probe matching handles malformed and mismatched probes"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.document_probe_matches(nothing, {ok: yes, hash: "a"}) to be no
     expect MarkdownStore.document_probe_matches({ok: yes, hash: "a"}, nothing) to be no
     expect MarkdownStore.document_probe_matches({ok: yes, hash: "abc"}, {ok: yes, hash: "abc"}) to be yes
@@ -68,6 +69,7 @@ end
 
 test "slice2 resume remaining: save_session_mode honors create-only and rejects invalid states"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set session_path to "tests/.mdi_r10_session_mode.json"
     set backup_path to session_path + ".bak"

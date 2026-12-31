@@ -24,6 +24,8 @@ test "round2 closeout: oversized mutations fail honestly and preserve editor sta
 end
 
 test "round2 closeout: dirty state blocks :o and :restore"
+    import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     import MarkdownIde
     set state to MarkdownEditor.new_editor("changed", "doc.md")

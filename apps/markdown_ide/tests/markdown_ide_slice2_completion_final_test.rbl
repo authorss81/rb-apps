@@ -36,6 +36,7 @@ end
 
 test "slice2 completion final: uncovered store identity and session path guards"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.process_identity(nothing).ok to be no
     expect MarkdownStore.process_identity("abc").ok to be no
     expect MarkdownStore.process_identity(0).ok to be no

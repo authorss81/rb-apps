@@ -27,8 +27,10 @@ test "slice2 resume uncovered: inline render frame helpers enforce budget and ne
     expect MarkdownInline.render_active() to be no
     expect MarkdownInline.render_failed() to be no
     MarkdownInline.render_begin(2)
-    expect MarkdownInline.render_charge(nothing) to be yes
-    expect MarkdownInline.render_charge("NaN") to be yes
+    // Invalid, non-finite and sub-1 costs fail closed instead of being
+    // silently floored/granted as one unit of work.
+    expect MarkdownInline.render_charge(nothing) to be no
+    expect MarkdownInline.render_charge("NaN") to be no
     expect MarkdownInline.render_charge(-3) to be no
     expect MarkdownInline.render_failed() to be yes
     MarkdownInline.render_end()
@@ -117,8 +119,8 @@ test "slice2 resume uncovered: HTML frame helpers track depth failure and budget
     expect MarkdownHtml.html_failed() to be no
     MarkdownHtml.html_begin(2, 1)
     expect MarkdownHtml.html_active() to be yes
-    expect MarkdownHtml.html_charge(nothing) to be yes
-    expect MarkdownHtml.html_charge(-3) to be yes
+    expect MarkdownHtml.html_charge(nothing) to be no
+    expect MarkdownHtml.html_charge(-3) to be no
     expect MarkdownHtml.html_charge(1) to be no
     expect MarkdownHtml.html_failed() to be yes
     expect MarkdownHtml.html_charge(1) to be no
@@ -127,7 +129,7 @@ test "slice2 resume uncovered: HTML frame helpers track depth failure and budget
     expect MarkdownHtml.html_active() to be no
     expect MarkdownHtml.html_failed() to be no
     MarkdownHtml.html_begin(100, 1)
-    expect MarkdownHtml.html_charge_rows("NaN") to be yes
+    expect MarkdownHtml.html_charge_rows("NaN") to be no
     expect MarkdownHtml.html_charge_rows(0) to be no
     expect MarkdownHtml.html_failed() to be yes
     MarkdownHtml.html_end()

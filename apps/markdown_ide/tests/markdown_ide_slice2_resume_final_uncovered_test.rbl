@@ -89,6 +89,7 @@ end
 
 test "slice2 resume final: lock owner identity and cleanup comparators reject malformed owners"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
 
     set valid_owner to {pid: 123, session: "token", epoch: 10, start_time: "42"}
     expect MarkdownStore.lock_owner_identity_valid(valid_owner) to be yes

@@ -90,6 +90,7 @@ end
 
 test "slice2 resume: store lock pid validation, save guards and session line validation"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set lock_path to "tests/.md_resume_lock.lock"
     set session_path to "tests/.md_resume_session.json"

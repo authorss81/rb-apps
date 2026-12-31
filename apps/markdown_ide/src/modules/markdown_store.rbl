@@ -335,7 +335,18 @@ module MarkdownStore
 
     to sanitize_message(sm_value)
         if is_text(sm_value) is no then
-            give back MarkdownStore.sanitize_message(MarkdownStore.safe_text(sm_value))
+            set sm_value to MarkdownStore.safe_text(sm_value)
+        end
+        if is_text(sm_value) is no then
+            give back ""
+        end
+        // Bound and validate before regex replacement so hostile or malformed
+        // text cannot trigger unbounded regex work or allocation.
+        if length(sm_value) > MAX_PATH_CHARS then
+            give back ""
+        end
+        if MarkdownStore.text_is_utf8(sm_value) is no then
+            give back ""
         end
         try
             give back regex.replace(sm_value, CONTROL_PATTERN, "")
@@ -375,6 +386,32 @@ module MarkdownStore
         give back no
     end
 
+    to runtime_reason_phrase_exact(rp_value)
+        if is_text(rp_value) is no then
+            give back no
+        end
+        set rp_low to lowercase(trim(rp_value))
+        if starts_with(rp_low, "'") or starts_with(rp_low, "\"") then
+            set rp_low to trim(text.slice(rp_low, 1, length(rp_low) - 1))
+        end
+        if ends_with(rp_low, "'") or ends_with(rp_low, "\"") then
+            set rp_low to trim(text.slice(rp_low, 0, length(rp_low) - 1))
+        end
+        if rp_low is "invalid utf-8" or rp_low is "invalid utf8" or rp_low is "bad utf-8" or rp_low is "bad utf8" or rp_low is "malformed utf-8" or rp_low is "malformed utf8" or rp_low is "stream did not contain valid utf-8" or rp_low is "stream did not contain valid utf8" or rp_low is "invalid byte sequence" or rp_low is "ill-formed utf" or rp_low is "decode error" or rp_low is "decoding error" or rp_low is "cannot decode" or rp_low is "failed to decode" then
+            give back yes
+        end
+        if rp_low is "nul byte" or rp_low is "null byte" or rp_low is "contains nul" or rp_low is "nul byte detected" or rp_low is "null byte detected" then
+            give back yes
+        end
+        if rp_low is "too large" or rp_low is "file exceeds limit" or rp_low is "exceeds limit" then
+            give back yes
+        end
+        if rp_low is "permission denied" or rp_low is "operation not permitted" or rp_low is "no such file" or rp_low is "no such file or directory" or rp_low is "file not found" or rp_low is "already exists" or rp_low is "file exists" or rp_low is "not a directory" or rp_low is "is a directory" or rp_low is "no space" or rp_low is "disk full" or rp_low is "read-only" or rp_low is "broken pipe" or rp_low is "input/output error" or rp_low is "i/o error" or rp_low is "io error" or rp_low is "access denied" or rp_low is "not found" or rp_low is "not regular" or rp_low is "invalid path" or rp_low is "invalid limit" or rp_low is "line endings" or rp_low is "unsafe parent" or rp_low is "same file" or rp_low is "changed" or rp_low is "out of memory" or rp_low is "timed out" or rp_low is "interrupted" or rp_low is "bad file descriptor" or rp_low is "os error" then
+            give back yes
+        end
+        give back no
+    end
+
     to runtime_quoted_message_suffix(rq_value)
         if is_text(rq_value) is no then
             give back nothing
@@ -396,6 +433,7 @@ module MarkdownStore
         set rq_i to rq_prefix_len
         set rq_limit to rq_len - 3
         set rq_first_i to -1
+        set rq_last_i to -1
         set rq_preferred_i to -1
         while rq_i <= rq_limit
             if text.slice(rq_value, rq_i, 3) is "': " then
@@ -404,12 +442,29 @@ module MarkdownStore
                     if rq_first_i < 0 then
                         set rq_first_i to rq_i
                     end
+                    set rq_last_i to rq_i
+                    set rq_fake to no
+                    set rq_next_i to -1
+                    set rq_j to rq_i + 3
+                    while rq_j <= rq_limit
+                        if text.slice(rq_value, rq_j, 3) is "': " then
+                            set rq_next_i to rq_j
+                            break
+                        end
+                        set rq_j to rq_j + 1
+                    end
+                    if rq_next_i >= 0 then
+                        set rq_segment to trim(text.slice(rq_value, rq_i + 3, rq_next_i - rq_i - 3))
+                        if MarkdownStore.runtime_reason_phrase_exact(rq_segment) is yes then
+                            set rq_fake to yes
+                        end
+                    end
                     set rq_probe_len to rq_suffix_len
                     if rq_probe_len > 64 then
                         set rq_probe_len to 64
                     end
                     set rq_probe to text.slice(rq_value, rq_i + 3, rq_probe_len)
-                    if MarkdownStore.runtime_reason_recognized(rq_probe) is yes then
+                    if rq_fake is no and MarkdownStore.runtime_reason_recognized(rq_probe) is yes then
                         set rq_preferred_i to rq_i
                     end
                 end
@@ -417,7 +472,10 @@ module MarkdownStore
             set rq_i to rq_i + 1
         end
         if rq_preferred_i < 0 then
-            set rq_preferred_i to rq_first_i
+            // Prefer the final delimiter unconditionally when no genuine
+            // reason phrase is available so a filename containing a fake
+            // recognized delimiter cannot beat an unrecognized real reason.
+            set rq_preferred_i to rq_last_i
         end
         if rq_preferred_i < 0 then
             give back nothing
@@ -684,15 +742,50 @@ module MarkdownStore
         give back MarkdownStore.whole_number_or_nothing(m1_parsed)
     end
 
-    set proc_self_pid_cache to -1
-    set proc_parent_pid_cache to -1
+    // Reentrant PID cache state lives in a closure captured by a module
+    // constant. Read/write transitions are atomic inside one closure call
+    // instead of a split read-modify-write sequence.
+    to proc_pid_cache_new()
+        set pdcache to {self: -1, parent: -1}
+        give back to(op, a)
+            if op is 1 then
+                give back {self: pdcache.self, parent: pdcache.parent}
+            end
+            if op is 2 then
+                if is_record(a) is yes then
+                    if is_number(a.self) is yes and is_number(a.parent) is yes then
+                        set pdcache.self to a.self
+                        set pdcache.parent to a.parent
+                    end
+                end
+                give back {self: pdcache.self, parent: pdcache.parent}
+            end
+            if op is 3 then
+                set pdcache.self to -1
+                set pdcache.parent to -1
+                give back {self: -1, parent: -1}
+            end
+            give back {self: pdcache.self, parent: pdcache.parent}
+        end
+    end
+    constant PROC_PID_CACHE to proc_pid_cache_new()
+    to proc_pid_cache_read()
+        give back PROC_PID_CACHE(1, nothing)
+    end
+    to proc_pid_cache_write(v)
+        give back PROC_PID_CACHE(2, v)
+    end
+    to proc_pid_cache_reset()
+        give back PROC_PID_CACHE(3, nothing)
+    end
 
     to proc_identity_pids_low()
         // Fixed kernel path only: used to decide whether a numeric /proc/<pid>
         // path refers to this process or its direct parent. No user input is
         // ever passed through this helper, and it does not call read_proc_text.
-        if proc_self_pid_cache > 0 then
-            give back {ok: yes, pid: proc_self_pid_cache, ppid: proc_parent_pid_cache}
+        set pip_cache to MarkdownStore.proc_pid_cache_read()
+        if pip_cache.self > 0 then
+            give back {ok: yes, pid: pip_cache.self, ppid: pip_cache.parent}
         end
         set pip_handle to nothing
         try
@@ -754,9 +847,9 @@ module MarkdownStore
         else if pip_ppid_num < 0 then
             set pip_ppid_num to 0
         end
-        set proc_self_pid_cache to floor(pip_pid_num)
-        set proc_parent_pid_cache to floor(pip_ppid_num)
-        give back {ok: yes, pid: proc_self_pid_cache, ppid: proc_parent_pid_cache}
+        set pip_cache_result to {self: floor(pip_pid_num), parent: floor(pip_ppid_num)}
+        MarkdownStore.proc_pid_cache_write(pip_cache_result)
+        give back {ok: yes, pid: pip_cache_result.self, ppid: pip_cache_result.parent}
     end
 
     to proc_pid_segment_ok(pps_segment)
@@ -4079,6 +4172,75 @@ module MarkdownStore
         give back ct_diff is 0
     end
 
+    to session_document_path_canonical(sdpc_value)
+        if sdpc_value is nothing then
+            give back {ok: yes, path: nothing}
+        end
+        if is_text(sdpc_value) is no then
+            give back {ok: no, path: nothing}
+        end
+        if MarkdownStore.path_text_invalid(sdpc_value) is yes then
+            give back {ok: no, path: nothing}
+        end
+        if sdpc_value is "" then
+            give back {ok: yes, path: ""}
+        end
+        if text.index_of(sdpc_value, "\\") is not nothing then
+            give back {ok: no, path: nothing}
+        end
+        if text.index_of(sdpc_value, ":") is not nothing then
+            give back {ok: no, path: nothing}
+        end
+        if starts_with(sdpc_value, "~") or starts_with(sdpc_value, "//") then
+            give back {ok: no, path: nothing}
+        end
+        for each sdpc_part in text.split(sdpc_value, "/")
+            if sdpc_part is ".." then
+                give back {ok: no, path: nothing}
+            end
+        end
+        set sdpc_candidate to sdpc_value
+        try
+            set sdpc_candidate to to_text(path.normalize(sdpc_value))
+        catch error
+            give back {ok: no, path: nothing}
+        end
+        if is_text(sdpc_candidate) is no or sdpc_candidate is "" then
+            give back {ok: no, path: nothing}
+        end
+        set sdpc_relative to sdpc_candidate
+        if starts_with(sdpc_candidate, "/") then
+            set sdpc_cwd to ""
+            try
+                set sdpc_cwd to to_text(path.resolve("."))
+            catch error
+                set sdpc_cwd to ""
+            end
+            if is_text(sdpc_cwd) is no or sdpc_cwd is "" then
+                give back {ok: no, path: nothing}
+            end
+            try
+                set sdpc_cwd to to_text(path.normalize(sdpc_cwd))
+            catch error
+                give back {ok: no, path: nothing}
+            end
+            if sdpc_candidate is sdpc_cwd or starts_with(sdpc_candidate, sdpc_cwd + "/") is no then
+                give back {ok: no, path: nothing}
+            end
+            set sdpc_relative to text.slice(sdpc_candidate, length(sdpc_cwd) + 1, length(sdpc_candidate) - length(sdpc_cwd) - 1)
+            if sdpc_relative is "" then
+                give back {ok: no, path: nothing}
+            end
+        end
+        if MarkdownStore.session_path_safe(sdpc_relative) is no then
+            give back {ok: no, path: nothing}
+        end
+        if MarkdownStore.session_path_unsafe(sdpc_relative) is yes then
+            give back {ok: no, path: nothing}
+        end
+        give back {ok: yes, path: sdpc_candidate}
+    end
+
     to session_path_safe(sp_value)
         if sp_value is nothing then
             give back yes
@@ -5354,6 +5516,12 @@ module MarkdownStore
         if m37_state.path is not nothing then
             set m37_path to m37_state.path
         end
+        if is_text(m37_path) is yes then
+            set m37_canon to MarkdownStore.session_document_path_canonical(m37_path)
+            if m37_canon.ok is yes then
+                set m37_path to m37_canon.path
+            end
+        end
         set m37_cursor_line to 0
         if MarkdownStore.whole_number_or_nothing(m37_state.cursor_line) is not nothing then
             set m37_cursor_line to m37_state.cursor_line
@@ -5369,7 +5537,56 @@ module MarkdownStore
         give back {path: m37_path, cursor_line: m37_cursor_line, cursor_col: m37_cursor_col, dirty: m37_dirty, text: m37_text}
     end
 
+    to session_key_state_new()
+        set sks_state to {key: "", env_enabled: yes}
+        give back to(op, a)
+            if op is 1 then
+                give back sks_state.key
+            end
+            if op is 2 then
+                if is_text(a) is no or a is "" then
+                    give back no
+                end
+                if MarkdownStore.text_is_utf8(a) is no or MarkdownStore.text_has_nul(a) is yes then
+                    give back no
+                end
+                set sks_state.key to a
+                set sks_state.env_enabled to yes
+                give back yes
+            end
+            if op is 3 then
+                set sks_state.key to ""
+                // Explicitly clearing the configured key also isolates the
+                // caller from a host-provided environment fallback so keyless
+                // fail-closed behavior is deterministic.
+                set sks_state.env_enabled to no
+                give back yes
+            end
+            if op is 4 then
+                give back sks_state.env_enabled
+            end
+            give back ""
+        end
+    end
+
+    constant SESSION_KEY_STATE to session_key_state_new()
+
+    to session_configure_key(key)
+        give back SESSION_KEY_STATE(2, key)
+    end
+
+    to session_clear_configured_key()
+        give back SESSION_KEY_STATE(3, nothing)
+    end
+
     to session_integrity_key()
+        set sik_configured to SESSION_KEY_STATE(1, nothing)
+        if is_text(sik_configured) is yes and sik_configured is not "" then
+            give back sik_configured
+        end
+        if SESSION_KEY_STATE(4, nothing) is not yes then
+            give back ""
+        end
         set sik_key to MarkdownStore.process_env("MARKDOWN_IDE_SESSION_KEY")
         if is_text(sik_key) is no then
             give back ""
@@ -5533,9 +5750,11 @@ module MarkdownStore
         if is_text(m40_raw.path) is yes and MarkdownStore.text_has_nul(m40_raw.path) is yes then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path contains NUL bytes"}
         end
-        if MarkdownStore.session_path_unsafe(m40_raw.path) is yes then
+        set m40_path_check to MarkdownStore.session_document_path_canonical(m40_raw.path)
+        if m40_path_check.ok is no then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session path must stay inside the working directory"}
         end
+        set m40_path_value to m40_path_check.path
         if MarkdownStore.whole_number_or_nothing(m40_raw.cursor_line) is nothing then
             give back {ok: no, kind: "schema", state: nothing, integrity: "", error: "session cursor line is not a number"}
         end
@@ -5572,11 +5791,14 @@ module MarkdownStore
         if MarkdownStore.hash_format_ok(m40_raw.integrity) is no then
             give back {ok: no, kind: "integrity", state: nothing, integrity: "", error: "session integrity hash is malformed"}
         end
-        set m40_core to {path: m40_raw.path, cursor_line: m40_raw.cursor_line, cursor_col: m40_raw.cursor_col, dirty: m40_raw.dirty, text: m40_raw.text}
+        if MarkdownStore.session_integrity_key() is "" then
+            give back {ok: no, kind: "unauthenticated", state: nothing, integrity: "", error: "session authentication key is not configured"}
+        end
+        set m40_core to {path: m40_path_value, cursor_line: m40_raw.cursor_line, cursor_col: m40_raw.cursor_col, dirty: m40_raw.dirty, text: m40_raw.text}
         if MarkdownStore.constant_time_equal(MarkdownStore.session_integrity(m40_core), m40_raw.integrity) is no then
             give back {ok: no, kind: "integrity", state: nothing, integrity: "", error: "session integrity does not match"}
         end
-        set m40_state to MarkdownEditor.new_editor(m40_raw.text, m40_raw.path)
+        set m40_state to MarkdownEditor.new_editor(m40_raw.text, m40_path_value)
         set m40_state to MarkdownEditor.goto_position(m40_state, m40_raw.cursor_line + 1, m40_raw.cursor_col + 1)
         set m40_state.dirty to m40_raw.dirty
         set m40_state.message to "Restored session"
@@ -5687,8 +5909,12 @@ module MarkdownStore
         if is_text(m43_state.path) is no and m43_state.path is not nothing then
             give back {ok: no, path: "", error: "cannot save session: path is not text"}
         end
-        if MarkdownStore.session_path_unsafe(m43_state.path) is yes then
+        set m43_path_check to MarkdownStore.session_document_path_canonical(m43_state.path)
+        if m43_path_check.ok is no then
             give back {ok: no, path: "", error: "cannot save session: path must stay inside the working directory"}
+        end
+        if MarkdownStore.session_integrity_key() is "" then
+            give back {ok: no, path: "", error: "cannot save session: session authentication key is not configured"}
         end
         set m43_text to MarkdownEditor.text_of(m43_state)
         if MarkdownStore.text_is_utf8(m43_text) is no then
@@ -5821,6 +6047,9 @@ module MarkdownStore
         if MarkdownStore.blank(m47_file_path) then
             give back {ok: no, state: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: "", error: "no session path given"}
         end
+        if MarkdownStore.session_target_unsafe(m47_file_path) is yes then
+            give back {ok: no, state: nothing, integrity: "", recovered: no, source: "", quarantine: "", backup: "", error: "cannot recover session: path must stay inside the working directory"}
+        end
         set m47_primary to MarkdownStore.load_session(m47_file_path)
         set m47_backup_path to m47_file_path + BACKUP_SUFFIX
         if m47_primary.ok is yes then
@@ -5951,7 +6180,7 @@ module MarkdownStore
         if MarkdownStore.blank(m49_file_path) then
             give back {ok: no, removed: 0, error: "no session path given"}
         end
-        if MarkdownStore.session_path_safe(m49_file_path) is no or MarkdownStore.parent_chain_unsafe(m49_file_path) is yes then
+        if MarkdownStore.session_target_unsafe(m49_file_path) is yes then
             give back {ok: no, removed: 0, error: "cannot clear session: path must stay inside the working directory"}
         end
         if MarkdownStore.path_exists_safe(m49_file_path) is yes and MarkdownStore.path_is_directory(m49_file_path) is yes then
@@ -6081,6 +6310,32 @@ module MarkdownStore
         give back {ok: yes, kind: "", changed: yes, path: sc_file_path, hash: sc_hash, error: ""}
     end
 
+    to count_words_text(cw_value)
+        if is_text(cw_value) is no then
+            give back 0
+        end
+        if length(cw_value) > MAX_DOCUMENT_BYTES then
+            give back 0
+        end
+        set cw_count to 0
+        set cw_in_word to no
+        set cw_i to 0
+        set cw_len to length(cw_value)
+        while cw_i < cw_len
+            set cw_ch to MarkdownStore.safe_char(cw_value, cw_i)
+            if cw_ch is " " or cw_ch is "\t" or cw_ch is "\n" or cw_ch is "\r" or cw_ch is "\u000b" or cw_ch is "\u000c" then
+                set cw_in_word to no
+            else
+                if cw_in_word is no then
+                    set cw_count to cw_count + 1
+                    set cw_in_word to yes
+                end
+            end
+            set cw_i to cw_i + 1
+        end
+        give back cw_count
+    end
+
     to document_stats(ds_file_path)
         import MarkdownParser
         set ds_loaded to MarkdownStore.load_document(ds_file_path)
@@ -6088,17 +6343,7 @@ module MarkdownStore
             give back {ok: no, lines: 0, words: 0, characters: 0, bytes: 0, blocks: 0, headings: 0, hash: "", error: ds_loaded.error}
         end
         set ds_document to MarkdownParser.parse(ds_loaded.text)
-        set ds_words to 0
-        set ds_normalized to text.replace(ds_loaded.text, "\r", " ")
-        set ds_normalized to text.replace(ds_normalized, "\t", " ")
-        set ds_normalized to text.replace(ds_normalized, "\n", " ")
-        set ds_normalized to text.replace(ds_normalized, bytes.text([12]), " ")
-        set ds_normalized to text.replace(ds_normalized, bytes.text([11]), " ")
-        for each ds_word in text.split(ds_normalized, " ")
-            if trim(ds_word) is not "" then
-                set ds_words to ds_words + 1
-            end
-        end
+        set ds_words to MarkdownStore.count_words_text(ds_loaded.text)
         give back {ok: yes, lines: ds_document.line_count, words: ds_words, characters: length(ds_loaded.text), bytes: MarkdownStore.text_size(ds_loaded.text), blocks: length(ds_document.blocks), headings: length(ds_document.outline), hash: ds_loaded.hash, error: ""}
     end
 
@@ -6288,6 +6533,168 @@ module MarkdownStore
         give back {ok: yes, refreshed: yes, owner: rl_payload, error: ""}
     end
 
+    to cleanup_digits_only(cdo_value)
+        if is_text(cdo_value) is no or cdo_value is "" then
+            give back no
+        end
+        if length(cdo_value) > 32 then
+            give back no
+        end
+        set cdo_i to 0
+        while cdo_i < length(cdo_value)
+            set cdo_ch to MarkdownStore.safe_char(cdo_value, cdo_i)
+            if cdo_ch is "" or text.index_of("0123456789", cdo_ch) is nothing then
+                give back no
+            end
+            set cdo_i to cdo_i + 1
+        end
+        give back yes
+    end
+
+    // Parse only the exact temporary-name token grammar produced by
+    // fresh_token/unique_path/write_atomic: "<pid>-<uuid>" with an optional
+    // "-<attempt>" retry suffix (1..99), plus the legacy all-digit numbering
+    // recognized by earlier releases. Prefix collisions such as ".tmp.keep"
+    // or ".tmp.1.keep" deliberately fail this grammar.
+    to cleanup_temp_token_parse(ctp_token)
+        if is_text(ctp_token) is no or ctp_token is "" then
+            give back nothing
+        end
+        if MarkdownStore.path_text_invalid(ctp_token) is yes then
+            give back nothing
+        end
+        if length(ctp_token) > 160 then
+            give back nothing
+        end
+        if MarkdownStore.cleanup_digits_only(ctp_token) is yes then
+            if starts_with(ctp_token, "0") is yes then
+                give back nothing
+            end
+            set ctp_legacy to MarkdownStore.number_or_nothing(ctp_token)
+            if ctp_legacy is nothing or floor(ctp_legacy) < 1 then
+                give back nothing
+            end
+            // Legacy numeric temp names carry no owner identity and are stale.
+            give back {ok: yes, pid: 0, legacy: yes}
+        end
+        set ctp_parts to text.split(ctp_token, "-")
+        if length(ctp_parts) is not 6 and length(ctp_parts) is not 7 then
+            give back nothing
+        end
+        set ctp_pid_text to ctp_parts[0]
+        if MarkdownStore.cleanup_digits_only(ctp_pid_text) is no then
+            give back nothing
+        end
+        if length(ctp_pid_text) > 10 or starts_with(ctp_pid_text, "0") is yes then
+            give back nothing
+        end
+        set ctp_pid_num to MarkdownStore.number_or_nothing(ctp_pid_text)
+        if ctp_pid_num is nothing or floor(ctp_pid_num) <= 0 then
+            give back nothing
+        end
+        if length(ctp_parts[1]) is not 8 or length(ctp_parts[2]) is not 4 or length(ctp_parts[3]) is not 4 or length(ctp_parts[4]) is not 4 or length(ctp_parts[5]) is not 12 then
+            give back nothing
+        end
+        set ctp_uuid to ctp_parts[1] + "-" + ctp_parts[2] + "-" + ctp_parts[3] + "-" + ctp_parts[4] + "-" + ctp_parts[5]
+        if MarkdownStore.valid_uuid_text(ctp_uuid) is no then
+            give back nothing
+        end
+        if length(ctp_parts) is 7 then
+            set ctp_attempt_text to ctp_parts[6]
+            if MarkdownStore.cleanup_digits_only(ctp_attempt_text) is no then
+                give back nothing
+            end
+            if length(ctp_attempt_text) > 2 or starts_with(ctp_attempt_text, "0") is yes then
+                give back nothing
+            end
+            set ctp_attempt to MarkdownStore.number_or_nothing(ctp_attempt_text)
+            if ctp_attempt is nothing or floor(ctp_attempt) < 1 or floor(ctp_attempt) > 99 then
+                give back nothing
+            end
+        end
+        give back {ok: yes, pid: floor(ctp_pid_num), legacy: no}
+    end
+
+    to cleanup_temp_token_stale(cts_token)
+        set cts_parsed to MarkdownStore.cleanup_temp_token_parse(cts_token)
+        if cts_parsed is nothing or cts_parsed.ok is not yes then
+            give back no
+        end
+        if cts_parsed.legacy is yes then
+            give back yes
+        end
+        // An owner that is still live (or whose liveness cannot be proven)
+        // may still be writing this temporary file; never delete it.
+        if MarkdownStore.pid_alive(cts_parsed.pid) is yes then
+            give back no
+        end
+        give back yes
+    end
+
+    to cleanup_temp_name_token(ctn_name, ctn_leaf)
+        if is_text(ctn_name) is no or is_text(ctn_leaf) is no then
+            give back nothing
+        end
+        if ctn_leaf is "" then
+            give back nothing
+        end
+        set ctn_prefixes to [ctn_leaf + BACKUP_SUFFIX + ".tmp.", ctn_leaf + LOCK_SUFFIX + ".tmp.", ctn_leaf + ".tmp."]
+        for each ctn_prefix in ctn_prefixes
+            if starts_with(ctn_name, ctn_prefix) is yes then
+                set ctn_token to text.slice(ctn_name, length(ctn_prefix), length(ctn_name) - length(ctn_prefix))
+                if ctn_token is "" then
+                    give back nothing
+                end
+                if text.index_of(ctn_token, "/") is not nothing or text.index_of(ctn_token, "\\") is not nothing then
+                    give back nothing
+                end
+                if MarkdownStore.cleanup_temp_token_parse(ctn_token) is nothing then
+                    give back nothing
+                end
+                give back ctn_token
+            end
+        end
+        give back nothing
+    end
+
+    // Delete one regular temporary leaf through the pinned parent directory
+    // descriptor after pinning the candidate inode and verifying the anchored
+    // leaf still names that exact file. Symlinks, directories and swapped
+    // leaves fail closed.
+    to cleanup_remove_anchored_temp(cra_anchor, cra_leaf)
+        if is_record(cra_anchor) is no or cra_anchor.ok is not yes then
+            give back no
+        end
+        set cra_child to MarkdownStore.anchor_child_path(cra_anchor, cra_leaf)
+        if cra_child is "" then
+            give back no
+        end
+        if MarkdownStore.metadata_regular_file(MarkdownStore.lstat_safe(cra_child)) is no then
+            give back no
+        end
+        set cra_pin to MarkdownStore.pinned_open_handle(cra_child)
+        if cra_pin.ok is not yes then
+            MarkdownStore.close_pin_quiet(cra_pin)
+            give back no
+        end
+        set cra_removed to no
+        try
+            set cra_recheck to MarkdownStore.lstat_safe(cra_child)
+            if MarkdownStore.metadata_regular_file(cra_recheck) is yes and MarkdownStore.same_file_safe(cra_child, cra_pin.fd_path) is yes then
+                files.delete(cra_child)
+                set cra_after to MarkdownStore.lstat_safe(cra_child)
+                if cra_after is nothing then
+                    set cra_removed to yes
+                else if MarkdownStore.same_file_safe(cra_child, cra_pin.fd_path) is no then
+                    set cra_removed to yes
+                end
+            end
+        catch error
+        end
+        MarkdownStore.close_pin_quiet(cra_pin)
+        give back cra_removed
+    end
+
     to cleanup_temporary_files(ct_file_path)
         if MarkdownStore.blank(ct_file_path) then
             give back {ok: no, removed: 0, error: "no path given"}
@@ -6312,9 +6719,6 @@ module MarkdownStore
             give back {ok: no, removed: 0, error: "cannot clean " + MarkdownStore.display_path(ct_file_path) + ": unsafe path"}
         end
         set ct_leaf to ct_split.leaf
-        set ct_prefix to ct_leaf + ".tmp."
-        set ct_lock_prefix to ct_leaf + LOCK_SUFFIX + ".tmp."
-        set ct_backup_prefix to ct_leaf + BACKUP_SUFFIX + ".tmp."
         set ct_removed to 0
         set ct_names to []
         try
@@ -6325,17 +6729,11 @@ module MarkdownStore
         end
         for each ct_name in ct_names
             set ct_name_text to MarkdownStore.safe_text(ct_name)
-            if starts_with(ct_name_text, ct_prefix) or starts_with(ct_name_text, ct_lock_prefix) or starts_with(ct_name_text, ct_backup_prefix) then
-                set ct_child to MarkdownStore.anchor_child_path(ct_anchor, ct_name_text)
-                if ct_child is not "" then
-                    set ct_meta to MarkdownStore.lstat_safe(ct_child)
-                    set ct_recheck to MarkdownStore.lstat_safe(ct_child)
-                    if MarkdownStore.metadata_regular_file(ct_meta) is yes and MarkdownStore.metadata_regular_file(ct_recheck) is yes then
-                        try
-                            files.delete(ct_child)
-                            set ct_removed to ct_removed + 1
-                        catch error
-                        end
+            set ct_token to MarkdownStore.cleanup_temp_name_token(ct_name_text, ct_leaf)
+            if ct_token is not nothing then
+                if MarkdownStore.cleanup_temp_token_stale(ct_token) is yes then
+                    if MarkdownStore.cleanup_remove_anchored_temp(ct_anchor, ct_name_text) is yes then
+                        set ct_removed to ct_removed + 1
                     end
                 end
             end

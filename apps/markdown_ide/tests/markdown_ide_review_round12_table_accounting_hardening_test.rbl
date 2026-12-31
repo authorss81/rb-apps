@@ -81,6 +81,7 @@ test "review round12: apply_command session and restore paths stay confined and 
     import MarkdownIde
     import MarkdownEditor
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set doc_path to "tests/.md_r12_session_doc.md"
     set session_path to "tests/.md_r12_session.json"
     set escaped to "../.md_r12_escape.json"

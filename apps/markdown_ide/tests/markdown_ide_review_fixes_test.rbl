@@ -19,6 +19,7 @@ end
 
 test "review fixes: lock numeric metadata rejects NaN, Infinity, floats and unsafe integers"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.number_or_nothing("42") to be 42
     expect MarkdownStore.number_or_nothing(" 42 ") to be 42
     expect MarkdownStore.number_or_nothing("-7") to be -7
@@ -56,6 +57,7 @@ end
 
 test "review fixes: session cursor and version reject non-finite, float and out-of-range values"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set session_path to "tests/.markdown_ide_review_session.json"
     if files.exists(session_path) then
         files.delete(session_path)
@@ -143,6 +145,7 @@ end
 
 test "review fixes: recovery rejects nil and blank paths without crashing"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set nil_doc to MarkdownStore.load_document_with_recovery(nothing)
     expect nil_doc.ok to be no
     expect contains(nil_doc.error, "no document path") to be yes

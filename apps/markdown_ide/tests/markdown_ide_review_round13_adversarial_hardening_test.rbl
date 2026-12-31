@@ -91,6 +91,7 @@ end
 
 test "review round13: session schema requires the complete exact field set"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set core to {path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: "safe"}
     set tag to MarkdownStore.session_integrity(core)

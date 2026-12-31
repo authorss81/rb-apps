@@ -115,6 +115,7 @@ end
 
 test "resume final review: store helper validation and process env guards"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.path_text_invalid(nothing) to be yes
     expect MarkdownStore.path_text_invalid(42) to be yes
     expect MarkdownStore.path_text_invalid("") to be no
@@ -154,6 +155,7 @@ end
 
 test "resume final review: store session_core and bounded read failure paths"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set empty_core to MarkdownStore.session_core(nothing)
     expect empty_core.path is nothing to be yes
     expect empty_core.cursor_line to be 0

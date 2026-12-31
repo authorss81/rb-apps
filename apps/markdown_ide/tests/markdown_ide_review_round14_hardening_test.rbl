@@ -83,6 +83,7 @@ end
 
 test "review round14: embedded newlines cannot smuggle editor state into sessions"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set session_path to "tests/.md_r14_smuggle.session.json"
     for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
         if files.exists(candidate) then
@@ -99,6 +100,7 @@ end
 
 test "review round14: aggregate session-state limits fail closed before parsing"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set huge_lines to text.pad("", 100001, "\n")
     set shape to MarkdownStore.session_shape({format: "markdown-ide-session", version: 1, app: "markdown_ide", path: "doc.md", cursor_line: 0, cursor_col: 0, dirty: no, text: huge_lines, integrity: "sha256:" + text.pad("", 64, "A")})
     expect shape.ok to be no

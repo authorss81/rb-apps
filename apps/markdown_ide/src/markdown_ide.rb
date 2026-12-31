@@ -22,6 +22,9 @@ module MarkdownIde
         if length(rt_value) > MI_MAX_RENDER_BYTES then
             give back MI_MAX_RENDER_BYTES + 1
         end
+        if length(rt_value) is 0 then
+            give back 0
+        end
         try
             if regex.is_match(rt_value, "[^\u0000-\u007f]") is no then
                 give back length(rt_value)
@@ -76,15 +79,57 @@ module MarkdownIde
             set rb_state.bytes to rb_used
             give back rb_state
         end
-        if length(rb_state.lines) >= MI_MAX_RENDER_LINES or rb_used + rb_size + 1 > MI_MAX_RENDER_BYTES - 64 then
-            set rb_state.truncated to yes
-            set rb_state.bytes to rb_used
-            give back rb_state
+        set rb_ascii to no
+        try
+            if regex.is_match(rb_text, "[^\u0000-\u007f]") is no then
+                set rb_ascii to yes
+            end
+        catch error
+            set rb_ascii to no
+        end
+        // Account embedded line breaks against the same line/byte budget as
+        // independently added lines so multiline editor, preview and HTML
+        // payloads can never exceed MI_MAX_RENDER_LINES physical lines.
+        set rb_parts to [rb_text]
+        try
+            if text.index_of(rb_text, "\n") is not nothing then
+                set rb_parts to text.split(rb_text, "\n")
+            end
+        catch error
+            set rb_parts to [rb_text]
         end
         set rb_lines to rb_state.lines
-        append("rb_lines", rb_text)
+        set rb_truncated to no
+        set rb_index to 0
+        while rb_index < length(rb_parts)
+            if rb_truncated is yes then
+                break
+            end
+            set rb_part to rb_parts[rb_index]
+            if is_text(rb_part) is no then
+                set rb_part to ""
+            end
+            set rb_part_size to MarkdownIde.render_text_bytes(rb_part)
+            if rb_ascii is yes then
+                set rb_part_size to length(rb_part)
+            end
+            if rb_part_size < 0 or rb_part_size > MI_MAX_RENDER_BYTES then
+                set rb_truncated to yes
+                break
+            end
+            if length(rb_lines) >= MI_MAX_RENDER_LINES or rb_used + rb_part_size + 1 > MI_MAX_RENDER_BYTES - 64 then
+                set rb_truncated to yes
+                break
+            end
+            append("rb_lines", rb_part)
+            set rb_used to rb_used + rb_part_size + 1
+            set rb_index to rb_index + 1
+        end
         set rb_state.lines to rb_lines
-        set rb_state.bytes to rb_used + rb_size + 1
+        if rb_truncated is yes then
+            set rb_state.truncated to yes
+        end
+        set rb_state.bytes to rb_used
         give back rb_state
     end
 
@@ -96,9 +141,43 @@ module MarkdownIde
         if type_of(rb_state.lines) is "list" then
             set rb_lines to rb_state.lines
         end
+        set rb_has_embedded to no
+        for each rb_raw_line in rb_lines
+            if is_text(rb_raw_line) is yes then
+                try
+                    if text.index_of(rb_raw_line, "\n") is not nothing then
+                        set rb_has_embedded to yes
+                        break
+                    end
+                catch error
+                end
+            end
+        end
+        if rb_has_embedded is no and length(rb_lines) <= MI_MAX_RENDER_LINES then
+            if rb_state.truncated is yes then
+                // Reserve one line slot for the truncation marker so the
+                // finished render never exceeds MI_MAX_RENDER_LINES lines.
+                set rb_content to MarkdownIde.render_items(rb_lines, MI_MAX_RENDER_LINES - 1)
+                set rb_tail to rb_content
+                append("rb_tail", MI_RENDER_MARKER)
+                give back join(rb_tail, "\n")
+            end
+            give back join(rb_lines, "\n")
+        end
+        // Re-account every entry through the line/byte budget so embedded
+        // newlines or oversized direct inputs are also bounded.
+        set rb_flat to MarkdownIde.render_new_budget()
+        for each rb_raw_line in rb_lines
+            if rb_flat.truncated is yes then
+                break
+            end
+            set rb_flat to MarkdownIde.render_budget_add(rb_flat, rb_raw_line)
+        end
         if rb_state.truncated is yes then
-            // Reserve one line slot for the truncation marker so the finished
-            // render never exceeds MI_MAX_RENDER_LINES lines.
+            set rb_flat.truncated to yes
+        end
+        set rb_lines to rb_flat.lines
+        if rb_flat.truncated is yes then
             set rb_content to MarkdownIde.render_items(rb_lines, MI_MAX_RENDER_LINES - 1)
             set rb_tail to rb_content
             append("rb_tail", MI_RENDER_MARKER)
@@ -471,6 +550,18 @@ module MarkdownIde
             set f2_out.truncated to yes
         end
         give back MarkdownIde.render_budget_finish(f2_out)
+    end
+
+    to render_work_guarded(rwg_limit, rwg_callback)
+        import MarkdownInline
+        MarkdownInline.work_begin(rwg_limit)
+        set rwg_result to nothing
+        try
+            set rwg_result to rwg_callback()
+        finally
+            MarkdownInline.work_end()
+        end
+        give back rwg_result
     end
 
     to render_preview(f3_document)
@@ -1963,7 +2054,24 @@ module MarkdownIde
     to search_file(sf3_path, sf3_query)
         import MarkdownStore
         import MarkdownEditor
-        if trim(to_text(sf3_query)) is "" then
+        set sf3_text_code to MarkdownIde.command_text_code(sf3_query)
+        if sf3_text_code is "nul" then
+            give back MarkdownIde.error_result("search query contains NUL bytes.")
+        end
+        if sf3_text_code is "too_large" then
+            give back MarkdownIde.error_result("search query is too large.")
+        end
+        if sf3_text_code is not "" then
+            give back MarkdownIde.error_result("search query is not valid UTF-8 text.")
+        end
+        set sf3_query_text to sf3_query
+        set sf3_trimmed to ""
+        try
+            set sf3_trimmed to trim(sf3_query_text)
+        catch error
+            give back MarkdownIde.error_result("search query is not valid UTF-8 text.")
+        end
+        if sf3_trimmed is "" then
             give back MarkdownIde.error_result("search needs a query.")
         end
         set sf3_loaded to MarkdownStore.load_document(sf3_path)
@@ -1980,11 +2088,11 @@ module MarkdownIde
             end
             give back MarkdownIde.error_result(sf3_problem)
         end
-        set sf3_result to MarkdownEditor.find_matches_result(sf3_state, to_text(sf3_query))
+        set sf3_result to MarkdownEditor.find_matches_result(sf3_state, sf3_query_text)
         if sf3_result.ok is no then
             give back MarkdownIde.error_result("Search failed: " + sf3_result.error)
         end
-        set sf3_output to MarkdownIde.search_text_output(sf3_path, sf3_result.matches, to_text(sf3_query))
+        set sf3_output to MarkdownIde.search_text_output(sf3_path, sf3_result.matches, sf3_query_text)
         if sf3_result.truncated is yes then
             set sf3_output to sf3_output + "\n... (search results truncated at 10000 matches)"
         end
@@ -2054,26 +2162,65 @@ module MarkdownIde
         give back MarkdownIde.ok_result(ls2_path + ": lock " + ls2_status.lock_path + " is " + ls2_stale_text + ".", no)
     end
 
+    to lock_session_argument(lsa_value, lsa_allow_missing)
+        import MarkdownStore
+        if lsa_value is nothing then
+            if lsa_allow_missing is yes then
+                give back {ok: yes, missing: yes, text: "", error: ""}
+            end
+            give back {ok: no, missing: no, text: "", error: "invalid lock session"}
+        end
+        if is_text(lsa_value) is no then
+            give back {ok: no, missing: no, text: "", error: "invalid lock session"}
+        end
+        set lsa_text to lsa_value
+        set lsa_trimmed to ""
+        try
+            set lsa_trimmed to trim(lsa_text)
+        catch error
+            give back {ok: no, missing: no, text: "", error: "invalid lock session"}
+        end
+        if lsa_trimmed is "" then
+            if lsa_allow_missing is yes then
+                give back {ok: yes, missing: yes, text: "", error: ""}
+            end
+            give back {ok: no, missing: no, text: "", error: "invalid lock session"}
+        end
+        if MarkdownStore.path_text_invalid(lsa_text) is yes then
+            give back {ok: no, missing: no, text: "", error: "invalid lock session"}
+        end
+        give back {ok: yes, missing: no, text: lsa_text, error: ""}
+    end
+
     to lock_acquire_file(la2_path, la2_session)
         import MarkdownStore
+        set la2_session_result to MarkdownIde.lock_session_argument(la2_session, yes)
+        if is_record(la2_session_result) is no or la2_session_result.ok is no then
+            give back MarkdownIde.error_result("cannot acquire lock: invalid lock session token")
+        end
         set la2_lock_path to MarkdownStore.default_lock_path(la2_path)
         set la2_pid to MarkdownStore.current_pid()
-        set la2_token to la2_session
-        set la2_missing_token to no
-        if la2_token is nothing then
-            set la2_missing_token to yes
-        else if is_text(la2_token) is no then
-            set la2_token to to_text(la2_token)
-        else if trim(la2_token) is "" then
-            set la2_missing_token to yes
+        set la2_token to nothing
+        if la2_session_result.missing is no then
+            set la2_token to la2_session_result.text
         end
-        if la2_missing_token is yes then
+        if la2_token is nothing then
             set la2_token to MarkdownStore.fresh_token("lock-" + to_text(la2_pid))
         end
         if is_text(la2_token) is no then
             give back MarkdownIde.error_result("cannot acquire lock: secure lock token unavailable")
         end
-        if trim(la2_token) is "" then
+        set la2_token_trimmed to ""
+        set la2_token_ok to no
+        try
+            set la2_token_trimmed to trim(la2_token)
+            if la2_token_trimmed is not "" and MarkdownStore.path_text_invalid(la2_token) is no then
+                set la2_token_ok to yes
+            end
+        catch error
+            set la2_token_ok to no
+        end
+        if la2_token_ok is no then
             give back MarkdownIde.error_result("cannot acquire lock: secure lock token unavailable")
         end
         set la2_acquired to MarkdownStore.acquire_lock(la2_lock_path, la2_pid, la2_token)
@@ -2089,11 +2236,15 @@ module MarkdownIde
 
     to lock_refresh_file(lr2_path, lr2_session)
         import MarkdownStore
+        set lr2_session_result to MarkdownIde.lock_session_argument(lr2_session, yes)
+        if is_record(lr2_session_result) is no or lr2_session_result.ok is no then
+            give back MarkdownIde.error_result("cannot refresh lock: invalid lock session")
+        end
         set lr2_lock_path to MarkdownStore.default_lock_path(lr2_path)
         set lr2_pid to MarkdownStore.current_pid()
         set lr2_token to nothing
-        if lr2_session is not nothing and trim(to_text(lr2_session)) is not "" then
-            set lr2_token to to_text(lr2_session)
+        if lr2_session_result.missing is no then
+            set lr2_token to lr2_session_result.text
         end
         set lr2_refreshed to MarkdownStore.refresh_lock(lr2_lock_path, lr2_pid, lr2_token)
         if lr2_refreshed.ok is no then
@@ -2104,11 +2255,15 @@ module MarkdownIde
 
     to lock_release_file(lrel_path, lrel_session)
         import MarkdownStore
+        set lrel_session_result to MarkdownIde.lock_session_argument(lrel_session, yes)
+        if is_record(lrel_session_result) is no or lrel_session_result.ok is no then
+            give back MarkdownIde.error_result("cannot release lock: invalid lock session")
+        end
         set lrel_lock_path to MarkdownStore.default_lock_path(lrel_path)
         set lrel_pid to MarkdownStore.current_pid()
         set lrel_token to nothing
-        if lrel_session is not nothing and trim(to_text(lrel_session)) is not "" then
-            set lrel_token to to_text(lrel_session)
+        if lrel_session_result.missing is no then
+            set lrel_token to lrel_session_result.text
         end
         set lrel_released to MarkdownStore.release_lock_token(lrel_lock_path, lrel_pid, lrel_token)
         if lrel_released.ok is no then
@@ -2190,15 +2345,36 @@ module MarkdownIde
         import MarkdownStore
         import MarkdownParser
         import MarkdownEditor
+        set ssf_target to nothing
+        if ssf_session is nothing then
+            set ssf_target to MarkdownStore.default_session_path(ssf_path)
+        else
+            if is_text(ssf_session) is no then
+                give back MarkdownIde.error_result("session path is not valid text.")
+            end
+            set ssf_session_text to ssf_session
+            set ssf_session_trimmed to ""
+            try
+                set ssf_session_trimmed to trim(ssf_session_text)
+            catch error
+                give back MarkdownIde.error_result("session path is not valid text.")
+            end
+            if ssf_session_trimmed is "" then
+                set ssf_target to MarkdownStore.default_session_path(ssf_path)
+            else if MarkdownStore.path_text_invalid(ssf_session_text) is yes then
+                give back MarkdownIde.error_result("cannot save session: invalid session path")
+            else
+                set ssf_target to ssf_session_text
+            end
+        end
+        if is_text(ssf_target) is no or ssf_target is "" then
+            give back MarkdownIde.error_result("no session path given")
+        end
         set ssf_loaded to MarkdownStore.load_document(ssf_path)
         if ssf_loaded.ok is no then
             give back MarkdownIde.error_result(ssf_loaded.error)
         end
         set ssf_state to MarkdownEditor.new_editor(ssf_loaded.text, ssf_path)
-        set ssf_target to ssf_session
-        if ssf_target is nothing or trim(to_text(ssf_target)) is "" then
-            set ssf_target to MarkdownStore.default_session_path(ssf_path)
-        end
         set ssf_saved to MarkdownStore.save_session_locked(ssf_state, ssf_target, {backup: yes})
         if ssf_saved.ok is no then
             give back MarkdownIde.error_result(ssf_saved.error)

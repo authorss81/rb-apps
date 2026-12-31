@@ -185,6 +185,7 @@ end
 
 test "adversarial store: lock exclusivity, PID guards and live/malformed preservation"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set doc_path to "tests/.markdown_ide_adv_lock.md"
     set lock_path to MarkdownStore.default_lock_path(doc_path)
@@ -294,6 +295,7 @@ end
 
 test "adversarial session: forged paths, tamper, symlink and helper guards"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set session_path to "tests/.markdown_ide_adv_session.json"
     for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]
@@ -374,6 +376,7 @@ end
 test "adversarial editor and CLI: save guards, malformed lock preservation and forged restore refusal"
     import MarkdownEditor
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownIde
     set path to "tests/.markdown_ide_adv_editor.md"
     set backup_path to path + ".bak"
@@ -429,6 +432,7 @@ end
 
 test "adversarial review: malformed locks are never deleted by cleanup or reclaim"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set doc_path to "tests/.markdown_ide_adv_review_clean.md"
     set lock_path to MarkdownStore.default_lock_path(doc_path)
@@ -515,6 +519,7 @@ end
 
 test "adversarial review: live lock stays live past stale age and sessions reject raw hashes"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set doc_path to "tests/.markdown_ide_adv_review_live.md"
     set lock_path to MarkdownStore.default_lock_path(doc_path)

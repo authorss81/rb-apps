@@ -1,5 +1,223 @@
 module MarkdownInline
 
+    // Reentrant state is held inside a closure captured by a module constant.
+    // Every state transition is applied atomically inside one closure call, so
+    // nested or interleaved frames cannot lose updates or deadlock.
+    to mi_state_new()
+        set mist to {
+            work_depth: 0,
+            work_used: 0,
+            work_limit: 0,
+            work_failed: no,
+            work_orphan_failed: no,
+            render_depth: 0,
+            render_used: 0,
+            render_limit: 0,
+            render_failed: no,
+            render_orphan_failed: no,
+            validated_depth: 0
+        }
+        give back to(op, a)
+            if op is 1 then
+                give back mist.work_depth
+            end
+            if op is 2 then
+                give back mist.work_used
+            end
+            if op is 3 then
+                give back mist.work_limit
+            end
+            if op is 4 then
+                if mist.work_depth > 0 then
+                    give back mist.work_failed
+                end
+                give back mist.work_orphan_failed
+            end
+            if op is 5 then
+                give back a
+            end
+            if op is 6 then
+                give back mist.render_depth
+            end
+            if op is 7 then
+                give back mist.render_used
+            end
+            if op is 8 then
+                give back mist.render_limit
+            end
+            if op is 9 then
+                if mist.render_depth > 0 then
+                    give back mist.render_failed
+                end
+                give back mist.render_orphan_failed
+            end
+            if op is 10 then
+                give back mist.validated_depth
+            end
+            if op is 11 then
+                if mist.work_depth <= 0 then
+                    set mist.work_depth to 0
+                    set mist.work_used to 0
+                    set mist.work_limit to a
+                    set mist.work_failed to no
+                    set mist.work_orphan_failed to no
+                end
+                set mist.work_depth to mist.work_depth + 1
+                give back 0
+            end
+            if op is 12 then
+                if mist.work_depth > 0 then
+                    set mist.work_depth to mist.work_depth - 1
+                end
+                if mist.work_depth <= 0 then
+                    set mist.work_depth to 0
+                    set mist.work_used to 0
+                    set mist.work_limit to 0
+                    set mist.work_failed to no
+                    set mist.work_orphan_failed to no
+                end
+                give back 0
+            end
+            if op is 13 then
+                if mist.work_depth <= 0 then
+                    set mist.work_orphan_failed to yes
+                    give back no
+                end
+                if mist.work_limit <= 0 then
+                    set mist.work_used to mist.work_limit + 1
+                    set mist.work_failed to yes
+                    give back no
+                end
+                if mist.work_failed is yes then
+                    give back no
+                end
+                if is_number(a) is no then
+                    set mist.work_failed to yes
+                    set mist.work_used to mist.work_limit + 1
+                    give back no
+                end
+                if a is not a or a < 1 or a > 9007199254740991 or a < -9007199254740991 or floor(a) is not a then
+                    set mist.work_failed to yes
+                    set mist.work_used to mist.work_limit + 1
+                    give back no
+                end
+                set add to floor(a)
+                if add < 1 or add > mist.work_limit or mist.work_used > mist.work_limit - add then
+                    set mist.work_used to mist.work_limit + 1
+                    set mist.work_failed to yes
+                    give back no
+                end
+                set mist.work_used to mist.work_used + add
+                give back yes
+            end
+            if op is 14 then
+                if mist.render_depth <= 0 then
+                    set mist.render_depth to 0
+                    set mist.render_used to 0
+                    set mist.render_limit to a
+                    set mist.render_failed to no
+                    set mist.render_orphan_failed to no
+                end
+                set mist.render_depth to mist.render_depth + 1
+                give back 0
+            end
+            if op is 15 then
+                if mist.render_depth > 0 then
+                    set mist.render_depth to mist.render_depth - 1
+                end
+                if mist.render_depth <= 0 then
+                    set mist.render_depth to 0
+                    set mist.render_used to 0
+                    set mist.render_limit to 0
+                    set mist.render_failed to no
+                    set mist.render_orphan_failed to no
+                end
+                give back 0
+            end
+            if op is 16 then
+                if mist.render_depth <= 0 then
+                    set mist.render_orphan_failed to yes
+                    give back no
+                end
+                if mist.render_limit <= 0 then
+                    set mist.render_used to mist.render_limit + 1
+                    set mist.render_failed to yes
+                    give back no
+                end
+                if mist.render_failed is yes then
+                    give back no
+                end
+                if is_number(a) is no then
+                    set mist.render_used to mist.render_limit + 1
+                    set mist.render_failed to yes
+                    give back no
+                end
+                if a is not a or a < 1 or a > 9007199254740991 or a < -9007199254740991 or floor(a) is not a then
+                    set mist.render_used to mist.render_limit + 1
+                    set mist.render_failed to yes
+                    give back no
+                end
+                set add to floor(a)
+                if add < 1 or add > mist.render_limit or mist.render_used > mist.render_limit - add then
+                    set mist.render_used to mist.render_limit + 1
+                    set mist.render_failed to yes
+                    give back no
+                end
+                set mist.render_used to mist.render_used + add
+                give back yes
+            end
+            if op is 17 then
+                if mist.render_depth > 0 then
+                    set mist.render_failed to yes
+                else
+                    set mist.render_orphan_failed to yes
+                end
+                give back 0
+            end
+            if op is 18 then
+                set mist.validated_depth to mist.validated_depth + 1
+                give back 0
+            end
+            if op is 19 then
+                if mist.validated_depth > 0 then
+                    set mist.validated_depth to mist.validated_depth - 1
+                end
+                give back 0
+            end
+            give back 0
+        end
+    end
+
+    constant MI_STATE to mi_state_new()
+
+    to mi_state_work_depth_get()
+        give back MI_STATE(1, 0)
+    end
+    to mi_state_work_used_get()
+        give back MI_STATE(2, 0)
+    end
+    to mi_state_work_limit_get()
+        give back MI_STATE(3, 0)
+    end
+    to mi_state_work_failed_get()
+        give back MI_STATE(4, 0)
+    end
+    to mi_state_validated_source_depth_get()
+        give back MI_STATE(10, 0)
+    end
+    to mi_state_render_depth_get()
+        give back MI_STATE(6, 0)
+    end
+    to mi_state_render_used_get()
+        give back MI_STATE(7, 0)
+    end
+    to mi_state_render_limit_get()
+        give back MI_STATE(8, 0)
+    end
+    to mi_state_render_failed_get()
+        give back MI_STATE(9, 0)
+    end
+
     constant MAX_EMPHASIS_DEPTH to 64
     constant MI_INLINE_CONTROL_PATTERN to "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]"
     constant MI_HTML_CONTROL_PATTERN to "[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]"
@@ -16,18 +234,13 @@ module MarkdownInline
     constant WORK_EXHAUSTED to "work_exhausted"
     constant MAX_CODE_SCAN_STEPS to 1048576
 
-    set mi_work_depth to 0
-    set mi_work_used to 0
-    set mi_work_limit to 0
-    set mi_work_failed to no
-    set mi_validated_source_depth to 0
 
     to work_failed()
-        give back mi_work_failed
+        give back MarkdownInline.mi_state_work_failed_get()
     end
 
     to work_active()
-        give back mi_work_depth > 0 and mi_work_limit > 0
+        give back MarkdownInline.mi_state_work_depth_get() > 0 and MarkdownInline.mi_state_work_limit_get() > 0
     end
 
     // Reject NaN, +/-Infinity and any non-finite or unsafe-magnitude limit
@@ -46,88 +259,27 @@ module MarkdownInline
     end
 
     to work_begin(wb_limit)
-        if mi_work_depth <= 0 then
-            set mi_work_depth to 0
-            set mi_work_used to 0
-            set mi_work_limit to MarkdownInline.bounded_limit_value(wb_limit)
-            set mi_work_failed to no
-        end
-        set mi_work_depth to mi_work_depth + 1
+        MI_STATE(11, MarkdownInline.bounded_limit_value(wb_limit))
     end
 
     to work_end()
-        if mi_work_depth > 0 then
-            set mi_work_depth to mi_work_depth - 1
-        end
-        if mi_work_depth <= 0 then
-            set mi_work_depth to 0
-            set mi_work_limit to 0
-            set mi_work_used to 0
-            set mi_work_failed to no
-        end
+        MI_STATE(12, 0)
     end
 
     to work_charge(wc_cost)
-        // Calls outside an explicit work frame fail closed instead of running
-        // with an unbounded budget; exported entry points open their own frame.
-        if mi_work_depth <= 0 or mi_work_limit <= 0 then
-            set mi_work_failed to yes
-            give back no
-        end
-        set wc_add to 1
-        if is_number(wc_cost) is yes then
-            if wc_cost is wc_cost and wc_cost > 0 then
-                if wc_cost > 9007199254740991 then
-                    set mi_work_failed to yes
-                    set mi_work_used to mi_work_limit + 1
-                    give back no
-                end
-                set wc_add to floor(wc_cost)
-            end
-        end
-        if wc_add > mi_work_limit then
-            set mi_work_failed to yes
-            set mi_work_used to mi_work_limit + 1
-            give back no
-        end
-        if mi_work_used > mi_work_limit - wc_add then
-            set mi_work_used to mi_work_limit + 1
-            set mi_work_failed to yes
-            give back no
-        end
-        set mi_work_used to mi_work_used + wc_add
-        give back mi_work_used <= mi_work_limit
+        give back MI_STATE(13, wc_cost)
     end
 
-    set mi_render_depth to 0
-    set mi_render_used to 0
-    set mi_render_limit to 0
-    set mi_render_failed to no
-
     to render_begin(rb_limit)
-        if mi_render_depth <= 0 then
-            set mi_render_depth to 0
-            set mi_render_used to 0
-            set mi_render_limit to MarkdownInline.bounded_limit_value(rb_limit)
-            set mi_render_failed to no
-        end
-        set mi_render_depth to mi_render_depth + 1
+        MI_STATE(14, MarkdownInline.bounded_limit_value(rb_limit))
     end
 
     to render_end()
-        if mi_render_depth > 0 then
-            set mi_render_depth to mi_render_depth - 1
-        end
-        if mi_render_depth <= 0 then
-            set mi_render_depth to 0
-            set mi_render_used to 0
-            set mi_render_limit to 0
-            set mi_render_failed to no
-        end
+        MI_STATE(15, 0)
     end
 
     to render_active()
-        give back mi_render_depth > 0
+        give back MarkdownInline.mi_state_render_depth_get() > 0
     end
 
     to render_default_limit()
@@ -135,36 +287,15 @@ module MarkdownInline
     end
 
     to render_failed()
-        give back mi_render_failed
+        give back MarkdownInline.mi_state_render_failed_get()
     end
 
     to render_mark_failed()
-        set mi_render_failed to yes
+        MI_STATE(17, 0)
     end
 
     to render_charge(rc_cost)
-        if mi_render_depth <= 0 or mi_render_limit <= 0 then
-            set mi_render_failed to yes
-            give back no
-        end
-        set rc_add to 1
-        if is_number(rc_cost) is yes then
-            if rc_cost is rc_cost and rc_cost > 0 then
-                if rc_cost > 9007199254740991 then
-                    set mi_render_used to mi_render_limit + 1
-                    set mi_render_failed to yes
-                    give back no
-                end
-                set rc_add to floor(rc_cost)
-            end
-        end
-        if rc_add > mi_render_limit or mi_render_used > mi_render_limit - rc_add then
-            set mi_render_used to mi_render_limit + 1
-            set mi_render_failed to yes
-            give back no
-        end
-        set mi_render_used to mi_render_used + rc_add
-        give back yes
+        give back MI_STATE(16, rc_cost)
     end
 
     to buffer_append(ba_buffer, ba_text)
@@ -279,17 +410,15 @@ module MarkdownInline
     end
 
     to inline_validation_held()
-        give back mi_validated_source_depth > 0
+        give back MarkdownInline.mi_state_validated_source_depth_get() > 0
     end
 
     to inline_validation_enter()
-        set mi_validated_source_depth to mi_validated_source_depth + 1
+        MI_STATE(18, 0)
     end
 
     to inline_validation_leave()
-        if mi_validated_source_depth > 0 then
-            set mi_validated_source_depth to mi_validated_source_depth - 1
-        end
+        MI_STATE(19, 0)
     end
 
     to inline_validate_source_charged(iv_source)
@@ -297,8 +426,10 @@ module MarkdownInline
             give back no
         end
         if MarkdownInline.work_active() is yes then
-            if MarkdownInline.work_charge(length(iv_source)) is no then
-                give back no
+            if length(iv_source) > 0 then
+                if MarkdownInline.work_charge(length(iv_source)) is no then
+                    give back no
+                end
             end
         end
         give back MarkdownInline.inline_input_valid(iv_source)
@@ -308,7 +439,7 @@ module MarkdownInline
     // Avoid re-validating/re-encoding the whole source on every scan; charge
     // validation work for direct exported calls that have no parse context.
     to inline_search_precheck(spt_haystack, spt_needle)
-        if mi_validated_source_depth > 0 then
+        if MarkdownInline.mi_state_validated_source_depth_get() > 0 then
             if MarkdownInline.search_text_code(spt_needle) is not "" then
                 give back "invalid"
             end
@@ -316,8 +447,10 @@ module MarkdownInline
         end
         if MarkdownInline.work_active() is yes then
             set spt_cost to length(spt_haystack) + length(spt_needle)
-            if MarkdownInline.work_charge(spt_cost) is no then
-                give back WORK_EXHAUSTED
+            if spt_cost > 0 then
+                if MarkdownInline.work_charge(spt_cost) is no then
+                    give back WORK_EXHAUSTED
+                end
             end
         end
         if MarkdownInline.search_text_code(spt_haystack) is not "" or MarkdownInline.search_text_code(spt_needle) is not "" then
@@ -499,6 +632,21 @@ module MarkdownInline
         give back il_limit
     end
 
+    to inline_link_work_limit(il_value)
+        set il_limit to 131072
+        if is_text(il_value) is yes then
+            set il_len to length(il_value)
+            if il_len > 16000000 then
+                give back 268435456
+            end
+            set il_limit to il_len * 16 + 131072
+            if il_limit > 268435456 then
+                set il_limit to 268435456
+            end
+        end
+        give back il_limit
+    end
+
     to find_from(f1_haystack, f1_needle, f1_start)
         MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(f1_haystack))
         set f1_result to nothing
@@ -594,8 +742,10 @@ module MarkdownInline
             end
             // Charge the full probe window actually scanned, including the
             // needle overlap, so a hostile needle cannot underpay the budget.
-            if MarkdownInline.work_charge(f1_probe_len) is no then
-                give back WORK_EXHAUSTED
+            if f1_probe_len > 0 then
+                if MarkdownInline.work_charge(f1_probe_len) is no then
+                    give back WORK_EXHAUSTED
+                end
             end
             try
                 set f1_chunk to MarkdownInline.safe_slice(f1_haystack, f1_pos, f1_probe_len)
@@ -767,14 +917,31 @@ module MarkdownInline
         if sk_len > MAX_INLINE_BYTES then
             give back ""
         end
-        // Hashing the entire source is linear work. Charge it whenever a work
-        // frame is active so repeated cached lookups cannot rescan a large
-        // source without bound; standalone direct calls still work (the frame
-        // is managed by exported parse/search entry points).
-        if MarkdownInline.work_active() is yes then
-            if MarkdownInline.work_charge(sk_len + 1) is no then
-                give back ""
-            end
+        if MarkdownInline.mi_state_work_depth_get() > 0 then
+            give back MarkdownInline.inline_source_key_charged(sk_source)
+        end
+        MarkdownInline.work_begin(MarkdownInline.inline_default_work_limit(sk_source))
+        set sk_result to ""
+        try
+            set sk_result to MarkdownInline.inline_source_key_charged(sk_source)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back sk_result
+    end
+
+    to inline_source_key_charged(sk_source)
+        if is_text(sk_source) is no then
+            give back ""
+        end
+        set sk_len to length(sk_source)
+        if sk_len > MAX_INLINE_BYTES then
+            give back ""
+        end
+        // Hashing the entire source is linear work. Charge it inside the
+        // active work frame (the public entry above opens one when needed).
+        if MarkdownInline.work_charge(sk_len + 1) is no then
+            give back ""
         end
         try
             // Full-source digest: sampled windows can collide on large inputs
@@ -1212,10 +1379,34 @@ module MarkdownInline
     end
 
     to parse_link_cached(f3_source, f3_open_index, f3_image, f3_cache)
-        give back MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_cache, MarkdownInline.inline_source_key(f3_source))
+        if MarkdownInline.mi_state_work_depth_get() > 0 then
+            give back MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_cache, MarkdownInline.inline_source_key(f3_source))
+        end
+        MarkdownInline.work_begin(MarkdownInline.inline_link_work_limit(f3_source))
+        set f3_wrapped_result to nothing
+        try
+            set f3_wrapped_result to MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_cache, MarkdownInline.inline_source_key(f3_source))
+        finally
+            MarkdownInline.work_end()
+        end
+        give back f3_wrapped_result
     end
 
     to parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_cache, f3_source_key)
+        if MarkdownInline.mi_state_work_depth_get() > 0 then
+            give back MarkdownInline.parse_link_cached_known_charged(f3_source, f3_open_index, f3_image, f3_cache, f3_source_key)
+        end
+        MarkdownInline.work_begin(MarkdownInline.inline_link_work_limit(f3_source))
+        set f3_wrapped_result to nothing
+        try
+            set f3_wrapped_result to MarkdownInline.parse_link_cached_known_charged(f3_source, f3_open_index, f3_image, f3_cache, f3_source_key)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back f3_wrapped_result
+    end
+
+    to parse_link_cached_known_charged(f3_source, f3_open_index, f3_image, f3_cache, f3_source_key)
         set f3_source_valid to is_text(f3_source)
         set f3_key_valid to MarkdownInline.cache_source_key_valid(f3_source_key)
         // Never mutate or alias the caller's cache record, even on error paths:
@@ -1373,8 +1564,19 @@ module MarkdownInline
             give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
         end
         if f3_cache.paren_check is no then
+            if MarkdownInline.work_charge(f3_total + 1) is no then
+                set f3_cache.work_exhausted to yes
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
+            end
             set f3_cache.paren_check to yes
-            if text.index_of(f3_source, ")") is nothing then
+            // Charge the full-source closing-paren probe inside the work frame
+            // so direct repeated calls cannot bypass the shared work budget.
+            set f3_close_probe to MarkdownInline.find_from_scan(f3_source, ")", 0)
+            if f3_close_probe is WORK_EXHAUSTED or MarkdownInline.work_failed() is yes then
+                set f3_cache.work_exhausted to yes
+                give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
+            end
+            if f3_close_probe is nothing then
                 set f3_cache.no_close_paren to yes
             end
         end
@@ -1469,6 +1671,10 @@ module MarkdownInline
         if f3_url_end + 1 <= f3_open_index or f3_url_end + 1 > f3_total then
             give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: f3_label_end, cache: f3_cache}
         end
+        if MarkdownInline.work_charge(f3_url_end - f3_open_index + 1) is no then
+            set f3_cache.work_exhausted to yes
+            give back {ok: no, node: nothing, next: f3_open_index + 1, reason: "unclosed_paren", at: nothing, cache: f3_cache}
+        end
         set f3_label to MarkdownInline.safe_slice(f3_source, f3_open_index + 1, f3_label_end - f3_open_index - 1)
         set f3_target to trim(MarkdownInline.safe_slice(f3_source, f3_label_end + 2, f3_url_end - f3_label_end - 2))
         set f3_location to f3_target
@@ -1518,9 +1724,21 @@ module MarkdownInline
     end
 
     to parse_link(f3_source, f3_open_index, f3_image)
-        set f3_source_key to MarkdownInline.inline_source_key(f3_source)
-        set f3_fresh_cache to {source_key: f3_source_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
-        give back MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_fresh_cache, f3_source_key)
+        if MarkdownInline.mi_state_work_depth_get() > 0 then
+            set f3_source_key to MarkdownInline.inline_source_key(f3_source)
+            set f3_fresh_cache to {source_key: f3_source_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
+            give back MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_fresh_cache, f3_source_key)
+        end
+        MarkdownInline.work_begin(MarkdownInline.inline_link_work_limit(f3_source))
+        set f3_link_result to nothing
+        try
+            set f3_source_key to MarkdownInline.inline_source_key(f3_source)
+            set f3_fresh_cache to {source_key: f3_source_key, no_label: no, label_from: -1, label_at: nothing, paren_from: -1, paren_at: nothing, paren_failed: no, paren_check: no, no_close_paren: no, work_budget: -1, work_spent: 0, work_exhausted: no}
+            set f3_link_result to MarkdownInline.parse_link_cached_known(f3_source, f3_open_index, f3_image, f3_fresh_cache, f3_source_key)
+        finally
+            MarkdownInline.work_end()
+        end
+        give back f3_link_result
     end
 
     to autolink_at(al_source, al_open_index)
@@ -1759,30 +1977,35 @@ module MarkdownInline
             set ip_work_limit to 268435456
         end
         MarkdownInline.work_begin(ip_work_limit)
-        set ip_nodes to []
-        set ip_failed to no
-        MarkdownInline.inline_validation_enter()
+        set ip_result to {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
         try
-            set ip_nodes to MarkdownInline.parse_full_inner(ip_source)
+            set ip_nodes to []
+            set ip_failed to no
+            MarkdownInline.inline_validation_enter()
+            try
+                set ip_nodes to MarkdownInline.parse_full_inner(ip_source)
+                if MarkdownInline.work_failed() is yes then
+                    set ip_failed to yes
+                end
+            catch error
+                set ip_failed to yes
+            finally
+                MarkdownInline.inline_validation_leave()
+            end
             if MarkdownInline.work_failed() is yes then
                 set ip_failed to yes
             end
-        catch error
-            set ip_failed to yes
+            if ip_failed is yes then
+                set ip_result to {ok: no, nodes: [], error: MarkdownInline.inline_input_message("work_exhausted"), error_code: "work_exhausted"}
+            else if type_of(ip_nodes) is not "list" then
+                set ip_result to {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
+            else
+                set ip_result to {ok: yes, nodes: ip_nodes, error: "", error_code: ""}
+            end
         finally
-            MarkdownInline.inline_validation_leave()
+            MarkdownInline.work_end()
         end
-        if MarkdownInline.work_failed() is yes then
-            set ip_failed to yes
-        end
-        MarkdownInline.work_end()
-        if ip_failed is yes then
-            give back {ok: no, nodes: [], error: MarkdownInline.inline_input_message("work_exhausted"), error_code: "work_exhausted"}
-        end
-        if type_of(ip_nodes) is not "list" then
-            give back {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
-        end
-        give back {ok: yes, nodes: ip_nodes, error: "", error_code: ""}
+        give back ip_result
     end
 
     to parse_full(ip_source)
@@ -2139,30 +2362,35 @@ module MarkdownInline
             set is_work_limit to 268435456
         end
         MarkdownInline.work_begin(is_work_limit)
-        set is_nodes to []
-        set is_failed to no
-        MarkdownInline.inline_validation_enter()
+        set is_result to {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
         try
-            set is_nodes to MarkdownInline.parse_simple_inner(is_source)
+            set is_nodes to []
+            set is_failed to no
+            MarkdownInline.inline_validation_enter()
+            try
+                set is_nodes to MarkdownInline.parse_simple_inner(is_source)
+                if MarkdownInline.work_failed() is yes then
+                    set is_failed to yes
+                end
+            catch error
+                set is_failed to yes
+            finally
+                MarkdownInline.inline_validation_leave()
+            end
             if MarkdownInline.work_failed() is yes then
                 set is_failed to yes
             end
-        catch error
-            set is_failed to yes
+            if is_failed is yes then
+                set is_result to {ok: no, nodes: [], error: MarkdownInline.inline_input_message("work_exhausted"), error_code: "work_exhausted"}
+            else if type_of(is_nodes) is not "list" then
+                set is_result to {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
+            else
+                set is_result to {ok: yes, nodes: is_nodes, error: "", error_code: ""}
+            end
         finally
-            MarkdownInline.inline_validation_leave()
+            MarkdownInline.work_end()
         end
-        if MarkdownInline.work_failed() is yes then
-            set is_failed to yes
-        end
-        MarkdownInline.work_end()
-        if is_failed is yes then
-            give back {ok: no, nodes: [], error: MarkdownInline.inline_input_message("work_exhausted"), error_code: "work_exhausted"}
-        end
-        if type_of(is_nodes) is not "list" then
-            give back {ok: no, nodes: [], error: "inline parse failed", error_code: "invalid_result"}
-        end
-        give back {ok: yes, nodes: is_nodes, error: "", error_code: ""}
+        give back is_result
     end
 
     to parse_simple_impl(is_source)
@@ -2527,8 +2755,10 @@ module MarkdownInline
             give back []
         end
         if MarkdownInline.work_active() is yes then
-            if MarkdownInline.work_charge(length(items)) is no then
-                give back []
+            if length(items) > 0 then
+                if MarkdownInline.work_charge(length(items)) is no then
+                    give back []
+                end
             end
         end
         set id_output to []
@@ -2619,6 +2849,12 @@ module MarkdownInline
         if MarkdownInline.has_control_char(su_trimmed) is yes then
             give back "#"
         end
+        if text.index_of(su_trimmed, "\\") is not nothing then
+            give back "#"
+        end
+        if starts_with(su_trimmed, "//") then
+            give back "#"
+        end
         set su_len to length(su_trimmed)
         set su_i to 0
         set su_colon to nothing
@@ -2677,26 +2913,29 @@ module MarkdownInline
         set rr_output to ""
         set rr_failed to no
         try
-            set rr_output to MarkdownInline.render_inner(f6_nodes)
+            try
+                set rr_output to MarkdownInline.render_inner(f6_nodes)
+                if MarkdownInline.render_failed() is yes then
+                    set rr_failed to yes
+                end
+            catch error
+                set rr_failed to yes
+            end
             if MarkdownInline.render_failed() is yes then
                 set rr_failed to yes
             end
-        catch error
-            set rr_failed to yes
+            if rr_failed is yes then
+                give back {ok: no, html: "", error: "inline render exceeded its safety budget", error_code: "render_failed", truncated: yes}
+            end
+            if is_text(rr_output) is no then
+                give back {ok: no, html: "", error: "inline render produced invalid output", error_code: "invalid_output", truncated: no}
+            end
+            give back {ok: yes, html: rr_output, error: "", error_code: "", truncated: no}
+        finally
+            if rr_outer is yes then
+                MarkdownInline.render_end()
+            end
         end
-        if MarkdownInline.render_failed() is yes then
-            set rr_failed to yes
-        end
-        if rr_outer is yes then
-            MarkdownInline.render_end()
-        end
-        if rr_failed is yes then
-            give back {ok: no, html: "", error: "inline render exceeded its safety budget", error_code: "render_failed", truncated: yes}
-        end
-        if is_text(rr_output) is no then
-            give back {ok: no, html: "", error: "inline render produced invalid output", error_code: "invalid_output", truncated: no}
-        end
-        give back {ok: yes, html: rr_output, error: "", error_code: "", truncated: no}
     end
 
     to render_inner(f6_nodes)

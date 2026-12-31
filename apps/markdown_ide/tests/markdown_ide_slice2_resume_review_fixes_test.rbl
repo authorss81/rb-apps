@@ -44,6 +44,7 @@ end
 
 test "slice2 resume review: corrupt documents recover but oversized and transient errors do not"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.md_review_recovery.md"
     set backup to path + ".bak"
     for each candidate in [path, backup, path + ".lock"]
@@ -75,6 +76,7 @@ end
 
 test "slice2 resume review: lock epoch age and atomic release behavior"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set pid to MarkdownStore.current_pid()
     set now to time.now().seconds
     expect MarkdownStore.lock_owner_stale({pid: pid, session: "fresh", epoch: now}, now) to be no

@@ -62,6 +62,7 @@ end
 
 test "review round4: document hash and lock payload validation fail closed"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.document_hash("") is not "" to be yes
     expect MarkdownStore.document_hash(42) to be ""
     expect MarkdownStore.document_hash(nothing) to be ""

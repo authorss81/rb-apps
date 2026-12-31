@@ -96,6 +96,7 @@ end
 
 test "review round24: malicious session JSON fails closed on restore"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     import MarkdownIde
 

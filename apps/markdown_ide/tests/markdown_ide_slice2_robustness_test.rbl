@@ -125,6 +125,7 @@ end
 
 test "slice2 robustness: lock diagnostics and recovery refusal edges"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2b_lock.md"
     set lock_path to path + ".lock"
     set absent to "tests/.markdown_ide_s2b_absent.md"
@@ -167,6 +168,7 @@ end
 test "slice2 robustness: CLI read-only commands and failure diagnostics"
     import MarkdownIde
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set path to "tests/.markdown_ide_s2b_cli.md"
     set backup to path + ".bak"
     set lock_path to path + ".lock"

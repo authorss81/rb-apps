@@ -1,0 +1,235 @@
+test "review round29: inline closure frames reject invalid costs and preserve nested state"
+    import MarkdownInline
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_charge(0) to be no
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_begin(100)
+    expect MarkdownInline.work_failed() to be no
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    set bad_costs to [0, 0.5, 0.999, -1, nothing, "NaN", "Infinity", 9007199254740992]
+    for each bad_cost in bad_costs
+        MarkdownInline.work_begin(100)
+        expect MarkdownInline.work_charge(bad_cost) to be no
+        expect MarkdownInline.work_failed() to be yes
+        MarkdownInline.work_end()
+        expect MarkdownInline.work_active() to be no
+        expect MarkdownInline.work_failed() to be no
+
+        MarkdownInline.render_begin(100)
+        expect MarkdownInline.render_charge(bad_cost) to be no
+        expect MarkdownInline.render_failed() to be yes
+        MarkdownInline.render_end()
+        expect MarkdownInline.render_active() to be no
+        expect MarkdownInline.render_failed() to be no
+    end
+
+    MarkdownInline.work_begin(10)
+    expect MarkdownInline.work_charge(3) to be yes
+    MarkdownInline.work_begin(999)
+    expect MarkdownInline.work_charge(4) to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be yes
+    expect MarkdownInline.work_charge(4) to be no
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    MarkdownInline.work_begin(5)
+    expect MarkdownInline.work_charge(5) to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.render_begin(5)
+    expect MarkdownInline.render_charge(2) to be yes
+    MarkdownInline.render_begin(500)
+    expect MarkdownInline.render_charge(4) to be no
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be yes
+    expect MarkdownInline.render_failed() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be no
+    expect MarkdownInline.render_failed() to be no
+end
+
+test "review round29: HTML closure frames reject invalid costs and preserve nested state"
+    import MarkdownHtml
+    set bad_costs to [0, 0.5, 0.999, -1, nothing, "NaN", "Infinity", 9007199254740992]
+    for each bad_cost in bad_costs
+        MarkdownHtml.html_begin(100, 10)
+        expect MarkdownHtml.html_charge(bad_cost) to be no
+        expect MarkdownHtml.html_failed() to be yes
+        expect MarkdownHtml.html_truncated() to be yes
+        MarkdownHtml.html_end()
+        expect MarkdownHtml.html_active() to be no
+        expect MarkdownHtml.html_failed() to be no
+        expect MarkdownHtml.html_truncated() to be no
+
+        MarkdownHtml.html_begin(100, 10)
+        expect MarkdownHtml.html_charge_rows(bad_cost) to be no
+        expect MarkdownHtml.html_failed() to be yes
+        MarkdownHtml.html_end()
+        expect MarkdownHtml.html_failed() to be no
+    end
+
+    MarkdownHtml.html_begin(10, 5)
+    expect MarkdownHtml.html_charge(3) to be yes
+    expect MarkdownHtml.html_charge_rows(2) to be yes
+    MarkdownHtml.html_begin(999, 999)
+    expect MarkdownHtml.html_charge(4) to be yes
+    expect MarkdownHtml.html_charge_rows(4) to be no
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_error_code() to be "truncated"
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be yes
+    expect MarkdownHtml.html_failed() to be yes
+    expect MarkdownHtml.html_charge(1) to be no
+    MarkdownHtml.html_end()
+    expect MarkdownHtml.html_active() to be no
+    expect MarkdownHtml.html_failed() to be no
+    expect MarkdownHtml.html_truncated() to be no
+
+    MarkdownHtml.html_begin(5, 1)
+    expect MarkdownHtml.html_charge(5) to be yes
+    expect MarkdownHtml.html_charge_rows(1) to be yes
+    MarkdownHtml.html_end()
+end
+
+test "review round29: PID cache closure updates atomically and resets cleanly"
+    import MarkdownStore
+    set cleared to MarkdownStore.proc_pid_cache_reset()
+    expect cleared.self to be -1
+    expect cleared.parent to be -1
+    expect MarkdownStore.proc_pid_cache_read().self to be -1
+    set stored to MarkdownStore.proc_pid_cache_write({self: 111, parent: 22})
+    expect stored.self to be 111
+    expect stored.parent to be 22
+    expect MarkdownStore.proc_pid_cache_read().parent to be 22
+    set ignored to MarkdownStore.proc_pid_cache_write({})
+    expect ignored.self to be 111
+    set reset_again to MarkdownStore.proc_pid_cache_reset()
+    expect reset_again.self to be -1
+    set first_pids to MarkdownStore.proc_identity_pids_low()
+    expect first_pids.ok to be yes
+    expect first_pids.pid > 0 to be yes
+    expect first_pids.ppid >= 0 to be yes
+    set cached_pids to MarkdownStore.proc_pid_cache_read()
+    expect cached_pids.self to be first_pids.pid
+    expect cached_pids.parent to be first_pids.ppid
+    MarkdownStore.proc_pid_cache_reset()
+    set second_pids to MarkdownStore.proc_identity_pids_low()
+    expect second_pids.ok to be yes
+    expect second_pids.pid to be first_pids.pid
+    expect second_pids.ppid to be first_pids.ppid
+    MarkdownStore.proc_pid_cache_reset()
+end
+
+test "review round29: public link APIs charge work and release every frame"
+    import MarkdownInline
+    set source to "[ab](x)"
+    expect MarkdownInline.work_active() to be no
+    set direct_link to MarkdownInline.parse_link(source, 0, no)
+    expect direct_link.ok to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set direct_cached to MarkdownInline.parse_link_cached(source, 0, no, {})
+    expect direct_cached.ok to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+    set key to MarkdownInline.inline_source_key(source)
+    expect key is not "" to be yes
+    expect MarkdownInline.work_active() to be no
+    set direct_known to MarkdownInline.parse_link_cached_known(source, 0, no, {}, key)
+    expect direct_known.ok to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(4)
+    set starved_known to MarkdownInline.parse_link_cached_known(source, 0, no, {}, key)
+    expect starved_known.ok to be no
+    expect MarkdownInline.work_active() to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(4)
+    set starved_link to MarkdownInline.parse_link(source, 0, no)
+    expect is_record(starved_link) to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(4)
+    set starved_cached to MarkdownInline.parse_link_cached(source, 0, no, {})
+    expect starved_cached.ok is no to be yes
+    expect MarkdownInline.work_failed() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+end
+
+test "review round29: editor constructor rejects non-text control and special paths"
+    import MarkdownEditor
+    set nul to bytes.text([0])
+    set esc to bytes.text([27])
+    set bad_paths to [42, [], {}, "bad" + nul + ".md", "bad" + esc + ".md", "bad\nname.md", "tests", "tests/fixtures/symlink-doc.md", "/dev/null", text.pad("", 5000, "x")]
+    for each bad_path in bad_paths
+        set rejected to MarkdownEditor.new_editor("body", bad_path)
+        expect rejected.ok to be no
+        expect rejected.error_code to be "invalid_path"
+        expect rejected.message is not "" to be yes
+        expect rejected.path is nothing to be yes
+    end
+    expect MarkdownEditor.new_editor("body", nothing).ok to be yes
+    expect MarkdownEditor.new_editor("body", "").ok to be yes
+    set valid to MarkdownEditor.new_editor("body", "doc.md")
+    expect valid.ok to be yes
+    expect valid.path to be "doc.md"
+    expect valid.error_code to be ""
+end
+
+test "review round29: guarded inline work and render frames recover from exceptions"
+    import MarkdownIde
+    import MarkdownInline
+    set exploding to to()
+        set guard_nothing to nothing
+        give back guard_nothing.missing
+    end
+    set caught to no
+    try
+        MarkdownIde.render_work_guarded(1000, exploding)
+    catch error of Error e
+        set caught to yes
+    end
+    expect caught to be yes
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(2)
+    set failed_full to MarkdownInline.parse_full_result("**bold**" + text.pad("", 300, "x") + "**")
+    expect failed_full.ok to be no
+    expect MarkdownInline.work_active() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.work_begin(2)
+    set failed_simple to MarkdownInline.parse_simple_result("**bold**" + text.pad("", 300, "x") + "**")
+    expect failed_simple.ok to be no
+    expect MarkdownInline.work_active() to be yes
+    MarkdownInline.work_end()
+    expect MarkdownInline.work_active() to be no
+    expect MarkdownInline.work_failed() to be no
+
+    MarkdownInline.render_begin(1)
+    set failed_render to MarkdownInline.render_result([{type: "text", text: "x"}, {type: "text", text: "y"}])
+    expect failed_render.ok to be no
+    expect MarkdownInline.render_active() to be yes
+    MarkdownInline.render_end()
+    expect MarkdownInline.render_active() to be no
+    expect MarkdownInline.render_failed() to be no
+end

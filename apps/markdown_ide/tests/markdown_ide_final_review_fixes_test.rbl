@@ -39,6 +39,7 @@ end
 
 test "final fixes: lock identity binds process start time and defuses PID reuse"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set pid to MarkdownStore.current_pid()
     expect pid > 0 to be yes
     set start_time to MarkdownStore.process_start_time(pid)
@@ -90,6 +91,7 @@ end
 
 test "final fixes: open errors are sanitized and session writes stay confined"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set esc to bytes.text([27])
     set bel to bytes.text([7])

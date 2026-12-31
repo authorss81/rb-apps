@@ -61,6 +61,7 @@ end
 
 test "slice2 remaining: session schema rejects invalid fields and traversal artifacts"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     set session_path to "tests/.md_remaining_session.json"
     for each candidate in [session_path, session_path + ".bak", session_path + ".lock"]

@@ -1,5 +1,6 @@
 test "final review: session integrity is an honest unkeyed checksum and comparison checks full width"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     import MarkdownEditor
     expect MarkdownStore.constant_time_equal("", "") to be yes
     expect MarkdownStore.constant_time_equal("short", "much-longer-value") to be no
@@ -29,6 +30,7 @@ end
 
 test "final review: transient io and oversized recovery inputs are never quarantined or overwritten"
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     expect MarkdownStore.document_kind_recoverable("io") to be no
     expect MarkdownStore.document_kind_recoverable("too_large") to be no
     expect MarkdownStore.document_kind_recoverable("missing") to be yes
@@ -167,6 +169,7 @@ test "final review: terminal control filtering, dirty delete, lock races and sav
     import MarkdownIde
     import MarkdownEditor
     import MarkdownStore
+    MarkdownStore.session_configure_key("mdi-test-session-key")
     set esc to bytes.text([27])
     set bel to bytes.text([7])
     set del to bytes.text([127])
