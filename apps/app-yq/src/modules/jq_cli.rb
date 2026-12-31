@@ -17,6 +17,9 @@ module JqCli
     constant CLI_MAX_TOTAL_INPUT_CHARS to 33554432
     constant CLI_MAX_TOTAL_INPUT_BYTES to 33554432
     constant CLI_MAX_INPUT_FILES to 256
+    constant CLI_MAX_OUTPUT_BYTES to 33554432
+    constant CLI_MAX_TOTAL_OUTPUT_BYTES to 33554432
+    constant CLI_MAX_TOTAL_VALUES to 100000
 
     to cli_empty_result()
         give back {ok: yes, output: "", has_output: no, values: [], lines: [], errors: [], status: 0, exit_status: 0, records: [], options: {}, message: ""}
@@ -43,7 +46,7 @@ module JqCli
     end
 
     to cli_default_options()
-        give back {slurp: no, raw_output: no, compact: no, exit_status: no, raw_input: no, null_input: no, help: no, version: no, filter: "", files: [], positionals: [], errors: [], max_input_chars: CLI_MAX_INPUT_CHARS, max_input_bytes: CLI_MAX_INPUT_BYTES, max_raw_records: CLI_MAX_RAW_RECORDS, max_total_input_chars: CLI_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: CLI_MAX_TOTAL_INPUT_BYTES, max_input_files: CLI_MAX_INPUT_FILES}
+        give back {slurp: no, raw_output: no, compact: no, exit_status: no, raw_input: no, null_input: no, help: no, version: no, filter: "", files: [], positionals: [], errors: [], max_input_chars: CLI_MAX_INPUT_CHARS, max_input_bytes: CLI_MAX_INPUT_BYTES, max_raw_records: CLI_MAX_RAW_RECORDS, max_total_input_chars: CLI_MAX_TOTAL_INPUT_CHARS, max_total_input_bytes: CLI_MAX_TOTAL_INPUT_BYTES, max_input_files: CLI_MAX_INPUT_FILES, max_output_bytes: CLI_MAX_OUTPUT_BYTES, max_total_output_bytes: CLI_MAX_TOTAL_OUTPUT_BYTES, max_total_values: CLI_MAX_TOTAL_VALUES}
     end
 
     to cli_safe_limit(csl_value, csl_max)
@@ -86,6 +89,30 @@ module JqCli
         end
         set cmibs_value to cmibs_options.max_input_bytes
         give back jq_cli.cli_safe_limit(cmibs_value, CLI_MAX_INPUT_BYTES)
+    end
+
+    to cli_max_output_bytes(cmob_options)
+        import jq_cli
+        if not is_record(cmob_options) then
+            give back CLI_MAX_OUTPUT_BYTES
+        end
+        give back jq_cli.cli_safe_limit(cmob_options.max_output_bytes, CLI_MAX_OUTPUT_BYTES)
+    end
+
+    to cli_max_total_output_bytes(cmto_options)
+        import jq_cli
+        if not is_record(cmto_options) then
+            give back CLI_MAX_TOTAL_OUTPUT_BYTES
+        end
+        give back jq_cli.cli_safe_limit(cmto_options.max_total_output_bytes, CLI_MAX_TOTAL_OUTPUT_BYTES)
+    end
+
+    to cli_max_total_values(cmtv_options)
+        import jq_cli
+        if not is_record(cmtv_options) then
+            give back CLI_MAX_TOTAL_VALUES
+        end
+        give back jq_cli.cli_safe_limit(cmtv_options.max_total_values, CLI_MAX_TOTAL_VALUES)
     end
 
     to cli_input_limit_error(cile_text, cile_source, cile_options)
@@ -209,15 +236,46 @@ module JqCli
 
     to cli_render_values(crv_values, crv_options)
         import jq_cli
-        set crv_lines to []
-        for each crv_value in crv_values
-            if crv_options.raw_output is yes and is_text(crv_value) then
-                set crv_lines to push(crv_lines, crv_value)
-            else
-                set crv_lines to push(crv_lines, json.stringify(crv_value))
-            end
+        import jq_core
+        if not is_list(crv_values) then
+            give back {ok: no, lines: [], output: "", has_output: no, message: "values must be a list"}
         end
-        give back {lines: crv_lines, output: text.join(crv_lines, "\n"), has_output: length(crv_lines) > 0}
+        set crv_finite to jq_core.jq_finite_error(crv_values)
+        if crv_finite is not "" then
+            give back {ok: no, lines: [], output: "", has_output: no, message: crv_finite}
+        end
+        set crv_max_values to jq_cli.cli_max_total_values(crv_options)
+        if length(crv_values) > crv_max_values then
+            give back {ok: no, lines: [], output: "", has_output: no, message: "output exceeds " + to_text(crv_max_values) + " values"}
+        end
+        set crv_max_output to jq_cli.cli_max_output_bytes(crv_options)
+        set crv_max_total to jq_cli.cli_max_total_output_bytes(crv_options)
+        set crv_lines to []
+        set crv_used to 0
+        set crv_i to 0
+        while crv_i < length(crv_values)
+            set crv_value to crv_values[crv_i]
+            set crv_line to ""
+            if crv_options.raw_output is yes and is_text(crv_value) then
+                set crv_line to crv_value
+            else
+                set crv_line to json.stringify(crv_value)
+            end
+            set crv_line_bytes to jq_core.jq_text_bytes(crv_line)
+            if crv_line_bytes < 0 then
+                give back {ok: no, lines: [], output: "", has_output: no, message: "output is not valid UTF-8"}
+            end
+            if crv_line_bytes + 1 > crv_max_output then
+                give back {ok: no, lines: [], output: "", has_output: no, message: "output exceeds " + to_text(crv_max_output) + " bytes"}
+            end
+            set crv_used to crv_used + crv_line_bytes + 1
+            if crv_used > crv_max_total then
+                give back {ok: no, lines: [], output: "", has_output: no, message: "total output exceeds " + to_text(crv_max_total) + " bytes"}
+            end
+            set crv_lines to push(crv_lines, crv_line)
+            set crv_i to crv_i + 1
+        end
+        give back {ok: yes, lines: crv_lines, output: text.join(crv_lines, "\n"), has_output: length(crv_lines) > 0, message: ""}
     end
 
     to cli_eval_ast(cea_ast, cea_filter, cea_value, cea_source, cea_index)
@@ -365,10 +423,15 @@ module JqCli
         set crt_values to []
         set crt_errors to []
         set crt_records to []
+        set crt_max_values to jq_cli.cli_max_total_values(crt_options)
         if crt_options.null_input is yes then
             set crt_one to jq_cli.cli_eval_ast(crt_ast, crt_filter, nothing, "<null>", 0)
             if crt_one.ok is yes then
-                set crt_values to chain(crt_values, crt_one.values)
+                if length(crt_values) + length(crt_one.values) > crt_max_values then
+                    set crt_errors to push(crt_errors, {message: "evaluation produced more than " + to_text(crt_max_values) + " values across the stream", offset: 0, line: 1, column: 1, source: "<null>", index: length(crt_errors)})
+                else
+                    set crt_values to chain(crt_values, crt_one.values)
+                end
             else
                 set crt_errors to push(crt_errors, crt_one.error)
             end
@@ -386,28 +449,48 @@ module JqCli
                 end
                 set crt_one to jq_cli.cli_eval_ast(crt_ast, crt_filter, crt_slurped, "<slurp>", 0)
                 if crt_one.ok is yes then
-                    set crt_values to chain(crt_values, crt_one.values)
+                    if length(crt_values) + length(crt_one.values) > crt_max_values then
+                        set crt_errors to push(crt_errors, {message: "evaluation produced more than " + to_text(crt_max_values) + " values across the stream", offset: 0, line: 1, column: 1, source: "<slurp>", index: length(crt_errors)})
+                    else
+                        set crt_values to chain(crt_values, crt_one.values)
+                    end
                 else
                     set crt_errors to push(crt_errors, crt_one.error)
                 end
             else
-                for each crt_record in crt_records
+                set crt_i to 0
+                set crt_stop to no
+                while crt_i < length(crt_records) and crt_stop is no
+                    set crt_record to crt_records[crt_i]
                     if crt_record.ok is yes then
                         set crt_one to jq_cli.cli_eval_ast(crt_ast, crt_filter, crt_record.value, crt_record.source, crt_record.index)
                         if crt_one.ok is yes then
-                            set crt_values to chain(crt_values, crt_one.values)
+                            if length(crt_values) + length(crt_one.values) > crt_max_values then
+                                set crt_errors to push(crt_errors, {message: "evaluation produced more than " + to_text(crt_max_values) + " values across the stream", offset: 0, line: 1, column: 1, source: crt_record.source, index: length(crt_errors)})
+                                set crt_stop to yes
+                            else
+                                set crt_values to chain(crt_values, crt_one.values)
+                            end
                         else
                             set crt_errors to push(crt_errors, crt_one.error)
                         end
                     end
+                    set crt_i to crt_i + 1
                 end
             end
         end
         set crt_rendered to jq_cli.cli_render_values(crt_values, crt_options)
         set crt_result.values to crt_values
-        set crt_result.lines to crt_rendered.lines
-        set crt_result.output to crt_rendered.output
-        set crt_result.has_output to crt_rendered.has_output
+        if crt_rendered.ok is yes then
+            set crt_result.lines to crt_rendered.lines
+            set crt_result.output to crt_rendered.output
+            set crt_result.has_output to crt_rendered.has_output
+        else
+            set crt_result.lines to []
+            set crt_result.output to ""
+            set crt_result.has_output to no
+            set crt_errors to push(crt_errors, {message: crt_rendered.message, offset: 0, line: 1, column: 1, source: "<output>", index: length(crt_errors)})
+        end
         set crt_result.errors to crt_errors
         set crt_result.records to crt_records
         if length(crt_errors) > 0 then
@@ -629,6 +712,10 @@ module JqCli
         import jq_core
         import jq_filter
         import jq_eval
+        set rf_finite to jq_core.jq_finite_error(rf_input)
+        if rf_finite is not "" then
+            give back {ok: no, values: [], message: rf_finite, offset: 0, line: 1, column: 1}
+        end
         set rf_compiled to jq_filter.jq_parse_filter(rf_filter)
         if rf_compiled.ok is no then
             set rf_compiled_location to jq_core.jq_error_at(rf_filter, rf_compiled.offset, rf_compiled.message)
@@ -663,59 +750,9 @@ module JqCli
         if crs_handle is nothing then
             give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
         end
-        set crs_hpath to ""
-        try
-            if is_record(crs_handle) and is_text(crs_handle.path) then
-                set crs_hpath to crs_handle.path
-            end
-        catch error
-            set crs_hpath to ""
-        end
-        if crs_hpath is "/dev/stdin" or crs_hpath is "/dev/fd/0" or crs_hpath is "/proc/self/fd/0" then
-            set crs_real to jq_core.jq_path_realpath(crs_hpath)
-            if is_text(crs_real) and crs_real is not "" then
-                set crs_hpath to crs_real
-            else
-                set crs_hpath to ""
-            end
-        end
-        if crs_hpath is not "" then
-            set crs_hstat to jq_core.jq_path_lstat(crs_hpath)
-            if is_record(crs_hstat) and crs_hstat.kind is "file" and crs_hstat.is_symlink is no then
-                set crs_file to jq_core.jq_read_regular_file_bounded(crs_hpath, crs_max_bytes)
-                if crs_file.ok is yes then
-                    if length(crs_file.text) > crs_max_chars then
-                        give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_chars) + " characters"}
-                    end
-                    if jq_core.jq_text_bytes(crs_file.text) > crs_max_bytes then
-                        give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
-                    end
-                    give back {ok: yes, text: crs_file.text, message: ""}
-                else if crs_file.too_large is yes then
-                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
-                end
-            end
-        end
-        // Resolve symlinked/aliased handles to their backing regular file so
-        // oversized inputs are rejected from metadata before next_line can
-        // allocate an arbitrarily long physical line.
-        set crs_handle_path to ""
-        try
-            if is_record(crs_handle) and is_text(crs_handle.path) then
-                set crs_handle_path to crs_handle.path
-            end
-        catch error
-            set crs_handle_path to ""
-        end
-        if crs_handle_path is not "" then
-            set crs_handle_real to jq_core.jq_path_realpath(crs_handle_path)
-            if is_text(crs_handle_real) and crs_handle_real is not "" then
-                set crs_handle_stat to jq_core.jq_path_lstat(crs_handle_real)
-                if is_record(crs_handle_stat) and crs_handle_stat.kind is "file" and crs_handle_stat.is_symlink is no and is_number(crs_handle_stat.size) and crs_handle_stat.size > crs_max_bytes then
-                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(crs_max_bytes) + " bytes"}
-                end
-            end
-        end
+        // Delegate to the handle-pinned reader (see YQ-002): regular handles
+        // read through their own pinned descriptor with pre/post identity
+        // checks; non-regular handles use the already-open handle directly.
         give back jq_core.jq_read_stream_exact_limits(crs_handle, crs_max_chars, crs_max_bytes)
     end
 

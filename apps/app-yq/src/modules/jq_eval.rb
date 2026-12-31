@@ -57,7 +57,7 @@ module JqEval
     to ev_charge(evch_ctx, evch_amount)
         import jq_eval
         set evch_state to channel.receive(evch_ctx)
-        set evch_next to evch_state.steps + evch_amount
+        set evch_next to 0
         try
             set evch_next to evch_state.steps + evch_amount
             set evch_state.steps to evch_next
@@ -362,6 +362,10 @@ module JqEval
     end
     to ev_equal(eveq_a, eveq_b)
         import jq_eval
+        import jq_core
+        if jq_core.jq_finite_error(eveq_a) is not "" or jq_core.jq_finite_error(eveq_b) is not "" then
+            give back no
+        end
         give back eveq_a is eveq_b
     end
     to ev_type_rank(evtr_value)
@@ -406,6 +410,11 @@ module JqEval
         if jq_eval.ev_charge(evlc_ctx, 1) is no then
             give back {ok: no, value: no, message: "filter exceeded the maximum step count"}
         end
+        if evlc_depth is 0 then
+            if jq_core.jq_finite_error(evlc_a) is not "" or jq_core.jq_finite_error(evlc_b) is not "" then
+                give back {ok: no, value: no, message: "number is not finite"}
+            end
+        end
         set evlc_ra to jq_eval.ev_type_rank(evlc_a)
         set evlc_rb to jq_eval.ev_type_rank(evlc_b)
         if evlc_ra < evlc_rb then
@@ -415,6 +424,9 @@ module JqEval
             give back {ok: yes, value: no, message: ""}
         end
         if evlc_ra is 3 then
+            if jq_core.jq_number_is_finite(evlc_a) is no or jq_core.jq_number_is_finite(evlc_b) is no then
+                give back {ok: no, value: no, message: "number is not finite"}
+            end
             give back {ok: yes, value: evlc_a < evlc_b, message: ""}
         end
         if evlc_ra is 4 then
@@ -523,6 +535,19 @@ module JqEval
     end
     to ev_safe_arith(evsa_op, evsa_a, evsa_b)
         import jq_eval
+        import jq_core
+        if evsa_op is not "neg" and (not is_number(evsa_a) or not is_number(evsa_b)) then
+            give back {ok: no, value: nothing, message: "number is out of range"}
+        end
+        if evsa_op is "neg" and not is_number(evsa_a) then
+            give back {ok: no, value: nothing, message: "number is out of range"}
+        end
+        if jq_core.jq_number_is_finite(evsa_a) is no then
+            give back {ok: no, value: nothing, message: "number is not finite"}
+        end
+        if evsa_op is not "neg" and jq_core.jq_number_is_finite(evsa_b) is no then
+            give back {ok: no, value: nothing, message: "number is not finite"}
+        end
         set evsa_value to nothing
         try
             if evsa_op is "+" then
@@ -543,6 +568,9 @@ module JqEval
         end
         if not is_number(evsa_value) then
             give back {ok: no, value: nothing, message: "number is out of range"}
+        end
+        if jq_core.jq_number_is_finite(evsa_value) is no then
+            give back {ok: no, value: nothing, message: "number is not finite"}
         end
         try
             set evsa_text to to_text(evsa_value)
@@ -1000,6 +1028,10 @@ module JqEval
     end
     to ev_merge_values_ctx(evmvc_left, evmvc_right, evmvc_ctx)
         import jq_eval
+        import jq_core
+        if jq_core.jq_finite_error(evmvc_left) is not "" or jq_core.jq_finite_error(evmvc_right) is not "" then
+            give back {ok: no, values: [], message: "number is not finite"}
+        end
         set evmvc_out to []
         set evmvc_i to 0
         set evmvc_j to 0
@@ -1034,6 +1066,10 @@ module JqEval
     end
     to ev_merge_pairs_ctx(evmpc_left, evmpc_right, evmpc_ctx)
         import jq_eval
+        import jq_core
+        if jq_core.jq_finite_error(evmpc_left) is not "" or jq_core.jq_finite_error(evmpc_right) is not "" then
+            give back {ok: no, values: [], message: "number is not finite"}
+        end
         set evmpc_out to []
         set evmpc_i to 0
         set evmpc_j to 0
@@ -1068,11 +1104,15 @@ module JqEval
     end
     to ev_sort_values_ctx(evscv_values, evscv_ctx)
         import jq_eval
+        import jq_core
         if not is_list(evscv_values) then
             give back {ok: no, values: [], message: "sort needs an array"}
         end
         if length(evscv_values) > EV_MAX_SORT_ITEMS then
             give back {ok: no, values: [], message: "sort input is too large"}
+        end
+        if jq_core.jq_finite_error(evscv_values) is not "" then
+            give back {ok: no, values: [], message: "number is not finite"}
         end
         if length(evscv_values) <= 1 then
             give back {ok: yes, values: evscv_values, message: ""}
@@ -1102,11 +1142,15 @@ module JqEval
     end
     to ev_sort_pairs_ctx(evspc_pairs, evspc_ctx)
         import jq_eval
+        import jq_core
         if not is_list(evspc_pairs) then
             give back {ok: no, values: [], message: "sort needs an array"}
         end
         if length(evspc_pairs) > EV_MAX_SORT_ITEMS then
             give back {ok: no, values: [], message: "sort input is too large"}
+        end
+        if jq_core.jq_finite_error(evspc_pairs) is not "" then
+            give back {ok: no, values: [], message: "number is not finite"}
         end
         if length(evspc_pairs) <= 1 then
             give back {ok: yes, values: evspc_pairs, message: ""}
@@ -1264,6 +1308,9 @@ module JqEval
     to ev_parse_number_text(evpnt_text)
         import jq_eval
         if not is_text(evpnt_text) or evpnt_text is "" then
+            give back {ok: no, value: nothing}
+        end
+        if length(evpnt_text) > EV_MAX_NUMBER_TEXT then
             give back {ok: no, value: nothing}
         end
         set evpnt_i to 0
@@ -1481,7 +1528,16 @@ module JqEval
             if not is_text(evbn_input) then
                 give back jq_eval.ev_err("tonumber needs a string or number", evbn_pos)
             end
-            set evbn_num to jq_eval.ev_parse_number_text(text.trim(evbn_input))
+            set evbn_len to length(evbn_input)
+            set evbn_charge to jq_eval.ev_text_charge(evbn_ctx, evbn_len)
+            if evbn_charge is not "" then
+                give back jq_eval.ev_err(evbn_charge, evbn_pos)
+            end
+            set evbn_trimmed to text.trim(evbn_input)
+            if length(evbn_trimmed) > EV_MAX_NUMBER_TEXT then
+                give back jq_eval.ev_err("cannot parse number", evbn_pos)
+            end
+            set evbn_num to jq_eval.ev_parse_number_text(evbn_trimmed)
             if evbn_num.ok is no then
                 give back jq_eval.ev_err("cannot parse number", evbn_pos)
             end
@@ -3045,6 +3101,10 @@ module JqEval
     to evaluate(evl_ast, evl_input)
         import jq_eval
         import jq_core
+        set evl_input_finite to jq_core.jq_finite_error(evl_input)
+        if evl_input_finite is not "" then
+            give back {ok: no, values: [], message: evl_input_finite, offset: 0}
+        end
         set evl_ctx to jq_eval.ev_pool_acquire()
         try
             jq_eval.ev_ctx_reset(evl_ctx)
@@ -3053,6 +3113,12 @@ module JqEval
                 set evl_result to jq_eval.ev_node(evl_ast, evl_input, [], 0, evl_ctx)
             catch error of Error evl_problem
                 give back {ok: no, values: [], message: jq_core.jq_clean_problem(evl_problem.message), offset: 0}
+            end
+            if is_record(evl_result) and evl_result.ok is yes then
+                set evl_out_finite to jq_core.jq_finite_error(evl_result.values)
+                if evl_out_finite is not "" then
+                    give back {ok: no, values: [], message: evl_out_finite, offset: 0}
+                end
             end
             give back evl_result
         finally

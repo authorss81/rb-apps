@@ -109,10 +109,8 @@ module Jq
         if jqr_n > MAX_REPEAT_CHARS or length(jqr_v) * jqr_n > MAX_REPEAT_CHARS then
             give back ""
         end
-        set jqr_bytes to 0
-        try
-            set jqr_bytes to length(bytes.from_text(jqr_v))
-        catch error
+        set jqr_bytes to jq_core.jq_text_bytes(jqr_v)
+        if jqr_bytes < 0 then
             give back ""
         end
         if jqr_bytes * jqr_n > MAX_REPEAT_BYTES then
@@ -131,26 +129,50 @@ module Jq
         if not is_text(jtb_text) then
             give back -1
         end
-        set jtb_bytes to 0
-        try
-            set jtb_bytes to length(bytes.from_text(jtb_text))
-        catch error
-            give back -1
+        set jtb_total to 0
+        set jtb_len to length(jtb_text)
+        set jtb_pos to 0
+        while jtb_pos < jtb_len
+            set jtb_take to jtb_len - jtb_pos
+            if jtb_take > 16384 then
+                set jtb_take to 16384
+            end
+            set jtb_chunk to text.slice(jtb_text, jtb_pos, jtb_take)
+            try
+                set jtb_raw to bytes.from_text(jtb_chunk)
+                if not is_list(jtb_raw) then
+                    give back -1
+                end
+                set jtb_total to jtb_total + length(jtb_raw)
+            catch error
+                give back -1
+            end
+            set jtb_pos to jtb_pos + jtb_take
         end
-        give back jtb_bytes
+        give back jtb_total
     end
     to jq_utf8_error(jue_text, jue_label)
         import jq_core
         if not is_text(jue_text) then
             give back jue_label + " must be text"
         end
-        try
-            set jue_raw to bytes.from_text(jue_text)
-            if not is_list(jue_raw) then
+        set jue_len to length(jue_text)
+        set jue_pos to 0
+        while jue_pos < jue_len
+            set jue_take to jue_len - jue_pos
+            if jue_take > 16384 then
+                set jue_take to 16384
+            end
+            set jue_chunk to text.slice(jue_text, jue_pos, jue_take)
+            try
+                set jue_raw to bytes.from_text(jue_chunk)
+                if not is_list(jue_raw) then
+                    give back jue_label + " is not valid UTF-8"
+                end
+            catch error
                 give back jue_label + " is not valid UTF-8"
             end
-        catch error
-            give back jue_label + " is not valid UTF-8"
+            set jue_pos to jue_pos + jue_take
         end
         give back ""
     end
@@ -308,18 +330,11 @@ module Jq
         give back 0
     end
     to jq_utf8_byte_length(jqul_v)
+        import jq_core
         if not is_text(jqul_v) then
             give back 0
         end
-        try
-            set jqul_raw to bytes.from_text(jqul_v)
-            if is_list(jqul_raw) then
-                give back length(jqul_raw)
-            end
-        catch error
-            give back -1
-        end
-        give back -1
+        give back jq_core.jq_text_bytes(jqul_v)
     end
     to jq_byte_offset(jqbo_v, jqbo_i)
         if not is_text(jqbo_v) then
@@ -610,6 +625,72 @@ module Jq
         end
         give back yes
     end
+    to jq_number_is_finite(jqnf_value)
+        if not is_number(jqnf_value) then
+            give back no
+        end
+        try
+            if jqnf_value is not jqnf_value then
+                give back no
+            end
+        catch error
+            give back no
+        end
+        set jqnf_text to ""
+        try
+            set jqnf_text to to_text(jqnf_value)
+        catch error
+            give back no
+        end
+        if not is_text(jqnf_text) or jqnf_text is "" then
+            give back no
+        end
+        if length(jqnf_text) > MAX_NUMBER_TEXT then
+            give back no
+        end
+        set jqnf_lower to text.lowercase(jqnf_text)
+        if text.contains(jqnf_lower, "nan") or text.contains(jqnf_lower, "inf") then
+            give back no
+        end
+        try
+            if jqnf_value > 1.7976931348623157e308 or jqnf_value < -1.7976931348623157e308 then
+                give back no
+            end
+        catch error
+            give back no
+        end
+        give back yes
+    end
+    to jq_finite_error(jqfe_value)
+        import jq_core
+        // Walk with an explicit site queue so deep finite documents reach the
+        // consumers' own depth checks (serializer, comparator) instead of
+        // failing early in this helper with an unrelated nesting error.
+        set jqfe_items to [jqfe_value]
+        set jqfe_i to 0
+        while jqfe_i < length(jqfe_items)
+            set jqfe_cur to jqfe_items[jqfe_i]
+            set jqfe_i to jqfe_i + 1
+            if is_number(jqfe_cur) then
+                if jq_core.jq_number_is_finite(jqfe_cur) is no then
+                    give back "number is not finite"
+                end
+            else if is_list(jqfe_cur) then
+                for each jqfe_item in jqfe_cur
+                    set jqfe_items to push(jqfe_items, jqfe_item)
+                end
+            else if is_record(jqfe_cur) then
+                for each jqfe_key in keys(jqfe_cur)
+                    set jqfe_items to push(jqfe_items, collections.field(jqfe_cur, jqfe_key))
+                end
+            end
+        end
+        give back ""
+    end
+    to jq_finite_error_depth(jqfed_value, jqfed_depth)
+        import jq_core
+        give back jq_core.jq_finite_error(jqfed_value)
+    end
     to jq_number_token_error(jnte_token, jnte_max)
         import jq_core
         if not is_text(jnte_token) or jnte_token is "" then
@@ -625,6 +706,9 @@ module Jq
             give back "number literal is out of range"
         end
         if not is_number(jnte_val) then
+            give back "number literal is not finite"
+        end
+        if jq_core.jq_number_is_finite(jnte_val) is no then
             give back "number literal is not finite"
         end
         if jnte_val is not 0 and math.abs(jnte_val) < 2.2250738585072014e-308 then
@@ -1135,6 +1219,10 @@ module Jq
         catch error of Error jpt_problem
             give back {ok: no, value: nothing, message: "invalid JSON: " + jq_clean_problem(jpt_problem.message), offset: jpt_base, next: 0}
         end
+        set jpt_finite to jq_core.jq_finite_error(jpt_parsed)
+        if jpt_finite is not "" then
+            give back {ok: no, value: nothing, message: jpt_finite, offset: jpt_base, next: 0}
+        end
         give back {ok: yes, value: jpt_parsed, message: "", offset: jpt_base, next: length(jpt_text)}
     end
     to jq_parse_json_value(jpv_text, jpv_base)
@@ -1476,10 +1564,93 @@ module Jq
         give back jhp_path
     end
 
+    to jq_fd_matches(jfm_expected)
+        import jq_core
+        if not is_text(jfm_expected) or jfm_expected is "" then
+            give back {available: no, paths: [], ambiguous: no, message: "expected path is invalid"}
+        end
+        set jfm_entries to []
+        set jfm_available to no
+        try
+            set jfm_entries to path.list("/proc/self/fd")
+            set jfm_available to yes
+        catch error
+            set jfm_available to no
+        end
+        if jfm_available is no then
+            give back {available: no, paths: [], ambiguous: no, message: "procfs descriptor directory is unavailable"}
+        end
+        set jfm_paths to []
+        for each jfm_entry in jfm_entries
+            set jfm_raw to to_text(jfm_entry)
+            set jfm_digits_ok to jfm_raw is not ""
+            set jfm_di to 0
+            while jfm_di < length(jfm_raw)
+                if text.contains("0123456789", text.slice(jfm_raw, jfm_di, 1)) is no then
+                    set jfm_digits_ok to no
+                end
+                set jfm_di to jfm_di + 1
+            end
+            if jfm_digits_ok is yes then
+                set jfm_candidate to "/proc/self/fd/" + jfm_raw
+                try
+                    if path.same_file(jfm_candidate, jfm_expected) is yes then
+                        set jfm_paths to push(jfm_paths, jfm_candidate)
+                    end
+                catch error
+                end
+            end
+        end
+        give back {available: yes, paths: jfm_paths, ambiguous: length(jfm_paths) > 1, message: ""}
+    end
+
+    to jq_list_contains(jlc_items, jlc_want)
+        for each jlc_item in jlc_items
+            if jlc_item is jlc_want then
+                give back yes
+            end
+        end
+        give back no
+    end
+
     // Recover the Linux /proc/self/fd/N magic path for an already-open
-    // file/directory handle by matching its inode against the path used to
-    // open it. Operations through the recovered descriptor path stay bound to
-    // that opened inode even if the original leaf or parent is renamed.
+    // file/directory handle. The caller snapshots pre-existing descriptors
+    // matching the expected inode before opening the handle, so only the
+    // newly-created descriptor is selected. This avoids aliasing an unrelated
+    // descriptor that references the same inode (for example a retained
+    // rollback pin or redirected stdin). Without a snapshot, ambiguous
+    // matches are rejected instead of guessed.
+    to jq_handle_fd_path_owned(jhf_handle, jhf_expected, jhf_before)
+        import jq_core
+        if not is_record(jhf_handle) or not is_text(jhf_expected) or jhf_expected is "" then
+            give back {available: no, fd_path: nothing, message: "handle or expected path is invalid"}
+        end
+        set jhf_handle_path to jq_core.jq_handle_path(jhf_handle)
+        if jhf_handle_path is nothing or jhf_handle_path is not jhf_expected then
+            give back {available: no, fd_path: nothing, message: "opened handle path changed"}
+        end
+        if not is_record(jhf_before) or jhf_before.available is not yes or not is_list(jhf_before.paths) then
+            give back {available: no, fd_path: nothing, message: "procfs descriptor baseline is unavailable"}
+        end
+        set jhf_after to jq_core.jq_fd_matches(jhf_expected)
+        if jhf_after.available is no then
+            give back {available: no, fd_path: nothing, message: jhf_after.message}
+        end
+        set jhf_new to []
+        for each jhf_candidate in jhf_after.paths
+            if jq_core.jq_list_contains(jhf_before.paths, jhf_candidate) is no then
+                set jhf_new to push(jhf_new, jhf_candidate)
+            end
+        end
+        if length(jhf_new) is 0 then
+            give back {available: yes, fd_path: nothing, message: "no new descriptor matches opened handle"}
+        end
+        if length(jhf_new) > 1 then
+            give back {available: yes, fd_path: nothing, message: "multiple new descriptors match opened handle"}
+        end
+        give back {available: yes, fd_path: jhf_new[0], message: ""}
+    end
+
     to jq_handle_fd_path(jhf_handle, jhf_expected)
         import jq_core
         if not is_record(jhf_handle) or not is_text(jhf_expected) or jhf_expected is "" then
@@ -1489,45 +1660,48 @@ module Jq
         if jhf_handle_path is nothing or jhf_handle_path is not jhf_expected then
             give back {available: no, fd_path: nothing, message: "opened handle path changed"}
         end
-        set jhf_entries to []
-        set jhf_available to no
-        try
-            set jhf_entries to path.list("/proc/self/fd")
-            set jhf_available to yes
-        catch error
-            set jhf_available to no
+        set jhf_match to jq_core.jq_fd_matches(jhf_expected)
+        if jhf_match.available is no then
+            give back {available: no, fd_path: nothing, message: jhf_match.message}
         end
-        if jhf_available is no then
-            give back {available: no, fd_path: nothing, message: "procfs descriptor directory is unavailable"}
-        end
-        set jhf_found to nothing
-        for each jhf_entry in jhf_entries
-            if jhf_found is nothing then
-                set jhf_raw to to_text(jhf_entry)
-                set jhf_digits_ok to jhf_raw is not ""
-                set jhf_di to 0
-                while jhf_di < length(jhf_raw)
-                    if text.contains("0123456789", text.slice(jhf_raw, jhf_di, 1)) is no then
-                        set jhf_digits_ok to no
-                    end
-                    set jhf_di to jhf_di + 1
-                end
-                if jhf_digits_ok is yes then
-                    set jhf_candidate to "/proc/self/fd/" + jhf_raw
-                    try
-                        if path.same_file(jhf_candidate, jhf_expected) is yes then
-                            set jhf_found to jhf_candidate
-                        end
-                    catch error
-                        set jhf_found to jhf_found
-                    end
-                end
-            end
-        end
-        if jhf_found is nothing then
+        if length(jhf_match.paths) is 0 then
             give back {available: yes, fd_path: nothing, message: "no descriptor matches opened handle"}
         end
-        give back {available: yes, fd_path: jhf_found, message: ""}
+        if jhf_match.ambiguous is yes then
+            give back {available: yes, fd_path: nothing, message: "ambiguous descriptors match opened handle"}
+        end
+        give back {available: yes, fd_path: jhf_match.paths[0], message: ""}
+    end
+
+    to jq_handle_fd_path_filtered(jhf_handle, jhf_expected)
+        import jq_core
+        if not is_record(jhf_handle) or not is_text(jhf_expected) or jhf_expected is "" then
+            give back {available: no, fd_path: nothing, message: "handle or expected path is invalid"}
+        end
+        set jhf_handle_path to jq_core.jq_handle_path(jhf_handle)
+        if jhf_handle_path is nothing or jhf_handle_path is not jhf_expected then
+            give back {available: no, fd_path: nothing, message: "opened handle path changed"}
+        end
+        set jhf_match to jq_core.jq_fd_matches(jhf_expected)
+        if jhf_match.available is no then
+            give back {available: no, fd_path: nothing, message: jhf_match.message}
+        end
+        // Ignore the process's inherited stdio descriptors: a handle opened
+        // through /dev/stdin also has a fresh descriptor >= 3 referring to the
+        // same pipe/file, and fd 0 must not make that handle ambiguous.
+        set jhf_paths to []
+        for each jhf_candidate in jhf_match.paths
+            if jhf_candidate is not "/proc/self/fd/0" and jhf_candidate is not "/proc/self/fd/1" and jhf_candidate is not "/proc/self/fd/2" then
+                set jhf_paths to push(jhf_paths, jhf_candidate)
+            end
+        end
+        if length(jhf_paths) is 0 then
+            give back {available: yes, fd_path: nothing, message: "no descriptor matches opened handle"}
+        end
+        if length(jhf_paths) > 1 then
+            give back {available: yes, fd_path: nothing, message: "ambiguous descriptors match opened handle"}
+        end
+        give back {available: yes, fd_path: jhf_paths[0], message: ""}
     end
 
     to jq_anchor_open(jao_dir)
@@ -1543,6 +1717,10 @@ module Jq
         if not is_record(jao_stat) or jao_stat.is_symlink is yes or jao_stat.kind is not "directory" then
             give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "directory '" + jao_dir + "' is not a regular directory"}
         end
+        set jao_before to jq_core.jq_fd_matches(jao_real)
+        if jao_before.available is no then
+            give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "descriptor anchoring unavailable for directory '" + jao_dir + "'"}
+        end
         set jao_handle to nothing
         try
             set jao_handle to files.open_lines(jao_real)
@@ -1552,7 +1730,7 @@ module Jq
         if jao_handle is nothing then
             give back {ok: no, handle: nothing, fd_path: "", dir: "", message: "cannot open directory '" + jao_dir + "'"}
         end
-        set jao_fd_info to jq_core.jq_handle_fd_path(jao_handle, jao_real)
+        set jao_fd_info to jq_core.jq_handle_fd_path_owned(jao_handle, jao_real, jao_before)
         if jao_fd_info.fd_path is nothing then
             try
                 files.close(jao_handle)
@@ -1597,6 +1775,10 @@ module Jq
         if jq_core.jq_path_same_file(jpo_anchored, jpo_real) is no then
             give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "file identity changed before open"}
         end
+        set jpo_before to jq_core.jq_fd_matches(jpo_anchored)
+        if jpo_before.available is no then
+            give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "descriptor anchoring unavailable for file handle"}
+        end
         set jpo_handle to nothing
         try
             set jpo_handle to files.open_lines(jpo_anchored)
@@ -1606,7 +1788,7 @@ module Jq
         if jpo_handle is nothing then
             give back {ok: no, handle: nothing, fd_path: "", real: "", size: 0, message: "cannot open file"}
         end
-        set jpo_fd_info to jq_core.jq_handle_fd_path(jpo_handle, jpo_anchored)
+        set jpo_fd_info to jq_core.jq_handle_fd_path_owned(jpo_handle, jpo_anchored, jpo_before)
         if jpo_fd_info.fd_path is nothing then
             try
                 files.close(jpo_handle)
@@ -1676,40 +1858,211 @@ module Jq
         if jrs_path is nothing then
             give back {ok: no, text: "", message: "cannot read standard input: no stream handle"}
         end
-        if not is_number(jrs_max_chars) or not is_number(jrs_max_bytes) then
+        if not is_number(jrs_max_chars) or not is_number(jrs_max_bytes) or jrs_max_chars < 0 or jrs_max_bytes < 0 then
             give back {ok: no, text: "", message: "cannot read standard input: invalid stream limit"}
         end
-        // Non-regular streams have no trusted metadata size, but a regular
-        // backing path (for example a symlinked handle) can still be rejected
-        // from metadata before the exact raw read allocates it.
+        // Resolve a regular backing file (including a symlinked handle) and
+        // reject it from metadata before allocating anything. Only regular
+        // files use files.read; pipes, FIFOs and other non-regular streams use
+        // the already-open caller handle directly with incremental line caps.
+        set jrs_regular_path to nothing
         set jrs_pre to jq_core.jq_path_lstat(jrs_path)
-        if is_record(jrs_pre) and jrs_pre.kind is "file" and jrs_pre.is_symlink is no and is_number(jrs_pre.size) and jrs_pre.size > jrs_max_bytes then
-            give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+        if jq_core.jq_path_regular(jrs_pre) is yes then
+            set jrs_regular_path to jrs_path
+        else
+            set jrs_real to jq_core.jq_path_realpath(jrs_path)
+            if is_text(jrs_real) and jrs_real is not "" then
+                set jrs_real_pre to jq_core.jq_path_lstat(jrs_real)
+                if jq_core.jq_path_regular(jrs_real_pre) is yes then
+                    set jrs_regular_path to jrs_real
+                end
+            end
         end
-        // Read the stream as exact text instead of rejoining newline-stripped
-        // lines, so piped YAML block scalars and trailing newlines round-trip
-        // byte-for-byte. Core exposes no bounded streaming reader yet, so the
-        // full text is checked against the hard character/byte caps after read.
-        set jrs_text to nothing
-        try
-            set jrs_text to files.read(jrs_path)
-        catch error of Error jrs_problem
-            give back {ok: no, text: "", message: "cannot read standard input: " + jrs_problem.message}
+        if jrs_regular_path is not nothing then
+            set jrs_path_stat to jq_core.jq_path_lstat(jrs_regular_path)
+            if not is_record(jrs_path_stat) or not is_number(jrs_path_stat.size) or jrs_path_stat.size < 0 then
+                give back {ok: no, text: "", message: "cannot read standard input: cannot determine file size"}
+            end
+            if jrs_path_stat.size > jrs_max_bytes then
+                give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+            end
+            // Prefer the caller's opened handle itself: recover its unique
+            // freshly-opened /proc/self/fd/N descriptor (ignoring inherited
+            // stdio fds) so a path swap after open cannot redirect the read.
+            set jrs_fd_info to jq_core.jq_handle_fd_path_filtered(jrs_handle, jrs_path)
+            if is_text(jrs_fd_info.fd_path) and jrs_fd_info.fd_path is not "" then
+                set jrs_fd_path to jrs_fd_info.fd_path
+                if jq_core.jq_path_same_file(jrs_path, jrs_fd_path) is no then
+                    give back {ok: no, text: "", message: "standard input changed identity before read"}
+                end
+                set jrs_fd_real to jq_core.jq_path_realpath(jrs_fd_path)
+                if not is_text(jrs_fd_real) or jrs_fd_real is "" then
+                    give back {ok: no, text: "", message: "cannot read standard input: cannot resolve opened descriptor"}
+                end
+                set jrs_fd_stat to jq_core.jq_path_lstat(jrs_fd_real)
+                if jq_core.jq_path_regular(jrs_fd_stat) is no or jq_core.jq_path_same_file(jrs_fd_path, jrs_fd_real) is no then
+                    give back {ok: no, text: "", message: "standard input is not a regular file"}
+                end
+                if not is_number(jrs_fd_stat.size) or jrs_fd_stat.size < 0 then
+                    give back {ok: no, text: "", message: "cannot read standard input: cannot determine file size"}
+                end
+                if jrs_fd_stat.size > jrs_max_bytes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+                end
+                if jrs_fd_stat.size is not jrs_path_stat.size then
+                    give back {ok: no, text: "", message: "standard input changed size before read"}
+                end
+                set jrs_pre_size to jrs_fd_stat.size
+                set jrs_text to nothing
+                try
+                    // Open /proc/self/fd/N rather than the backing real path:
+                    // this reads the already-opened inode pinned by the handle.
+                    set jrs_text to files.read(jrs_fd_path)
+                catch error of Error jrs_problem
+                    give back {ok: no, text: "", message: "cannot read standard input: " + jrs_problem.message}
+                end
+                if not is_text(jrs_text) then
+                    give back {ok: no, text: "", message: "cannot read standard input: stream did not return text"}
+                end
+                set jrs_post_fd_real to jq_core.jq_path_realpath(jrs_fd_path)
+                set jrs_post_fd_stat to jq_core.jq_path_lstat(jrs_fd_real)
+                if not is_text(jrs_post_fd_real) or jrs_post_fd_real is not jrs_fd_real then
+                    give back {ok: no, text: "", message: "standard input identity changed during read"}
+                end
+                if jq_core.jq_path_same_file(jrs_fd_path, jrs_fd_real) is no or jq_core.jq_path_same_file(jrs_path, jrs_fd_path) is no then
+                    give back {ok: no, text: "", message: "standard input identity changed during read"}
+                end
+                if jq_core.jq_path_regular(jrs_post_fd_stat) is no or not is_number(jrs_post_fd_stat.size) or jrs_post_fd_stat.size is not jrs_pre_size then
+                    give back {ok: no, text: "", message: "standard input size or kind changed during read"}
+                end
+                if length(jrs_text) > jrs_max_chars then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_chars) + " characters"}
+                end
+                set jrs_bytes to jq_core.jq_text_bytes(jrs_text)
+                if jrs_bytes < 0 then
+                    give back {ok: no, text: "", message: "standard input is not valid UTF-8"}
+                end
+                if jrs_bytes > jrs_max_bytes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+                end
+                if jrs_bytes is not jrs_pre_size then
+                    give back {ok: no, text: "", message: "standard input size changed during read"}
+                end
+                give back {ok: yes, text: jrs_text, message: ""}
+            end
+            if jrs_fd_info.available is yes then
+                // The caller's live handle could not be uniquely bound to a
+                // non-stdio descriptor while procfs is available. That means
+                // the path was swapped away from the opened handle or the
+                // handle is closed/ambiguous; fail closed instead of falling
+                // back to reading the potentially replaced path.
+                give back {ok: no, text: "", message: "cannot bind standard input handle descriptor: " + jrs_fd_info.message}
+            end
+            // Fallback only when procfs handle binding is completely
+            // unavailable: pin the path itself through the bounded helper.
+            set jrs_file to jq_core.jq_read_regular_file_bounded(jrs_regular_path, jrs_max_bytes)
+            if jrs_file.ok is no then
+                if jrs_file.too_large is yes then
+                    give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+                end
+                give back {ok: no, text: "", message: "cannot read standard input: " + jrs_file.message}
+            end
+            if length(jrs_file.text) > jrs_max_chars then
+                give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_chars) + " characters"}
+            end
+            set jrs_file_bytes to jq_core.jq_text_bytes(jrs_file.text)
+            if jrs_file_bytes < 0 then
+                give back {ok: no, text: "", message: "standard input is not valid UTF-8"}
+            end
+            if jrs_file_bytes > jrs_max_bytes then
+                give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
+            end
+            give back {ok: yes, text: jrs_file.text, message: ""}
         end
-        if not is_text(jrs_text) then
-            give back {ok: no, text: "", message: "cannot read standard input: stream did not return text"}
+        // Non-regular streams have no trusted metadata size. Use the caller's
+        // already-open handle (never reopen the path, which could be swapped)
+        // and stream incrementally through next_line with both hard caps
+        // enforced before appending each line. When procfs is available,
+        // verify the handle descriptor still resolves to the current stream
+        // path so a regular handle cannot silently fall into this branch after
+        // its path is replaced by a symlink or non-regular leaf.
+        set jrs_nr_fd_info to jq_core.jq_handle_fd_path_filtered(jrs_handle, jrs_path)
+        if jrs_nr_fd_info.available is yes and (not is_text(jrs_nr_fd_info.fd_path) or jrs_nr_fd_info.fd_path is "") then
+            give back {ok: no, text: "", message: "cannot bind non-regular standard input handle descriptor: " + jrs_nr_fd_info.message}
         end
-        if length(jrs_text) > jrs_max_chars then
+        set jrs_chars_used to 0
+        set jrs_bytes_used to 0
+        set jrs_line_count to 0
+        set jrs_lines to []
+        set jrs_keep to yes
+        set jrs_failed to no
+        set jrs_fail_message to ""
+        while jrs_keep is yes
+            set jrs_line to nothing
+            try
+                set jrs_line to files.next_line(jrs_handle)
+            catch error of Error jrs_line_problem
+                set jrs_failed to yes
+                set jrs_fail_message to "cannot read standard input: " + jrs_line_problem.message
+                set jrs_keep to no
+            end
+            if jrs_keep is yes then
+                if jrs_line is nothing then
+                    set jrs_keep to no
+                else if is_text(jrs_line) is no then
+                    set jrs_failed to yes
+                    set jrs_fail_message to "cannot read standard input: stream did not return text"
+                    set jrs_keep to no
+                else
+                    set jrs_line_chars to length(jrs_line)
+                    set jrs_line_bytes to jq_core.jq_text_bytes(jrs_line)
+                    if jrs_line_bytes < 0 then
+                        set jrs_failed to yes
+                        set jrs_fail_message to "standard input is not valid UTF-8"
+                        set jrs_keep to no
+                    else
+                        if jrs_line_count > 0 then
+                            set jrs_chars_used to jrs_chars_used + 1
+                            set jrs_bytes_used to jrs_bytes_used + 1
+                        end
+                        set jrs_chars_used to jrs_chars_used + jrs_line_chars
+                        set jrs_bytes_used to jrs_bytes_used + jrs_line_bytes
+                        if jrs_chars_used > jrs_max_chars then
+                            set jrs_failed to yes
+                            set jrs_fail_message to "standard input is larger than " + to_text(jrs_max_chars) + " characters"
+                            set jrs_keep to no
+                        else if jrs_bytes_used > jrs_max_bytes then
+                            set jrs_failed to yes
+                            set jrs_fail_message to "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"
+                            set jrs_keep to no
+                        else
+                            set jrs_lines to push(jrs_lines, jrs_line)
+                            set jrs_line_count to jrs_line_count + 1
+                        end
+                    end
+                end
+            end
+        end
+        if jrs_failed is yes then
+            give back {ok: no, text: "", message: jrs_fail_message}
+        end
+        if jrs_line_count is 0 then
+            give back {ok: yes, text: "", message: ""}
+        end
+        // Core lacks a bounded raw-chunk or terminator-preserving line reader:
+        // next_line strips both LF and CRLF and cannot report whether the final
+        // line ended with a newline. The legacy joining heuristic is retained
+        // only for non-regular streams and documented as YQ-002; regular-file
+        // streams are read byte-exactly above.
+        set jrs_chars_used to jrs_chars_used + 1
+        set jrs_bytes_used to jrs_bytes_used + 1
+        if jrs_chars_used > jrs_max_chars then
             give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_chars) + " characters"}
         end
-        set jrs_bytes to jq_core.jq_text_bytes(jrs_text)
-        if jrs_bytes < 0 then
-            give back {ok: no, text: "", message: "standard input is not valid UTF-8"}
-        end
-        if jrs_bytes > jrs_max_bytes then
+        if jrs_bytes_used > jrs_max_bytes then
             give back {ok: no, text: "", message: "standard input is larger than " + to_text(jrs_max_bytes) + " bytes"}
         end
-        give back {ok: yes, text: jrs_text, message: ""}
+        give back {ok: yes, text: text.join(jrs_lines, "\n") + "\n", message: ""}
     end
 
     to jq_read_regular_file_bounded(jrfb_path, jrfb_max_bytes)

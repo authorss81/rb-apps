@@ -168,83 +168,93 @@ module YqYaml
                 give back ""
             end
         end
-        set ytve_raw to nothing
-        try
-            set ytve_raw to bytes.from_text(ytve_text)
-        catch error
-            give back "YAML input is not valid UTF-8"
-        end
-        if not is_list(ytve_raw) then
-            give back "YAML input is not valid UTF-8"
-        end
-        set ytve_i to 0
-        set ytve_n to length(ytve_raw)
-        while ytve_i < ytve_n
-            set ytve_b0 to ytve_raw[ytve_i]
-            if ytve_b0 < 128 then
-                if ytve_b0 < 32 then
-                    if ytve_allow_ws is no or (ytve_b0 is not 9 and ytve_b0 is not 10 and ytve_b0 is not 13) then
+        set ytve_pos to 0
+        set ytve_total to length(ytve_text)
+        while ytve_pos < ytve_total
+            set ytve_take to ytve_total - ytve_pos
+            if ytve_take > 16384 then
+                set ytve_take to 16384
+            end
+            set ytve_chunk to text.slice(ytve_text, ytve_pos, ytve_take)
+            set ytve_raw to nothing
+            try
+                set ytve_raw to bytes.from_text(ytve_chunk)
+            catch error
+                give back "YAML input is not valid UTF-8"
+            end
+            if not is_list(ytve_raw) then
+                give back "YAML input is not valid UTF-8"
+            end
+            set ytve_i to 0
+            set ytve_n to length(ytve_raw)
+            while ytve_i < ytve_n
+                set ytve_b0 to ytve_raw[ytve_i]
+                if ytve_b0 < 128 then
+                    if ytve_b0 < 32 then
+                        if ytve_allow_ws is no or (ytve_b0 is not 9 and ytve_b0 is not 10 and ytve_b0 is not 13) then
+                            give back "YAML input contains a forbidden control character"
+                        end
+                    else if ytve_b0 is 127 then
                         give back "YAML input contains a forbidden control character"
                     end
-                else if ytve_b0 is 127 then
-                    give back "YAML input contains a forbidden control character"
-                end
-                set ytve_i to ytve_i + 1
-            else
-                set ytve_need to 0
-                if ytve_b0 >= 194 and ytve_b0 <= 223 then
-                    set ytve_need to 1
-                else if ytve_b0 >= 224 and ytve_b0 <= 239 then
-                    set ytve_need to 2
-                else if ytve_b0 >= 240 and ytve_b0 <= 244 then
-                    set ytve_need to 3
+                    set ytve_i to ytve_i + 1
                 else
-                    give back "YAML input is not valid UTF-8"
-                end
-                if ytve_i + ytve_need >= ytve_n then
-                    give back "YAML input is not valid UTF-8"
-                end
-                set ytve_k to 1
-                while ytve_k <= ytve_need
-                    set ytve_cont to ytve_raw[ytve_i + ytve_k]
-                    if ytve_cont < 128 or ytve_cont > 191 then
+                    set ytve_need to 0
+                    if ytve_b0 >= 194 and ytve_b0 <= 223 then
+                        set ytve_need to 1
+                    else if ytve_b0 >= 224 and ytve_b0 <= 239 then
+                        set ytve_need to 2
+                    else if ytve_b0 >= 240 and ytve_b0 <= 244 then
+                        set ytve_need to 3
+                    else
                         give back "YAML input is not valid UTF-8"
                     end
-                    set ytve_k to ytve_k + 1
-                end
-                if ytve_need is 1 then
-                    set ytve_code to (ytve_b0 % 32) * 64 + (ytve_raw[ytve_i + 1] % 64)
-                else if ytve_need is 2 then
-                    if ytve_b0 is 224 and ytve_raw[ytve_i + 1] < 160 then
+                    if ytve_i + ytve_need >= ytve_n then
                         give back "YAML input is not valid UTF-8"
                     end
-                    if ytve_b0 is 237 and ytve_raw[ytve_i + 1] >= 160 then
+                    set ytve_k to 1
+                    while ytve_k <= ytve_need
+                        set ytve_cont to ytve_raw[ytve_i + ytve_k]
+                        if ytve_cont < 128 or ytve_cont > 191 then
+                            give back "YAML input is not valid UTF-8"
+                        end
+                        set ytve_k to ytve_k + 1
+                    end
+                    if ytve_need is 1 then
+                        set ytve_code to (ytve_b0 % 32) * 64 + (ytve_raw[ytve_i + 1] % 64)
+                    else if ytve_need is 2 then
+                        if ytve_b0 is 224 and ytve_raw[ytve_i + 1] < 160 then
+                            give back "YAML input is not valid UTF-8"
+                        end
+                        if ytve_b0 is 237 and ytve_raw[ytve_i + 1] >= 160 then
+                            give back "YAML input contains an invalid surrogate"
+                        end
+                        set ytve_code to (ytve_b0 % 16) * 4096 + (ytve_raw[ytve_i + 1] % 64) * 64 + (ytve_raw[ytve_i + 2] % 64)
+                    else
+                        if ytve_b0 is 240 and ytve_raw[ytve_i + 1] < 144 then
+                            give back "YAML input is not valid UTF-8"
+                        end
+                        if ytve_b0 is 244 and ytve_raw[ytve_i + 1] >= 144 then
+                            give back "YAML input is not valid UTF-8"
+                        end
+                        set ytve_code to (ytve_b0 % 8) * 262144 + (ytve_raw[ytve_i + 1] % 64) * 4096 + (ytve_raw[ytve_i + 2] % 64) * 64 + (ytve_raw[ytve_i + 3] % 64)
+                    end
+                    if ytve_code > 1114111 then
+                        give back "YAML input is not valid UTF-8"
+                    end
+                    if ytve_code >= 55296 and ytve_code <= 57343 then
                         give back "YAML input contains an invalid surrogate"
                     end
-                    set ytve_code to (ytve_b0 % 16) * 4096 + (ytve_raw[ytve_i + 1] % 64) * 64 + (ytve_raw[ytve_i + 2] % 64)
-                else
-                    if ytve_b0 is 240 and ytve_raw[ytve_i + 1] < 144 then
-                        give back "YAML input is not valid UTF-8"
+                    if yq_yaml.yy_is_noncharacter(ytve_code) is yes then
+                        give back "YAML input contains a forbidden noncharacter"
                     end
-                    if ytve_b0 is 244 and ytve_raw[ytve_i + 1] >= 144 then
-                        give back "YAML input is not valid UTF-8"
+                    if yq_yaml.yy_is_format_control(ytve_code) is yes then
+                        give back "YAML input contains a forbidden format or control character"
                     end
-                    set ytve_code to (ytve_b0 % 8) * 262144 + (ytve_raw[ytve_i + 1] % 64) * 4096 + (ytve_raw[ytve_i + 2] % 64) * 64 + (ytve_raw[ytve_i + 3] % 64)
+                    set ytve_i to ytve_i + ytve_need + 1
                 end
-                if ytve_code > 1114111 then
-                    give back "YAML input is not valid UTF-8"
-                end
-                if ytve_code >= 55296 and ytve_code <= 57343 then
-                    give back "YAML input contains an invalid surrogate"
-                end
-                if yq_yaml.yy_is_noncharacter(ytve_code) is yes then
-                    give back "YAML input contains a forbidden noncharacter"
-                end
-                if yq_yaml.yy_is_format_control(ytve_code) is yes then
-                    give back "YAML input contains a forbidden format or control character"
-                end
-                set ytve_i to ytve_i + ytve_need + 1
             end
+            set ytve_pos to ytve_pos + ytve_take
         end
         give back ""
     end
@@ -271,70 +281,227 @@ module YqYaml
         give back yy_u4(yue_hi) + yy_u4(yue_lo)
     end
 
+    to yy_utf8_step(yus_raw, yus_i, yus_total)
+        import yq_yaml
+        if yus_i < 0 or yus_i >= yus_total then
+            give back {ok: no, width: 0, code: 0, message: "invalid UTF-8 offset"}
+        end
+        set yus_b0 to yus_raw[yus_i]
+        if not is_number(yus_b0) or yus_b0 < 0 or yus_b0 > 255 then
+            give back {ok: no, width: 0, code: 0, message: "invalid UTF-8 byte"}
+        end
+        if yus_b0 < 128 then
+            give back {ok: yes, width: 1, code: yus_b0, message: ""}
+        end
+        set yus_need to 0
+        if yus_b0 >= 194 and yus_b0 <= 223 then
+            set yus_need to 1
+        else if yus_b0 >= 224 and yus_b0 <= 239 then
+            set yus_need to 2
+        else if yus_b0 >= 240 and yus_b0 <= 244 then
+            set yus_need to 3
+        else
+            give back {ok: no, width: 0, code: 0, message: "invalid UTF-8 leading byte"}
+        end
+        if yus_i + yus_need >= yus_total then
+            give back {ok: no, width: 0, code: 0, message: "truncated UTF-8 sequence"}
+        end
+        set yus_k to 1
+        while yus_k <= yus_need
+            set yus_cont to yus_raw[yus_i + yus_k]
+            if not is_number(yus_cont) or yus_cont < 128 or yus_cont > 191 then
+                give back {ok: no, width: 0, code: 0, message: "invalid UTF-8 continuation byte"}
+            end
+            set yus_k to yus_k + 1
+        end
+        if yus_need is 1 then
+            set yus_code to (yus_b0 % 32) * 64 + (yus_raw[yus_i + 1] % 64)
+        else if yus_need is 2 then
+            if yus_b0 is 224 and yus_raw[yus_i + 1] < 160 then
+                give back {ok: no, width: 0, code: 0, message: "overlong UTF-8 sequence"}
+            end
+            if yus_b0 is 237 and yus_raw[yus_i + 1] >= 160 then
+                give back {ok: no, width: 0, code: 0, message: "UTF-8 surrogate is not valid"}
+            end
+            set yus_code to (yus_b0 % 16) * 4096 + (yus_raw[yus_i + 1] % 64) * 64 + (yus_raw[yus_i + 2] % 64)
+        else
+            if yus_b0 is 240 and yus_raw[yus_i + 1] < 144 then
+                give back {ok: no, width: 0, code: 0, message: "overlong UTF-8 sequence"}
+            end
+            if yus_b0 is 244 and yus_raw[yus_i + 1] >= 144 then
+                give back {ok: no, width: 0, code: 0, message: "UTF-8 code point is out of range"}
+            end
+            set yus_code to (yus_b0 % 8) * 262144 + (yus_raw[yus_i + 1] % 64) * 4096 + (yus_raw[yus_i + 2] % 64) * 64 + (yus_raw[yus_i + 3] % 64)
+        end
+        if yus_code > 1114111 then
+            give back {ok: no, width: 0, code: 0, message: "UTF-8 code point is out of range"}
+        end
+        if yus_code >= 55296 and yus_code <= 57343 then
+            give back {ok: no, width: 0, code: 0, message: "UTF-8 surrogate is not valid"}
+        end
+        give back {ok: yes, width: yus_need + 1, code: yus_code, message: ""}
+    end
+
+    to yy_utf8_width(yuw_code)
+        if yuw_code <= 127 then
+            give back 1
+        end
+        if yuw_code <= 2047 then
+            give back 2
+        end
+        if yuw_code <= 65535 then
+            give back 3
+        end
+        give back 4
+    end
+
+    to yy_quote_text_checked(qtc_text)
+        import yq_yaml
+        if not is_text(qtc_text) then
+            give back {ok: no, text: "", message: "YAML scalar must be text"}
+        end
+        set qtc_parts to ["\""]
+        set qtc_bytes to 1
+        set qtc_total_chars to length(qtc_text)
+        set qtc_pos to 0
+        set qtc_limit to "YAML string output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"
+        while qtc_pos < qtc_total_chars
+            set qtc_take to qtc_total_chars - qtc_pos
+            if qtc_take > 4096 then
+                set qtc_take to 4096
+            end
+            set qtc_chunk to text.slice(qtc_text, qtc_pos, qtc_take)
+            // ASCII fast path: common YAML scalars avoid a per-byte loop.
+            if regex.is_match(qtc_chunk, "[^\\x00-\\x7F]") is no then
+                set qtc_fast to text.replace(qtc_chunk, "\\", "\\\\")
+                set qtc_fast to text.replace(qtc_fast, "\"", "\\\"")
+                if regex.is_match(qtc_chunk, "[\\x00-\\x1F\\x7F]") is yes then
+                    set qtc_fast to text.replace(qtc_fast, bytes.text([8]), "\\b")
+                    set qtc_fast to text.replace(qtc_fast, "\t", "\\t")
+                    set qtc_fast to text.replace(qtc_fast, "\n", "\\n")
+                    set qtc_fast to text.replace(qtc_fast, bytes.text([12]), "\\f")
+                    set qtc_fast to text.replace(qtc_fast, "\r", "\\r")
+                    set qtc_cc to 0
+                    while qtc_cc < 32
+                        // Check the original chunk so rare escapes do not rescan
+                        // an already-expanded 6x payload for every control byte.
+                        if qtc_cc is not 8 and qtc_cc is not 9 and qtc_cc is not 10 and qtc_cc is not 12 and qtc_cc is not 13 and text.contains(qtc_chunk, bytes.text([qtc_cc])) is yes then
+                            set qtc_fast to text.replace(qtc_fast, bytes.text([qtc_cc]), yq_yaml.yy_u4(qtc_cc))
+                        end
+                        set qtc_cc to qtc_cc + 1
+                    end
+                    if text.contains(qtc_chunk, bytes.text([127])) is yes then
+                        set qtc_fast to text.replace(qtc_fast, bytes.text([127]), "\\u007f")
+                    end
+                end
+                set qtc_fast_bytes to length(qtc_fast)
+                if qtc_bytes + qtc_fast_bytes > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", message: qtc_limit}
+                end
+                set qtc_bytes to qtc_bytes + qtc_fast_bytes
+                set qtc_parts to push(qtc_parts, qtc_fast)
+                set qtc_pos to qtc_pos + qtc_take
+                skip
+            end
+            set qtc_raw to nothing
+            try
+                set qtc_raw to bytes.from_text(qtc_chunk)
+            catch error
+                give back {ok: no, text: "", message: "YAML quoted scalar contains invalid UTF-8"}
+            end
+            if not is_list(qtc_raw) then
+                give back {ok: no, text: "", message: "YAML quoted scalar contains invalid UTF-8"}
+            end
+            set qtc_cparts to []
+            set qtc_ci to 0
+            set qtc_run_ci to 0
+            set qtc_run_bi to 0
+            set qtc_bi to 0
+            set qtc_rawlen to length(qtc_raw)
+            while qtc_bi < qtc_rawlen
+                set qtc_b0 to qtc_raw[qtc_bi]
+                set qtc_width to 1
+                set qtc_code to qtc_b0
+                set qtc_esc to ""
+                if qtc_b0 >= 128 then
+                    set qtc_step to yq_yaml.yy_utf8_step(qtc_raw, qtc_bi, qtc_rawlen)
+                    if qtc_step.ok is no then
+                        give back {ok: no, text: "", message: "YAML quoted scalar contains invalid UTF-8"}
+                    end
+                    set qtc_width to qtc_step.width
+                    set qtc_code to qtc_step.code
+                    if yq_yaml.yy_is_format_control(qtc_code) is yes or yq_yaml.yy_is_noncharacter(qtc_code) is yes or (qtc_code >= 55296 and qtc_code <= 57343) then
+                        set qtc_esc to yq_yaml.yy_unicode_escape(qtc_code)
+                    end
+                else
+                    if qtc_b0 is 34 then
+                        set qtc_esc to "\\\""
+                    else if qtc_b0 is 92 then
+                        set qtc_esc to "\\\\"
+                    else if qtc_b0 is 8 then
+                        set qtc_esc to "\\b"
+                    else if qtc_b0 is 9 then
+                        set qtc_esc to "\\t"
+                    else if qtc_b0 is 10 then
+                        set qtc_esc to "\\n"
+                    else if qtc_b0 is 12 then
+                        set qtc_esc to "\\f"
+                    else if qtc_b0 is 13 then
+                        set qtc_esc to "\\r"
+                    else if qtc_b0 < 32 or qtc_b0 is 127 then
+                        set qtc_esc to yq_yaml.yy_u4(qtc_b0)
+                    end
+                end
+                if qtc_esc is "" then
+                    set qtc_ci to qtc_ci + 1
+                    set qtc_bi to qtc_bi + qtc_width
+                    skip
+                end
+                set qtc_esc_len to length(qtc_esc)
+                if qtc_ci > qtc_run_ci then
+                    set qtc_add to qtc_bi - qtc_run_bi
+                    if qtc_bytes + qtc_add + qtc_esc_len > YY_MAX_OUTPUT_BYTES then
+                        give back {ok: no, text: "", message: qtc_limit}
+                    end
+                    set qtc_cparts to push(qtc_cparts, text.slice(qtc_chunk, qtc_run_ci, qtc_ci - qtc_run_ci))
+                    set qtc_bytes to qtc_bytes + qtc_add
+                else if qtc_bytes + qtc_esc_len > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", message: qtc_limit}
+                end
+                set qtc_cparts to push(qtc_cparts, qtc_esc)
+                set qtc_bytes to qtc_bytes + qtc_esc_len
+                set qtc_ci to qtc_ci + 1
+                set qtc_bi to qtc_bi + qtc_width
+                set qtc_run_ci to qtc_ci
+                set qtc_run_bi to qtc_bi
+            end
+            if qtc_ci > qtc_run_ci then
+                set qtc_add2 to qtc_bi - qtc_run_bi
+                if qtc_bytes + qtc_add2 > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", message: qtc_limit}
+                end
+                set qtc_cparts to push(qtc_cparts, text.slice(qtc_chunk, qtc_run_ci, qtc_ci - qtc_run_ci))
+                set qtc_bytes to qtc_bytes + qtc_add2
+            end
+            if length(qtc_cparts) > 0 then
+                set qtc_parts to push(qtc_parts, text.join(qtc_cparts, ""))
+            end
+            set qtc_pos to qtc_pos + qtc_take
+        end
+        if qtc_bytes + 1 > YY_MAX_OUTPUT_BYTES then
+            give back {ok: no, text: "", message: qtc_limit}
+        end
+        set qtc_parts to push(qtc_parts, "\"")
+        give back {ok: yes, text: text.join(qtc_parts, ""), message: ""}
+    end
+
     to yy_quote_text(yqt_text)
         import yq_yaml
-        set yqt_parts to ["\""]
-        set yqt_i to 0
-        while yqt_i < length(yqt_text)
-            set yqt_ch to text.slice(yqt_text, yqt_i, 1)
-            set yqt_raw to []
-            try
-                set yqt_raw to bytes.from_text(yqt_ch)
-            catch error
-                set yqt_raw to []
-            end
-            if not is_list(yqt_raw) or length(yqt_raw) is 0 then
-                set yqt_parts to push(yqt_parts, "\ufffd")
-                set yqt_i to yqt_i + 1
-                continue
-            end
-            set yqt_b0 to yqt_raw[0]
-            if yqt_b0 < 128 then
-                if yqt_ch is "\"" then
-                    set yqt_parts to push(yqt_parts, "\\\"")
-                else if yqt_ch is "\\" then
-                    set yqt_parts to push(yqt_parts, "\\\\")
-                else if yqt_b0 is 8 then
-                    set yqt_parts to push(yqt_parts, "\\b")
-                else if yqt_b0 is 9 then
-                    set yqt_parts to push(yqt_parts, "\\t")
-                else if yqt_b0 is 10 then
-                    set yqt_parts to push(yqt_parts, "\\n")
-                else if yqt_b0 is 12 then
-                    set yqt_parts to push(yqt_parts, "\\f")
-                else if yqt_b0 is 13 then
-                    set yqt_parts to push(yqt_parts, "\\r")
-                else if yqt_b0 < 32 or yqt_b0 is 127 then
-                    set yqt_parts to push(yqt_parts, yq_yaml.yy_u4(yqt_b0))
-                else
-                    set yqt_parts to push(yqt_parts, yqt_ch)
-                end
-            else
-                set yqt_need to 0
-                if yqt_b0 >= 194 and yqt_b0 <= 223 then
-                    set yqt_need to 1
-                else if yqt_b0 >= 224 and yqt_b0 <= 239 then
-                    set yqt_need to 2
-                else
-                    set yqt_need to 3
-                end
-                if yqt_need is 1 then
-                    set yqt_code to (yqt_b0 % 32) * 64 + (yqt_raw[1] % 64)
-                else if yqt_need is 2 then
-                    set yqt_code to (yqt_b0 % 16) * 4096 + (yqt_raw[1] % 64) * 64 + (yqt_raw[2] % 64)
-                else
-                    set yqt_code to (yqt_b0 % 8) * 262144 + (yqt_raw[1] % 64) * 4096 + (yqt_raw[2] % 64) * 64 + (yqt_raw[3] % 64)
-                end
-                if yq_yaml.yy_is_format_control(yqt_code) is yes or yq_yaml.yy_is_noncharacter(yqt_code) is yes or (yqt_code >= 55296 and yqt_code <= 57343) then
-                    set yqt_parts to push(yqt_parts, yq_yaml.yy_unicode_escape(yqt_code))
-                else
-                    set yqt_parts to push(yqt_parts, yqt_ch)
-                end
-            end
-            set yqt_i to yqt_i + 1
+        set yqt_res to yq_yaml.yy_quote_text_checked(yqt_text)
+        if yqt_res.ok is no then
+            give back ""
         end
-        set yqt_parts to push(yqt_parts, "\"")
-        give back text.join(yqt_parts, "")
+        give back yqt_res.text
     end
 
     to yy_hex4(yh_text, yh_start)
@@ -357,90 +524,6 @@ module YqYaml
             set yh_i to yh_i + 1
         end
         give back {ok: yes, code: yh_code, message: ""}
-    end
-
-    to yy_decode_double(yd_text, yd_start)
-        import yq_yaml
-        set yd_i to yd_start + 1
-        set yd_parts to []
-        set yd_closed to no
-        while yd_i < length(yd_text)
-            set yd_ch to text.slice(yd_text, yd_i, 1)
-            if yd_ch is "\"" then
-                set yd_i to yd_i + 1
-                set yd_closed to yes
-                break
-            end
-            if yd_ch is "\\" then
-                set yd_i to yd_i + 1
-                if yd_i >= length(yd_text) then
-                    give back {ok: no, text: "", next: yd_i, message: "unterminated escape in double-quoted string"}
-                end
-                set yd_esc to text.slice(yd_text, yd_i, 1)
-                if yd_esc is "n" then
-                    set yd_parts to push(yd_parts, "\n")
-                    set yd_i to yd_i + 1
-                else if yd_esc is "t" then
-                    set yd_parts to push(yd_parts, "\t")
-                    set yd_i to yd_i + 1
-                else if yd_esc is "r" then
-                    set yd_parts to push(yd_parts, "\r")
-                    set yd_i to yd_i + 1
-                else if yd_esc is "b" or yd_esc is "f" then
-                    give back {ok: no, text: "", next: yd_i, message: "forbidden control character in escape"}
-                else if yd_esc is "\"" or yd_esc is "\\" or yd_esc is "/" then
-                    set yd_parts to push(yd_parts, yd_esc)
-                    set yd_i to yd_i + 1
-                else if yd_esc is "u" then
-                    set yd_h1 to yq_yaml.yy_hex4(yd_text, yd_i + 1)
-                    if yd_h1.ok is no then
-                        give back {ok: no, text: "", next: yd_i, message: yd_h1.message}
-                    end
-                    set yd_code to yd_h1.code
-                    if yd_code >= 55296 and yd_code <= 56319 then
-                        if text.slice(yd_text, yd_i + 5, 2) is not "\\u" then
-                            give back {ok: no, text: "", next: yd_i, message: "lone high surrogate in \\u escape"}
-                        end
-                        set yd_h2 to yq_yaml.yy_hex4(yd_text, yd_i + 7)
-                        if yd_h2.ok is no then
-                            give back {ok: no, text: "", next: yd_i, message: yd_h2.message}
-                        end
-                        if yd_h2.code < 56320 or yd_h2.code > 57343 then
-                            give back {ok: no, text: "", next: yd_i, message: "invalid low surrogate in \\u escape"}
-                        end
-                        set yd_code to 65536 + (yd_code - 55296) * 1024 + (yd_h2.code - 56320)
-                        set yd_i to yd_i + 11
-                    else if yd_code >= 56320 and yd_code <= 57343 then
-                        give back {ok: no, text: "", next: yd_i, message: "lone low surrogate in \\u escape"}
-                    else
-                        set yd_i to yd_i + 5
-                    end
-                    if yd_code < 32 and yd_code is not 9 and yd_code is not 10 and yd_code is not 13 then
-                        give back {ok: no, text: "", next: yd_i, message: "forbidden control character in \\u escape"}
-                    end
-                    if yd_code is 127 or (yd_code >= 128 and yd_code <= 159) or yq_yaml.yy_is_format_control(yd_code) is yes then
-                        give back {ok: no, text: "", next: yd_i, message: "forbidden format or control character in \\u escape"}
-                    end
-                    if yq_yaml.yy_is_noncharacter(yd_code) is yes then
-                        give back {ok: no, text: "", next: yd_i, message: "forbidden noncharacter in \\u escape"}
-                    end
-                    set yd_utf to yq_yaml.yy_utf8_text(yd_code)
-                    if yd_utf is "" then
-                        give back {ok: no, text: "", next: yd_i, message: "invalid unicode scalar value in \\u escape"}
-                    end
-                    set yd_parts to push(yd_parts, yd_utf)
-                else
-                    give back {ok: no, text: "", next: yd_i, message: "unsupported escape \\" + yd_esc + " in double-quoted string"}
-                end
-            else
-                set yd_parts to push(yd_parts, yd_ch)
-                set yd_i to yd_i + 1
-            end
-        end
-        if yd_closed is no then
-            give back {ok: no, text: "", next: yd_i, message: "unterminated double-quoted string"}
-        end
-        give back {ok: yes, text: text.join(yd_parts, ""), next: yd_i, message: ""}
     end
 
     to yy_utf8_text(yut_code)
@@ -477,28 +560,286 @@ module YqYaml
         give back bytes.text([yut_b1, yut_b2, yut_b3, yut_b4])
     end
 
-    to yy_decode_single(yds_text, yds_start)
-        set yds_i to yds_start + 1
-        set yds_parts to []
-        while yds_i < length(yds_text)
-            set yds_ch to text.slice(yds_text, yds_i, 1)
-            if yds_ch is "'" then
-                if yy_char(yds_text, yds_i + 1) is "'" then
-                    set yds_parts to push(yds_parts, "'")
-                    set yds_i to yds_i + 2
-                else
-                    give back {ok: yes, text: text.join(yds_parts, ""), next: yds_i + 1, message: ""}
-                end
-            else
-                set yds_parts to push(yds_parts, yds_ch)
-                set yds_i to yds_i + 1
+    to yy_decode_double_escape(de_text, de_i)
+        import yq_yaml
+        set de_at to de_i + 1
+        if de_at >= length(de_text) then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "unterminated escape in double-quoted string"}
+        end
+        set de_esc to text.slice(de_text, de_at, 1)
+        if de_esc is "n" then
+            give back {ok: yes, text: "\n", bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is "t" then
+            give back {ok: yes, text: "\t", bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is "r" then
+            give back {ok: yes, text: "\r", bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is "b" then
+            give back {ok: yes, text: bytes.text([8]), bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is "f" then
+            give back {ok: yes, text: bytes.text([12]), bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is "\"" or de_esc is "\\" or de_esc is "/" then
+            give back {ok: yes, text: de_esc, bytes: 1, next: de_at + 1, message: ""}
+        end
+        if de_esc is not "u" then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "unsupported escape \\" + de_esc + " in double-quoted string"}
+        end
+        set de_h1 to yq_yaml.yy_hex4(de_text, de_at + 1)
+        if de_h1.ok is no then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: de_h1.message}
+        end
+        set de_code to de_h1.code
+        set de_next to de_at
+        if de_code >= 55296 and de_code <= 56319 then
+            if de_at + 7 > length(de_text) then
+                give back {ok: no, text: "", bytes: 0, next: de_at, message: "lone high surrogate in \\u escape"}
             end
+            if text.slice(de_text, de_at + 5, 2) is not "\\u" then
+                give back {ok: no, text: "", bytes: 0, next: de_at, message: "lone high surrogate in \\u escape"}
+            end
+            set de_h2 to yq_yaml.yy_hex4(de_text, de_at + 7)
+            if de_h2.ok is no then
+                give back {ok: no, text: "", bytes: 0, next: de_at, message: de_h2.message}
+            end
+            if de_h2.code < 56320 or de_h2.code > 57343 then
+                give back {ok: no, text: "", bytes: 0, next: de_at, message: "invalid low surrogate in \\u escape"}
+            end
+            set de_code to 65536 + (de_code - 55296) * 1024 + (de_h2.code - 56320)
+            set de_next to de_at + 11
+        else if de_code >= 56320 and de_code <= 57343 then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "lone low surrogate in \\u escape"}
+        else
+            set de_next to de_at + 5
+        end
+        if de_code < 32 and de_code is not 9 and de_code is not 10 and de_code is not 13 then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "forbidden control character in \\u escape"}
+        end
+        if de_code is 127 or (de_code >= 128 and de_code <= 159) or yq_yaml.yy_is_format_control(de_code) is yes then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "forbidden format or control character in \\u escape"}
+        end
+        if yq_yaml.yy_is_noncharacter(de_code) is yes then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "forbidden noncharacter in \\u escape"}
+        end
+        set de_utf to yq_yaml.yy_utf8_text(de_code)
+        if de_utf is "" then
+            give back {ok: no, text: "", bytes: 0, next: de_at, message: "invalid unicode scalar value in \\u escape"}
+        end
+        give back {ok: yes, text: de_utf, bytes: yq_yaml.yy_utf8_width(de_code), next: de_next, message: ""}
+    end
+
+    to yy_decode_double(yd_text, yd_start)
+        import yq_yaml
+        set yd_i to yd_start + 1
+        set yd_total_chars to length(yd_text)
+        set yd_parts to []
+        set yd_bytes to 0
+        set yd_closed to no
+        set yd_limit to "YAML string output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"
+        while yd_i < yd_total_chars
+            set yd_take to yd_total_chars - yd_i
+            if yd_take > 4096 then
+                set yd_take to 4096
+            end
+            set yd_chunk to text.slice(yd_text, yd_i, yd_take)
+            if regex.is_match(yd_chunk, "[\\\\\"]") is no then
+                set yd_chunk_bytes to 0
+                try
+                    set yd_chunk_bytes to length(bytes.from_text(yd_chunk))
+                catch error
+                    give back {ok: no, text: "", next: yd_i, message: "invalid UTF-8 in double-quoted string"}
+                end
+                if yd_bytes + yd_chunk_bytes > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", next: yd_i, message: yd_limit}
+                end
+                if yd_take > 0 then
+                    set yd_parts to push(yd_parts, yd_chunk)
+                    set yd_bytes to yd_bytes + yd_chunk_bytes
+                end
+                set yd_i to yd_i + yd_take
+                skip
+            end
+            set yd_raw to nothing
+            try
+                set yd_raw to bytes.from_text(yd_chunk)
+            catch error
+                give back {ok: no, text: "", next: yd_i, message: "invalid UTF-8 in double-quoted string"}
+            end
+            if not is_list(yd_raw) then
+                give back {ok: no, text: "", next: yd_i, message: "invalid UTF-8 in double-quoted string"}
+            end
+            set yd_ci to 0
+            set yd_run_ci to 0
+            set yd_run_bi to 0
+            set yd_bi to 0
+            set yd_rawlen to length(yd_raw)
+            set yd_restart to no
+            while yd_bi < yd_rawlen
+                set yd_b0 to yd_raw[yd_bi]
+                set yd_width to 1
+                if yd_b0 >= 128 then
+                    set yd_step to yq_yaml.yy_utf8_step(yd_raw, yd_bi, yd_rawlen)
+                    if yd_step.ok is no then
+                        give back {ok: no, text: "", next: yd_i + yd_ci, message: "invalid UTF-8 in double-quoted string"}
+                    end
+                    set yd_width to yd_step.width
+                end
+                if yd_b0 is 34 or yd_b0 is 92 then
+                    if yd_ci > yd_run_ci then
+                        set yd_add to yd_bi - yd_run_bi
+                        if yd_bytes + yd_add > YY_MAX_OUTPUT_BYTES then
+                            give back {ok: no, text: "", next: yd_i, message: yd_limit}
+                        end
+                        set yd_parts to push(yd_parts, text.slice(yd_chunk, yd_run_ci, yd_ci - yd_run_ci))
+                        set yd_bytes to yd_bytes + yd_add
+                    end
+                    if yd_b0 is 34 then
+                        set yd_i to yd_i + yd_ci + 1
+                        set yd_closed to yes
+                        set yd_restart to yes
+                        break
+                    end
+                    set yd_esc to yq_yaml.yy_decode_double_escape(yd_text, yd_i + yd_ci)
+                    if yd_esc.ok is no then
+                        give back {ok: no, text: "", next: yd_esc.next, message: yd_esc.message}
+                    end
+                    if yd_bytes + yd_esc.bytes > YY_MAX_OUTPUT_BYTES then
+                        give back {ok: no, text: "", next: yd_i, message: yd_limit}
+                    end
+                    set yd_parts to push(yd_parts, yd_esc.text)
+                    set yd_bytes to yd_bytes + yd_esc.bytes
+                    set yd_i to yd_esc.next
+                    set yd_restart to yes
+                    break
+                end
+                set yd_ci to yd_ci + 1
+                set yd_bi to yd_bi + yd_width
+            end
+            if yd_closed is yes then
+                break
+            end
+            if yd_restart is yes then
+                skip
+            end
+            if yd_ci > yd_run_ci then
+                set yd_add2 to yd_bi - yd_run_bi
+                if yd_bytes + yd_add2 > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", next: yd_i, message: yd_limit}
+                end
+                set yd_parts to push(yd_parts, text.slice(yd_chunk, yd_run_ci, yd_ci - yd_run_ci))
+                set yd_bytes to yd_bytes + yd_add2
+            end
+            set yd_i to yd_i + yd_take
+        end
+        if yd_closed is no then
+            give back {ok: no, text: "", next: yd_i, message: "unterminated double-quoted string"}
+        end
+        give back {ok: yes, text: text.join(yd_parts, ""), next: yd_i, message: ""}
+    end
+
+    to yy_decode_single(yds_text, yds_start)
+        import yq_yaml
+        set yds_i to yds_start + 1
+        set yds_total_chars to length(yds_text)
+        set yds_parts to []
+        set yds_bytes to 0
+        set yds_limit to "YAML string output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"
+        while yds_i < yds_total_chars
+            set yds_take to yds_total_chars - yds_i
+            if yds_take > 4096 then
+                set yds_take to 4096
+            end
+            set yds_chunk to text.slice(yds_text, yds_i, yds_take)
+            if text.index_of(yds_chunk, "'") is nothing then
+                set yds_chunk_bytes to 0
+                try
+                    set yds_chunk_bytes to length(bytes.from_text(yds_chunk))
+                catch error
+                    give back {ok: no, text: "", next: yds_i, message: "invalid UTF-8 in single-quoted string"}
+                end
+                if yds_bytes + yds_chunk_bytes > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", next: yds_i, message: yds_limit}
+                end
+                if yds_take > 0 then
+                    set yds_parts to push(yds_parts, yds_chunk)
+                    set yds_bytes to yds_bytes + yds_chunk_bytes
+                end
+                set yds_i to yds_i + yds_take
+                skip
+            end
+            set yds_raw to nothing
+            try
+                set yds_raw to bytes.from_text(yds_chunk)
+            catch error
+                give back {ok: no, text: "", next: yds_i, message: "invalid UTF-8 in single-quoted string"}
+            end
+            if not is_list(yds_raw) then
+                give back {ok: no, text: "", next: yds_i, message: "invalid UTF-8 in single-quoted string"}
+            end
+            set yds_ci to 0
+            set yds_run_ci to 0
+            set yds_run_bi to 0
+            set yds_bi to 0
+            set yds_rawlen to length(yds_raw)
+            set yds_restart to no
+            while yds_bi < yds_rawlen
+                set yds_b0 to yds_raw[yds_bi]
+                set yds_width to 1
+                if yds_b0 >= 128 then
+                    set yds_step to yq_yaml.yy_utf8_step(yds_raw, yds_bi, yds_rawlen)
+                    if yds_step.ok is no then
+                        give back {ok: no, text: "", next: yds_i + yds_ci, message: "invalid UTF-8 in single-quoted string"}
+                    end
+                    set yds_width to yds_step.width
+                end
+                if yds_b0 is 39 then
+                    if yds_ci > yds_run_ci then
+                        set yds_add to yds_bi - yds_run_bi
+                        if yds_bytes + yds_add > YY_MAX_OUTPUT_BYTES then
+                            give back {ok: no, text: "", next: yds_i, message: yds_limit}
+                        end
+                        set yds_parts to push(yds_parts, text.slice(yds_chunk, yds_run_ci, yds_ci - yds_run_ci))
+                        set yds_bytes to yds_bytes + yds_add
+                    end
+                    if yy_char(yds_text, yds_i + yds_ci + 1) is "'" then
+                        if yds_bytes + 1 > YY_MAX_OUTPUT_BYTES then
+                            give back {ok: no, text: "", next: yds_i, message: yds_limit}
+                        end
+                        set yds_parts to push(yds_parts, "'")
+                        set yds_bytes to yds_bytes + 1
+                        set yds_i to yds_i + yds_ci + 2
+                        set yds_restart to yes
+                        break
+                    end
+                    give back {ok: yes, text: text.join(yds_parts, ""), next: yds_i + yds_ci + 1, message: ""}
+                end
+                set yds_ci to yds_ci + 1
+                set yds_bi to yds_bi + yds_width
+            end
+            if yds_restart is yes then
+                skip
+            end
+            if yds_ci > yds_run_ci then
+                set yds_add2 to yds_bi - yds_run_bi
+                if yds_bytes + yds_add2 > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", next: yds_i, message: yds_limit}
+                end
+                set yds_parts to push(yds_parts, text.slice(yds_chunk, yds_run_ci, yds_ci - yds_run_ci))
+                set yds_bytes to yds_bytes + yds_add2
+            end
+            set yds_i to yds_i + yds_take
         end
         give back {ok: no, text: "", next: yds_i, message: "unterminated single-quoted string"}
     end
 
     // ---- comments and scalar typing --------------------------------------
     to yy_strip_comment(ysc_text)
+        if text.contains(ysc_text, "\"") is no and text.contains(ysc_text, "'") is no and text.contains(ysc_text, "#") is no then
+            give back ysc_text
+        end
         set ysc_i to 0
         set ysc_single to no
         set ysc_double to no
@@ -1111,11 +1452,9 @@ module YqYaml
         end
         set yf_ch to text.slice(yf_text, yf_i, 1)
         if yf_ch is "[" then
-            if length(yf_text) - yf_i > YY_MAX_ITEMS then
-                if yq_yaml.yy_flow_sequence_overflow(yf_text, yf_i) is yes then
-                    give back {ok: no, value: nothing, next: yf_i, message: "flow sequence exceeds " + to_text(YY_MAX_ITEMS) + " items"}
-                end
-            end
+            // Item, node and depth budgets are charged during the single
+            // recursive parse pass; avoid rescanning the remaining input for
+            // each nested flow sequence (quadratic on deeply nested input).
             set yf_items to []
             set yf_i to yq_yaml.yy_skip_flow_space(yf_text, yf_i + 1)
             if text.slice(yf_text, yf_i, 1) is "]" then
@@ -1468,14 +1807,6 @@ module YqYaml
         if not is_text(yml_text) then
             give back {ok: no, lines: [], message: "YAML input must be text"}
         end
-        try
-            set yml_raw to bytes.from_text(yml_text)
-            if not is_list(yml_raw) then
-                give back {ok: no, lines: [], message: "YAML input is not valid UTF-8"}
-            end
-        catch error
-            give back {ok: no, lines: [], message: "YAML input is not valid UTF-8"}
-        end
         if yq_yaml.yy_output_bytes(yml_text) > YY_MAX_INPUT_BYTES then
             give back {ok: no, lines: [], message: "YAML input is larger than " + to_text(YY_MAX_INPUT_BYTES) + " bytes"}
         end
@@ -1709,12 +2040,11 @@ module YqYaml
                 end
                 set yme_child_content to yq_yaml.yy_trim(yq_yaml.yy_strip_comment(yme_child_info.content))
                 if yme_child_info.indent > yme_indent or (yme_child_info.indent is yme_indent and yq_yaml.yy_is_seq_item(yme_child_content) is yes) then
-                    if yq_yaml.yy_push(yy_ctx, {lines: yme_lines, index: yme_index, indent: yme_indent, key: yme_key, line: yme_line}) is no then
+                    if yq_yaml.yy_push(yy_ctx, {index: yme_index, indent: yme_indent, key: yme_key, line: yme_line}) is no then
                         give back {ok: no, key: yme_key, value: nothing, next: yme_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: yme_line, column: yme_indent + 1}
                     end
                     set yme_child to yq_yaml.yy_parse_block(yme_lines, yme_index + 1, yme_indent, yme_depth + 1, yy_ctx)
                     set yme_frame to yq_yaml.yy_pop(yy_ctx)
-                    set yme_lines to yme_frame.lines
                     set yme_index to yme_frame.index
                     set yme_indent to yme_frame.indent
                     set yme_key to yme_frame.key
@@ -1766,12 +2096,11 @@ module YqYaml
             if yq_yaml.yy_is_seq_item(ym_content) is yes then
                 break
             end
-            if yq_yaml.yy_push(yy_ctx, {lines: ym_lines, i: ym_i, indent: ym_indent, depth: ym_depth, out: ym_out, seen: ym_seen}) is no then
+            if yq_yaml.yy_push(yy_ctx, {i: ym_i, indent: ym_indent, depth: ym_depth, out: ym_out, seen: ym_seen}) is no then
                 give back {ok: no, value: nothing, next: ym_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ym_info.number, column: ym_info.indent + 1}
             end
             set ym_entry to yq_yaml.yy_parse_map_entry(ym_lines, ym_i, ym_indent, ym_content, ym_depth, yy_ctx)
             set ym_frame to yq_yaml.yy_pop(yy_ctx)
-            set ym_lines to ym_frame.lines
             set ym_i to ym_frame.i
             set ym_indent to ym_frame.indent
             set ym_depth to ym_frame.depth
@@ -1819,12 +2148,11 @@ module YqYaml
                     give back {ok: no, value: nothing, next: ysi_j, message: ysi_ci.message, line: ysi_ci.number, column: ysi_ci.indent + 1}
                 end
                 if ysi_ci.indent > ysi_indent then
-                    if yq_yaml.yy_push(yy_ctx, {lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth}) is no then
+                    if yq_yaml.yy_push(yy_ctx, {index: ysi_index, indent: ysi_indent, depth: ysi_depth}) is no then
                         give back {ok: no, value: nothing, next: ysi_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ysi_info.number, column: ysi_indent + 1}
                     end
                     set ysi_child to yq_yaml.yy_parse_block(ysi_lines, ysi_index + 1, ysi_indent + 1, ysi_depth + 1, yy_ctx)
                     set ysi_frame to yq_yaml.yy_pop(yy_ctx)
-                    set ysi_lines to ysi_frame.lines
                     set ysi_index to ysi_frame.index
                     set ysi_indent to ysi_frame.indent
                     set ysi_depth to ysi_frame.depth
@@ -1845,12 +2173,11 @@ module YqYaml
         end
         if yq_yaml.yy_map_separator(ysi_content) >= 0 then
             set ysi_out to []
-            if yq_yaml.yy_push(yy_ctx, {lines: ysi_lines, index: ysi_index, indent: ysi_indent, depth: ysi_depth, out: ysi_out, content: ysi_content, child_indent: ysi_child_indent}) is no then
+            if yq_yaml.yy_push(yy_ctx, {index: ysi_index, indent: ysi_indent, depth: ysi_depth, out: ysi_out, content: ysi_content, child_indent: ysi_child_indent}) is no then
                 give back {ok: no, value: nothing, next: ysi_index, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ysi_info.number, column: ysi_indent + 1}
             end
             set ysi_first to yq_yaml.yy_parse_map_entry(ysi_lines, ysi_index, ysi_child_indent, ysi_content, ysi_depth + 1, yy_ctx)
             set ysi_frame to yq_yaml.yy_pop(yy_ctx)
-            set ysi_lines to ysi_frame.lines
             set ysi_index to ysi_frame.index
             set ysi_indent to ysi_frame.indent
             set ysi_depth to ysi_frame.depth
@@ -1909,12 +2236,11 @@ module YqYaml
             if yq_yaml.yy_is_seq_item(ymc_content) is yes then
                 break
             end
-            if yq_yaml.yy_push(yy_ctx, {lines: ymc_lines, i: ymc_i, indent: ymc_indent, depth: ymc_depth, out: ymc_out2, seen: ymc_seen}) is no then
+            if yq_yaml.yy_push(yy_ctx, {i: ymc_i, indent: ymc_indent, depth: ymc_depth, out: ymc_out2, seen: ymc_seen}) is no then
                 give back {ok: no, value: nothing, next: ymc_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ymc_info.number, column: ymc_info.indent + 1}
             end
             set ymc_entry to yq_yaml.yy_parse_map_entry(ymc_lines, ymc_i, ymc_indent, ymc_content, ymc_depth, yy_ctx)
             set ymc_frame to yq_yaml.yy_pop(yy_ctx)
-            set ymc_lines to ymc_frame.lines
             set ymc_i to ymc_frame.i
             set ymc_indent to ymc_frame.indent
             set ymc_depth to ymc_frame.depth
@@ -1962,12 +2288,11 @@ module YqYaml
             if length(ys_out) >= YY_MAX_ITEMS then
                 give back {ok: no, value: nothing, next: ys_i, message: "sequence exceeds " + to_text(YY_MAX_ITEMS) + " items", line: ys_info.number, column: ys_info.indent + 1}
             end
-            if yq_yaml.yy_push(yy_ctx, {lines: ys_lines, i: ys_i, indent: ys_indent, depth: ys_depth, out: ys_out}) is no then
+            if yq_yaml.yy_push(yy_ctx, {i: ys_i, indent: ys_indent, depth: ys_depth, out: ys_out}) is no then
                 give back {ok: no, value: nothing, next: ys_i, message: "YAML parser frame stack exceeds " + to_text(YY_MAX_FRAMES), line: ys_info.number, column: ys_info.indent + 1}
             end
             set ys_item to yq_yaml.yy_parse_seq_item(ys_lines, ys_i, ys_indent, ys_depth, yy_ctx)
             set ys_frame to yq_yaml.yy_pop(yy_ctx)
-            set ys_lines to ys_frame.lines
             set ys_i to ys_frame.i
             set ys_indent to ys_frame.indent
             set ys_depth to ys_frame.depth
@@ -2111,6 +2436,7 @@ module YqYaml
     // ---- public API --------------------------------------------------------
     to yy_parse_documents(ypd_text)
         import yq_yaml
+        import jq_core
         if not is_text(ypd_text) then
             give back {ok: no, docs: [], records: [], errors: [{message: "YAML input must be text", line: 1, column: 1}], message: "YAML input must be text"}
         end
@@ -2144,6 +2470,10 @@ module YqYaml
         end
         if ypd_error is not nothing then
             give back {ok: no, docs: ypd_docs, records: ypd_records, errors: [ypd_error], message: ypd_error.message}
+        end
+        set ypd_finite to jq_core.jq_finite_error(ypd_docs)
+        if ypd_finite is not "" then
+            give back {ok: no, docs: [], records: [], errors: [{message: ypd_finite, line: 1, column: 1}], message: ypd_finite}
         end
         give back {ok: yes, docs: ypd_docs, records: ypd_records, errors: [], message: ""}
         finally
@@ -2182,21 +2512,38 @@ module YqYaml
         give back yes
     end
 
-    to yy_render_text(yrt_text)
+    to yy_render_text_checked(yrt_text)
         import yq_yaml
+        set yrt_limit to "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"
         if yrt_text is "" then
-            give back "\"\""
+            give back {ok: yes, text: "\"\"", message: ""}
         end
         if text.contains(yrt_text, "\n") then
             if yq_yaml.yy_text_block_safe(yrt_text) is yes then
-                give back yq_yaml.yy_render_multiline(yrt_text)
+                set yrt_ml to yq_yaml.yy_render_multiline(yrt_text)
+                if yq_yaml.yy_output_bytes(yrt_ml) > YY_MAX_OUTPUT_BYTES then
+                    give back {ok: no, text: "", message: yrt_limit}
+                end
+                give back {ok: yes, text: yrt_ml, message: ""}
             end
-            give back yq_yaml.yy_quote_text(yrt_text)
+            give back yq_yaml.yy_quote_text_checked(yrt_text)
         end
         if yq_yaml.yy_plain_safe(yrt_text) is yes then
-            give back yrt_text
+            if yq_yaml.yy_output_bytes(yrt_text) > YY_MAX_OUTPUT_BYTES then
+                give back {ok: no, text: "", message: yrt_limit}
+            end
+            give back {ok: yes, text: yrt_text, message: ""}
         end
-        give back yq_yaml.yy_quote_text(yrt_text)
+        give back yq_yaml.yy_quote_text_checked(yrt_text)
+    end
+
+    to yy_render_text(yrt_text)
+        import yq_yaml
+        set yrt_res to yq_yaml.yy_render_text_checked(yrt_text)
+        if yrt_res.ok is no then
+            give back ""
+        end
+        give back yrt_res.text
     end
 
     to yy_number_text_checked(yntc_value)
@@ -2257,7 +2604,14 @@ module YqYaml
                 give back "null"
             end
         end
-        give back yq_yaml.yy_render_scalar(ysrc_value)
+        set ysrc_out to yq_yaml.yy_render_scalar(ysrc_value)
+        if ysrc_out is "" then
+            if yq_yaml.yy_serialize_get_error(ysrc_ctx) is "" then
+                yq_yaml.yy_serialize_set_error(ysrc_ctx, "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes")
+            end
+            give back "\"\""
+        end
+        give back ysrc_out
     end
 
     to yy_render_scalar(ysr_value)
@@ -2279,17 +2633,17 @@ module YqYaml
             give back ysr_num.text
         end
         if is_text(ysr_value) then
-            set ysr_text to yy_render_text(ysr_value)
-            if yq_yaml.yy_output_bytes(ysr_text) > YY_MAX_OUTPUT_BYTES then
-                give back "\"\""
+            set ysr_res to yq_yaml.yy_render_text_checked(ysr_value)
+            if ysr_res.ok is no then
+                give back ""
             end
-            give back ysr_text
+            give back ysr_res.text
         end
-        set ysr_fallback to yy_quote_text(to_text(ysr_value))
-        if yq_yaml.yy_output_bytes(ysr_fallback) > YY_MAX_OUTPUT_BYTES then
-            give back "\"\""
+        set ysr_fb to yq_yaml.yy_quote_text_checked(to_text(ysr_value))
+        if ysr_fb.ok is no then
+            give back ""
         end
-        give back ysr_fallback
+        give back ysr_fb.text
     end
 
     to yy_plain_safe(yps_text)
@@ -2375,16 +2729,37 @@ module YqYaml
         give back text.join(ym_out, "\n")
     end
 
-    to yy_key_text( yk_value )
+    to yy_key_text(yk_value)
         import yq_yaml
         set yk_text to yk_value
         if yk_text is "" then
             give back "\"\""
         end
-        if yy_plain_safe(yk_text) is yes then
+        if yq_yaml.yy_plain_safe(yk_text) is yes then
             give back yk_text
         end
-        give back yq_yaml.yy_quote_text(yk_text)
+        set yk_quoted to yq_yaml.yy_quote_text_checked(yk_text)
+        if yk_quoted.ok is no then
+            give back ""
+        end
+        give back yk_quoted.text
+    end
+
+    to yy_key_text_ctx(yk_value, yk_ctx)
+        import yq_yaml
+        set yk_text to yk_value
+        if yk_text is "" then
+            give back "\"\""
+        end
+        if yq_yaml.yy_plain_safe(yk_text) is yes then
+            give back yk_text
+        end
+        set yk_quoted to yq_yaml.yy_quote_text_checked(yk_text)
+        if yk_quoted.ok is no then
+            yq_yaml.yy_serialize_set_error(yk_ctx, yk_quoted.message)
+            give back "\"\""
+        end
+        give back yk_quoted.text
     end
 
     to yy_push_line(ypl_lines, ypl_line, ypl_ctx)
@@ -2417,11 +2792,32 @@ module YqYaml
     end
 
     to yy_output_bytes(yob_text)
-        try
-            give back length(bytes.from_text(yob_text))
-        catch error
+        import yq_yaml
+        if not is_text(yob_text) then
+            give back 0
+        end
+        // ASCII fast path avoids allocating a byte list for large plain
+        // payloads; non-ASCII text is measured in bounded chunks.
+        if regex.is_match(yob_text, "[^\\x00-\\x7F]") is no then
             give back length(yob_text)
         end
+        set yob_total to 0
+        set yob_pos to 0
+        set yob_total_chars to length(yob_text)
+        while yob_pos < yob_total_chars
+            set yob_take to yob_total_chars - yob_pos
+            if yob_take > 16384 then
+                set yob_take to 16384
+            end
+            set yob_chunk to text.slice(yob_text, yob_pos, yob_take)
+            try
+                set yob_total to yob_total + length(bytes.from_text(yob_chunk))
+            catch error
+                set yob_total to yob_total + length(yob_chunk)
+            end
+            set yob_pos to yob_pos + yob_take
+        end
+        give back yob_total
     end
 
     to yy_emit_block(yeb_value, yeb_indent, yeb_lines, yy_ctx)
@@ -2453,7 +2849,7 @@ module YqYaml
                             while yeb_i >= 0
                                 set yeb_key to yeb_keys[yeb_i]
                                 set yeb_child to collections.field(yeb_v, yeb_key)
-                                set yeb_key_text to yq_yaml.yy_key_text(yeb_key)
+                                set yeb_key_text to yq_yaml.yy_key_text_ctx(yeb_key, yy_ctx)
                                 if yq_yaml.yy_is_multiline_text(yeb_child) is yes and yq_yaml.yy_text_block_safe(yeb_child) is yes then
                                     set yeb_parts to yq_yaml.yy_multiline_parts(yeb_child)
                                     set yeb_ml_pad to yq_yaml.yy_repeat(" ", yeb_ind + 2)
@@ -2612,6 +3008,11 @@ module YqYaml
 
     to yy_stringify_checked(ysf_value)
         import yq_yaml
+        import jq_core
+        set ysf_finite to jq_core.jq_finite_error(ysf_value)
+        if ysf_finite is not "" then
+            give back {ok: no, output: "", message: ysf_finite}
+        end
         set ysf_validate to yq_yaml.yy_serialize_validation_error(ysf_value)
         if ysf_validate is not "" then
             give back {ok: no, output: "", message: "YAML output cannot serialize: " + ysf_validate}
@@ -2639,11 +3040,11 @@ module YqYaml
             if yq_yaml.yy_output_bytes(ysf_value) > YY_MAX_OUTPUT_BYTES then
                 give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
             end
-            set ysf_text_out to yq_yaml.yy_render_text(ysf_value)
-            if yq_yaml.yy_output_bytes(ysf_text_out) > YY_MAX_OUTPUT_BYTES then
-                give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+            set ysf_text_res to yq_yaml.yy_render_text_checked(ysf_value)
+            if ysf_text_res.ok is no then
+                give back {ok: no, output: "", message: ysf_text_res.message}
             end
-            give back {ok: yes, output: ysf_text_out, message: ""}
+            give back {ok: yes, output: ysf_text_res.text, message: ""}
         end
         if is_list(ysf_value) then
             if yq_yaml.yy_preflight_overflow(ysf_value) is yes then
@@ -2687,11 +3088,11 @@ module YqYaml
                 yq_yaml.yy_pool_release(yy_ctx2)
             end
         end
-        set ysf_fallback to yq_yaml.yy_quote_text(to_text(ysf_value))
-        if yq_yaml.yy_output_bytes(ysf_fallback) > YY_MAX_OUTPUT_BYTES then
-            give back {ok: no, output: "", message: "YAML output exceeds " + to_text(YY_MAX_OUTPUT_BYTES) + " bytes"}
+        set ysf_fallback to yq_yaml.yy_quote_text_checked(to_text(ysf_value))
+        if ysf_fallback.ok is no then
+            give back {ok: no, output: "", message: ysf_fallback.message}
         end
-        give back {ok: yes, output: ysf_fallback, message: ""}
+        give back {ok: yes, output: ysf_fallback.text, message: ""}
     end
 
     to yy_stringify(ysf_value)

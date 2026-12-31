@@ -347,6 +347,21 @@ module YqEngine
         import yq_yaml
         import yq_xml
         import jq_core
+        set ypt_parsed_result to yq_engine.ye_parse_text_inner(ypt_text, ypt_format, ypt_source)
+        if is_record(ypt_parsed_result) and ypt_parsed_result.ok is yes then
+            set ypt_out_finite to jq_core.jq_finite_error(ypt_parsed_result.docs)
+            if ypt_out_finite is not "" then
+                give back {ok: no, format: ypt_parsed_result.format, docs: [], errors: [{message: ypt_out_finite, line: 1, column: 1, source: ypt_source, index: 0}], message: ypt_out_finite}
+            end
+        end
+        give back ypt_parsed_result
+    end
+
+    to ye_parse_text_inner(ypt_text, ypt_format, ypt_source)
+        import yq_engine
+        import yq_yaml
+        import yq_xml
+        import jq_core
         if not is_text(ypt_text) then
             give back {ok: no, format: "yaml", docs: [], errors: [{message: "input must be text", line: 1, column: 1, source: ypt_source, index: 0}], message: "input must be text"}
         end
@@ -518,23 +533,43 @@ module YqEngine
         set ys_start to nothing
         set ys_stop to nothing
         if ys_left is not "" then
-            if yq_engine.ye_is_int_text(ys_left) is no or length(ys_left) > 10 then
+            if yq_engine.ye_is_int_text(ys_left) is no then
                 give back {ok: no, start: nothing, stop: nothing, message: "slice start must be a bounded integer"}
             end
+            if length(ys_left) > 6 then
+                give back {ok: no, start: nothing, stop: nothing, message: "path index exceeds the supported range"}
+            end
             try
-                set ys_start to math.floor(to_number(ys_left))
+                set ys_start to to_number(ys_left)
             catch error
                 give back {ok: no, start: nothing, stop: nothing, message: "slice start must be an integer"}
             end
+            if not is_number(ys_start) or math.floor(ys_start) is not ys_start then
+                give back {ok: no, start: nothing, stop: nothing, message: "slice start must be an integer"}
+            end
+            set ys_start to math.floor(ys_start)
+            if ys_start < -YE_MAX_INDEX or ys_start > YE_MAX_INDEX then
+                give back {ok: no, start: nothing, stop: nothing, message: "path index exceeds the supported range"}
+            end
         end
         if ys_right is not "" then
-            if yq_engine.ye_is_int_text(ys_right) is no or length(ys_right) > 10 then
+            if yq_engine.ye_is_int_text(ys_right) is no then
                 give back {ok: no, start: nothing, stop: nothing, message: "slice end must be a bounded integer"}
             end
+            if length(ys_right) > 6 then
+                give back {ok: no, start: nothing, stop: nothing, message: "path index exceeds the supported range"}
+            end
             try
-                set ys_stop to math.floor(to_number(ys_right))
+                set ys_stop to to_number(ys_right)
             catch error
                 give back {ok: no, start: nothing, stop: nothing, message: "slice end must be an integer"}
+            end
+            if not is_number(ys_stop) or math.floor(ys_stop) is not ys_stop then
+                give back {ok: no, start: nothing, stop: nothing, message: "slice end must be an integer"}
+            end
+            set ys_stop to math.floor(ys_stop)
+            if ys_stop < -YE_MAX_INDEX or ys_stop > YE_MAX_INDEX then
+                give back {ok: no, start: nothing, stop: nothing, message: "path index exceeds the supported range"}
             end
         end
         give back {ok: yes, start: ys_start, stop: ys_stop, message: ""}
@@ -945,14 +980,69 @@ module YqEngine
                     end
                     set ycp_cur to ycp_cur[ycp_pos]
                 else
-                    if is_list(ycp_cur) and ycp_token < length(ycp_cur) then
-                        set ycp_cur to ycp_cur[ycp_token]
+                    if is_list(ycp_cur) then
+                        if ycp_token < length(ycp_cur) then
+                            set ycp_cur to ycp_cur[ycp_token]
+                        else
+                            set ycp_cur to nothing
+                        end
                     else
                         set ycp_cur to nothing
                     end
                 end
             end
             set ycp_i to ycp_i + 1
+        end
+        give back ""
+    end
+
+    to ye_assignment_path_error(ap_doc, ap_path)
+        import yq_engine
+        set ap_cur to ap_doc
+        set ap_i to 0
+        while ap_i < length(ap_path)
+            set ap_token to ap_path[ap_i]
+            if is_text(ap_token) then
+                if ap_cur is "" then
+                    set ap_cur to nothing
+                end
+                if ap_cur is not nothing then
+                    if is_record(ap_cur) is no then
+                        give back "cannot assign key '" + ap_token + "' on " + to_text(type_of(ap_cur))
+                    end
+                    if yq_engine.ye_has_key(ap_cur, ap_token) is yes then
+                        set ap_cur to collections.field(ap_cur, ap_token)
+                    else
+                        set ap_cur to nothing
+                    end
+                end
+            else
+                if is_number(ap_token) is no then
+                    give back "array index must be a number"
+                end
+                if ap_token < -YE_MAX_INDEX or ap_token > YE_MAX_INDEX then
+                    give back "path index exceeds the supported range"
+                end
+                if ap_cur is nothing or ap_cur is "" then
+                    if ap_token < 0 then
+                        give back "out of bounds negative array index"
+                    end
+                else
+                    if is_list(ap_cur) is no then
+                        give back "cannot index " + to_text(type_of(ap_cur)) + " with number"
+                    end
+                    set ap_pos to yq_engine.ye_normalize_index(ap_token, length(ap_cur))
+                    if ap_pos < 0 or ap_pos >= length(ap_cur) then
+                        if ap_token < 0 then
+                            give back "out of bounds negative array index"
+                        end
+                        set ap_cur to nothing
+                    else
+                        set ap_cur to ap_cur[ap_pos]
+                    end
+                end
+            end
+            set ap_i to ap_i + 1
         end
         give back ""
     end
@@ -1285,10 +1375,19 @@ module YqEngine
     to ye_eval_jq(yj_expression, yj_value)
         import jq_cli
         import yq_engine
+        import jq_core
+        set yj_input_finite to jq_core.jq_finite_error(yj_value)
+        if yj_input_finite is not "" then
+            give back {ok: no, values: [], message: yj_input_finite, line: 1, column: 1}
+        end
         set yj_normalized to yq_engine.ye_normalize_stars(yj_expression)
         set yj_run to jq_cli.run_filter(yj_normalized, yj_value)
         if yj_run.ok is no then
             give back {ok: no, values: [], message: yj_run.message, line: yj_run.line, column: yj_run.column}
+        end
+        set yj_out_finite to jq_core.jq_finite_error(yj_run.values)
+        if yj_out_finite is not "" then
+            give back {ok: no, values: [], message: yj_out_finite, line: 1, column: 1}
         end
         give back {ok: yes, values: yj_run.values, message: ""}
     end
@@ -1334,8 +1433,12 @@ module YqEngine
 
     to ye_checked_arith(yca_op, yca_left, yca_right)
         import yq_engine
+        import jq_core
         if not is_number(yca_left) or not is_number(yca_right) then
             give back {ok: no, value: nothing, message: "arithmetic requires numbers"}
+        end
+        if jq_core.jq_number_is_finite(yca_left) is no or jq_core.jq_number_is_finite(yca_right) is no then
+            give back {ok: no, value: nothing, message: "arithmetic operand is not finite"}
         end
         set yca_value to nothing
         try
@@ -1501,6 +1604,19 @@ module YqEngine
                 if ya_cerr0 is not "" then
                     give back {ok: no, doc: ya_doc, mutated: yes, message: ya_cerr0}
                 end
+                set ya_aerr0 to yq_engine.ye_assignment_path_error(ya_doc, ya_concrete0)
+                if ya_aerr0 is not "" then
+                    give back {ok: no, doc: ya_doc, mutated: no, message: ya_aerr0}
+                end
+            end
+        else
+            set ya_vt to 0
+            while ya_vt < length(ya_targets)
+                set ya_aerr to yq_engine.ye_assignment_path_error(ya_doc, ya_targets[ya_vt].path)
+                if ya_aerr is not "" then
+                    give back {ok: no, doc: ya_doc, mutated: no, message: ya_aerr}
+                end
+                set ya_vt to ya_vt + 1
             end
         end
         if ya_found.op is "=" then
@@ -1825,10 +1941,22 @@ module YqEngine
 
     to ye_eval_expression(f34_expression, f34_doc)
         import yq_engine
+        import jq_core
+        set f34_finite to jq_core.jq_finite_error(f34_doc)
+        if f34_finite is not "" then
+            give back {ok: no, values: [], mutated: no, doc: f34_doc, message: f34_finite, line: 1, column: 1}
+        end
         set f34_ctx to yq_engine.ye_pool_acquire()
         try
             yq_engine.ye_ctx_reset(f34_ctx)
-            give back yq_engine.ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
+            set f34_res to yq_engine.ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
+            if f34_res.ok is yes then
+                set f34_out_finite to jq_core.jq_finite_error(f34_res.values)
+                if f34_out_finite is not "" then
+                    give back {ok: no, values: [], mutated: f34_res.mutated, doc: f34_doc, message: f34_out_finite, line: 1, column: 1}
+                end
+            end
+            give back f34_res
         finally
             yq_engine.ye_pool_release(f34_ctx)
         end
@@ -1836,8 +1964,13 @@ module YqEngine
 
     to ye_eval_expression_ctx(f34_expression, f34_doc, f34_ctx)
         import yq_engine
+        import jq_core
         if not is_text(f34_expression) then
             give back {ok: no, values: [], mutated: no, doc: f34_doc, message: "expression must be text", line: 1, column: 1}
+        end
+        set f34_doc_finite to jq_core.jq_finite_error(f34_doc)
+        if f34_doc_finite is not "" then
+            give back {ok: no, values: [], mutated: no, doc: f34_doc, message: f34_doc_finite, line: 1, column: 1}
         end
         set f34_parts to yq_engine.ye_split_top(f34_expression, "|")
         if yq_engine.ye_is_mutation(f34_expression) is no then
@@ -1857,6 +1990,9 @@ module YqEngine
                         set f34_vals to push(f34_vals, f34_match.value)
                     end
                     give back {ok: yes, values: f34_vals, mutated: no, doc: f34_doc, message: "", line: 1, column: 1}
+                end
+                if text.contains(f34_p.message, "path index exceeds") then
+                    give back {ok: no, values: [], mutated: no, doc: f34_doc, message: f34_p.message, line: 1, column: 1}
                 end
             end
             set f34_plain to yq_engine.ye_eval_jq(f34_expression, f34_doc)
@@ -2006,6 +2142,11 @@ module YqEngine
         import yq_engine
         import yq_yaml
         import yq_xml
+        import jq_core
+        set ys_docs_finite to jq_core.jq_finite_error(ys_docs)
+        if ys_docs_finite is not "" then
+            give back {ok: no, output: "", message: ys_docs_finite}
+        end
         set ys_fmt to yq_engine.ye_normalize_format(ys_format)
         if ys_fmt is "" then
             set ys_fmt to "yaml"
@@ -2084,6 +2225,14 @@ module YqEngine
 
     to ye_render_values(yrv_values, yrv_format, yrv_options)
         import yq_engine
+        import jq_core
+        if not is_list(yrv_values) then
+            give back {ok: no, output: "", message: "values must be a list"}
+        end
+        set yrv_values_finite to jq_core.jq_finite_error(yrv_values)
+        if yrv_values_finite is not "" then
+            give back {ok: no, output: "", message: yrv_values_finite}
+        end
         set yrv_raw to no
         if is_record(yrv_options) then
             if yq_engine.ye_has_key(yrv_options, "raw_output") and yrv_options.raw_output is yes then

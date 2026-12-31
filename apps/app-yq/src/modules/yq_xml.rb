@@ -12,7 +12,7 @@ module YqXml
         set pinit_i to 0
         while pinit_i < 24
             set pinit_ctx to new channel(1)
-            channel.send(pinit_ctx, {frames: [], nodes: 0, out_bytes: 0, error: ""})
+            channel.send(pinit_ctx, {frames: [], nodes: 0, attrs: 0, entities: 0, out_bytes: 0, error: ""})
             channel.send(pinit_pool, pinit_ctx)
             set pinit_i to pinit_i + 1
         end
@@ -32,6 +32,9 @@ module YqXml
     constant XX_MAX_CHILDREN to 1024
     constant XX_MAX_NODES to 8192
     constant XX_MAX_TOTAL_NODES to 8192
+    constant XX_MAX_TOTAL_ATTRS to 16384
+    constant XX_MAX_ENTITIES to 100000
+    constant XX_MAX_TOTAL_ENTITIES to 100000
     constant XX_MAX_OUTPUT_BYTES to 4194304
     constant XX_MAX_INPUT_CHARS to 16777216
     constant XX_MAX_INPUT_BYTES to 16777216
@@ -388,7 +391,7 @@ module YqXml
         give back xh_v
     end
 
-    to xx_decode_entities(xd_text, xd_offset)
+    to xx_decode_entities(xd_text, xd_offset, xd_ctx)
         import yq_xml
         import yq_yaml
         set xd_parts to []
@@ -398,6 +401,14 @@ module YqXml
             give back {ok: yes, text: "", next: 0, message: ""}
         end
         set xd_amp_count to text.count(xd_text, "&")
+        if xd_amp_count > XX_MAX_ENTITIES then
+            give back {ok: no, text: "", next: 0, message: "XML text exceeds " + to_text(XX_MAX_ENTITIES) + " entities"}
+        end
+        if is_record(xd_ctx) and xd_amp_count > 0 then
+            if yq_xml.xx_charge_entities(xd_ctx, xd_amp_count) is no then
+                give back {ok: no, text: "", next: 0, message: "XML document exceeds " + to_text(XX_MAX_TOTAL_ENTITIES) + " entities"}
+            end
+        end
         if xd_amp_count is 0 then
             if xd_n > XX_MAX_INPUT_CHARS then
                 give back {ok: no, text: "", next: 0, message: "XML decoded text exceeds " + to_text(XX_MAX_INPUT_CHARS) + " characters"}
@@ -565,7 +576,7 @@ module YqXml
 
     to xx_new_ctx()
         set xnc_ctx to new channel(1)
-        channel.send(xnc_ctx, {frames: [], nodes: 0, out_bytes: 0, error: ""})
+        channel.send(xnc_ctx, {frames: [], nodes: 0, attrs: 0, entities: 0, out_bytes: 0, error: ""})
         give back xnc_ctx
     end
     to xx_ctx_reset(xnc_ctx)
@@ -573,12 +584,42 @@ module YqXml
         try
             set xnc_state.frames to []
             set xnc_state.nodes to 0
+            set xnc_state.attrs to 0
+            set xnc_state.entities to 0
             set xnc_state.out_bytes to 0
             set xnc_state.error to ""
         finally
             channel.send(xnc_ctx, xnc_state)
         end
         give back xnc_ctx
+    end
+    to xx_charge_attr(xca_ctx)
+        set xca_state to channel.receive(xca_ctx)
+        set xca_ok to no
+        try
+            set xca_next to xca_state.attrs + 1
+            if xca_next <= XX_MAX_TOTAL_ATTRS then
+                set xca_state.attrs to xca_next
+                set xca_ok to yes
+            end
+        finally
+            channel.send(xca_ctx, xca_state)
+        end
+        give back xca_ok
+    end
+    to xx_charge_entities(xce_ctx, xce_count)
+        set xce_state to channel.receive(xce_ctx)
+        set xce_ok to no
+        try
+            set xce_next to xce_state.entities + xce_count
+            if xce_next <= XX_MAX_TOTAL_ENTITIES then
+                set xce_state.entities to xce_next
+                set xce_ok to yes
+            end
+        finally
+            channel.send(xce_ctx, xce_state)
+        end
+        give back xce_ok
     end
     to xx_charge_node(xcn_ctx)
         set xcn_state to channel.receive(xcn_ctx)
@@ -828,6 +869,9 @@ module YqXml
                 if length(xe_attrs) >= XX_MAX_ATTRS then
                     give back xx_error(xe_text, xe_i, "element <" + xe_name + "> exceeds " + to_text(XX_MAX_ATTRS) + " attributes")
                 end
+                if yq_xml.xx_charge_attr(xx_ctx) is no then
+                    give back xx_error(xe_text, xe_i, "XML document exceeds " + to_text(XX_MAX_TOTAL_ATTRS) + " attributes")
+                end
                 set xe_i to yq_xml.xx_skip_space(xe_text, xe_attr_res.next)
                 if xx_char(xe_text, xe_i) is not "=" then
                     give back xx_error(xe_text, xe_i, "expected '=' after attribute " + xe_attr)
@@ -846,7 +890,7 @@ module YqXml
                 if text.contains(xe_raw_val, "<") then
                     give back xx_error(xe_text, xe_i, "raw '<' is not allowed in attribute " + xe_attr)
                 end
-                set xe_dec to yq_xml.xx_decode_entities(xe_raw_val, xe_i)
+                set xe_dec to yq_xml.xx_decode_entities(xe_raw_val, xe_i, xx_ctx)
                 if xe_dec.ok is no then
                     give back xx_error(xe_text, xe_i, xe_dec.message)
                 end
@@ -968,7 +1012,7 @@ module YqXml
                 if text.contains(xe_raw_text, "]]>") then
                     give back xx_error(xe_text, xe_i, "']]>' is not allowed in character data")
                 end
-                set xe_dec_text to yq_xml.xx_decode_entities(xe_raw_text, xe_i)
+                set xe_dec_text to yq_xml.xx_decode_entities(xe_raw_text, xe_i, xx_ctx)
                 if xe_dec_text.ok is no then
                     give back xx_error(xe_text, xe_i, xe_dec_text.message)
                 end
@@ -1078,10 +1122,18 @@ module YqXml
 
     to xx_parse_documents(xpd_text)
         import yq_xml
+        import jq_core
         set xpd_ctx to yq_xml.xx_pool_acquire()
         try
             yq_xml.xx_ctx_reset(xpd_ctx)
-            give back yq_xml.xx_parse_documents_ctx(xpd_text, xpd_ctx)
+            set xpd_result to yq_xml.xx_parse_documents_ctx(xpd_text, xpd_ctx)
+            if is_record(xpd_result) and xpd_result.ok is yes then
+                set xpd_finite to jq_core.jq_finite_error(xpd_result.docs)
+                if xpd_finite is not "" then
+                    give back {ok: no, docs: [], records: [], errors: [{message: xpd_finite, line: 1, column: 1}], message: xpd_finite}
+                end
+            end
+            give back xpd_result
         finally
             yq_xml.xx_pool_release(xpd_ctx)
         end
@@ -1507,6 +1559,9 @@ module YqXml
             give back "XML output exceeds " + to_text(XX_MAX_OUTPUT_BYTES) + " bytes"
         end
         if xv_mode is "attr" then
+            // Standalone callers have no attribute name; tree validation uses
+            // xx_validate_attr_output below so the serialized name bytes are
+            // charged too.
             if yq_xml.xx_output_charge(xx_ctx, yq_xml.xx_text_bytes(yq_xml.xx_escape_attr(xv_raw)) + 4) is no then
                 give back yq_xml.xx_output_error(xx_ctx)
             end
@@ -1516,6 +1571,23 @@ module YqXml
             end
         end
         give back yq_xml.xx_control_error(xv_raw)
+    end
+
+    to xx_validate_attr_output(xva_name, xva_value, xx_ctx)
+        import yq_xml
+        set xva_kind_err to yq_xml.xx_scalar_kind_error(xva_value)
+        if xva_kind_err is not "" then
+            give back xva_kind_err
+        end
+        set xva_raw to yq_xml.xx_scalar_text(xva_value)
+        if yq_xml.xx_text_bytes(xva_raw) > XX_MAX_OUTPUT_BYTES then
+            give back "XML output exceeds " + to_text(XX_MAX_OUTPUT_BYTES) + " bytes"
+        end
+        set xva_charge_err to yq_xml.xx_charge_attr_output(xx_ctx, xva_name, xva_value)
+        if xva_charge_err is not "" then
+            give back xva_charge_err
+        end
+        give back yq_xml.xx_control_error(xva_raw)
     end
 
     to xx_validate_tree(xv_name, xv_value, xv_depth, xx_ctx)
@@ -1547,12 +1619,16 @@ module YqXml
         end
         if is_record(xv_value) then
             set xv_child_count to 0
+            set xv_attr_count to 0
             set xv_node_count to 0
             set xv_has_nodes to no
             set xv_has_content to no
             for each xv_count_key in keys(xv_value)
                 if xv_count_key is not "+content" and xv_count_key is not "+nodes" and text.starts_with(xv_count_key, "+@") is no then
                     set xv_child_count to xv_child_count + 1
+                end
+                if text.starts_with(xv_count_key, "+@") is yes then
+                    set xv_attr_count to xv_attr_count + 1
                 end
                 if xv_count_key is "+content" then
                     set xv_has_content to yes
@@ -1568,6 +1644,9 @@ module YqXml
             if xv_child_count > XX_MAX_CHILDREN then
                 give back "XML element <" + to_text(xv_name) + "> exceeds " + to_text(XX_MAX_CHILDREN) + " child elements"
             end
+            if xv_attr_count > XX_MAX_ATTRS then
+                give back "XML element <" + to_text(xv_name) + "> exceeds " + to_text(XX_MAX_ATTRS) + " attributes"
+            end
             if xv_node_count > XX_MAX_NODES then
                 give back "XML element <" + to_text(xv_name) + "> exceeds " + to_text(XX_MAX_NODES) + " nodes"
             end
@@ -1576,6 +1655,43 @@ module YqXml
             end
             if xv_has_content is yes and xv_child_count > 0 then
                 give back "XML element <" + to_text(xv_name) + "> cannot combine +content with child elements"
+            end
+            if xv_has_nodes is yes and xv_child_count > 0 then
+                // Parsed mixed-content elements carry both a synchronized +nodes
+                // list and named child accessors. Allow that representation only
+                // when every child accessor is fully represented by the nodes;
+                // otherwise serialization would silently discard child data.
+                set xv_nodes_val to collections.field(xv_value, "+nodes")
+                if not is_list(xv_nodes_val) then
+                    give back "XML element <" + to_text(xv_name) + "> cannot combine +nodes with child elements"
+                end
+                for each xv_ckey in keys(xv_value)
+                    if xv_ckey is not "+content" and xv_ckey is not "+nodes" and text.starts_with(xv_ckey, "+@") is no then
+                        set xv_cval to collections.field(xv_value, xv_ckey)
+                        set xv_expected to []
+                        if is_list(xv_cval) then
+                            set xv_expected to xv_cval
+                        else
+                            set xv_expected to [xv_cval]
+                        end
+                        set xv_got to []
+                        for each xv_n in xv_nodes_val
+                            if is_record(xv_n) and xv_n.kind is "elem" and xv_n.name is xv_ckey then
+                                set xv_got to push(xv_got, xv_n.value)
+                            end
+                        end
+                        if length(xv_got) is not length(xv_expected) then
+                            give back "XML element <" + to_text(xv_name) + "> cannot combine +nodes with mismatched child elements"
+                        end
+                        set xv_ci to 0
+                        while xv_ci < length(xv_expected)
+                            if xv_got[xv_ci] is not xv_expected[xv_ci] then
+                                give back "XML element <" + to_text(xv_name) + "> cannot combine +nodes with mismatched child elements"
+                            end
+                            set xv_ci to xv_ci + 1
+                        end
+                    end
+                end
             end
             for each xv_key in keys(xv_value)
                 set xv_child to collections.field(xv_value, xv_key)
@@ -1622,7 +1738,10 @@ module YqXml
                     if is_record(xv_child) or is_list(xv_child) then
                         give back "XML attribute '" + xv_attr + "' must be a scalar"
                     end
-                    set xv_at_err to yq_xml.xx_validate_scalar_output(xv_child, "attr", xx_ctx)
+                    if yq_xml.xx_charge_attr(xx_ctx) is no then
+                        give back "XML document exceeds " + to_text(XX_MAX_TOTAL_ATTRS) + " attributes"
+                    end
+                    set xv_at_err to yq_xml.xx_validate_attr_output(xv_attr, xv_child, xx_ctx)
                     if xv_at_err is not "" then
                         give back xv_at_err
                     end
@@ -1644,6 +1763,11 @@ module YqXml
 
     to xx_stringify_checked(xs_value)
         import yq_xml
+        import jq_core
+        set xs_finite to jq_core.jq_finite_error(xs_value)
+        if xs_finite is not "" then
+            give back {ok: no, output: "", message: xs_finite}
+        end
         set xs_ctx to yq_xml.xx_pool_acquire()
         try
             yq_xml.xx_ctx_reset(xs_ctx)

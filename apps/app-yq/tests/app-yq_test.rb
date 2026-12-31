@@ -230,7 +230,7 @@ end
 test "app-yq: in-place edits are atomic, preserve content on error and can back up"
     import yq_cli
     import uuid
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set fixture_name to "app_yq_" + text.replace(uuid.generate(), "-", "") + "_inplace_unit.yaml"
     set path to fixture_dir + "/" + fixture_name
     set backup_path to path + ".backup"
@@ -307,8 +307,12 @@ test "app-yq: library helpers evaluate text and documents"
     expect text_result.ok to be yes
     expect text_result.values to be [3]
     set xml_result to yq_cli.yq_run_text(".root.name", "<root><name>Alice</name></root>", "xml", nothing)
-    expect xml_result.ok to be yes
+    expect xml_result.ok to be no
     expect xml_result.values to be ["Alice"]
+    expect text.contains(xml_result.message, "XML output requires a record") to be yes
+    set xml_record_result to yq_cli.yq_run_text(".root", "<root><name>Alice</name></root>", "xml", nothing)
+    expect xml_record_result.ok to be yes
+    expect text.contains(xml_record_result.output, "<name>Alice</name>") to be yes
     set doc_result to yq_cli.yq_run_document(".a + 1", {a: 4}, "yaml", nothing)
     expect doc_result.values to be [5]
     set invalid to yq_cli.yq_run_text(".", "{\"a\": 1,}", "json", nothing)
@@ -395,6 +399,20 @@ test "app-yq: YAML anchors, aliases and unicode escapes are strict"
     expect lone.ok to be no
     set bad_hex to yq_yaml.yy_parse_documents("e: \"\\u12G4\"\n")
     expect bad_hex.ok to be no
+    set bf to yq_yaml.yy_parse_documents("b: \"\\b\"\nf: \"\\f\"\n")
+    expect bf.ok to be yes
+    expect bf.docs[0].b to be bytes.text([8])
+    expect bf.docs[0].f to be bytes.text([12])
+    set quoted_b to yq_yaml.yy_quote_text(bytes.text([8]))
+    set quoted_f to yq_yaml.yy_quote_text(bytes.text([12]))
+    expect text.contains(quoted_b, "\\b") to be yes
+    expect text.contains(quoted_f, "\\f") to be yes
+    set back_b to yq_yaml.yy_parse_documents("k: " + quoted_b + "\n")
+    expect back_b.ok to be yes
+    expect back_b.docs[0].k to be bytes.text([8])
+    set back_f to yq_yaml.yy_parse_documents("k: " + quoted_f + "\n")
+    expect back_f.ok to be yes
+    expect back_f.docs[0].k to be bytes.text([12])
 end
 
 test "app-yq: XML mixed content order is preserved and serialization validates names"
@@ -427,6 +445,10 @@ test "app-yq: XML mixed content order is preserved and serialization validates n
     set mixed_bad_rec to collections.namedtuple(["+content", "+nodes"], ["x", [{kind: "elem", name: "bad name", value: "1"}]])
     set cli_bad to yq_xml.xx_stringify_checked({root: mixed_bad_rec})
     expect cli_bad.ok to be no
+    set nodes_child_rec to collections.namedtuple(["+nodes", "child"], [[], "x"])
+    set nodes_child to yq_xml.xx_stringify_checked({root: nodes_child_rec})
+    expect nodes_child.ok to be no
+    expect text.contains(nodes_child.message, "+nodes") to be yes
 end
 
 test "app-yq: jq compatibility handles flatten, values, nan, has and tonumber"
@@ -458,6 +480,16 @@ test "app-yq: jq compatibility handles flatten, values, nan, has and tonumber"
     expect num_exp.ok to be no
     set num_nan to jq_cli.run_filter("tonumber", "NaN")
     expect num_nan.ok to be no
+    set digit_chunk to "9"
+    set di to 0
+    while di < 24
+        set digit_chunk to digit_chunk + digit_chunk
+        set di to di + 1
+    end
+    expect length(digit_chunk) to be 16777216
+    set huge_num to jq_cli.run_filter("tonumber", digit_chunk)
+    expect huge_num.ok to be no
+    expect text.contains(huge_num.message, "exceed") to be yes
 end
 
 test "app-yq: object construction explosion is bounded"
@@ -704,6 +736,24 @@ test "app-yq: reverse and repeated XML text scale linearly"
     expect length(parsed.docs[0].a) to be 3000
 end
 
+test "app-yq: huge plain YAML text validates without repeated byte-list allocation"
+    import yq_yaml
+    set chunk to "a"
+    set bi to 0
+    while bi < 24
+        set chunk to chunk + chunk
+        set bi to bi + 1
+    end
+    expect length(chunk) to be 16777216
+    set body_len to 16777216 - 4
+    set body to text.slice(chunk, 0, body_len)
+    set huge_yaml to "a: " + body + "\n"
+    expect length(huge_yaml) to be 16777216
+    set parsed to yq_yaml.yy_parse_documents(huge_yaml)
+    expect parsed.ok to be yes
+    expect length(parsed.docs[0].a) to be body_len
+end
+
 test "app-yq: huge plain XML text and attributes decode without entity allocation blowup"
     import yq_xml
     set chunk to "a"
@@ -816,7 +866,7 @@ end
 test "app-yq: in-place backup collisions are rejected transactionally"
     import yq_cli
     import uuid
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set run_id to text.replace(uuid.generate(), "-", "")
     set base to fixture_dir + "/app_yq_" + run_id + "_inplace_collision_a.yaml"
     set sibling to base + ".bak"
@@ -895,7 +945,7 @@ end
 test "app-yq: in-place temp namespace collisions are preserved and atomic writes leave no leftovers"
     import yq_cli
     import uuid
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set fixture_name to "app_yq_" + text.replace(uuid.generate(), "-", "") + "_inplace_noatomic.yaml"
     set path to fixture_dir + "/" + fixture_name
     set backup to path + ".bak"
@@ -942,7 +992,7 @@ test "app-yq: oversized real files are rejected from metadata before reading"
     import yq_cli
     import jq_cli
     import uuid
-    set path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_oversize_unit.yaml"
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_oversize_unit.yaml"
     try
         files.write(path, "12345")
         set yq_result to yq_cli.yc_collect_inputs([path], "", {max_input_chars: 100, max_input_bytes: 4})
@@ -1085,7 +1135,7 @@ test "app-yq: YAML parser rejects unsafe characters and serializer escapes them"
         set emitted to yq_yaml.yy_stringify_documents([{k: value}])
         expect emitted to be ""
     end
-    set escaped_forbidden to ["k: \"\\u0001\"\n", "k: \"\\u007f\"\n", "k: \"\\u0080\"\n", "k: \"\\u202e\"\n", "k: \"\\ufffe\"\n", "k: \"\\b\"\n", "k: \"\\f\"\n"]
+    set escaped_forbidden to ["k: \"\\u0001\"\n", "k: \"\\u007f\"\n", "k: \"\\u0080\"\n", "k: \"\\u202e\"\n", "k: \"\\ufffe\"\n"]
     for each escaped_text in escaped_forbidden
         set escaped_parse to yq_yaml.yy_parse_documents(escaped_text)
         expect escaped_parse.ok to be no
@@ -1177,7 +1227,7 @@ test "app-yq: symlink and non-regular paths are rejected and backups are atomic"
     set dir_write to yq_cli.yc_write_inplace("tests/fixtures", "a: 1\n", "a: 2\n", defaults)
     expect dir_write.ok to be no
     expect text.contains(dir_write.message, "symlink or non-regular") to be yes
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set fixture_name to "app_yq_" + text.replace(uuid.generate(), "-", "") + "_inplace_direct_backup.yaml"
     set target to fixture_dir + "/" + fixture_name
     set backup to target + ".bak"
@@ -1246,7 +1296,7 @@ test "app-yq: bounded stream readers reject oversized input incrementally"
     import jq_cli
     import files
     import uuid
-    set stream_path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stdin_stream_limit.txt"
+    set stream_path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stdin_stream_limit.txt"
     try
         files.write(stream_path, "ab\ncd\nef\n")
         set h1 to files.open_lines(stream_path)
@@ -1537,8 +1587,8 @@ test "app-yq: aggregate input file and byte budgets are enforced"
     import yq_cli
     import uuid
     set budget_id to text.replace(uuid.generate(), "-", "")
-    set p1 to "/tmp/opencode/app_yq_" + budget_id + "_budget_one.yaml"
-    set p2 to "/tmp/opencode/app_yq_" + budget_id + "_budget_two.yaml"
+    set p1 to "tests/fixtures/tmp/app_yq_" + budget_id + "_budget_one.yaml"
+    set p2 to "tests/fixtures/tmp/app_yq_" + budget_id + "_budget_two.yaml"
     try
         files.write(p1, "a: 1\n")
         files.write(p2, "b: 2\n")
@@ -1571,7 +1621,7 @@ test "app-yq: stream readers preserve exact bytes and reject on exact limits"
     import jq_cli
     import files
     import uuid
-    set stream_path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stream_exact.txt"
+    set stream_path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stream_exact.txt"
     try
         files.write(stream_path, "abc")
         set h1 to files.open_lines(stream_path)
@@ -1718,7 +1768,7 @@ end
 test "app-yq: repeated failed in-place operations do not exhaust descriptors"
     import yq_cli
     import uuid
-    set path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_fd_cleanup.yaml"
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_fd_cleanup.yaml"
     set backup to path + ".bak"
     try
         files.write(path, "a: 1\n")
@@ -1797,7 +1847,7 @@ test "app-yq: backup suffixes reject unicode format and noncharacter controls"
     end
     expect yq_cli.yc_backup_suffix_error(".bak") to be ""
     import uuid
-    set path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_backup_unicode_suffix.yaml"
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_backup_unicode_suffix.yaml"
     try
         files.write(path, "a: 1\n")
         set bidi to bytes.text([226, 128, 174])
@@ -1875,7 +1925,7 @@ end
 test "app-yq: in-place writes reject stale content and backups capture original bytes"
     import yq_cli
     import uuid
-    set target to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stale_content.yaml"
+    set target to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stale_content.yaml"
     set backup to target + ".bak"
     try
         files.write(target, "a: 9\n")
@@ -1922,8 +1972,8 @@ test "app-yq: failed multi-file in-place rollback clears mutated status"
     import yq_cli
     import uuid
     set rollback_id to text.replace(uuid.generate(), "-", "")
-    set first to "/tmp/opencode/app_yq_" + rollback_id + "_rollback_first.yaml"
-    set second to "/tmp/opencode/app_yq_" + rollback_id + "_rollback_second.yaml"
+    set first to "tests/fixtures/tmp/app_yq_" + rollback_id + "_rollback_first.yaml"
+    set second to "tests/fixtures/tmp/app_yq_" + rollback_id + "_rollback_second.yaml"
     set first_backup to first + ".bak"
     try
         files.write(first, "a: 1\n")
@@ -2330,7 +2380,7 @@ end
 test "app-yq: in-place input collection errors abort before any mutation or backup"
     import yq_cli
     import uuid
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set run_id to text.replace(uuid.generate(), "-", "")
     set good to fixture_dir + "/app_yq_" + run_id + "_collect_good.yaml"
     set missing to fixture_dir + "/app_yq_" + run_id + "_collect_missing.yaml"
@@ -2367,7 +2417,7 @@ end
 test "app-yq: adversarial rename and symlink swaps fail closed"
     import yq_cli
     import uuid
-    set fixture_dir to "/tmp/opencode"
+    set fixture_dir to "tests/fixtures/tmp"
     set run_id to text.replace(uuid.generate(), "-", "")
     set target to fixture_dir + "/app_yq_" + run_id + "_race_target.yaml"
     set other to fixture_dir + "/app_yq_" + run_id + "_race_other.yaml"
@@ -2680,7 +2730,7 @@ test "app-yq: pinned in-place reads are bounded by metadata"
     import yq_cli
     import jq_core
     import uuid
-    set path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_pinned_read.yaml"
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_pinned_read.yaml"
     files.write(path, "a: 1\n")
     set pin to jq_core.jq_pinned_open(path)
     expect pin.ok to be yes
@@ -3017,7 +3067,7 @@ test "app-yq: atomic in-place safety status reports core durability and mode lim
     expect status.durable_to_power_loss to be no
     expect status.residual_toctou_window to be yes
     expect length(status.core_blockers) to be 3
-    set path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_safety_status.yaml"
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_safety_status.yaml"
     try
         files.write(path, "a: 1\n")
         set st to path.lstat(path)
@@ -3032,9 +3082,9 @@ test "app-yq: atomic in-place safety status reports core durability and mode lim
         expect written.ok to be yes
         expect files.read(path) to be "a: 2\n"
         expect files.read(path + ".bak") to be "a: 1\n"
-        set listing to path.list("/tmp/opencode")
+        set listing to path.list("tests/fixtures/tmp")
         for each name in listing
-            if text.starts_with(name, "/tmp/opencode/app_yq_") is yes then
+            if text.starts_with(name, "tests/fixtures/tmp/app_yq_") is yes then
                 expect text.contains(name, "_safety_status.yaml.yq.tmp.") to be no
             end
         end
@@ -3053,7 +3103,7 @@ end
 test "app-yq: in-place refuses no-result, missing-path and empty-output rewrites"
     import yq_cli
     import uuid
-    set guard_dir to "/tmp/opencode"
+    set guard_dir to "tests/fixtures/tmp"
     set guard_id to text.replace(uuid.generate(), "-", "")
     set guard_one to guard_dir + "/app_yq_" + guard_id + "_guard_one.yaml"
     set guard_two to guard_dir + "/app_yq_" + guard_id + "_guard_two.yaml"
@@ -3101,7 +3151,7 @@ test "app-yq: stream reader preserves exact trailing newlines, blank lines and C
     import yq_cli
     import jq_cli
     import uuid
-    set exact_path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stream_exact_newlines.txt"
+    set exact_path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_stream_exact_newlines.txt"
     set samples to ["abc", "abc\n", "abc\n\n\n", "a\r\nb\r\n", "\r\n", "line\r\n\r\n", "x\ny\n"]
     try
         for each sample in samples
@@ -3156,6 +3206,10 @@ test "app-yq: XML rejects combining +content with child elements"
     set bad to yq_xml.xx_stringify_checked({root: bad_rec})
     expect bad.ok to be no
     expect text.contains(bad.message, "+content") to be yes
+    set bad_nodes_rec to collections.namedtuple(["child", "+nodes"], ["x", []])
+    set bad_nodes to yq_xml.xx_stringify_checked({root: bad_nodes_rec})
+    expect bad_nodes.ok to be no
+    expect text.contains(bad_nodes.message, "+nodes") to be yes
     set parsed_nodes to yq_xml.xx_parse_documents("<p>a<b>x</b>c</p>")
     expect parsed_nodes.ok to be yes
     set nodes to collections.field(parsed_nodes.docs[0].p, "+nodes")
@@ -3243,7 +3297,7 @@ test "app-yq: crash leftovers and backup collisions stay transactional"
     import jq_core
     import uuid
     set crash_id to text.replace(uuid.generate(), "-", "")
-    set target to "/tmp/opencode/app_yq_" + crash_id + "_crash_target.yaml"
+    set target to "tests/fixtures/tmp/app_yq_" + crash_id + "_crash_target.yaml"
     set backup to target + ".bak"
     set staged to target + ".yq.tmp.crashleftover.0"
     try
@@ -3260,7 +3314,7 @@ test "app-yq: crash leftovers and backup collisions stay transactional"
         expect files.read(staged) to be "a: truncated"
         // A hard-linked/aliased input path still collides with the backup
         // destination via canonical identity rather than lexical equality.
-        set alias_path to "/tmp/opencode/./" + "app_yq_" + crash_id + "_crash_target.yaml.bak"
+        set alias_path to "tests/fixtures/tmp/./" + "app_yq_" + crash_id + "_crash_target.yaml.bak"
         set collides to yq_cli.yc_backup_path_collides(alias_path, [{name: backup, text: "a: 1\n"}])
         expect collides to be yes
         set direct_collision to yq_cli.yc_write_inplace(target, "a: 2\n", "a: 3\n", opts)
@@ -3359,14 +3413,14 @@ test "app-yq: XML repeated entities and mixed text nodes scan linearly"
     expect text.starts_with(tail_text, "&&&") to be yes
 end
 
-test "app-yq: non-regular stream fallback preserves exact YAML block scalars and caps oversized lines"
+test "app-yq: regular-file stream reader preserves exact YAML block scalars and caps oversized lines"
     import yq_cli
     import yq_yaml
     import yq_engine
     import jq_core
     import files
     import uuid
-    set fallback_path to "/tmp/opencode/app_yq_" + text.replace(uuid.generate(), "-", "") + "_pipe_fallback.txt"
+    set fallback_path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_pipe_fallback.txt"
     set raw_yaml to "a: |+\n  line one\n  line two\n\n"
     try
         files.write(fallback_path, raw_yaml)
@@ -3381,8 +3435,8 @@ test "app-yq: non-regular stream fallback preserves exact YAML block scalars and
         expect file_parse.ok to be yes
         expect piped_parse.docs[0].a is file_parse.docs[0].a to be yes
         expect text.ends_with(piped_parse.docs[0].a, "\n") to be yes
-        // A single oversized physical line is rejected by both caps even when
-        // the regular-file fast path is bypassed.
+        // A single oversized physical line is rejected by both caps on the
+        // pinned regular-file path.
         files.write(fallback_path, "a: " + yq_engine.ye_repeat("x", 2000))
         set h2 to files.open_lines(fallback_path)
         set too_many_chars to jq_core.jq_read_stream_exact_limits(h2, 100, 100000)
@@ -3407,9 +3461,9 @@ test "app-yq: rollback verifies pinned committed inode and preserves swapped rep
     import files
     import uuid
     set rollback_id to text.replace(uuid.generate(), "-", "")
-    set target to "/tmp/opencode/app_yq_" + rollback_id + "_identity_target.yaml"
+    set target to "tests/fixtures/tmp/app_yq_" + rollback_id + "_identity_target.yaml"
     set moved to target + ".moved"
-    set replacement to "/tmp/opencode/app_yq_" + rollback_id + "_identity_replacement.yaml"
+    set replacement to "tests/fixtures/tmp/app_yq_" + rollback_id + "_identity_replacement.yaml"
     set backup to target + ".bak"
     try
         set opts to yq_cli.yc_default_options()
@@ -3455,4 +3509,775 @@ test "app-yq: rollback verifies pinned committed inode and preserves swapped rep
             files.delete(backup)
         end
     end
+end
+
+test "app-yq: nested flow scanning stays linear and depth-bounded"
+    import yq_yaml
+    import yq_engine
+    set nested_text to "a: " + yq_engine.ye_repeat("[", 129) + "1" + yq_engine.ye_repeat("]", 129) + "\n"
+    set nested to yq_yaml.yy_parse_documents(nested_text)
+    expect nested.ok to be no
+    expect text.contains(nested.errors[0].message, "nesting") to be yes
+    set padded to "a: " + yq_engine.ye_repeat("[", 129) + yq_engine.ye_repeat("1,", 10001) + "1" + yq_engine.ye_repeat("]", 129) + "\n"
+    set padded_parse to yq_yaml.yy_parse_documents(padded)
+    expect padded_parse.ok to be no
+    expect text.contains(padded_parse.errors[0].message, "nesting") to be yes
+end
+
+test "app-yq: in-place aggregate value and output budgets abort before mutation"
+    import yq_cli
+    import uuid
+    set fixture_dir to "tests/fixtures/tmp"
+    set run_id to text.replace(uuid.generate(), "-", "")
+    set first to fixture_dir + "/app_yq_" + run_id + "_agg_first.yaml"
+    set second to fixture_dir + "/app_yq_" + run_id + "_agg_second.yaml"
+    try
+        files.write(first, "a: 1\n")
+        files.write(second, "a: 1\n")
+        set vopts to yq_cli.yc_default_options()
+        set vopts.max_total_values to 2
+        set vres to yq_cli.yc_run_inplace("range(0; 3)", [{name: first, text: "a: 1\n"}, {name: second, text: "a: 1\n"}], vopts)
+        expect vres.ok to be no
+        expect vres.mutated to be no
+        expect text.contains(vres.message, "values") to be yes
+        expect files.read(first) to be "a: 1\n"
+        expect files.read(second) to be "a: 1\n"
+        set oopts to yq_cli.yc_default_options()
+        set oopts.max_total_output_bytes to 7
+        set ores to yq_cli.yc_run_inplace(".a = 2", [{name: first, text: "a: 1\n"}, {name: second, text: "a: 1\n"}], oopts)
+        expect ores.ok to be no
+        expect ores.mutated to be no
+        expect text.contains(ores.message, "output") to be yes
+        expect files.read(first) to be "a: 1\n"
+        expect files.read(second) to be "a: 1\n"
+        files.delete(first)
+        files.delete(second)
+    finally
+        if files.exists(first) is yes then
+            files.delete(first)
+        end
+        if files.exists(second) is yes then
+            files.delete(second)
+        end
+    end
+end
+
+test "app-yq: descriptor binding rejects ambiguous aliases and tracks new handles"
+    import yq_cli
+    import jq_core
+    import uuid
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_fd_owner.yaml"
+    try
+        files.write(path, "a: 1\n")
+        set alias_one to files.open_lines(path)
+        set alias_two to files.open_lines(path)
+        set ambiguous to jq_core.jq_handle_fd_path(alias_one, path)
+        expect ambiguous.fd_path to be nothing
+        expect text.contains(ambiguous.message, "ambiguous") to be yes
+        set pin to jq_core.jq_pinned_open(path)
+        expect pin.ok to be yes
+        files.close(alias_one)
+        files.close(alias_two)
+        set read_after_close to yq_cli.yc_pinned_read_text(pin)
+        expect read_after_close.ok to be yes
+        expect read_after_close.text to be "a: 1\n"
+        jq_core.jq_pinned_close(pin)
+        files.delete(path)
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+test "app-yq: pinned deletes and rollback backups reject swapped replacements"
+    import yq_cli
+    import jq_core
+    import uuid
+    set fixture_dir to "tests/fixtures/tmp"
+    set run_id to text.replace(uuid.generate(), "-", "")
+    set target to fixture_dir + "/app_yq_" + run_id + "_del_target.yaml"
+    set moved to target + ".moved"
+    set replacement to fixture_dir + "/app_yq_" + run_id + "_del_replacement.yaml"
+    set backup to target + ".bak"
+    try
+        files.write(target, "a: 1\n")
+        set pin to jq_core.jq_pinned_open(target)
+        expect pin.ok to be yes
+        files.rename(target, moved)
+        files.write(replacement, "a: 99\n")
+        files.rename(replacement, target)
+        set delete_swapped to yq_cli.yc_anchored_delete_pinned(target, pin)
+        expect delete_swapped to be no
+        expect files.read(target) to be "a: 99\n"
+        expect files.read(moved) to be "a: 1\n"
+        jq_core.jq_pinned_close(pin)
+        files.delete(target)
+        files.delete(moved)
+        // Rollback with a pinned backup must not delete a replacement swapped
+        // into the backup path while restoring the committed target.
+        files.write(target, "a: 1\n")
+        set opts to yq_cli.yc_default_options()
+        set opts.backup to yes
+        set committed to yq_cli.yc_write_inplace_tracked(target, "a: 1\n", "a: 8\n", opts)
+        expect committed.ok to be yes
+        expect is_record(committed.backup_pin) to be yes
+        set saved_backup to target + ".saved"
+        files.rename(backup, saved_backup)
+        files.write(replacement, "a: 77\n")
+        files.rename(replacement, backup)
+        set done to [{name: target, original: "a: 1\n", backup_created: yes, backup_path: backup, backup_pin: committed.backup_pin, identity_pin: committed.identity_pin, identity_fd_path: committed.identity_fd_path}]
+        set errors to yq_cli.yc_rollback_committed(done)
+        expect length(errors) to be 0
+        expect files.read(target) to be "a: 1\n"
+        expect files.read(backup) to be "a: 77\n"
+        expect files.read(saved_backup) to be "a: 1\n"
+        set plain_delete to yq_cli.yc_anchored_delete(saved_backup)
+        expect plain_delete to be yes
+        files.delete(target)
+        files.delete(backup)
+    finally
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+        if files.exists(moved) is yes then
+            files.delete(moved)
+        end
+        if files.exists(replacement) is yes then
+            files.delete(replacement)
+        end
+        if files.exists(backup) is yes then
+            files.delete(backup)
+        end
+        if files.exists(target + ".saved") is yes then
+            files.delete(target + ".saved")
+        end
+    end
+end
+
+test "app-yq: inferred XML scalar failures surface through yq_run_text"
+    import yq_cli
+    set scalar_xml to yq_cli.yq_run_text(".root.name", "<root><name>Alice</name></root>", "xml", nothing)
+    expect scalar_xml.ok to be no
+    expect scalar_xml.errors is not [] to be yes
+    expect text.contains(scalar_xml.message, "XML output requires a record") to be yes
+    set empty_xml to yq_cli.yq_run_text("empty", "<root><name>Alice</name></root>", "xml", nothing)
+    expect empty_xml.ok to be yes
+    expect empty_xml.output to be ""
+    set explicit_yaml to yq_cli.yq_run_text(".root.name", "<root><name>Alice</name></root>", "xml", {output_format: "yaml"})
+    expect explicit_yaml.ok to be yes
+    expect text.contains(explicit_yaml.output, "Alice") to be yes
+end
+
+test "app-yq: --inplace rejects --null-input before touching files"
+    import yq_cli
+    import files
+    import uuid
+    set path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_inplace_null.yaml"
+    try
+        files.write(path, "a: 1\n")
+        set result to yq_cli.yc_run_command(["-i", "-n", ".a = 9", path], "")
+        expect result.ok to be no
+        expect result.status to be 2
+        expect result.exit_status to be 2
+        expect text.contains(result.message, "null-input") to be yes
+        expect files.read(path) to be "a: 1\n"
+        set alias_result to yq_cli.yc_run_command(["--inplace", "--null-input", ".a = 9", path], "")
+        expect alias_result.ok to be no
+        expect alias_result.status to be 2
+        expect files.read(path) to be "a: 1\n"
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+    end
+end
+
+test "app-yq: non-regular stream ingestion stays bounded and rejects invalid limits"
+    import yq_cli
+    import jq_core
+    import files
+    set h0 to files.open_lines("/dev/null")
+    set null_stream to jq_core.jq_read_stream_exact_limits(h0, 5, 5)
+    files.close(h0)
+    expect null_stream.ok to be yes
+    expect null_stream.text to be ""
+    set h1 to files.open_lines("/dev/null")
+    set null_yq to yq_cli.yc_read_stream_limits(h1, 5, 5)
+    files.close(h1)
+    expect null_yq.ok to be yes
+    expect null_yq.text to be ""
+    set h2 to files.open_lines("tests/fixtures/symlink_target.yaml")
+    set sym_exact to jq_core.jq_read_stream_exact_limits(h2, 1000, 1000)
+    files.close(h2)
+    expect sym_exact.ok to be yes
+    expect text.contains(sym_exact.text, "x: 1") to be yes
+    set h3 to files.open_lines("tests/fixtures/symlink_target.yaml")
+    set sym_limits to jq_core.jq_read_stream_exact_limits(h3, 1000, 4)
+    files.close(h3)
+    expect sym_limits.ok to be no
+    expect text.contains(sym_limits.message, "bytes") to be yes
+    set h4 to files.open_lines("/dev/null")
+    set bad_limit to jq_core.jq_read_stream_exact_limits(h4, -1, 5)
+    files.close(h4)
+    expect bad_limit.ok to be no
+    expect text.contains(bad_limit.message, "invalid stream limit") to be yes
+end
+
+test "app-yq: XML enforces document-wide attribute and entity budgets"
+    import yq_xml
+    set attr_parts to ["<r>"]
+    set e to 0
+    while e < 17
+        set child_parts to ["<c" + to_text(e)]
+        set a to 0
+        while a < 1000
+            set child_parts to push(child_parts, " a" + to_text(a) + "=\"v\"")
+            set a to a + 1
+        end
+        set child_parts to push(child_parts, "/>")
+        set attr_parts to push(attr_parts, text.join(child_parts, ""))
+        set e to e + 1
+    end
+    set attr_parts to push(attr_parts, "</r>")
+    set dense_attrs to yq_xml.xx_parse_documents(text.join(attr_parts, ""))
+    expect dense_attrs.ok to be no
+    expect text.contains(dense_attrs.errors[0].message, "attributes") to be yes
+    set amp_chunk to "&"
+    set bi to 0
+    while bi < 18
+        set amp_chunk to amp_chunk + amp_chunk
+        set bi to bi + 1
+    end
+    expect length(amp_chunk) to be 262144
+    set dense_amp to yq_xml.xx_decode_entities(amp_chunk, 0, nothing)
+    expect dense_amp.ok to be no
+    expect text.contains(dense_amp.message, "entities") to be yes
+    set entity_attr to yq_xml.xx_repeat("&amp;", 60000)
+    set two_attr_xml to "<r a=\"" + entity_attr + "\" b=\"" + entity_attr + "\"/>"
+    set over_entities to yq_xml.xx_parse_documents(two_attr_xml)
+    expect over_entities.ok to be no
+    expect text.contains(over_entities.errors[0].message, "entities") to be yes
+end
+
+test "app-yq: whole-input UTF-8 validation is chunked across CLI and engine paths"
+    import jq_core
+    import yq_cli
+    import yq_engine
+    import yq_yaml
+    set unit to "a"
+    set ui to 0
+    while ui < 24
+        set unit to unit + unit
+        set ui to ui + 1
+    end
+    expect length(unit) to be 16777216
+    set body to text.slice(unit, 0, 16777212)
+    set huge_yaml to "a: " + body + "\n"
+    expect length(huge_yaml) to be 16777216
+    expect jq_core.jq_utf8_error(huge_yaml, "input") to be ""
+    expect jq_core.jq_text_bytes(huge_yaml) to be 16777216
+    expect jq_core.jq_utf8_byte_length(huge_yaml) to be 16777216
+    expect yq_cli.yc_input_limit_message(huge_yaml, "huge.yaml", nothing) to be ""
+    set parsed to yq_engine.ye_parse_text(huge_yaml, "yaml", "huge.yaml")
+    expect parsed.ok to be yes
+    expect parsed.format to be "yaml"
+    expect length(parsed.docs[0].a) to be 16777212
+    set multibyte to yq_engine.ye_repeat("\u00e9", 20000)
+    expect jq_core.jq_text_bytes(multibyte) to be 40000
+    expect jq_core.jq_utf8_error(multibyte, "input") to be ""
+    expect jq_core.jq_utf8_byte_length(multibyte) to be 40000
+end
+
+test "app-yq: assignment rejects index boundaries and non-container targets"
+    import yq_engine
+    set doc to {a: [1, 2], s: "text", n: 5}
+    set too_big to yq_engine.ye_eval_expression(".a[10001] = 1", doc)
+    expect too_big.ok to be no
+    expect text.contains(too_big.message, "index") to be yes
+    set too_negative to yq_engine.ye_eval_expression(".a[-10000] = 1", doc)
+    expect too_negative.ok to be no
+    expect text.contains(too_negative.message, "negative") to be yes
+    set near_negative to yq_engine.ye_eval_expression(".a[-3] = 1", doc)
+    expect near_negative.ok to be no
+    set append_ok to yq_engine.ye_eval_expression(".a[2] = 9", doc)
+    expect append_ok.ok to be yes
+    expect append_ok.values[0].a to be [1, 2, 9]
+    set root_scalar to yq_engine.ye_eval_expression(".x = 1", "hello")
+    expect root_scalar.ok to be no
+    expect text.contains(root_scalar.message, "cannot assign") to be yes
+    set record_scalar to yq_engine.ye_eval_expression(".s.x = 1", doc)
+    expect record_scalar.ok to be no
+    expect text.contains(record_scalar.message, "cannot assign") to be yes
+    set list_scalar to yq_engine.ye_eval_expression(".s[0] = 1", doc)
+    expect list_scalar.ok to be no
+    expect text.contains(list_scalar.message, "cannot index") to be yes
+    set scalar_to_list to yq_engine.ye_eval_expression(".s[0] = 1", {s: 5})
+    expect scalar_to_list.ok to be no
+    set create_ok to yq_engine.ye_eval_expression(".missing.deep = 4", doc)
+    expect create_ok.ok to be yes
+    expect create_ok.values[0].missing.deep to be 4
+end
+
+test "app-yq: atomic rewrites rotate inodes and report filesystem race and durability limits"
+    import yq_cli
+    import jq_core
+    import files
+    import uuid
+    set target to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_durable_target.yaml"
+    set moved to target + ".moved"
+    set replacement to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_durable_replacement.yaml"
+    try
+        files.write(target, "a: 1\n")
+        set old_pin to jq_core.jq_pinned_open(target)
+        expect old_pin.ok to be yes
+        set opts to yq_cli.yc_default_options()
+        set written to yq_cli.yc_write_inplace(target, "a: 1\n", "a: 2\n", opts)
+        expect written.ok to be yes
+        expect files.read(target) to be "a: 2\n"
+        // Atomic temp-file rename publishes a new inode; the pinned old
+        // descriptor still reads the prior content and never aliases the target.
+        expect jq_core.jq_path_same_file(old_pin.fd_path, target) to be no
+        jq_core.jq_pinned_close(old_pin)
+        set stale to yq_cli.yc_write_inplace(target, "a: 1\n", "a: 3\n", opts)
+        expect stale.ok to be no
+        expect text.contains(stale.message, "content changed") to be yes
+        expect files.read(target) to be "a: 2\n"
+        // A symlink leaf is rejected rather than followed or deleted.
+        set symlink_path to "tests/fixtures/symlink_target.yaml"
+        set symlink_delete to yq_cli.yc_anchored_delete(symlink_path)
+        expect symlink_delete to be no
+        expect files.exists(symlink_path) to be yes
+        expect text.contains(files.read(symlink_path), "a: 1") to be yes
+        // Swapping a replacement into a pinned path before deletion leaves the
+        // replacement untouched and preserves the moved original.
+        set pin2 to jq_core.jq_pinned_open(target)
+        expect pin2.ok to be yes
+        files.rename(target, moved)
+        files.write(replacement, "a: 99\n")
+        files.rename(replacement, target)
+        set swapped_delete to yq_cli.yc_anchored_delete_pinned(target, pin2)
+        expect swapped_delete to be no
+        expect files.read(target) to be "a: 99\n"
+        expect files.read(moved) to be "a: 2\n"
+        jq_core.jq_pinned_close(pin2)
+        set status to yq_cli.yc_write_safety_status()
+        expect status.durable_to_power_loss to be no
+        expect status.fsync_available to be no
+        expect status.residual_toctou_window to be yes
+        expect text.contains(text.join(status.core_blockers, ","), "fsync") to be yes
+        files.delete(target)
+        files.delete(moved)
+    finally
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+        if files.exists(moved) is yes then
+            files.delete(moved)
+        end
+        if files.exists(replacement) is yes then
+            files.delete(replacement)
+        end
+    end
+end
+
+test "app-yq: temp leaf mutation and replacement are rejected before commit"
+    import yq_cli
+    import jq_core
+    import files
+    import uuid
+    set run_id to text.replace(uuid.generate(), "-", "")
+    set target to "tests/fixtures/tmp/app_yq_" + run_id + "_templeaf_target.yaml"
+    set temp to "tests/fixtures/tmp/app_yq_" + run_id + "_templeaf_staged.yaml"
+    set moved to temp + ".moved"
+    set replacement to "tests/fixtures/tmp/app_yq_" + run_id + "_templeaf_replacement.yaml"
+    set pin to nothing
+    try
+        files.write(target, "a: 1\n")
+        files.write(temp, "a: 2\n")
+        set pin to jq_core.jq_pinned_open(temp)
+        expect pin.ok to be yes
+        set verified to yq_cli.yc_commit_verify_temp(temp, pin, "a: 2\n")
+        expect verified.ok to be yes
+        // Same-inode mutation after staging is detected by full readback
+        // (same size so this exercises the content comparison, not size).
+        files.write(temp, "a: 3\n")
+        set mutated to yq_cli.yc_commit_verify_temp(temp, pin, "a: 2\n")
+        expect mutated.ok to be no
+        expect text.contains(mutated.message, "content changed") to be yes
+        files.write(temp, "a: 2\n")
+        set restored_verify to yq_cli.yc_commit_verify_temp(temp, pin, "a: 2\n")
+        expect restored_verify.ok to be yes
+        // Replacing the leaf with another regular file (even identical bytes)
+        // is rejected because it is no longer the pinned staging inode.
+        files.rename(temp, moved)
+        files.write(replacement, "a: 2\n")
+        files.rename(replacement, temp)
+        set swapped to yq_cli.yc_commit_verify_temp(temp, pin, "a: 2\n")
+        expect swapped.ok to be no
+        expect text.contains(swapped.message, "changed identity") to be yes
+        expect files.read(target) to be "a: 1\n"
+        jq_core.jq_pinned_close(pin)
+        set pin to nothing
+        // A symlink leaf that resolves to the pinned inode still fails the
+        // regular/non-symlink lstat gate even though same_file would be true.
+        set sym_pin to jq_core.jq_pinned_open("tests/fixtures/merge_a.yaml")
+        expect sym_pin.ok to be yes
+        set sym_result to yq_cli.yc_commit_verify_temp("tests/fixtures/symlink_target.yaml", sym_pin, files.read("tests/fixtures/merge_a.yaml"))
+        expect sym_result.ok to be no
+        expect text.contains(sym_result.message, "symlink") to be yes
+        jq_core.jq_pinned_close(sym_pin)
+    finally
+        if is_record(pin) then
+            jq_core.jq_pinned_close(pin)
+        end
+        if files.exists(temp) is yes then
+            files.delete(temp)
+        end
+        if files.exists(moved) is yes then
+            files.delete(moved)
+        end
+        if files.exists(replacement) is yes then
+            files.delete(replacement)
+        end
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "app-yq: duplicate and aliased in-place targets abort before mutation"
+    import yq_cli
+    import files
+    import uuid
+    set run_id to text.replace(uuid.generate(), "-", "")
+    set target to "tests/fixtures/tmp/app_yq_" + run_id + "_duplicate_target.yaml"
+    set alias_path to "tests/fixtures/tmp/./app_yq_" + run_id + "_duplicate_target.yaml"
+    try
+        files.write(target, "a: 1\n")
+        set repeated to yq_cli.yc_run_command(["-i", ".a = 9", target, target], "")
+        expect repeated.ok to be no
+        expect text.contains(repeated.message, "duplicate") to be yes
+        expect files.read(target) to be "a: 1\n"
+        set aliased to yq_cli.yc_run_command(["-i", ".a = 9", target, alias_path], "")
+        expect aliased.ok to be no
+        expect text.contains(aliased.message, "duplicate") to be yes
+        expect files.read(target) to be "a: 1\n"
+    finally
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "app-yq: stream readers pin handles against swaps and preserve lone CR"
+    import yq_cli
+    import jq_cli
+    import files
+    import uuid
+    set run_id to text.replace(uuid.generate(), "-", "")
+    set path to "tests/fixtures/tmp/app_yq_" + run_id + "_stream_pin.txt"
+    set moved to path + ".moved"
+    set samples to ["abc", "abc\n", "a\r\nb\r\n", "a\rb\r", "a: |+\n  block\n\n"]
+    try
+        for each sample in samples
+            files.write(path, sample)
+            set h1 to files.open_lines(path)
+            set yq_read to yq_cli.yc_read_stream_limits(h1, 1000, 1000)
+            files.close(h1)
+            expect yq_read.ok to be yes
+            expect yq_read.text is sample to be yes
+            set h2 to files.open_lines(path)
+            set jq_read to jq_cli.cli_read_stream_limits(h2, 1000, 1000)
+            files.close(h2)
+            expect jq_read.ok to be yes
+            expect jq_read.text is sample to be yes
+        end
+        // A path swap after handle open must not redirect the read.
+        files.write(path, "a: 1\n")
+        set h3 to files.open_lines(path)
+        files.rename(path, moved)
+        files.write(path, "a: 2\n")
+        set yq_swapped to yq_cli.yc_read_stream_limits(h3, 100, 100)
+        files.close(h3)
+        expect yq_swapped.ok to be no
+        expect text.contains(yq_swapped.message, "descriptor") to be yes
+        set h4 to files.open_lines(path)
+        set jq_swapped to jq_cli.cli_read_stream_limits(h4, 100, 100)
+        files.close(h4)
+        expect jq_swapped.ok to be yes
+        expect jq_swapped.text to be "a: 2\n"
+        files.delete(path)
+        files.delete(moved)
+    finally
+        if files.exists(path) is yes then
+            files.delete(path)
+        end
+        if files.exists(moved) is yes then
+            files.delete(moved)
+        end
+    end
+end
+
+test "app-yq: XML attribute names, per-element counts and total attribute budgets"
+    import yq_xml
+    import yq_yaml
+    import collections
+    set ctx to yq_xml.xx_new_ctx()
+    set pre_ok to yq_xml.xx_output_charge(ctx, 4194304 - 14)
+    expect pre_ok to be yes
+    set attr_rec to collections.namedtuple(["+@abcd"], ["v"])
+    set attr_err to yq_xml.xx_validate_tree("r", attr_rec, 0, ctx)
+    expect attr_err is not "" to be yes
+    expect text.contains(attr_err, "XML output exceeds") to be yes
+    set names to []
+    set vals to []
+    set i to 0
+    while i < 1025
+        set names to push(names, "+@a" + to_text(i))
+        set vals to push(vals, "v")
+        set i to i + 1
+    end
+    set wide_attr_rec to collections.namedtuple(names, vals)
+    set wide_root to yq_yaml.yy_obj_set({}, "root", wide_attr_rec)
+    set wide_attrs to yq_xml.xx_stringify_checked(wide_root)
+    expect wide_attrs.ok to be no
+    expect text.contains(wide_attrs.message, "attributes") to be yes
+    set child_names to []
+    set child_vals to []
+    set c to 0
+    while c < 17
+        set a_names to []
+        set a_vals to []
+        set a to 0
+        while a < 1000
+            set a_names to push(a_names, "+@a" + to_text(a))
+            set a_vals to push(a_vals, "v")
+            set a to a + 1
+        end
+        set child_rec to collections.namedtuple(a_names, a_vals)
+        set child_names to push(child_names, "c" + to_text(c))
+        set child_vals to push(child_vals, child_rec)
+        set c to c + 1
+    end
+    set dense_root_rec to collections.namedtuple(child_names, child_vals)
+    set dense_root to yq_yaml.yy_obj_set({}, "root", dense_root_rec)
+    set over_total to yq_xml.xx_stringify_checked(dense_root)
+    expect over_total.ok to be no
+    expect text.contains(over_total.message, "attributes") to be yes
+end
+
+test "app-yq: metadata safety status reports ownership and extended-metadata limits"
+    import yq_cli
+    import jq_core
+    import files
+    import path
+    import uuid
+    set status to yq_cli.yc_write_safety_status()
+    expect status.ok to be yes
+    expect status.mode_seeded_by_copy to be yes
+    expect status.ownership_metadata_available to be no
+    expect status.ownership_preserved to be no
+    expect status.acl_preservation_available to be no
+    expect status.xattr_preservation_available to be no
+    expect status.selinux_label_preservation_available to be no
+    expect status.metadata_fail_closed_available to be no
+    expect length(status.core_blockers) to be 3
+    expect length(status.metadata_blockers) to be 3
+    set blockers to text.join(status.metadata_blockers, ",")
+    expect text.contains(blockers, "uid") to be yes
+    expect text.contains(blockers, "ACL") to be yes
+    expect text.contains(blockers, "xattr") to be yes
+    expect text.contains(blockers, "SELinux") to be yes
+    set target to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_meta_status.yaml"
+    try
+        files.write(target, "a: 1\n")
+        set pre to path.lstat(target)
+        // Core lstat exposes only kind/size/is_symlink; ownership, mode, ACLs,
+        // xattrs and SELinux labels are unavailable for preservation checks.
+        expect keys(pre) to be ["kind", "size", "is_symlink"]
+        set pre_pin to jq_core.jq_pinned_open(target)
+        expect pre_pin.ok to be yes
+        set opts to yq_cli.yc_default_options()
+        set written to yq_cli.yc_write_inplace(target, "a: 1\n", "a: 2\n", opts)
+        expect written.ok to be yes
+        expect files.read(target) to be "a: 2\n"
+        // Replacement publishes a new inode, confirming the copied mode cannot
+        // be used as evidence that ownership or extended metadata survived.
+        expect jq_core.jq_path_same_file(pre_pin.fd_path, target) to be no
+        jq_core.jq_pinned_close(pre_pin)
+        files.delete(target)
+    finally
+        if files.exists(target) is yes then
+            files.delete(target)
+        end
+    end
+end
+
+test "app-yq: YAML quoted scalars decode and encode in chunks with output caps"
+    import yq_yaml
+    import bytes
+    set raw to "a\"b\\c\n\t\r" + bytes.text([8]) + bytes.text([12]) + "é😀"
+    set quoted to yq_yaml.yy_quote_text(raw)
+    expect text.starts_with(quoted, "\"") to be yes
+    expect text.ends_with(quoted, "\"") to be yes
+    expect text.contains(quoted, "\\\"") to be yes
+    expect text.contains(quoted, "\\\\") to be yes
+    expect text.contains(quoted, "\\n") to be yes
+    expect text.contains(quoted, "\\t") to be yes
+    expect text.contains(quoted, "\\r") to be yes
+    expect text.contains(quoted, "\\b") to be yes
+    expect text.contains(quoted, "\\f") to be yes
+    expect text.contains(quoted, "é😀") to be yes
+    set ctrl_quoted to yq_yaml.yy_quote_text(bytes.text([1]) + bytes.text([127]))
+    expect text.contains(ctrl_quoted, "\\u0001") to be yes
+    expect text.contains(ctrl_quoted, "\\u007f") to be yes
+    set quoted_parse to yq_yaml.yy_parse_documents("k: " + yq_yaml.yy_quote_text("a\"b\\c\n\té😀") + "\n")
+    expect quoted_parse.ok to be yes
+    expect quoted_parse.docs[0].k to be "a\"b\\c\n\té😀"
+    set decoded_pair to yq_yaml.yy_decode_double("\"\\u00e9\\uD83D\\uDE00\"", 0)
+    expect decoded_pair.ok to be yes
+    expect decoded_pair.text to be "é😀"
+    set encoded_double to "\"\\u00e9\\uD83D\\uDE00\""
+    expect decoded_pair.next to be length(encoded_double)
+    set big_plain to yq_yaml.yy_repeat("ab", 20000)
+    set big_double to "\"" + big_plain + "\""
+    set decoded_big to yq_yaml.yy_decode_double(big_double, 0)
+    expect decoded_big.ok to be yes
+    expect decoded_big.text to be big_plain
+    expect decoded_big.next to be length(big_double)
+    set big_single to "'" + big_plain + "'"
+    set decoded_single to yq_yaml.yy_decode_single(big_single, 0)
+    expect decoded_single.ok to be yes
+    expect decoded_single.text to be big_plain
+    expect decoded_single.next to be length(big_single)
+    set single_escape to yq_yaml.yy_decode_single("'a''b'", 0)
+    expect single_escape.ok to be yes
+    expect single_escape.text to be "a'b"
+    set slash_escape to yq_yaml.yy_decode_double("\"a\\/b\"", 0)
+    expect slash_escape.ok to be yes
+    expect slash_escape.text to be "a/b"
+    set trunc_surrogate to yq_yaml.yy_decode_double("\"\\uD83D\"", 0)
+    expect trunc_surrogate.ok to be no
+    expect text.contains(trunc_surrogate.message, "surrogate") to be yes
+    set quote_wall to yq_yaml.yy_repeat("\"", 2097200)
+    set quote_cap to yq_yaml.yy_quote_text_checked(quote_wall)
+    expect quote_cap.ok to be no
+    expect quote_cap.text to be ""
+    expect text.contains(quote_cap.message, "output exceeds") to be yes
+    expect yq_yaml.yy_quote_text(quote_wall) to be ""
+    set cap_doc to yq_yaml.yy_stringify_checked({k: quote_wall})
+    expect cap_doc.ok to be no
+    expect text.contains(cap_doc.message, "output exceeds") to be yes
+    set ctrl_wall to yq_yaml.yy_repeat(bytes.text([1]), 700000)
+    set ctrl_cap to yq_yaml.yy_quote_text_checked(ctrl_wall)
+    expect ctrl_cap.ok to be no
+    expect text.contains(ctrl_cap.message, "output exceeds") to be yes
+end
+
+test "app-yq: malformed UTF-8 bytes are rejected deterministically across YAML paths"
+    import yq_yaml
+    import jq_core
+    import jq_cli
+    import yq_cli
+    import bytes
+    import files
+    import uuid
+    set malformed_cases to [[195], [128], [149], [244], [240, 159, 146], [245, 128, 128, 128], [192, 128], [237, 160, 128], [224, 159, 191]]
+    set malformed_path to "tests/fixtures/tmp/app_yq_" + text.replace(uuid.generate(), "-", "") + "_malformed_utf8.yaml"
+    try
+        for each raw in malformed_cases
+            set step to yq_yaml.yy_utf8_step(raw, 0, length(raw))
+            expect step.ok to be no
+            set became_text to no
+            try
+                set bad_text_value to bytes.text(raw)
+                set became_text to yes
+            catch error
+                set became_text to no
+            end
+            if became_text is yes then
+                set bad_quoted to yq_yaml.yy_quote_text_checked(bad_text_value)
+                expect bad_quoted.ok to be no
+            end
+            set byte_parse to jq_core.jq_parse_bytes(raw)
+            expect byte_parse.ok to be no
+            expect text.contains(byte_parse.message, "UTF-8") to be yes
+            set byte_run to jq_cli.cli_run_bytes(".", raw, jq_cli.cli_default_options())
+            expect byte_run.ok to be no
+            expect text.contains(byte_run.message, "UTF-8") to be yes
+            bytes.write(malformed_path, raw)
+            set yaml_bad to yq_cli.yc_run_command([".", malformed_path], "")
+            expect yaml_bad.ok to be no
+            expect text.contains(yaml_bad.message, "UTF-8") to be yes
+        end
+    finally
+        if files.exists(malformed_path) is yes then
+            files.delete(malformed_path)
+        end
+    end
+end
+
+test "app-yq: filter parser rejects left-deep AST chains beyond depth budget"
+    import jq_filter
+    set chains to [["1", " + 1"], ["1", ", 1"], ["true", " and true"], ["false", " or false"], ["null", " // 1"]]
+    for each chain in chains
+        set chain_parts to [chain[0]]
+        set chain_i to 0
+        while chain_i < 1000
+            set chain_parts to push(chain_parts, chain[1])
+            set chain_i to chain_i + 1
+        end
+        set deep_expr to text.join(chain_parts, "")
+        set deep_res to jq_filter.jq_parse_filter(deep_expr)
+        expect deep_res.ok to be no
+        expect text.contains(deep_res.message, "depth") to be yes
+    end
+    set small_parts to ["1"]
+    set small_i to 0
+    while small_i < 100
+        set small_parts to push(small_parts, " + 1")
+        set small_i to small_i + 1
+    end
+    set small_res to jq_filter.jq_parse_filter(text.join(small_parts, ""))
+    expect small_res.ok to be yes
+    // Mixed precedence can exceed the total AST depth budget even while each
+    // individual left-assoc loop stays below FILTER_MAX_AST_DEPTH.
+    set mixed_parts to ["1"]
+    set mixed_i to 0
+    while mixed_i < 140
+        set mixed_parts to push(mixed_parts, " * 1")
+        set mixed_i to mixed_i + 1
+    end
+    set mixed_i to 0
+    while mixed_i < 130
+        set mixed_parts to push(mixed_parts, " + 1")
+        set mixed_i to mixed_i + 1
+    end
+    set mixed_res to jq_filter.jq_parse_filter(text.join(mixed_parts, ""))
+    expect mixed_res.ok to be no
+    expect text.contains(mixed_res.message, "depth") to be yes
+end
+
+test "app-yq: path slice endpoints enforce index bounds like direct indexes"
+    import yq_engine
+    set doc to {a: [0, 1, 2, 3, 4]}
+    set direct_big to yq_engine.ye_eval_expression(".a[10001]", doc)
+    expect direct_big.ok to be no
+    expect text.contains(direct_big.message, "path index exceeds") to be yes
+    set bad_slices to [".a[10001:2]", ".a[0:10001]", ".a[-10001:2]", ".a[0:-10001]", ".a[9999999999:]", ".a[:9999999999]"]
+    for each bad_expr in bad_slices
+        set bad_slice to yq_engine.ye_eval_expression(bad_expr, doc)
+        expect bad_slice.ok to be no
+        expect text.contains(bad_slice.message, "path index exceeds") to be yes
+    end
+    set boundary_hi to yq_engine.ye_parse_path(".a[10000:]")
+    expect boundary_hi.ok to be yes
+    expect boundary_hi.segs[1].start to be 10000
+    set boundary_full to yq_engine.ye_eval_expression(".a[:10000]", doc)
+    expect boundary_full.ok to be yes
+    expect boundary_full.values to be [0, 1, 2, 3, 4]
+    set boundary_low to yq_engine.ye_eval_expression(".a[-10000:]", doc)
+    expect boundary_low.ok to be yes
+    expect boundary_low.values to be [0, 1, 2, 3, 4]
 end

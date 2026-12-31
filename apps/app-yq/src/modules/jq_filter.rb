@@ -28,6 +28,7 @@ module JqFilter
     constant FILTER_MAX_CHARS to 65536
     constant FILTER_MAX_TOKENS to 8192
     constant FILTER_MAX_NESTING to 32
+    constant FILTER_MAX_AST_DEPTH to 256
     constant FILTER_MAX_FRAMES to 1024
     constant FILTER_MAX_NUMBER_TEXT to 512
 
@@ -292,6 +293,81 @@ module JqFilter
         give back {ok: yes, message: ""}
     end
 
+    to filter_ast_depth_check(fad_ast)
+        import jq_filter
+        set fad_stack to [{node: fad_ast, depth: 1}]
+        set fad_i to 0
+        while fad_i < length(fad_stack)
+            set fad_item to fad_stack[fad_i]
+            set fad_i to fad_i + 1
+            set fad_node to fad_item.node
+            set fad_d to fad_item.depth
+            if fad_d > FILTER_MAX_AST_DEPTH then
+                give back {ok: no, message: "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH)}
+            end
+            if is_record(fad_node) is no then
+                skip
+            end
+            set fad_kind to fad_node.kind
+            set fad_next to fad_d + 1
+            if fad_kind is "comma" or fad_kind is "pipe" or fad_kind is "binary" then
+                set fad_stack to push(fad_stack, {node: fad_node.left, depth: fad_next})
+                set fad_stack to push(fad_stack, {node: fad_node.right, depth: fad_next})
+            else if fad_kind is "as" then
+                set fad_stack to push(fad_stack, {node: fad_node.left, depth: fad_next})
+                set fad_stack to push(fad_stack, {node: fad_node.body, depth: fad_next})
+            else if fad_kind is "unary" or fad_kind is "optional" then
+                set fad_stack to push(fad_stack, {node: fad_node.expr, depth: fad_next})
+            else if fad_kind is "field" or fad_kind is "index" or fad_kind is "slice" or fad_kind is "iterate" then
+                if fad_node.base is not nothing then
+                    set fad_stack to push(fad_stack, {node: fad_node.base, depth: fad_next})
+                end
+                if fad_kind is "index" and is_record(fad_node.index) then
+                    set fad_stack to push(fad_stack, {node: fad_node.index, depth: fad_next})
+                end
+                if fad_kind is "slice" then
+                    if is_record(fad_node.start) then
+                        set fad_stack to push(fad_stack, {node: fad_node.start, depth: fad_next})
+                    end
+                    if is_record(fad_node.stop) then
+                        set fad_stack to push(fad_stack, {node: fad_node.stop, depth: fad_next})
+                    end
+                end
+            else if fad_kind is "array" then
+                for each fad_elem in fad_node.elems
+                    set fad_stack to push(fad_stack, {node: fad_elem, depth: fad_next})
+                end
+            else if fad_kind is "object" then
+                for each fad_entry in fad_node.entries
+                    if fad_entry.dynamic is yes and is_record(fad_entry.key) then
+                        set fad_stack to push(fad_stack, {node: fad_entry.key, depth: fad_next})
+                    end
+                    set fad_stack to push(fad_stack, {node: fad_entry.value, depth: fad_next})
+                end
+            else if fad_kind is "reduce" then
+                set fad_stack to push(fad_stack, {node: fad_node.iterable, depth: fad_next})
+                set fad_stack to push(fad_stack, {node: fad_node.init, depth: fad_next})
+                set fad_stack to push(fad_stack, {node: fad_node.update, depth: fad_next})
+            else if fad_kind is "if" then
+                for each fad_branch in fad_node.branches
+                    set fad_stack to push(fad_stack, {node: fad_branch.cond, depth: fad_next})
+                    set fad_stack to push(fad_stack, {node: fad_branch.body, depth: fad_next})
+                end
+                set fad_stack to push(fad_stack, {node: fad_node.otherwise, depth: fad_next})
+            else if fad_kind is "try" then
+                set fad_stack to push(fad_stack, {node: fad_node.body, depth: fad_next})
+                if fad_node.handler is not nothing then
+                    set fad_stack to push(fad_stack, {node: fad_node.handler, depth: fad_next})
+                end
+            else if fad_kind is "call" then
+                for each fad_arg in fad_node.args
+                    set fad_stack to push(fad_stack, {node: fad_arg, depth: fad_next})
+                end
+            end
+        end
+        give back {ok: yes, message: ""}
+    end
+
     // ---- Parser state ------------------------------------------------------
     //
     // Redblue gives every function one shared namespace for its `set` names, so
@@ -381,6 +457,10 @@ module JqFilter
         if pf_tok.kind is not "eof" then
             give back jq_filter.perr(pf_tok.pos, "unexpected token '" + pf_tok.raw + "'")
         end
+        set pf_ast_depth to jq_filter.filter_ast_depth_check(pf_parsed.ast)
+        if pf_ast_depth.ok is no then
+            give back jq_filter.perr(0, pf_ast_depth.message)
+        end
         give back {ok: yes, ast: pf_parsed.ast, message: "", offset: 0}
     end
     to parse_expr(px_tokens, px_i, pf_ctx)
@@ -399,6 +479,7 @@ module JqFilter
         if pc_left.ok is no then
             give back pc_left
         end
+        set pc_chain to 1
         set pc_ok to yes
         while pc_ok is yes
             set pc_tok to jq_filter.ptok(pc_tokens, pc_left.next)
@@ -414,6 +495,10 @@ module JqFilter
                 set pc_ok to pc_frame.ok
                 if pc_right.ok is no then
                     give back pc_right
+                end
+                set pc_chain to pc_chain + 1
+                if pc_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pc_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pc_left to {ok: yes, ast: {kind: "comma", left: pc_left.ast, right: pc_right.ast, pos: pc_tok.pos}, next: pc_right.next, message: "", offset: 0}
             else
@@ -487,6 +572,7 @@ module JqFilter
         if pa_left.ok is no then
             give back pa_left
         end
+        set pa_chain to 1
         set pa_ok to yes
         while pa_ok is yes
             set pa_tok to jq_filter.ptok(pa_tokens, pa_left.next)
@@ -502,6 +588,10 @@ module JqFilter
                 set pa_ok to pa_frame.ok
                 if pa_right.ok is no then
                     give back pa_right
+                end
+                set pa_chain to pa_chain + 1
+                if pa_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pa_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pa_left to {ok: yes, ast: {kind: "binary", op: "//", left: pa_left.ast, right: pa_right.ast, pos: pa_tok.pos}, next: pa_right.next, message: "", offset: 0}
             else
@@ -522,6 +612,7 @@ module JqFilter
         if po_left.ok is no then
             give back po_left
         end
+        set po_chain to 1
         set po_ok to yes
         while po_ok is yes
             set po_tok to jq_filter.ptok(po_tokens, po_left.next)
@@ -537,6 +628,10 @@ module JqFilter
                 set po_ok to po_frame.ok
                 if po_right.ok is no then
                     give back po_right
+                end
+                set po_chain to po_chain + 1
+                if po_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(po_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set po_left to {ok: yes, ast: {kind: "binary", op: "or", left: po_left.ast, right: po_right.ast, pos: po_tok.pos}, next: po_right.next, message: "", offset: 0}
             else
@@ -557,6 +652,7 @@ module JqFilter
         if pd_left.ok is no then
             give back pd_left
         end
+        set pd_chain to 1
         set pd_ok to yes
         while pd_ok is yes
             set pd_tok to jq_filter.ptok(pd_tokens, pd_left.next)
@@ -572,6 +668,10 @@ module JqFilter
                 set pd_ok to pd_frame.ok
                 if pd_right.ok is no then
                     give back pd_right
+                end
+                set pd_chain to pd_chain + 1
+                if pd_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pd_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pd_left to {ok: yes, ast: {kind: "binary", op: "and", left: pd_left.ast, right: pd_right.ast, pos: pd_tok.pos}, next: pd_right.next, message: "", offset: 0}
             else
@@ -592,6 +692,7 @@ module JqFilter
         if pm_left.ok is no then
             give back pm_left
         end
+        set pm_chain to 1
         set pm_ok to yes
         while pm_ok is yes
             set pm_tok to jq_filter.ptok(pm_tokens, pm_left.next)
@@ -607,6 +708,10 @@ module JqFilter
                 set pm_ok to pm_frame.ok
                 if pm_right.ok is no then
                     give back pm_right
+                end
+                set pm_chain to pm_chain + 1
+                if pm_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pm_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pm_left to {ok: yes, ast: {kind: "binary", op: pm_tok.text, left: pm_left.ast, right: pm_right.ast, pos: pm_tok.pos}, next: pm_right.next, message: "", offset: 0}
             else
@@ -627,6 +732,7 @@ module JqFilter
         if pu_left.ok is no then
             give back pu_left
         end
+        set pu_chain to 1
         set pu_ok to yes
         while pu_ok is yes
             set pu_tok to jq_filter.ptok(pu_tokens, pu_left.next)
@@ -642,6 +748,10 @@ module JqFilter
                 set pu_ok to pu_frame.ok
                 if pu_right.ok is no then
                     give back pu_right
+                end
+                set pu_chain to pu_chain + 1
+                if pu_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pu_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pu_left to {ok: yes, ast: {kind: "binary", op: pu_tok.text, left: pu_left.ast, right: pu_right.ast, pos: pu_tok.pos}, next: pu_right.next, message: "", offset: 0}
             else
@@ -662,6 +772,7 @@ module JqFilter
         if pl_left.ok is no then
             give back pl_left
         end
+        set pl_chain to 1
         set pl_ok to yes
         while pl_ok is yes
             set pl_tok to jq_filter.ptok(pl_tokens, pl_left.next)
@@ -677,6 +788,10 @@ module JqFilter
                 set pl_ok to pl_frame.ok
                 if pl_right.ok is no then
                     give back pl_right
+                end
+                set pl_chain to pl_chain + 1
+                if pl_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pl_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
                 end
                 set pl_left to {ok: yes, ast: {kind: "binary", op: pl_tok.text, left: pl_left.ast, right: pl_right.ast, pos: pl_tok.pos}, next: pl_right.next, message: "", offset: 0}
             else
@@ -732,10 +847,15 @@ module JqFilter
         end
         set pf_ast to pf_base.ast
         set pf_next to pf_base.next
+        set pf_chain to 1
         set pf_go to yes
         while pf_go is yes
             set pf_tok to jq_filter.ptok(pf_tokens, pf_next)
             if pf_tok.kind is "field" then
+                set pf_chain to pf_chain + 1
+                if pf_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pf_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
+                end
                 set pf_ast to {kind: "field", base: pf_ast, key: pf_tok.text, pos: pf_tok.pos}
                 set pf_next to pf_next + 1
             else if pf_tok.kind is "punct" and pf_tok.text is "[" then
@@ -753,6 +873,10 @@ module JqFilter
                     give back pf_index
                 end
                 set pf_bracket_ast to pf_index.ast
+                set pf_chain to pf_chain + 1
+                if pf_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pf_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
+                end
                 if pf_bracket_ast.kind is "index" then
                     set pf_ast to {kind: "index", base: pf_ast, index: pf_bracket_ast.index, pos: pf_bracket_ast.pos}
                 else if pf_bracket_ast.kind is "slice" then
@@ -762,6 +886,10 @@ module JqFilter
                 end
                 set pf_next to pf_index.next
             else if pf_tok.kind is "punct" and pf_tok.text is "?" then
+                set pf_chain to pf_chain + 1
+                if pf_chain > FILTER_MAX_AST_DEPTH then
+                    give back jq_filter.perr(pf_tok.pos, "filter AST depth exceeds the maximum depth of " + to_text(FILTER_MAX_AST_DEPTH))
+                end
                 set pf_ast to {kind: "optional", expr: pf_ast, pos: pf_tok.pos}
                 set pf_next to pf_next + 1
             else
